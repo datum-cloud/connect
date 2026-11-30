@@ -40,7 +40,9 @@ Local overlapping routes remain unsupported. Server fake-backend tests, actual
 Rust client pooling tests, and deployed packet qualification are separate gates.
 
 The controller and Rust client implement this contract. Certificates dependency is
-`61c89782b9f45f1430a5a1bfd861a93f2024bab3` (lifecycle-only reservation authorization; reader-first upgrade).
+`04be06e3c22d3e2a18dd14c049d51ae1126c9b9b` (generic Project/writer/suffix
+authorization; no Connect reservation reader). Qualify deployed Milo isolation
+and grant withdrawal, and inventory legacy requests before changing the schema.
 
 ## Lifecycle contracts
 
@@ -353,10 +355,15 @@ kubectl kustomize config/components/managed-endpoints/crd
 
 Dependencies:
 
-- Certificates: `61c89782b9f45f1430a5a1bfd861a93f2024bab3`, draft PR milo-os/certificates#83.
-- Infrastructure: prior published `62cf66fbbfb323554ad3aeaf26b6ac950592c683`,
-  draft PR datum-cloud/infra#9647. The dependency-pin follow-up awaits this Connect
-  publication for exact-source validation; the earlier green run is not its CI.
+- Certificates: `04be06e3c22d3e2a18dd14c049d51ae1126c9b9b`, draft PR milo-os/certificates#83.
+  Immutable managedWriterUID, exact authenticated Project/writer scope, managed
+  suffix enforcement and fresh namespaced writer-access reviews replace the
+  reservation handshake. DNS01 and protected-domain checks remain mandatory.
+- Infrastructure: draft PR datum-cloud/infra#9647 owns exact dependency pins and
+  readiness qualification against independently configured writer identity.
+  Its November 30 baseline `eac197770f56eb37d4e634a815cb277b593e2cf0` still had
+  obsolete readiness fixtures; use the corrected source qualification, not that
+  baseline or old artifact digests, for this contract.
 - Galactic: `ac27e20e247792060eb9a7505b4f9e4ede2b1339`, draft PR datum-cloud/galactic#1465;
   Go module `v0.9.5-0.20261120213516-ac27e20e2477`, without local replacements.
   The configured-cell facade removes request-supplied cell and rejects foreign
