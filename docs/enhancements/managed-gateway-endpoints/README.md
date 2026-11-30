@@ -154,14 +154,23 @@ challenge CNAME for renewal. Neither record grants access to the VPC.
 
 ### Certificate issuance and delivery
 
-The certificate service rejects protected platform domains unless its managed
-issuance path verifies a live reservation in the pinned service project and the
-exact authenticated Connect writer. Reservation lifecycle must be Active, and `status.certificateRef` must match
-the request name and UID. Issuance does not depend on phase or endpoint readiness;
-readiness itself requires the issued certificate. Ordinary project requests must
-not gain permission to issue for the entire Connect domain. Requests belong in
-the Connect service-provider project; requests carry `managedAuthorization:{reservationName,reservationUID}`. Hosting
-the request there does not itself bypass protected-domain validation.
+Connect owns hostname allocation, reservations and endpoint lifecycle. Certificates
+does not read Connect resources. Its generic managed issuance contract accepts one
+non-wildcard hostname below the configured suffix, explicit DNS01, and an immutable
+`managedWriterUID`. Admission checks the dedicated writer's authenticated username
+and UID, namespace, and authoritative Milo Project context. Ordinary callers retain
+protected-domain restrictions; the suffix apex and ACME delegation zone are denied.
+
+The trusted controller may request any eligible hostname in that suffix, not just
+allocated gateway names. This is the accepted controller-level trust boundary;
+DNS01 ownership proof still applies. Certificates rechecks the same Project,
+namespace, UID and suffix during reconciliation and uses a fresh namespaced access
+review to confirm the writer's current certificate-create permission. Denial or
+review failure suspends issuance and renewal without revoking issued certificates.
+Milo IAM grants API access; it does not constrain `dnsNames`. Keep provisioning off
+until actual Project isolation and review behavior, including grant withdrawal,
+are qualified on the deployed Milo API. Hosting a request in the service Project
+alone grants no exception.
 
 Reuse the service's stored-certificate contract. Wait for `TLSCertificate`
 readiness, derive the Secret name with `StoredSecretName(uid)`, and check its
@@ -277,14 +286,18 @@ the authority, and refuse credential issuance or refresh from that point onward.
 Keep activation revisions separate from configuration revisions: certificate
 renewal must not act like endpoint reactivation. Retain certificate digests,
 per-instance observed/applied revisions and forwarding-stop evidence, private UID
-pins, reservation authorization and receipt digests. These protect different
+pins, Connect reservation ownership and receipt digests. These protect different
 lifecycle and authorization boundaries.
 
 During upgrade, retain deprecated fields in the schema only long enough to convert
 saved records without loss. They never provide a readiness fallback. Legacy
 retiring or retired grant state takes precedence over Active; converted writes
-clear the old fields. Upgrade the Certificates reader before Connect stops writing
-phase, preserving exact reservation and certificate-reference checks.
+clear the old fields. Inventory legacy reservation-bound certificate requests before
+the managed issuance schema upgrade and replace them explicitly; never adopt by
+name. Configure and qualify Project-scoped writer authorization before enabling the
+generic contract. Connect still verifies the exact certificate request UID and
+leaf revision before delivery; Certificates no longer depends on endpoint phase,
+readiness or reservation fields.
 
 Controllers save object UIDs, desired versions, and pending work so they can
 resume after a restart or a lost response. Old workers must not overwrite a newer

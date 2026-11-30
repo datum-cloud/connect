@@ -6,6 +6,50 @@ issuance, Karmada placement, certificate propagation or production listeners.
 Statements about historical deployment inside infra documentation are that
 document's evidence, not observations made during this review.
 
+## Current certificate boundary (2026-11-30)
+
+Certificates `04be06e3c22d3e2a18dd14c049d51ae1126c9b9b` removes the Connect
+reservation reader and `managedAuthorization` handshake. Connect
+`22212d1f267e63e9286d428d8ece0fea0e994233` sends the generic immutable writer UID
+and pins the UID of the certificate object it actually validated. Infra
+`195607945388afd6ccfc16c34b561b6060b6844b` supplies the configured writer identity
+to both services. Galactic remains `ac27e20e247792060eb9a7505b4f9e4ede2b1339`.
+
+The contract and acceptance tests now describe controller trust within one service
+Project, namespace and DNS suffix, independent of Connect reservations. Source
+inspection of Milo's Project request filter confirms server-derived Project extras;
+API roles do not restrict DNS-name fields. Certificates enforces those fields and
+performs a namespaced LocalSubjectAccessReview during reconciliation. Unit and
+transport tests do not establish the deployed Milo authorizer's behavior.
+
+Follow-up qualification fixes replace Infra's stale reservation-based readiness
+fixture with independently configured writer UID evidence, reject missing/wrong
+identity and legacy authorization, and validate the exact clean source pins.
+Only four new feature directories were renamed for the retired-name policy;
+new prose comments were removed without bypassing the comment check.
+Certificates adds real HTTPS client coverage for fresh Project-scoped reviews,
+withdrawal/recovery and malformed/unavailable/inconclusive responses.
+
+Local full Certificates/Connect race-envtest suites pass. Certificates build and
+matching-toolchain lint pass. Infra readiness (100 negatives), disable (21),
+session (36), cleanup (13), render/mutation and clean-source qualification pass;
+these are synthetic checks, not live datapath evidence. The current upstream
+comment checker passes. The environment checker fails identically on unmodified
+upstream locally while parsing the activity-system path; no unrelated cleanup
+was attempted. New heads require their own CI. Galactic's unchanged head had
+25 successful and 2 skipped checks but now conflicts with main; no rebase was
+attempted. No current human approval or live activation is established.
+
+November 30 read-only staging verification still shows old Connect/Certificates
+images without managed flags and authoritative NS NXDOMAIN for
+connect.datum-staging.net. The historical evidence below describes superseded
+revisions, not a completed end-to-end rollout.
+
+Remaining gates: qualify actual writer Project isolation and grant withdrawal,
+inventory legacy requests, qualify matching immutable artifacts, and obtain the
+outstanding IAM/DNS rollout decisions before activation. No end-to-end hostname,
+certificate, public listener and VPC traffic success has been demonstrated.
+
 ## Published API simplification (2026-11-20)
 
 Connect `637daae4a1728a0ab7b3ddd5ac95d6a48689d5e3` implements the simplified

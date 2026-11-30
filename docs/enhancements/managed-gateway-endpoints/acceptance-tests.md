@@ -121,9 +121,20 @@ bearer credentials. A TLS handshake alone does not prove VPC connectivity.
   retirement state, delivery receipts, authorization checks or tombstones.
   Legacy retiring/retired grants never become Active during conversion; new writes
   clear deprecated fields and readiness never falls back to them.
-- Request issuance for an Active reservation with exact reservation/certificate
-  pins before the endpoint is Ready. Issuance succeeds without phase or Ready;
-  wrong pins or an inactive lifecycle remain denied.
+- Request a managed certificate without any Connect resource. Require the exact
+  authenticated writer username and UID, service Project and namespace, one
+  non-wildcard hostname below the allowed suffix, and DNS01 ownership proof.
+  Reject other Projects, spoofed or ambiguous context, recreated writers, suffix
+  lookalikes, the apex, wildcards and the ACME delegation zone. Ordinary callers
+  cannot obtain protected names or use the managed writer's exception.
+- Reject DNS-name, issuance-mode and writer-UID mutation through create/update/patch
+  and deny managed-writer status forgery. Check real cross-Project GET/LIST/WATCH
+  and writes separately; admission is not read authorization.
+- Withdraw the writer's certificate-create grant. A fresh namespaced access review
+  must agree with direct API denial, and reconciliation must stop issuance and
+  renewal without deleting stored keys. Review outages and inconclusive decisions
+  fail closed. Restoring the grant can resume issuance. Record propagation latency;
+  suspension is not certificate revocation or termination of existing TLS sessions.
 - Reject stale-generation Ready conditions, stale verification and certificates
   inside the expiry margin, even when deprecated ready fields say true.
 - Interrupt project API access, DNS, issuance, distribution, and cell access.
