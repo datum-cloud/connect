@@ -31,6 +31,7 @@ type endpointFlags struct {
 	Zone                  string
 	KarmadaConfig         string
 	CertificateConfig     string
+	CertificateWriterUID  string
 	CertificateNamespace  string
 	RuntimeNamespace      string
 	ConfigFile            string
@@ -54,6 +55,7 @@ func (options *endpointFlags) register() {
 	flag.StringVar(&options.Zone, "endpoint-zone", "", "existing shared DNSZone name")
 	flag.StringVar(&options.KarmadaConfig, "karmada-kubeconfig", "", "Karmada delivery kubeconfig")
 	flag.StringVar(&options.CertificateConfig, "certificate-kubeconfig", "", "read-only central stored certificate kubeconfig")
+	flag.StringVar(&options.CertificateWriterUID, "certificate-writer-uid", "", "authenticated service Project writer UID")
 	flag.StringVar(&options.CertificateNamespace, "certificate-namespace", "", "stored certificate namespace")
 	flag.StringVar(&options.RuntimeNamespace, "endpoint-runtime-namespace", "masque-system", "existing shared provider namespace")
 	flag.StringVar(&options.ConfigFile, "endpoint-config", "", "operator capacity, cell readers and external probe JSON configuration")
@@ -63,7 +65,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 	if !options.Enabled {
 		return nil, nil
 	}
-	if options.ProjectConfig == "" || options.Namespace == "" || options.Domain == "" || options.Zone == "" || options.KarmadaConfig == "" || options.CertificateConfig == "" || options.CertificateNamespace == "" || options.ConfigFile == "" {
+	if options.ProjectConfig == "" || options.Namespace == "" || options.Domain == "" || options.Zone == "" || options.KarmadaConfig == "" || options.CertificateConfig == "" || options.CertificateWriterUID == "" || options.CertificateNamespace == "" || options.ConfigFile == "" {
 		return nil, fmt.Errorf("managed endpoints require explicit project, certificate, Karmada and configuration flags")
 	}
 	encoded, err := os.ReadFile(options.ConfigFile)
@@ -123,7 +125,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 	sort.Slice(config.Capacity, func(left, right int) bool {
 		return config.Capacity[left].Assignment.Cell < config.Capacity[right].Assignment.Cell
 	})
-	driver := &endpoints.KubernetesDriver{Project: project, Certificates: certificates, Karmada: karmada, Cells: cells, CertificateNamespace: options.CertificateNamespace, RuntimeNamespace: options.RuntimeNamespace, Zone: options.Zone, Domain: options.Domain, Now: time.Now}
+	driver := &endpoints.KubernetesDriver{CertificateWriterUID: options.CertificateWriterUID, Project: project, Certificates: certificates, Karmada: karmada, Cells: cells, CertificateNamespace: options.CertificateNamespace, RuntimeNamespace: options.RuntimeNamespace, Zone: options.Zone, Domain: options.Domain, Now: time.Now}
 	if config.ProbeURL != "" {
 		probeTLS, tlsErr := endpointprobe.ClientTLS(options.ProbeCA, options.ProbeCertificate, options.ProbeKey)
 		if tlsErr != nil {

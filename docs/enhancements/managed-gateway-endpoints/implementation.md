@@ -20,7 +20,7 @@ Binding fields. Galactic resolves its own VPC incarnation internally. Connect
 retains private ConnectGrant network/binding/VPC pins and checks the local VPC
 before and after minting; recreation retires the credential rather than returning
 it. Source-project authorization stays in the authenticated Connect broker.
-Certificates' reservation authorization and certificate revision are unchanged.
+The certificate revision and runtime delivery identity pins are unchanged.
 The new Galactic dependency is published and pinned below; final-head GitHub CI
 must be verified separately from local tests.
 
@@ -60,12 +60,13 @@ is `Active`, `Deleting`, or `Retired`. Assignment pins one existing cell, indepe
 Customer placements share the endpoint when Locations resolve to the same metro.
 Gateway availability counts distinct metros, not duplicate Location placements.
 
-Certificates agreed: `TLSCertificate.spec.managedAuthorization` contains
-`reservationName` and `reservationUID`. Requests use DNS01 and exactly one name.
-Authorization reads the pinned service Project, checks the trusted writer and
-cluster, reservation UID, identity, hostname, namespace, `spec.lifecycle=Active`,
-and `status.certificateRef.name/uid`. Phase and Ready are not issuance gates. Create the reservation,
-publish the certificate name, create the request, then bind its returned UID.
+Connect allocates and retires names. It requests one explicit DNS01 name with
+`TLSCertificate.spec.managedWriterUID` set to its qualified service identity.
+Certificates checks the writer, service Project, namespace and DNS suffix;
+it does not read the reservation. The controller can request **any** name
+inside that boundary. Its local certificate UID pin still prevents delivery
+of material from a replacement request. Certificates rechecks writer access
+before issuance and renewal; loss of access suspends renewal, not existing TLS.
 `TLSCertificate.status.certificateRevision` is lowercase SHA256 of leaf DER.
 Publish the exact `status.requiredDNSRecords` CNAME. Keys never enter Projects.
 
@@ -182,10 +183,9 @@ the allocation tombstone. No broker call initializes a missing ledger.
 ## API simplification and upgrade
 
 This follow-up implements the simplification; previous published CI evidence does
-not qualify its final head. Certificates reader commit
-`61c89782b9f45f1430a5a1bfd861a93f2024bab3` removes the phase gate while retaining
-all reservation identity, lifecycle, deletion, writer and certificate binding
-checks. Deploy that reader first, then upgrade Connect and its schemas.
+not qualify its final head. Deploy the generic Certificates policy and schema before enabling the new Connect
+writer. Requalify Project isolation and writer withdrawal before issuing any name.
+Inventory and explicitly replace any legacy reservation-bound requests.
 
 Managed customer placements publish hostname, metro and conditions, not the
 service Project reservation name or certificate expiry. `assignmentRef` remains
@@ -298,8 +298,8 @@ The service-project writer is an authenticated Milo IAM ServiceAccount, not a
 synthetic mTLS group or system:masters. Configure the guard from observed username
 and UID; the staging controller observed username is
 `connect-endpoint-controller@connect-managed-svc-staging.identity.miloapis.com`.
-Certificates uses its separate pinned reservation reader and must configure the
-same observed writer username for its exact writer/Project admission checks.
+Certificates uses its separate pinned Project access reviewer and must configure the
+same observed writer username and UID for its exact writer/Project admission checks.
 The image supplies a [renewable exec credential helper](../../../connect-controller/cmd/service-account-credential/README.md)
 for these kubeconfigs. Its five-minute local cache is not a five-minute bearer
 revocation guarantee and does not terminate already-open watches.

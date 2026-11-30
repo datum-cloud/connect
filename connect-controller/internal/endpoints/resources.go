@@ -30,6 +30,7 @@ type KubernetesDriver struct {
 	Certificates         client.Client
 	Karmada              client.Client
 	Cells                map[string]client.Client
+	CertificateWriterUID string
 	CertificateNamespace string
 	RuntimeNamespace     string
 	Zone                 string
@@ -69,6 +70,7 @@ func ensure(ctx context.Context, target client.Client, endpoint *connect.Connect
 				return fmt.Errorf("certificate request identity changed")
 			}
 		}
+		current.DeepCopyInto(desired)
 		return nil
 	}
 	if reflect.DeepEqual(current.Object["spec"], desired.Object["spec"]) {
@@ -101,20 +103,22 @@ func remove(ctx context.Context, target client.Client, endpoint *connect.Connect
 }
 
 func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.ConnectEndpoint) (Certificate, error) {
+	if d.CertificateWriterUID == "" {
+		return Certificate{}, fmt.Errorf("certificate writer UID is not configured")
+	}
 	request := object(certificateGVK, endpoint.Namespace, endpoint.Status.CertificateRef.Name)
-	request.Object["spec"] = map[string]interface{}{"dnsNames": []interface{}{endpoint.Spec.Hostname}, "issuance": "DNS01", "managedAuthorization": map[string]interface{}{"reservationName": endpoint.Name, "reservationUID": string(endpoint.UID)}}
+	request.Object["spec"] = map[string]interface{}{"dnsNames": []interface{}{endpoint.Spec.Hostname}, "issuance": "DNS01", "managedWriterUID": d.CertificateWriterUID}
 	if err := ensure(ctx, d.Project, endpoint, request); err != nil {
 		return Certificate{}, err
 	}
-	if err := d.Project.Get(ctx, client.ObjectKeyFromObject(request), request); err != nil {
-		return Certificate{}, err
+	if request.GetUID() == "" {
+		return Certificate{}, fmt.Errorf("certificate request has no UID")
 	}
 	if endpoint.Status.CertificateRef.UID == "" {
 		endpoint.Status.CertificateRef.UID = string(request.GetUID())
 		if err := d.Project.Status().Update(ctx, endpoint); err != nil {
 			return Certificate{}, err
 		}
-		return Certificate{}, fmt.Errorf("certificate reservation bound; waiting for issuance")
 	}
 	if endpoint.Status.CertificateRef.UID != string(request.GetUID()) {
 		return Certificate{}, fmt.Errorf("certificate UID changed")

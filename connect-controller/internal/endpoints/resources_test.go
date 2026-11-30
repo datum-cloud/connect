@@ -111,7 +111,7 @@ func TestExactDNS01AndSeparateKeyCustody(t *testing.T) {
 	request := object(certificateGVK, endpoint.Namespace, endpoint.Name)
 	request.SetUID("certificate-uid")
 	request.SetLabels(map[string]string{OwnerLabel: string(endpoint.UID)})
-	request.Object["spec"] = map[string]interface{}{"issuance": "DNS01", "dnsNames": []interface{}{endpoint.Spec.Hostname}, "managedAuthorization": map[string]interface{}{"reservationName": endpoint.Name, "reservationUID": string(endpoint.UID)}}
+	request.Object["spec"] = map[string]interface{}{"issuance": "DNS01", "dnsNames": []interface{}{endpoint.Spec.Hostname}, "managedWriterUID": "writer-uid"}
 	target := "random-token.delegation.example.test."
 	request.Object["status"] = map[string]interface{}{"conditions": []interface{}{map[string]interface{}{"type": "Ready", "status": "True", "observedGeneration": int64(0)}}, "certificateRevision": revision, "requiredDNSRecords": []interface{}{map[string]interface{}{"name": "_acme-challenge." + endpoint.Spec.Hostname + ".", "type": "CNAME", "content": target}}}
 	zone := object(schema.GroupVersionKind{Group: recordGVK.Group, Version: recordGVK.Version, Kind: "DNSZone"}, endpoint.Namespace, "shared")
@@ -119,7 +119,7 @@ func TestExactDNS01AndSeparateKeyCustody(t *testing.T) {
 	project := resourceClient(t, endpoint, request, zone)
 	karmada := resourceClient(t)
 	certificates := resourceClient(t, stored)
-	driver := &KubernetesDriver{Project: project, Karmada: karmada, Certificates: certificates, CertificateNamespace: "certificates", RuntimeNamespace: "masque", Domain: "connect.example.test", Zone: "shared", Now: func() time.Time { return now }}
+	driver := &KubernetesDriver{CertificateWriterUID: "writer-uid", Project: project, Karmada: karmada, Certificates: certificates, CertificateNamespace: "certificates", RuntimeNamespace: "masque", Domain: "connect.example.test", Zone: "shared", Now: func() time.Time { return now }}
 	certificate, err := driver.Certificate(ctx, endpoint)
 	if err != nil {
 		t.Fatal(err)

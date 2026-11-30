@@ -24,7 +24,7 @@ live configuration and resource writes.
    proof. Do not use an mTLS organization/group binding or fabricate a UID.
 4. Bind the writer role only to the exact service Project resource incarnation
    and exact ServiceAccount incarnation. Bind the endpoint GET-only reader role
-   separately for Certificates and the trusted probe. No PolicyBindings are
+   only for the trusted probe. No PolicyBindings are
    supplied by this export. Establish renewable runtime credentials, not a
    hardcoded access token. Never print keys or tokens in qualification output.
 5. Patch `serviceProject`, `serviceNamespace`, `writer`, and `writerUID` CEL
@@ -38,8 +38,8 @@ live configuration and resource writes.
    Verify ordinary caller headers, labels and spec fields cannot supply trusted
    Project context. Check all reader identities separately. Hidden discovery or
    a SubjectAccessReview alone does not qualify these gates.
-7. Deploy the lifecycle-only Certificates reader before phase-less Connect
-   writes. Keep frontend, probe and actual packet qualification as separate gates.
+7. Qualify the Certificates writer-access reviewer before any managed certificate
+   requests. It does not need access to ConnectEndpoint. Keep frontend, probe and actual packet qualification as separate gates.
 
 The admission policy denies DELETE, including deletecollection's per-object
 deletion admission. No privileged retention exception is supplied. Future
