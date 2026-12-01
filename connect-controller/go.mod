@@ -5,7 +5,7 @@ go 1.26.4
 require (
 	github.com/google/uuid v1.6.0
 	github.com/quic-go/quic-go v0.64.1
-	go.datum.net/galactic v0.9.6-0.20261201022011-78a9f51c13f7
+	go.datum.net/galactic v0.9.6-0.20261201024503-d63e2dae8ec1
 	go.miloapis.com/milo v0.32.1
 	go.miloapis.com/service-catalog v0.13.1
 	golang.org/x/net v0.62.0

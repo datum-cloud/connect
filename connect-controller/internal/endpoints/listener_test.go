@@ -20,11 +20,14 @@ func listenerFixture(endpoint *connect.ConnectEndpoint, instance *unstructured.U
 	ref := assignment.ListenerRef
 	provider := galacticObject("EdgeProvider", "", assignment.Provider)
 	provider.SetUID(types.UID(assignment.ProviderUID))
+	provider.Object["spec"] = map[string]any{"capabilities": []any{map[string]any{"name": "SocketAccess", "version": "v1"}, map[string]any{"name": "PublicListener", "version": "v1"}}}
 	provider.Object["status"] = map[string]any{"approved": true}
 	service := galacticObject("EdgeService", ref.ServiceRef.Namespace, ref.ServiceRef.Name)
 	service.SetUID(types.UID(ref.ServiceRef.UID))
-	service.Object["spec"] = map[string]any{"providerRef": map[string]any{"name": assignment.Provider}}
-	attachment := galacticObject("EdgeAttachment", ref.Namespace, "ingress-pod-a")
+	service.SetGeneration(1)
+	service.Object["spec"] = map[string]any{"providerRef": map[string]any{"name": assignment.Provider}, "capabilities": []any{"SocketAccess", "PublicListener"}}
+	service.Object["status"] = map[string]any{"observedGeneration": int64(1), "conditions": listenerConditions("Admitted", "TrafficPolicyResolved")}
+	attachment := galacticObject("EdgeAttachment", instance.GetNamespace(), "ingress-pod-a")
 	attachment.SetUID("attachment-a")
 	attachment.SetGeneration(1)
 	attachment.SetCreationTimestamp(metav1.NewTime(now.Add(-20 * time.Second)))
@@ -38,7 +41,7 @@ func listenerFixture(endpoint *connect.ConnectEndpoint, instance *unstructured.U
 	addresses, _ := PublicAddresses(assignment.Addresses)
 	listener.Object["spec"] = map[string]any{"providerRef": map[string]any{"name": assignment.Provider}, "serviceRef": map[string]any{"namespace": ref.ServiceRef.Namespace, "name": ref.ServiceRef.Name}, "ports": []any{map[string]any{"protocol": "tcp", "port": int64(443), "backendPort": int64(ref.TCPBackendPort)}, map[string]any{"protocol": "udp", "port": int64(443), "backendPort": int64(ref.UDPBackendPort)}}}
 	_ = unstructured.SetNestedStringSlice(listener.Object, addresses, "spec", "addresses")
-	listener.Object["status"] = map[string]any{"observedGeneration": int64(1), "conditions": listenerConditions("Accepted", "Programmed"), "backends": []any{map[string]any{"attachment": ref.Namespace + "/" + attachment.GetName(), "uid": string(attachment.GetUID()), "node": node, "address": "fd00::10", "hostLink": "veth-a", "serving": true}}}
+	listener.Object["status"] = map[string]any{"observedGeneration": int64(1), "conditions": listenerConditions("Accepted", "Programmed"), "backends": []any{map[string]any{"attachment": attachment.GetNamespace() + "/" + attachment.GetName(), "uid": string(attachment.GetUID()), "node": node, "address": "fd00::10", "hostLink": "veth-a", "serving": true}}}
 	return []client.Object{provider, service, attachment, listener}
 }
 
@@ -48,6 +51,80 @@ func listenerConditions(names ...string) []any {
 		conditions = append(conditions, map[string]any{"type": name, "status": "True", "observedGeneration": int64(1)})
 	}
 	return conditions
+}
+
+func TestListenerIndependentNamespaceAndCurrentService(t *testing.T) {
+	for _, scenario := range []string{"valid", "wrong-backend-namespace", "service-generation", "service-observed-generation", "service-admission", "service-policy", "service-condition-generation", "service-capability", "provider-capability", "provider-capability-version"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Now().UTC().Truncate(time.Second)
+			endpoint := endpointFixture()
+			endpoint.Spec.Assignment.ListenerRef.Namespace = "galactic-system"
+			endpoint.Spec.Assignment.ListenerRef.ServiceRef.Namespace = "galactic-system"
+			endpoint.Status.Revision, endpoint.Status.CertificateRevision = 4, "cert"
+			cell, _ := membershipFixtureInNamespace(t, endpoint, now, "masque-system")
+			driver := &KubernetesDriver{Cells: map[string]client.Client{"cell-a": cell}, RuntimeNamespace: "masque-system", Now: func() time.Time { return now }}
+			ref := endpoint.Spec.Assignment.ListenerRef
+			listener := galacticObject("EdgeListener", ref.Namespace, ref.Name)
+			service := galacticObject("EdgeService", ref.ServiceRef.Namespace, ref.ServiceRef.Name)
+			provider := galacticObject("EdgeProvider", "", endpoint.Spec.Assignment.Provider)
+			for _, resource := range []*unstructured.Unstructured{listener, service, provider} {
+				if err := cell.Get(ctx, client.ObjectKeyFromObject(resource), resource); err != nil {
+					t.Fatal(err)
+				}
+			}
+			set := func(resource *unstructured.Unstructured, value any, path ...string) {
+				t.Helper()
+				if err := unstructured.SetNestedField(resource.Object, value, path...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch scenario {
+			case "wrong-backend-namespace":
+				backends, _, _ := unstructured.NestedSlice(listener.Object, "status", "backends")
+				backends[0].(map[string]any)["attachment"] = "galactic-system/ingress-pod-a"
+				set(listener, backends, "status", "backends")
+				if err := cell.Update(ctx, listener); err != nil {
+					t.Fatal(err)
+				}
+			case "service-generation":
+				service.SetGeneration(2)
+			case "service-observed-generation":
+				set(service, int64(0), "status", "observedGeneration")
+			case "service-admission", "service-policy", "service-condition-generation":
+				conditions := listenerConditions("Admitted", "TrafficPolicyResolved")
+				index := 0
+				if scenario == "service-policy" {
+					index = 1
+				}
+				if scenario == "service-condition-generation" {
+					conditions[index].(map[string]any)["observedGeneration"] = int64(0)
+				} else {
+					conditions[index].(map[string]any)["status"] = "False"
+				}
+				set(service, conditions, "status", "conditions")
+			case "service-capability":
+				set(service, []any{"SocketAccess"}, "spec", "capabilities")
+			case "provider-capability", "provider-capability-version":
+				capabilities := []any{map[string]any{"name": "SocketAccess", "version": "v1"}}
+				if scenario == "provider-capability-version" {
+					capabilities = append(capabilities, map[string]any{"name": "PublicListener", "version": "v2"})
+				}
+				set(provider, capabilities, "spec", "capabilities")
+			}
+			for _, resource := range []*unstructured.Unstructured{service, provider} {
+				if err := cell.Update(ctx, resource); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := driver.ObserveListener(ctx, endpoint); (err == nil) != (scenario == "valid" || scenario == "wrong-backend-namespace") {
+				t.Fatalf("listener observation = %v", err)
+			}
+			if err := driver.Applied(ctx, endpoint, true); (err == nil) != (scenario == "valid") {
+				t.Fatalf("applied = %v", err)
+			}
+		})
+	}
 }
 
 func TestListenerAndBackendIdentityFencing(t *testing.T) {

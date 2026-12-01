@@ -60,6 +60,9 @@ func run() error {
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return fmt.Errorf("configuration contains trailing data")
 	}
+	if err := validateCapacity(config); err != nil {
+		return err
+	}
 	scheme := runtime.NewScheme()
 	if err := connect.AddToScheme(scheme); err != nil {
 		return err
@@ -83,14 +86,6 @@ func run() error {
 		return err
 	}
 	probe.Capacity = config.Capacity
-	for _, capacity := range config.Capacity {
-		if err := endpoints.ValidateAssignment(capacity.Assignment); err != nil {
-			return err
-		}
-		if capacity.Metro == "" || capacity.Assignment.ListenerRef.Namespace != probe.RuntimeNamespace || config.Cells[capacity.Assignment.Cell].Kubeconfig == "" {
-			return fmt.Errorf("incomplete operator capacity mapping")
-		}
-	}
 	probe.Driver = &endpoints.KubernetesDriver{Cells: map[string]client.Client{}, RuntimeNamespace: probe.RuntimeNamespace, Now: time.Now}
 	for name, cell := range config.Cells {
 		probe.Driver.Cells[name], err = makeClient(cell.Kubeconfig)
@@ -100,4 +95,16 @@ func run() error {
 	}
 	server := &http.Server{Addr: address, Handler: probe.Handler(), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 8192, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool}}
 	return server.ListenAndServeTLS(certificate, key)
+}
+
+func validateCapacity(config endpoints.Config) error {
+	for _, capacity := range config.Capacity {
+		if err := endpoints.ValidateAssignment(capacity.Assignment); err != nil {
+			return err
+		}
+		if capacity.Metro == "" || config.Cells[capacity.Assignment.Cell].Kubeconfig == "" {
+			return fmt.Errorf("incomplete operator capacity mapping")
+		}
+	}
+	return nil
 }

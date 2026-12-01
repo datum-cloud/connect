@@ -236,11 +236,16 @@ func TestExactDNS01AndSeparateKeyCustody(t *testing.T) {
 
 func membershipFixture(t *testing.T, endpoint *connect.ConnectEndpoint, now time.Time) (client.Client, *unstructured.Unstructured) {
 	t.Helper()
-	registration := object(registrationGVK, "masque", endpoint.Name)
+	return membershipFixtureInNamespace(t, endpoint, now, "masque")
+}
+
+func membershipFixtureInNamespace(t *testing.T, endpoint *connect.ConnectEndpoint, now time.Time, namespace string) (client.Client, *unstructured.Unstructured) {
+	t.Helper()
+	registration := object(registrationGVK, namespace, endpoint.Name)
 	registration.Object["spec"] = map[string]interface{}{"revision": endpoint.Status.Revision, "hostname": endpoint.Spec.Hostname, "provider": endpoint.Spec.Assignment.Provider, "enabled": true, "certificateRef": map[string]interface{}{"revision": endpoint.Status.CertificateRevision}}
 	_ = unstructured.SetNestedField(registration.Object, SecretName(endpoint), "spec", "certificateRef", "name")
 	registration.Object["status"] = map[string]interface{}{"instances": []interface{}{map[string]interface{}{"instanceName": "ei-pod-a", "observedRevision": endpoint.Status.Revision, "appliedRevision": endpoint.Status.Revision, "appliedCertificateRevision": endpoint.Status.CertificateRevision, "state": "Applied", "forwardingStopped": false, "lastHeartbeatTime": now.Format(time.RFC3339)}}}
-	instance := object(schema.GroupVersionKind{Group: registrationGVK.Group, Version: registrationGVK.Version, Kind: "EdgeInstance"}, "masque", "ei-pod-a")
+	instance := object(schema.GroupVersionKind{Group: registrationGVK.Group, Version: registrationGVK.Version, Kind: "EdgeInstance"}, namespace, "ei-pod-a")
 	instance.SetUID("instance-a")
 	instance.SetCreationTimestamp(metav1.NewTime(now.Add(-time.Minute)))
 	instance.Object["spec"] = map[string]interface{}{"providerRef": map[string]interface{}{"name": "shared"}, "podUID": "pod-a", "nodeName": "node-a"}
@@ -248,7 +253,7 @@ func membershipFixture(t *testing.T, endpoint *connect.ConnectEndpoint, now time
 	duration := int32(30)
 	renew := metav1.NewMicroTime(now)
 	acquired := metav1.NewMicroTime(now.Add(-30 * time.Second))
-	lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: instance.GetName(), Namespace: "masque", UID: "lease-a", Annotations: map[string]string{"galactic.datumapis.com/edge-pod-uid": "pod-a"}, OwnerReferences: []metav1.OwnerReference{{Kind: "EdgeInstance", UID: instance.GetUID()}}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &duration, RenewTime: &renew, AcquireTime: &acquired}}
+	lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: instance.GetName(), Namespace: namespace, UID: "lease-a", Annotations: map[string]string{"galactic.datumapis.com/edge-pod-uid": "pod-a"}, OwnerReferences: []metav1.OwnerReference{{Kind: "EdgeInstance", UID: instance.GetUID()}}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &duration, RenewTime: &renew, AcquireTime: &acquired}}
 	lease.Labels = map[string]string{"galactic.datumapis.com/edge-provider": "shared"}
 	lease.Annotations["galactic.datumapis.com/edge-renew-start"] = "1"
 	lease.Annotations["galactic.datumapis.com/edge-sequence"] = "1"

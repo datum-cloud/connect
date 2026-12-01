@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
@@ -125,9 +126,6 @@ func (d *KubernetesDriver) listener(ctx context.Context, endpoint *connect.Conne
 		return nil, fmt.Errorf("selected cell unavailable")
 	}
 	ref := assignment.ListenerRef
-	if ref.Namespace != d.RuntimeNamespace {
-		return nil, fmt.Errorf("listener outside runtime namespace")
-	}
 	provider := galacticObject("EdgeProvider", "", assignment.Provider)
 	if err := cell.Get(ctx, client.ObjectKeyFromObject(provider), provider); err != nil {
 		return nil, err
@@ -136,6 +134,19 @@ func (d *KubernetesDriver) listener(ctx context.Context, endpoint *connect.Conne
 	if string(provider.GetUID()) != assignment.ProviderUID || provider.GetDeletionTimestamp() != nil || !approved {
 		return nil, fmt.Errorf("provider incarnation not approved")
 	}
+	capabilities, _, _ := unstructured.NestedSlice(provider.Object, "spec", "capabilities")
+	for _, required := range []string{"SocketAccess", "PublicListener"} {
+		matches := 0
+		for _, entry := range capabilities {
+			capability, ok := entry.(map[string]any)
+			if ok && capability["name"] == required && capability["version"] == "v1" {
+				matches++
+			}
+		}
+		if matches != 1 {
+			return nil, fmt.Errorf("provider lacks required listener capability")
+		}
+	}
 	service := galacticObject("EdgeService", ref.ServiceRef.Namespace, ref.ServiceRef.Name)
 	if err := cell.Get(ctx, client.ObjectKeyFromObject(service), service); err != nil {
 		return nil, err
@@ -143,6 +154,14 @@ func (d *KubernetesDriver) listener(ctx context.Context, endpoint *connect.Conne
 	serviceProvider, _, _ := unstructured.NestedString(service.Object, "spec", "providerRef", "name")
 	if string(service.GetUID()) != ref.ServiceRef.UID || service.GetDeletionTimestamp() != nil || serviceProvider != assignment.Provider {
 		return nil, fmt.Errorf("listener service incarnation differs")
+	}
+	serviceObserved, _, _ := unstructured.NestedInt64(service.Object, "status", "observedGeneration")
+	if serviceObserved != service.GetGeneration() || !currentConditions(service, "Admitted", "TrafficPolicyResolved") {
+		return nil, fmt.Errorf("listener service not currently admitted")
+	}
+	serviceCapabilities, _, _ := unstructured.NestedStringSlice(service.Object, "spec", "capabilities")
+	if !slices.Contains(serviceCapabilities, "SocketAccess") || !slices.Contains(serviceCapabilities, "PublicListener") {
+		return nil, fmt.Errorf("service lacks required listener capabilities")
 	}
 	listener := galacticObject("EdgeListener", ref.Namespace, ref.Name)
 	if err := cell.Get(ctx, client.ObjectKeyFromObject(listener), listener); err != nil {

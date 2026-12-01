@@ -277,9 +277,9 @@ not renewal or cleanup. Configuration shape (all values operator supplied):
       "providerUID": "operator-pinned-provider-uid",
       "frontend": "existing-cell-frontend.example.test",
       "listenerRef": {
-        "namespace": "masque-system", "name": "public",
+        "namespace": "galactic-system", "name": "masque-public",
         "uid": "operator-pinned-listener-uid",
-        "serviceRef": {"namespace": "ingress", "name": "public", "uid": "operator-pinned-service-uid"},
+        "serviceRef": {"namespace": "galactic-system", "name": "masque-ingress", "uid": "operator-pinned-service-uid"},
         "tcpBackendPort": 8443, "udpBackendPort": 8443
       },
       "addresses": {"ipv4": "192.0.2.10", "ipv6": "2001:db8::10"}
@@ -305,6 +305,14 @@ no older than ten seconds, and `h3`, `h2`, `dns` all true. HTTPS trust comes
 from the controller's configured trust store. The image supplies `/endpoint-probe`,
 but an operator must deploy and qualify its mTLS route and selected API credentials;
 no synthetic success is permitted, and omission fails closed.
+
+Listener and service namespaces are independently operator-pinned; they need not
+equal `--endpoint-runtime-namespace`. Backend attachments, instances, Leases and
+MASQUEEndpoint registrations remain fenced to the runtime namespace in the selected
+cell. Service admission and traffic-policy conditions must match its current
+generation. Both service and approved provider must retain SocketAccess and
+PublicListener capabilities (provider versions `v1`), even while listener status
+remains unchanged.
 
 The example addresses are documentation-only, never allocated capacity. Supply
 one or both actual public address families, at most one canonical literal each.
@@ -424,8 +432,8 @@ Dependencies:
   Its November 30 baseline `eac197770f56eb37d4e634a815cb277b593e2cf0` still had
   obsolete readiness fixtures; use the corrected source qualification, not that
   baseline or old artifact digests, for this contract.
-- Galactic: `78a9f51c13f7c7403e3b084c79b80ad0119e04cb`, draft PR datum-cloud/galactic#1465;
-  Go module `v0.9.6-0.20261201022011-78a9f51c13f7`, without local replacements.
+- Galactic: `d63e2dae8ec138be36fcf48f1eb6dc751b3762e4`, draft PR datum-cloud/galactic#1465;
+  Go module `v0.9.6-0.20261201024503-d63e2dae8ec1`, without local replacements.
   This integrated revision preserves MASQUEEndpoint and the grant facade while
   incorporating public EdgeListener delivery from main `142957cc`. Endpoint
   synchronization precedes attachment readiness; Applied acknowledgments are
