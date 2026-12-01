@@ -34,6 +34,20 @@ The local `MASQUEEndpoint` has no cell or metro fields; its provider selects a
 named EdgeProvider within that API. Missing selected clients never fall back to
 another control plane for readiness, credentials or cleanup.
 
+For the service Project writer, `--endpoint-project-kubeconfig` must contain one
+context for `--endpoint-namespace`, the HTTPS Project control-plane URL, and
+absolute paths to the trusted server CA and mounted client certificate/key.
+The client passes file paths to client-go so it can reload the renewed pair and
+replace connections. Mount the CSI directory rather than individual `subPath`
+files. Inline keys, alternate credentials, impersonation and TLS verification
+overrides are rejected. This restriction is specific to the writer.
+
+Keep managed reconciliation off until issuance is restricted to the intended
+workload. Through the actual Project endpoint, verify the mounted identity's
+username and ServiceAccount UID, an intended namespaced operation, and denial
+of the equivalent operation in a customer Project. Repeat after renewal on the
+same running Pod; a matching certificate subject alone is not sufficient.
+
 A managed gateway has no fixed Network. Each binding names its gateway,
 Connector and Network; matching policies must explicitly list that Network in
 `spec.networkRefs`. An existing policy without this list denies managed access.
