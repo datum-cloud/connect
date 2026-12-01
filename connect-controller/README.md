@@ -7,8 +7,21 @@ bindings; the Rust daemon and `datumctl` plugin consume the binding API.
 ## Shared managed endpoints
 
 With `--managed-endpoints`, managed-network gateways are logical resources on
-existing Galactic capacity, not Compute Workloads. Locations in one metro share
-one stable hostname and pinned cell. The customer Project contains intent and
+existing Galactic capacity, not Compute Workloads. Each selected Location has
+its own stable hostname and pinned cell, even when two Locations share a city.
+The endpoint key is the Location object's name; no metro topology label is
+required. The existing `metro` capacity and reservation fields carry that name.
+
+Existing metro reservations are not automatically converted. For a live gateway
+with an old reservation, the controller leaves the reservation in place rather
+than withdrawing its hostname or reusing it for a Location. To migrate without
+interrupting clients, provision a separate gateway with Location-specific
+capacity, verify client traffic through it, switch clients, then explicitly
+decommission the old gateway. Do not relabel a reservation or erase a retired
+hostname fence. Before rolling back to a metro-based controller, stop managed
+reconciliation or migrate and drain Location-based reservations first: an old
+controller does not recognize the new allocation scope.
+The customer Project contains intent and
 status; an explicitly configured service-provider Project contains durable
 `ConnectEndpoint` reservations, DNS records, `TLSCertificate` requests and
 credential-free `ConnectGrant` cleanup receipts. TLS keys stay in Certificates,

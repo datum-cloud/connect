@@ -7,6 +7,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -119,7 +120,7 @@ func clientKey(object metav1.Object) client.ObjectKey {
 	return client.ObjectKey{Namespace: object.GetNamespace(), Name: object.GetName()}
 }
 
-func TestManagedEndpointAvailabilityCountsMetros(t *testing.T) {
+func TestManagedEndpointAvailabilityCountsLocations(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	if err := connectv1alpha1.AddToScheme(scheme); err != nil {
@@ -127,15 +128,32 @@ func TestManagedEndpointAvailabilityCountsMetros(t *testing.T) {
 	}
 	gateway := &connectv1alpha1.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Name: "gateway", Namespace: "project"}, Spec: connectv1alpha1.ConnectGatewaySpec{Placement: &connectv1alpha1.ConnectGatewayPlacementPolicy{Availability: connectv1alpha1.ConnectGatewayAvailability{MinReady: 2}}}}
 	objects := []client.Object{gateway}
+	locations := []placementLocation{{Name: "location-a", Topology: map[string]string{"city": "Dallas"}}, {Name: "location-b", Topology: map[string]string{"city": "Dallas"}}}
+	selected := selectedEndpointLocations(labels.SelectorFromSet(labels.Set{"city": "Dallas"}), locations)
 	for _, location := range []string{"location-a", "location-b"} {
-		objects = append(objects, &connectv1alpha1.ConnectGatewayPlacement{ObjectMeta: metav1.ObjectMeta{Name: location, Namespace: "project"}, Spec: connectv1alpha1.ConnectGatewayPlacementSpec{GatewayRef: "gateway", LocationRef: location}, Status: connectv1alpha1.ConnectGatewayPlacementStatus{Metro: "dfw", AssignmentRef: "same-endpoint", Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "EndpointReady"}}}})
+		objects = append(objects, &connectv1alpha1.ConnectGatewayPlacement{ObjectMeta: metav1.ObjectMeta{Name: location, Namespace: "project"}, Spec: connectv1alpha1.ConnectGatewayPlacementSpec{GatewayRef: "gateway", LocationRef: location}, Status: connectv1alpha1.ConnectGatewayPlacementStatus{Metro: location, Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "EndpointReady"}}}})
 	}
-	customer := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(gateway).WithObjects(objects...).Build()
-	if err := updateManagedEndpointStatus(ctx, customer, gateway, map[string]string{"location-a": "dfw", "location-b": "dfw"}); err != nil {
+	customer := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(gateway, &connectv1alpha1.ConnectGatewayPlacement{}).WithObjects(objects...).Build()
+	if err := updateManagedEndpointStatus(ctx, customer, gateway, selected); err != nil {
 		t.Fatal(err)
 	}
-	if gateway.Status.Matched != 1 || gateway.Status.Ready != 1 || meta.IsStatusConditionTrue(gateway.Status.Conditions, "Ready") {
-		t.Fatal("duplicate Locations satisfied multi-metro availability", gateway.Status)
+	if gateway.Status.Matched != 2 || gateway.Status.Ready != 2 || !meta.IsStatusConditionTrue(gateway.Status.Conditions, "Ready") {
+		t.Fatal("colocated Locations must count independently", gateway.Status)
+	}
+	pending := objects[2].(*connectv1alpha1.ConnectGatewayPlacement)
+	if err := customer.Get(ctx, clientKey(pending), pending); err != nil {
+		t.Fatal(err)
+	}
+	pending.Status.Conditions[0].Status = metav1.ConditionFalse
+	pending.Status.Conditions[0].Reason = "EndpointPending"
+	if err := customer.Status().Update(ctx, pending); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateManagedEndpointStatus(ctx, customer, gateway, selected); err != nil {
+		t.Fatal(err)
+	}
+	if gateway.Status.Matched != 2 || gateway.Status.Ready != 1 || gateway.Status.Unavailable != 1 || !meta.IsStatusConditionFalse(gateway.Status.Conditions, "Ready") {
+		t.Fatal("one ready Location must not satisfy minReady=2", gateway.Status)
 	}
 }
 

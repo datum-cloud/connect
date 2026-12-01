@@ -23,7 +23,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -192,16 +191,11 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 				if err != nil {
 					return ctrl.Result{}, err
 				}
-				metros := map[string]string{}
-				for _, location := range locations {
-					if selector.Matches(labels.Set(location.Topology)) {
-						metros[location.Name] = location.Topology[endpoints.MetroKey]
-					}
-				}
-				if err := r.Endpoints.Sync(ctx, c, string(req.ClusterName), &obj, metros); err != nil {
+				selected := selectedEndpointLocations(selector, locations)
+				if err := r.Endpoints.Sync(ctx, c, string(req.ClusterName), &obj, selected); err != nil {
 					return ctrl.Result{}, err
 				}
-				if err := updateManagedEndpointStatus(ctx, c, &obj, metros); err != nil {
+				if err := updateManagedEndpointStatus(ctx, c, &obj, selected); err != nil {
 					return ctrl.Result{}, err
 				}
 				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil

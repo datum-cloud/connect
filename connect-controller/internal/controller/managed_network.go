@@ -267,6 +267,16 @@ func reconcileManagedGatewayPlacements(ctx context.Context, c client.Client, gat
 	return updateManagedGatewayStatus(ctx, c, gateway, count, ready, count-ready, true, "selector resolved")
 }
 
+func selectedEndpointLocations(selector labels.Selector, locations []placementLocation) map[string]string {
+	selected := map[string]string{}
+	for _, location := range locations {
+		if selector.Matches(labels.Set(location.Topology)) {
+			selected[location.Name] = location.Name
+		}
+	}
+	return selected
+}
+
 func updateManagedEndpointStatus(ctx context.Context, customer client.Client, gateway *connectv1alpha1.ConnectGateway, locations map[string]string) error {
 	metros := map[string]bool{}
 	for _, metro := range locations {
@@ -289,7 +299,7 @@ func updateManagedEndpointStatus(ctx context.Context, customer client.Client, ga
 		}
 	}
 	matched := int32(len(metros))
-	return updateManagedGatewayStatus(ctx, customer, gateway, matched, ready, matched-ready, true, "selector resolved to distinct metro endpoints")
+	return updateManagedGatewayStatus(ctx, customer, gateway, matched, ready, matched-ready, true, "selector resolved to distinct location endpoints")
 }
 
 func updateManagedGatewayStatus(ctx context.Context, c client.Client, gateway *connectv1alpha1.ConnectGateway, matched, ready, unavailable int32, resolved bool, message string) error {
