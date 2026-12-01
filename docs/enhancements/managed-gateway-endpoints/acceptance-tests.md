@@ -94,7 +94,13 @@ bearer credentials. A TLS handshake alone does not prove VPC connectivity.
   challenge listener. Missing or incorrect delegation reports a useful error.
 - Wrong Secret ownership, mismatched keys, incorrect names, and expired
   certificates prevent activation. Private keys never reach project APIs.
-- Delivery reaches only selected cells. Readiness waits for every instance that
+- With two cells and two endpoints, inspect the effective Karmada bindings at
+  creation, rotation and deletion. Each revision must select exactly one named
+  cell via its endpoint policy; no fleet policy may match. Confirm key absence
+  in the other cell without logging its contents. Check the selected provider's
+  authorized read and deny unrelated providers, grant writers and tenants key
+  access (including list/watch and pod mounts). A cleanup observer cannot get a
+  sibling's key. Readiness waits for every instance that
   may receive traffic to apply the expected registration and certificate.
 - Renewal works without a process restart. Same-expiry replacements and emergency
   rekeys with shorter validity also reach the listener.
@@ -127,6 +133,8 @@ bearer credentials. A TLS handshake alone does not prove VPC connectivity.
   Reject other Projects, spoofed or ambiguous context, recreated writers, suffix
   lookalikes, the apex, wildcards and the ACME delegation zone. Ordinary callers
   cannot obtain protected names or use the managed writer's exception.
+  The authorized writer can request an unallocated eligible name and Connect
+  can publish its challenge CNAME; do not credit DNS01 with rejecting that case.
 - Reject DNS-name, issuance-mode and writer-UID mutation through create/update/patch
   and deny managed-writer status forgery. Check real cross-Project GET/LIST/WATCH
   and writes separately; admission is not read authorization.
@@ -151,6 +159,15 @@ bearer credentials. A TLS handshake alone does not prove VPC connectivity.
   tombstones intact.
 - Lose a cell during deletion. Keep cleanup pending until removal is confirmed or
   the agreed permanent-loss recovery procedure completes.
+- Fail routing-record removal, then simulate API NotFound while one authority
+  still serves the old CNAME or times out. Advance beyond its old TTL and restart
+  the controller: no drain deadline starts, no descriptor is issued, and a second
+  gateway cannot reserve the name. After all authorities confirm absence, check
+  the persisted deadline just before and at the maximum old TTL (including a TTL
+  lowered before deletion). Reappearance resets the window; an inconclusive
+  final check blocks release. After a full window and confirmed cleanup, only
+  the original gateway may reactivate a removed metro; a deleted gateway's
+  tombstone still rejects a replacement, including one with the same name.
 - Restore backed-up records while old callbacks replay. A revoked endpoint must
   stay revoked. Cached DNS must not give access to a replacement gateway.
 - Roll out and roll back with active connections. Keep renewal and cleanup running

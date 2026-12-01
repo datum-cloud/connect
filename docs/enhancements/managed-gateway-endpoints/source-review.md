@@ -40,10 +40,8 @@ was attempted. New heads require their own CI. Galactic's unchanged head had
 25 successful and 2 skipped checks but now conflicts with main; no rebase was
 attempted. No current human approval or live activation is established.
 
-November 30 read-only staging verification still shows old Connect/Certificates
-images without managed flags and authoritative NS NXDOMAIN for
-connect.datum-staging.net. The historical evidence below describes superseded
-revisions, not a completed end-to-end rollout.
+Use `<managed-hostname>` in public examples. The historical evidence below
+describes superseded revisions, not a completed end-to-end rollout.
 
 Remaining gates: qualify actual writer Project isolation and grant withdrawal,
 inventory legacy requests, qualify matching immutable artifacts, and obtain the
@@ -233,7 +231,7 @@ their availability on the remote was not independently established.
 | GitHub `milo-os/certificates` | `362000237f2cdbcab439be63d09401274db1918d` | Current GitHub HEAD resolved during review; README, API and validation source inspected |
 
 All named Connect/Galactic/infra checkouts are under
-`/Users/scotwells/repos/connect-analysis/`. Prototype, Galactic and infra snapshots
+`<workspace-root>/`. Prototype, Galactic and infra snapshots
 were clean at inspection. The proposal is published on `main`; implementation references remain pinned to
 the reviewed development snapshots. It does not bring their code onto `main`.
 

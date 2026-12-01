@@ -163,7 +163,10 @@ protected-domain restrictions; the suffix apex and ACME delegation zone are deni
 
 The trusted controller may request any eligible hostname in that suffix, not just
 allocated gateway names. This is the accepted controller-level trust boundary;
-DNS01 ownership proof still applies. Certificates rechecks the same Project,
+DNS01 proves domain control to the CA, not allocation to this gateway: Connect's
+DNS controller writes the challenge CNAME in the same zone. It is not an
+independent constraint on a compromised or misconfigured Connect writer.
+Certificates rechecks the same Project,
 namespace, UID and suffix during reconciliation and uses a fresh namespaced access
 review to confirm the writer's current certificate-create permission. Denial or
 review failure suspends issuance and renewal without revoking issued certificates.
@@ -177,7 +180,22 @@ readiness, derive the Secret name with `StoredSecretName(uid)`, and check its
 upstream UID label. Validate the certificate's name, validity, and matching key
 before delivery. Use the stored Secret, not the temporary issuance Secret.
 
-Private keys remain in Certificates infrastructure and the selected serving cell.
+Private keys pass through Certificates storage, the Karmada delivery namespace,
+and the selected serving cell. In the runtime namespace, create a fresh TLS
+Secret named `<endpoint>-<leaf-digest>`; copy only the key pair, not source
+labels. The namespaced `PropagationPolicy` named `<endpoint>` selects only
+the named registration and that endpoint's inventoried Secret revisions, with
+`clusterAffinity.clusterNames` set to exactly the assigned cell and
+`propagateDeps: false`. No other policy (including `nso-resources`) may select
+those Secrets, even during creation, rotation or policy deletion.
+
+In the cell, the selected Galactic provider is the application reader for its
+own endpoint keys. The Karmada delivery identity is a trusted reconciler;
+cluster administrators are privileged operators. A cleanup observer must use
+a key-free deletion receipt or be explicitly authorized for `get` on the exact
+inventoried names only. Grant writers, unrelated providers, tenants and generic
+observers must not read the keys, including by listing Secrets or mounting them
+in pods. Isolate key custody or narrow those grants before enabling delivery.
 They never enter either Project control plane or connection descriptors. Cells receive the
 resulting Secret, not ACME accounts, issuance resources, or DNS-writing credentials.
 The private CA used between Galactic providers and their grant authority remains
@@ -200,8 +218,7 @@ selection, instance membership and authority checks use that name.
 
 The endpoint revision increases with configuration changes; the certificate
 revision is the leaf-DER SHA256 digest. Per-instance applied status must match
-both revisions. Private keys live only in cell Secrets and the central
-Certificates infrastructure.
+both revisions. Use the key custody and placement rules above for every revision.
 
 The grant API takes a namespaced endpoint reference and a name-only VPC reference.
 Connect authorizes customer Project access and retains private binding/network
@@ -322,13 +339,28 @@ requires replacing or disabling the key and defining how existing sessions end.
 When the gateway is deleted or its last desired placement leaves a metro:
 
 1. Stop issuing descriptors and disable the endpoint's admission and grants.
-2. Verify forwarding has stopped, withdraw routing DNS, and allow for cached DNS.
+2. Verify forwarding has stopped and withdraw routing DNS. Keep the reservation
+   non-allocatable. A delete request or `DNSRecordSet` NotFound does not prove
+   withdrawal. Confirm the old routing RRset is absent on every authoritative
+   server for the zone, then persist the confirmation time and a drain deadline
+   at least one maximum previously served positive TTL later. A timeout or
+   disagreement is not absence. If the record reappears, invalidate the prior
+   confirmation and start a full window after absence is confirmed again.
 3. Remove registrations and delivered keys from every recorded target cell.
 4. Delete the issuance request, verify certificate cleanup, and remove the owned
    challenge CNAME record. Preserve the shared `DNSZone` and other endpoints'
    records. Leave certificate-service delegation anchors to their owner.
-5. Finish release only after cleanup is confirmed. Retain a hostname tombstone so
+5. Finish release only after cleanup is confirmed and the drain deadline has
+   passed with authoritative absence rechecked. Retain a hostname tombstone so
    another gateway cannot acquire it.
+
+Activation requires an authenticated DNS observer for the managed zone. It must
+cover every serving authority and effective answers from aliases or wildcards,
+bound the longest previously served positive TTL, and persist an absence epoch
+that changes on republication even while Connect is offline. A point-in-time
+query or record-object deletion cannot establish this history. Without this
+source the controller must keep the hostname reserved; that must not delay
+disablement in another metro.
 
 A temporary placement failure does not release the hostname. Removing one of
 several same-metro placements does not delete their shared endpoint. The same
