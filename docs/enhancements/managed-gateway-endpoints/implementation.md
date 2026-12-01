@@ -424,8 +424,13 @@ Dependencies:
   Its November 30 baseline `eac197770f56eb37d4e634a815cb277b593e2cf0` still had
   obsolete readiness fixtures; use the corrected source qualification, not that
   baseline or old artifact digests, for this contract.
-- Galactic: `ac27e20e247792060eb9a7505b4f9e4ede2b1339`, draft PR datum-cloud/galactic#1465;
-  Go module `v0.9.5-0.20261120213516-ac27e20e2477`, without local replacements.
+- Galactic: `78a9f51c13f7c7403e3b084c79b80ad0119e04cb`, draft PR datum-cloud/galactic#1465;
+  Go module `v0.9.6-0.20261201022011-78a9f51c13f7`, without local replacements.
+  This integrated revision preserves MASQUEEndpoint and the grant facade while
+  incorporating public EdgeListener delivery from main `142957cc`. Endpoint
+  synchronization precedes attachment readiness; Applied acknowledgments are
+  gated on running transports and the current provider Lease. Independent
+  disable processing remains active when listener preparation is unavailable.
   The configured-cell facade removes request-supplied cell and rejects foreign
   cell mutations. Administrative ledger scoping is unchanged.
   This revision removes copied registration placement and provider `--cell`,
