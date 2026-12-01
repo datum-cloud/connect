@@ -3,6 +3,7 @@ package endpoints
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -62,7 +63,7 @@ func (fixture *driverFixture) RemoveCertificate(context.Context, *connect.Connec
 }
 
 func endpointFixture() *connect.ConnectEndpoint {
-	return &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "endpoint", Namespace: "service", UID: "reservation-uid"}, Spec: connect.ConnectEndpointSpec{CustomerProjectUID: "customer-uid", GatewayUID: "gateway-uid", Metro: "dfw", Hostname: "endpoint.connect.example.test", CustomerProject: "customer", GatewayNamespace: "default", GatewayName: "gateway", Lifecycle: "Active", Assignment: connect.EndpointAssignment{Cell: "cell-a", Provider: "shared", ProviderUID: "provider-uid", Frontend: "a.example.test", ListenerRef: connect.EndpointListenerReference{Namespace: "masque", Name: "public", UID: "listener-uid", ServiceRef: connect.EndpointVPCReference{Namespace: "ingress", Name: "public", UID: "service-uid"}, TCPBackendPort: 8443, UDPBackendPort: 8443}, Addresses: connect.EndpointAddresses{IPv4: "192.0.2.10", IPv6: "2001:db8::10"}}}}
+	return &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "endpoint", Namespace: "service", UID: "reservation-uid", Annotations: map[string]string{allocationScopeAnnotation: locationScope}}, Spec: connect.ConnectEndpointSpec{CustomerProjectUID: "customer-uid", GatewayUID: "gateway-uid", Metro: "dfw", Hostname: "endpoint.connect.example.test", CustomerProject: "customer", GatewayNamespace: "default", GatewayName: "gateway", Lifecycle: "Active", Assignment: connect.EndpointAssignment{Cell: "cell-a", Provider: "shared", ProviderUID: "provider-uid", Frontend: "a.example.test", ListenerRef: connect.EndpointListenerReference{Namespace: "masque", Name: "public", UID: "listener-uid", ServiceRef: connect.EndpointVPCReference{Namespace: "ingress", Name: "public", UID: "service-uid"}, TCPBackendPort: 8443, UDPBackendPort: 8443}, Addresses: connect.EndpointAddresses{IPv4: "192.0.2.10", IPv6: "2001:db8::10"}}}}
 }
 
 func projectFixture(t *testing.T, objects ...client.Object) client.Client {
@@ -74,7 +75,19 @@ func projectFixture(t *testing.T, objects ...client.Object) client.Client {
 	return fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&connect.ConnectEndpoint{}, &connect.ConnectGrant{}).WithObjects(objects...).Build()
 }
 
-func TestReservationIdentityAndMetroCollapse(t *testing.T) {
+func TestLocationKeys(t *testing.T) {
+	keys, err := locationKeys(map[string]string{"location-b": "location-b", "location-a": "location-a"})
+	if err != nil || !slices.Equal(keys, []string{"location-a", "location-b"}) {
+		t.Fatalf("unexpected location keys %v: %v", keys, err)
+	}
+	for _, invalid := range []map[string]string{{"location-a": "dfw"}, {"location-a": ""}, {"": ""}} {
+		if _, err := locationKeys(invalid); err == nil {
+			t.Fatalf("accepted invalid location keys %v", invalid)
+		}
+	}
+}
+
+func TestReservationIdentity(t *testing.T) {
 	ctx := context.Background()
 	project := projectFixture(t)
 	spec := endpointFixture().Spec
@@ -95,13 +108,6 @@ func TestReservationIdentityAndMetroCollapse(t *testing.T) {
 	other, err := Reserve(ctx, project, "service", "connect.example.test", spec)
 	if err != nil || other.Name == replacement.Name {
 		t.Fatal("tenant identity collision", err)
-	}
-	metros, err := Metros(map[string]string{"location-a": "dfw", "location-b": "dfw", "location-c": "iad"})
-	if err != nil || len(metros) != 2 {
-		t.Fatal(metros, err)
-	}
-	if _, err := Metros(map[string]string{"location-a": ""}); err == nil {
-		t.Fatal("unknown metro accepted")
 	}
 	first.Spec.Lifecycle = "Deleting"
 	if err := project.Update(ctx, first); err != nil {

@@ -11,13 +11,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
-
-const MetroKey = "topology.datum.net/metro"
 
 func (s *Service) EndpointForGateway(ctx context.Context, gateway *connect.ConnectGateway, metro string) (*connect.ConnectEndpoint, error) {
 	if gateway.UID == "" || metro == "" {
@@ -111,7 +108,7 @@ type Service struct {
 }
 
 func (s *Service) Sync(ctx context.Context, customer client.Client, projectName string, gateway *connect.ConnectGateway, locations map[string]string) error {
-	metros, err := Metros(locations)
+	metros, err := locationKeys(locations)
 	if err != nil {
 		return err
 	}
@@ -128,6 +125,17 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 	var existing connect.ConnectEndpointList
 	if err := s.Reconciler.Project.List(ctx, &existing, client.InNamespace(s.Namespace)); err != nil {
 		return err
+	}
+	if gateway.DeletionTimestamp.IsZero() {
+		for index := range existing.Items {
+			endpoint := &existing.Items[index]
+			if endpoint.Spec.CustomerProjectUID != string(project.GetUID()) || endpoint.Spec.GatewayUID != string(gateway.UID) || endpoint.Annotations[allocationScopeAnnotation] == locationScope {
+				continue
+			}
+			if endpoint.Spec.Lifecycle != "Retired" || slices.Contains(metros, endpoint.Spec.Metro) {
+				return fmt.Errorf("reservation %s requires explicit migration or drain before per-Location reconciliation", endpoint.Name)
+			}
+		}
 	}
 	for index := range existing.Items {
 		endpoint := &existing.Items[index]
@@ -148,6 +156,9 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 		}
 		if err != nil {
 			return err
+		}
+		if endpoint.Annotations[allocationScopeAnnotation] != locationScope || endpoint.Spec.Metro != metro || endpoint.Spec.CustomerProjectUID != string(project.GetUID()) || endpoint.Spec.GatewayUID != string(gateway.UID) {
+			return fmt.Errorf("reservation %s does not match requested Location identity", endpoint.Name)
 		}
 		if endpoint.Spec.Lifecycle == "Retired" && endpoint.Status.CleanupStep == "Retired" && s.Provision {
 			drained, err := s.Reconciler.dnsDrained(ctx, endpoint)
@@ -276,12 +287,3 @@ func (s *Service) Start(ctx context.Context) error {
 }
 
 func (s *Service) NeedLeaderElection() bool { return true }
-
-func LocationMetros(items []unstructured.Unstructured) map[string]string {
-	result := map[string]string{}
-	for _, location := range items {
-		metro, _, _ := unstructured.NestedString(location.Object, "spec", "topology", MetroKey)
-		result[location.GetName()] = metro
-	}
-	return result
-}

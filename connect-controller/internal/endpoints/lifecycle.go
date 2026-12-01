@@ -50,6 +50,9 @@ func Name(projectUID, gatewayUID, metro string) string {
 	return "ce-" + hex.EncodeToString(sum[:20])
 }
 
+const allocationScopeAnnotation = "connect.datum.net/allocation-scope"
+const locationScope = "location-v1"
+
 func Reserve(ctx context.Context, project client.Client, namespace, domain string, spec connect.ConnectEndpointSpec) (*connect.ConnectEndpoint, error) {
 	if spec.CustomerProjectUID == "" || spec.GatewayUID == "" || spec.Metro == "" || domain == "" {
 		return nil, fmt.Errorf("reservation requires project UID, gateway UID, metro and domain")
@@ -61,7 +64,7 @@ func Reserve(ctx context.Context, project client.Client, namespace, domain strin
 	}
 	spec.Hostname = "gw-" + hex.EncodeToString(label) + "." + strings.TrimSuffix(domain, ".")
 	spec.Lifecycle = "Active"
-	endpoint := &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}, Spec: spec}
+	endpoint := &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Annotations: map[string]string{allocationScopeAnnotation: locationScope}}, Spec: spec}
 	if err := project.Create(ctx, endpoint); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
 			return nil, err
@@ -69,7 +72,7 @@ func Reserve(ctx context.Context, project client.Client, namespace, domain strin
 		if err := project.Get(ctx, client.ObjectKeyFromObject(endpoint), endpoint); err != nil {
 			return nil, err
 		}
-		if endpoint.Spec.CustomerProjectUID != spec.CustomerProjectUID || endpoint.Spec.GatewayUID != spec.GatewayUID || endpoint.Spec.Metro != spec.Metro || !strings.HasSuffix(endpoint.Spec.Hostname, "."+strings.TrimSuffix(domain, ".")) {
+		if endpoint.Annotations[allocationScopeAnnotation] != locationScope || endpoint.Spec.CustomerProjectUID != spec.CustomerProjectUID || endpoint.Spec.GatewayUID != spec.GatewayUID || endpoint.Spec.Metro != spec.Metro || !strings.HasSuffix(endpoint.Spec.Hostname, "."+strings.TrimSuffix(domain, ".")) {
 			return nil, fmt.Errorf("reservation identity collision")
 		}
 		if endpoint.Spec.Lifecycle != "Active" {
@@ -79,17 +82,13 @@ func Reserve(ctx context.Context, project client.Client, namespace, domain strin
 	return endpoint, nil
 }
 
-func Metros(locations map[string]string) ([]string, error) {
-	set := map[string]bool{}
-	for location, metro := range locations {
-		if metro == "" {
-			return nil, fmt.Errorf("Location %s has no metro", location)
+func locationKeys(locations map[string]string) ([]string, error) {
+	result := make([]string, 0, len(locations))
+	for location, key := range locations {
+		if location == "" || location != key {
+			return nil, fmt.Errorf("endpoint key must match the selected Location name")
 		}
-		set[metro] = true
-	}
-	result := make([]string, 0, len(set))
-	for metro := range set {
-		result = append(result, metro)
+		result = append(result, location)
 	}
 	sort.Strings(result)
 	return result, nil
