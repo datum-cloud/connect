@@ -432,8 +432,8 @@ Dependencies:
   Its November 30 baseline `eac197770f56eb37d4e634a815cb277b593e2cf0` still had
   obsolete readiness fixtures; use the corrected source qualification, not that
   baseline or old artifact digests, for this contract.
-- Galactic: `d63e2dae8ec138be36fcf48f1eb6dc751b3762e4`, draft PR datum-cloud/galactic#1465;
-  Go module `v0.9.6-0.20261201024503-d63e2dae8ec1`, without local replacements.
+- Galactic: `ee7825d6603381649576bc403aa285305c9e5b44`, draft PR datum-cloud/galactic#1465;
+  Go module `v0.9.6-0.20261201025701-ee7825d66033`, without local replacements.
   This integrated revision preserves MASQUEEndpoint and the grant facade while
   incorporating public EdgeListener delivery from main `142957cc`. Endpoint
   synchronization precedes attachment readiness; Applied acknowledgments are
