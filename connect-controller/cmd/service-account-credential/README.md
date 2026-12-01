@@ -7,13 +7,13 @@ arguments or logs; stdout is exclusively the private ExecCredential response.
 Do not run the exchange command interactively or capture stdout into CI logs.
 
 Mount an operator-owned private configuration file and RSA key (2048 bits or
-larger, PKCS#1 or PKCS#8 PEM). Configuration example with deliberately unset
-identity and lifetime values:
+larger, PKCS#1 or PKCS#8 PEM). Replace the example token endpoint, project
+audience ID, account UID, key ID and key expiration with operator-verified values:
 
 ```json
 {
-  "tokenURL": "https://auth.staging.env.datum.net/oauth/v2/token",
-  "audience": "325848900940337178",
+  "tokenURL": "https://auth.example.test/oauth/v2/token",
+  "audience": "ISSUER_PROJECT_AUDIENCE_ID",
   "subject": "OBSERVED_SERVICE_ACCOUNT_UID",
   "keyID": "REGISTERED_PUBLIC_KEY_ID",
   "privateKeyPath": "/private/service-account/key.pem",
@@ -57,7 +57,7 @@ Bearer expiry are rejected; the current maximum accepted token lifetime is 24h.
 
 **Five minutes bounds the local exec cache, not the issued bearer lifetime.**
 An issued token can remain cryptographically valid for the issuer's advertised
-lifetime (observed staging response: 43199 seconds). Refresh or key expiry does
+lifetime, even after the local cache expires. Refresh or key expiry does
 not revoke already-open watches. Actual authorization revocation and watch
 termination are separate server responsibilities; do not claim five-minute
 revocation or treat this mechanism as endpoint credential revocation.

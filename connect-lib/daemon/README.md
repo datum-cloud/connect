@@ -611,12 +611,12 @@ persists across daemon restarts.
 
 From the Connect checkout, build and run the Linux lab with privileged helpers
 and unprivileged OIDC daemons. Enrollment waits for a reachable relay, so this
-command explicitly allows container egress to Datum staging:
+command explicitly allows container egress. Replace `relay.example.test` with your test relay:
 
 ```sh
 python3 scripts/connect-peer-ip-local.py --docker-context colima-kata \
   --helper --oidc --discover \
-  --relay-urls https://iroh-relay.us-central-1.datum-staging.net \
+  --relay-urls https://relay.example.test \
   --build --datumctl-source /absolute/path/to/datumctl \
   --binaries target/helper-ip-linux-bin --keep
 ```
@@ -625,7 +625,7 @@ For subsequent runs, reuse the built binaries:
 
 ```sh
 python3 scripts/connect-peer-ip-local.py --helper --oidc --discover \
-  --relay-urls https://iroh-relay.us-central-1.datum-staging.net \
+  --relay-urls https://relay.example.test \
   --binaries target/helper-ip-linux-bin
 ```
 

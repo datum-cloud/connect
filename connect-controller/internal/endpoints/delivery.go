@@ -44,27 +44,25 @@ func (d *KubernetesDriver) prepareDelivery(ctx context.Context, endpoint *connec
 	if err != nil {
 		return err
 	}
-	if receipt := deliveryReceipt(endpoint, desired); receipt != nil {
-		if receipt.State == "Removed" {
-			return d.appendPlannedDelivery(ctx, endpoint, desired, digest)
-		}
-		if receipt.UID == "" && receipt.ContentDigest == "" {
-			receipt.ContentDigest = digest
-			receipt.State = "Planned"
-			return d.Project.Status().Update(ctx, endpoint)
-		}
-		if receipt.UID != "" || receipt.ContentDigest != digest {
+	updated := endpoint.DeepCopy()
+	if receipt := deliveryReceipt(updated, desired); receipt != nil && receipt.State != "Removed" {
+		if receipt.UID != "" || (receipt.ContentDigest != "" && receipt.ContentDigest != digest) {
 			return fmt.Errorf("recorded delivery disappeared or pending content changed")
 		}
-		return nil
+		if receipt.State == "Planned" && receipt.ContentDigest == digest {
+			return nil
+		}
+		receipt.ContentDigest = digest
+		receipt.State = "Planned"
+	} else {
+		gvk := deliveryGVK(desired)
+		updated.Status.DeliveryReceipts = append(updated.Status.DeliveryReceipts, connect.EndpointDeliveryReceipt{State: "Planned", APIVersion: gvk.GroupVersion().String(), Kind: gvk.Kind, Namespace: desired.GetNamespace(), Name: desired.GetName(), ContentDigest: digest})
 	}
-	return d.appendPlannedDelivery(ctx, endpoint, desired, digest)
-}
-
-func (d *KubernetesDriver) appendPlannedDelivery(ctx context.Context, endpoint *connect.ConnectEndpoint, desired client.Object, digest string) error {
-	gvk := deliveryGVK(desired)
-	endpoint.Status.DeliveryReceipts = append(endpoint.Status.DeliveryReceipts, connect.EndpointDeliveryReceipt{State: "Planned", APIVersion: gvk.GroupVersion().String(), Kind: gvk.Kind, Namespace: desired.GetNamespace(), Name: desired.GetName(), ContentDigest: digest})
-	return d.Project.Status().Update(ctx, endpoint)
+	if err := d.Project.Status().Update(ctx, updated); err != nil {
+		return err
+	}
+	*endpoint = *updated
+	return nil
 }
 
 func deliveryGVK(resource client.Object) schema.GroupVersionKind {
@@ -221,6 +219,9 @@ func (d *KubernetesDriver) ensureDeliverySecret(ctx context.Context, endpoint *c
 			return err
 		}
 		if err := d.prepareDelivery(ctx, endpoint, desired); err != nil {
+			return err
+		}
+		if err := d.applyPolicy(ctx, endpoint); err != nil {
 			return err
 		}
 		if err := d.Karmada.Create(ctx, desired); err != nil {

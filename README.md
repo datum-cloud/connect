@@ -100,9 +100,8 @@ custom daemon URLs, Windows, or root. Those paths retain explicit daemon setup
 and `up`. No command silently grants automation access to the setup token.
 The platform's MASQUE ConnectorClass requirement still applies.
 
-Sessions pinned to `https://api.staging.env.datum.net` use Datum's staging relays:
-`https://iroh-relay.us-central-1.datum-staging.net` and
-`https://iroh-relay.us-east-1.datum-staging.net`. Other API environments retain
+Sessions pinned to the recognized staging API origin use Datum's staging relays.
+Other API environments retain
 iroh's preset relays. The daemon accepts `--relay-urls URL,URL` or
 `DATUM_CONNECT_RELAY_URLS` to override this selection. Set environment overrides
 on the daemon service, not just the shell running the plugin. Invalid overrides

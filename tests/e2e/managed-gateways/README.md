@@ -171,10 +171,11 @@ at a vantage that can reach the actual public frontend, with:
 --endpoint-project-kubeconfig=/readers/project.yaml
 --endpoint-namespace=default
 --endpoint-runtime-namespace=masque-system
---endpoint-domain=connect.datum-staging.net
+--endpoint-domain=connect.example.test
 --endpoint-config=/config/config.json
 ```
 
+Replace `connect.example.test` with the managed DNS suffix configured for the controller.
 Use a dedicated client CA issuing only the controller's probe client identity.
 Serving certificates must have the probe Service DNS SAN. Configure the controller
 with `--endpoint-probe-ca`, `--endpoint-probe-client-cert`, and

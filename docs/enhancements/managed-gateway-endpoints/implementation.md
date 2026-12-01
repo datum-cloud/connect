@@ -377,8 +377,7 @@ listener is a separate release gate and remains disabled by default.
 
 The service-project writer is an authenticated Milo IAM ServiceAccount, not a
 synthetic mTLS group or system:masters. Configure the guard from observed username
-and UID; the staging controller observed username is
-`connect-endpoint-controller@connect-managed-svc-staging.identity.miloapis.com`.
+and UID in the target service Project; do not derive either from a naming convention.
 Certificates uses its separate pinned Project access reviewer and must configure the
 same observed writer username and UID for its exact writer/Project admission checks.
 The image supplies a [renewable exec credential helper](../../../connect-controller/cmd/service-account-credential/README.md)
@@ -392,6 +391,19 @@ not be granted to customer identities. Grant clients are separate and may update
 only operator-provisioned named ledgers, never endpoint fences.
 
 ## Validation and release gates
+
+Keep `--endpoint-provisioning=false` until infra qualifies all three cleanup and
+delivery gates:
+
+- Wire the controller's `ObserveWithdrawal` to authoritative DNS evidence. It is
+  currently unset: cleanup fails closed at DNS drain and cannot release the key
+  or hostname. A successful reachability probe is not proof of withdrawal.
+- Use a key-free deletion receipt or limit the cell reader's Secret GET to the
+  exact inventoried names. The current cleanup reads the Secret; this repo does
+  not establish the deployed reader's RBAC scope.
+- Check that no other Karmada policy, including namespace-wide or fleet policies,
+  can select delivery Secrets in the runtime namespace. Keep checking for policy
+  drift after activation; a single-cell policy alone does not prove exclusivity.
 
 Simplification validation passes locally: full controller race suite with real
 Kubernetes 1.37 envtest, vet, macOS/Linux builds and both Kustomize exports.
@@ -444,8 +456,8 @@ Dependencies:
   Its November 30 baseline `eac197770f56eb37d4e634a815cb277b593e2cf0` still had
   obsolete readiness fixtures; use the corrected source qualification, not that
   baseline or old artifact digests, for this contract.
-- Galactic: `ee7825d6603381649576bc403aa285305c9e5b44`, draft PR datum-cloud/galactic#1465;
-  Go module `v0.9.6-0.20261201025701-ee7825d66033`, without local replacements.
+- Galactic: `2d5e8a11f47ea8b11ed17b0ffbdea8bee02413ca`, PR datum-cloud/galactic#1465;
+  Go module `v0.9.6-0.20261201144844-2d5e8a11f47e`, without local replacements.
   This integrated revision preserves MASQUEEndpoint and the grant facade while
   incorporating public EdgeListener delivery from main `142957cc`. Endpoint
   synchronization precedes attachment readiness; Applied acknowledgments are

@@ -173,7 +173,7 @@ gateway, and verifies ICMP, TCP, and UDP both across the gateway's IPv6 VPC
 packet path and directly between the devices. Cloud authorization is simulated;
 TUN devices, iroh sessions, forwarding, and packets are real.
 
-The intended staging resources look like this:
+Example resources (replace relay URLs with the operator-configured endpoints):
 
 ```yaml
 apiVersion: connect.datumapis.com/v1alpha1
@@ -184,8 +184,8 @@ spec:
   controllerName: connect.datum.net/gateway-controller
   default: true
   relayURLs:
-    - https://iroh-relay.us-central-1.datum-staging.net
-    - https://iroh-relay.us-east-1.datum-staging.net
+    - https://relay-a.example.test
+    - https://relay-b.example.test
   parametersRef:
     namespace: connect-system
     name: standard-gateway
@@ -212,7 +212,7 @@ spec:
   locationRef: us-central-1
   routes: [fd20:0:27::/48]
   peerRouting: true
-  relayURLs: [https://<staging-relay-host>]
+  relayURLs: [https://relay-a.example.test]
 ---
 apiVersion: connect.datumapis.com/v1alpha1
 kind: ConnectNetworkBinding

@@ -2,14 +2,103 @@ package endpoints
 
 import (
 	"context"
+	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
+
+func TestSecretCreateRequiresPersistedIntentAndPolicy(t *testing.T) {
+	ctx := context.Background()
+	endpoint := endpointFixture()
+	project := resourceClient(t, endpoint)
+	karmada := resourceClient(t).(client.WithWatch)
+	driver := &KubernetesDriver{Project: project, RuntimeNamespace: "masque"}
+	policy := object(policyGVK, driver.RuntimeNamespace, endpoint.Name)
+	rejected := errors.New("policy write rejected")
+	failPolicy := true
+	var wantedSelectors []interface{}
+	driver.Karmada = interceptor.NewClient(karmada, interceptor.Funcs{
+		Create: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if obj.GetObjectKind().GroupVersionKind() == policyGVK && failPolicy {
+				return rejected
+			}
+			if _, ok := obj.(*corev1.Secret); ok {
+				if err := target.Get(ctx, client.ObjectKeyFromObject(policy), policy); err != nil {
+					t.Fatal("policy missing at Secret create", err)
+				}
+				want := map[string]interface{}{"resourceSelectors": wantedSelectors, "propagateDeps": false, "placement": map[string]interface{}{"clusterAffinity": map[string]interface{}{"clusterNames": []interface{}{"cell-a"}}}}
+				if !reflect.DeepEqual(policy.Object["spec"], want) {
+					t.Fatal("incorrect policy at Secret create", policy.Object["spec"])
+				}
+			}
+			return target.Create(ctx, obj, opts...)
+		},
+		Update: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if obj.GetObjectKind().GroupVersionKind() == policyGVK && failPolicy {
+				return rejected
+			}
+			return target.Update(ctx, obj, opts...)
+		},
+	})
+	var previous []interface{}
+	for _, revision := range []string{strings.Repeat("a", 64), strings.Repeat("b", 64)} {
+		endpoint.Status.CertificateRevision = revision
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: driver.RuntimeNamespace, Name: SecretName(endpoint)}, Type: corev1.SecretTypeTLS, Data: map[string][]byte{corev1.TLSPrivateKeyKey: []byte("test-key")}}
+		selector := map[string]interface{}{"apiVersion": "v1", "kind": "Secret", "name": secret.Name}
+		wantedSelectors = append([]interface{}{map[string]interface{}{"apiVersion": registrationGVK.GroupVersion().String(), "kind": registrationGVK.Kind, "name": endpoint.Name}, selector}, previous...)
+		failPolicy = true
+		if err := driver.ensureDeliverySecret(ctx, endpoint, secret); !errors.Is(err, rejected) {
+			t.Fatal("expected policy rejection", err)
+		}
+		if err := karmada.Get(ctx, client.ObjectKeyFromObject(secret), &corev1.Secret{}); !apierrors.IsNotFound(err) {
+			t.Fatal("Secret must be absent after policy failure", err)
+		}
+		if err := project.Get(ctx, client.ObjectKeyFromObject(endpoint), endpoint); err != nil {
+			t.Fatal(err)
+		}
+		digest, err := deliveryDigest(secret)
+		if receipt := deliveryReceipt(endpoint, secret); err != nil || receipt == nil || receipt.State != "Planned" || receipt.ContentDigest != digest || receipt.UID != "" {
+			t.Fatal("missing durable plan before policy write", err)
+		}
+		failPolicy = false
+		if err := driver.ensureDeliverySecret(ctx, endpoint, secret); err != nil {
+			t.Fatal("retry failed", err)
+		}
+		previous = append(previous, selector)
+	}
+}
+
+func TestRejectedReceiptNeverAdvancesToPolicyOrSecret(t *testing.T) {
+	ctx := context.Background()
+	endpoint := endpointFixture()
+	rejected := errors.New("status write rejected")
+	project := interceptor.NewClient(resourceClient(t, endpoint).(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+			return rejected
+		},
+	})
+	karmada := interceptor.NewClient(resourceClient(t).(client.WithWatch), interceptor.Funcs{
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			t.Fatal("Karmada write after rejected status update")
+			return nil
+		},
+	})
+	driver := &KubernetesDriver{Project: project, Karmada: karmada, RuntimeNamespace: "masque"}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: driver.RuntimeNamespace, Name: SecretName(endpoint)}, Type: corev1.SecretTypeTLS}
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := driver.ensureDeliverySecret(ctx, endpoint, secret); !errors.Is(err, rejected) || len(endpoint.Status.DeliveryReceipts) != 0 {
+			t.Fatal("failed intent available to retry", err)
+		}
+	}
+}
 
 func TestDeliveryUsesPrivateIncarnationReceipts(t *testing.T) {
 	ctx := context.Background()
