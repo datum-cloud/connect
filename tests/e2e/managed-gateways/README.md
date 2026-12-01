@@ -78,7 +78,18 @@ type the exact checkpoint only afterward:
 Negative stream assertions require an actual HTTP 401/403 from the peer; TLS,
 connectivity, plan, and 5xx failures are inconclusive, not authorization denial.
 The third binding must return HTTP 403, not merely fail to mint. Both legitimate
-streams are reprobed afterward. Unit tests guard this distinction.
+streams are reprobed afterward. This is a broker response, not a CONNECT on C.
+The pool's failed CONNECT result also lacks connection and stream IDs. Neither
+can qualify a same-connection denial. The runner cannot independently qualify:
+it exits nonzero even when it finishes collecting client observations.
+
+For Infra's session report, retain a trusted provider CONNECT response (401/403)
+for C on the original A/B connection in the denied-third phase. For revoked A,
+deleted A, and disabled A **and** B, retain the provider's policy-stop event for
+each original stream during that action, before its `client-cancel-start` marker.
+Correlate clocks and client/provider connection identities independently; if
+ordering or identity is ambiguous, leave the phase unqualified. A failed echo,
+EOF, idle stream, 404, broker Forbidden or operator checkpoint is not proof.
 
 JSON lines retain actual nonce-bearing request/reply packet hex, stream IDs and
 process-local client transport IDs, never credentials. These transport IDs identify
@@ -98,6 +109,54 @@ This is real tunneled traffic, not OS adapter qualification: no TUN/device route
 is installed by this runner. OS integration and overlapping device route contexts
 remain separate gates. Local `cargo test --example managed-gateway-e2e` only checks
 packet construction; local pooling/server fixtures are not staging evidence.
+
+## Passive handoff from an existing operator-run scenario
+
+Use this path only if a trusted lab scenario **already captured** the C attempt
+on the original A/B connection, on both protocols. This repository's runner
+does not issue it. Missing upstream pieces for a runner-only capture are a
+supported lab fixture recording that actual attempted C stream, a mapping from
+client attempts (including failed CONNECTs) to provider connection/stream IDs,
+and an authoritative per-stream provider response/stop export. A provider log
+from another connection or a broker 403 cannot supply the missing attempt.
+If these are unavailable, stop at **unqualified**; do not reconstruct C from
+the expected result, replay credentials, or run a new probe to fill the gap.
+
+1. **Infra operator** retains the actual `initial-ready.json`, phase action and
+   check times, endpoint identity, resource UIDs and revisions. **Lab/client
+   operator** retains real attempted stream IDs, per-interval packet evidence,
+   the broker's C decision, HTTP results and cancellation starts. Normalize
+   those captures to `lab.json`: `{"runID":"…","report":{…}}`. `report` uses
+   Infra's `tests/managed-endpoints/sessions.jq` fields, including `streams`,
+   `rejectedGrant`, `rejectedOldGrant` and `rejectedNewStream`, **without** any
+   `observation` objects. A C row means a recorded client attempt, not intent.
+   Use provider connection IDs only after verifying the independent client to
+   provider connection mapping. Preserve the mapping and the clock offset/error
+   bounds; if they do not establish event order, do not submit a report.
+2. **Provider operator** exports only matching denial/stop records from that
+   scenario to `provider.json`: `{"runID":"…","events":[…]}`. Each event has
+   `source` (`provider`), `protocol` (`h2`/`h3`), `stage`, `bindingName`,
+   `connectionID`, `streamID` (strings), UTC epoch `atMs`, and `kind`
+   (`connect-response` with numeric `httpStatus`, or `policy-stop` without it).
+   Use a unique shared run identifier covering the two protocol captures. Keep
+   original records, who captured them, exact commands, times and build SHAs
+   alongside the normalized files in private storage; exclude credentials.
+3. **Handoff reviewer** runs the following offline with a trusted Infra checkout,
+   Python 3 and jq. Use a new output path. The assembler joins records exactly
+   once, checks the session evidence against selected fields in the initial
+   snapshot, and writes the report only on success. It does not rerun readiness
+   validation. Run the check within an hour of each transport's first checkpoint;
+   older captures fail the freshness check. Check provenance separately: a matching
+   ID or a passing JSON check is not authentication or proof of live traffic.
+
+   ```sh
+   python3 tests/e2e/managed-gateways/assemble_sessions.py "$INFRA" \
+     /secure/lab.json /secure/provider.json /secure/initial-ready.json /secure/session-report.json
+   "$INFRA/bin/check-managed-endpoint-sessions" /secure/session-report.json /secure/initial-ready.json
+   ```
+
+Offline contract examples (synthetic, temporary, never use as qualification):
+`bash tests/e2e/managed-gateways/test-assemble.sh "$INFRA"`.
 
 ## Trusted endpoint probe
 

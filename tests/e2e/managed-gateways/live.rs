@@ -102,7 +102,7 @@ async fn require_denial(
         Err(failure) if authorization_denied(failure) => {
             println!(
                 "{}",
-                json!({"event":"authorization-denied", "protocol":protocol, "result":format!("{failure:?}"), "observedAt":Utc::now()})
+                json!({"event":"unattributed-connect-response", "protocol":protocol, "result":format!("{failure:?}"), "observedAt":Utc::now()})
             );
             Ok(())
         }
@@ -206,6 +206,19 @@ fn evidence(phase: &str, protocol: &str, sessions: &[ManagedSession; 2]) {
     );
 }
 
+fn cancel_recorded(session: &ManagedSession) {
+    let (connection, stream) = identity(session);
+    println!(
+        "{}",
+        json!({"event":"client-cancel-start", "protocol":session.transport(), "clientTransportId":connection, "streamId":stream, "atMs":Utc::now().timestamp_millis()})
+    );
+    session.cancel();
+}
+
+fn broker_observation(status: reqwest::StatusCode) -> serde_json::Value {
+    json!({"event":"credential-response", "source":"broker", "bindingSlot":"C", "httpStatus":status.as_u16(), "observedAt":Utc::now()})
+}
+
 async fn confirm(
     lines: &mut tokio::io::Lines<BufReader<tokio::io::Stdin>>,
     expected: &str,
@@ -305,12 +318,17 @@ async fn run() -> Result<()> {
     let mut replay = descriptors[0].clone();
     replay.transport.vpc_selector = descriptors[1].transport.vpc_selector.clone();
     require_denial(&pool, &replay, &config.protocol).await?;
-    evidence("cross-vpc-replay-denied", &config.protocol, &sessions);
+    evidence(
+        "cross-vpc-response-unattributed",
+        &config.protocol,
+        &sessions,
+    );
     let denied = http
         .post(&config.denied_credential_url)
         .bearer_auth(token.trim())
         .send()
         .await?;
+    println!("{}", broker_observation(denied.status()));
     if denied.status() != reqwest::StatusCode::FORBIDDEN {
         return Err("out-of-policy third binding did not return Forbidden".into());
     }
@@ -318,7 +336,7 @@ async fn run() -> Result<()> {
         ping(&sessions[index], &descriptors[index], config.targets[index]).await?;
     }
     evidence(
-        "third-binding-denied-siblings-alive",
+        "third-binding-broker-forbidden-siblings-alive",
         &config.protocol,
         &sessions,
     );
@@ -332,9 +350,13 @@ async fn run() -> Result<()> {
     }
     require_denial(&pool, &descriptors[0], &config.protocol).await?;
     ping(&sessions[1], &descriptors[1], config.targets[1]).await?;
-    evidence("binding-revoked-sibling-alive", &config.protocol, &sessions);
+    evidence(
+        "binding-revoked-b-alive-a-stop-unqualified",
+        &config.protocol,
+        &sessions,
+    );
     confirm(&mut lines, "binding-a-restored").await?;
-    sessions[0].cancel();
+    cancel_recorded(&sessions[0]);
     descriptors[0] = descriptor(&http, &config.credential_urls[0], token.trim()).await?;
     sessions[0] = attach(&pool, &descriptors[0], &config.protocol).await?;
     if identity(&sessions[0]).0 != identity(&sessions[1]).0 {
@@ -362,13 +384,13 @@ async fn run() -> Result<()> {
     }
     ping(&sessions[1], &descriptors[1], config.targets[1]).await?;
     evidence(
-        "network-recreated-old-binding-denied",
+        "network-recreated-b-alive-a-stop-unqualified",
         &config.protocol,
         &sessions,
     );
     confirm(&mut lines, "binding-a-rebound").await?;
     config.targets = serde_json::from_slice::<Config>(&std::fs::read(&path)?)?.targets;
-    sessions[0].cancel();
+    cancel_recorded(&sessions[0]);
     descriptors[0] = descriptor(&http, &config.credential_urls[0], token.trim()).await?;
     sessions[0] = attach(&pool, &descriptors[0], &config.protocol).await?;
     for index in 0..2 {
@@ -391,20 +413,25 @@ async fn run() -> Result<()> {
     }
     evidence("fresh-tls-after-rotation", &config.protocol, &sessions);
     confirm(&mut lines, "endpoint-disabled").await?;
-    if ping(&sessions[1], &descriptors[1], config.targets[1])
-        .await
-        .is_ok()
-        || attach(&pool, &descriptors[1], &config.protocol)
+    for index in 0..2 {
+        if ping(&sessions[index], &descriptors[index], config.targets[index])
             .await
             .is_ok()
-    {
-        return Err("disabled endpoint still forwards or reconnects".into());
+        {
+            return Err("disabled endpoint still forwards".into());
+        }
     }
-    evidence("endpoint-disabled", &config.protocol, &sessions);
+    evidence(
+        "endpoint-disabled-stream-stops-unqualified",
+        &config.protocol,
+        &sessions,
+    );
+    let reconnect = require_denial(&pool, &descriptors[1], &config.protocol).await;
     for session in &sessions {
-        session.cancel();
+        cancel_recorded(session);
     }
-    Ok(())
+    reconnect?;
+    Err("unqualified: client did not observe a stream-specific C denial or authoritative per-stream stops; retain provider evidence".into())
 }
 
 #[cfg(test)]
@@ -420,11 +447,23 @@ mod tests {
             AttemptFailure::HttpStatus(500),
             AttemptFailure::HttpStatus(503),
             AttemptFailure::HttpStatus(421),
+            AttemptFailure::HttpStatus(404),
+            AttemptFailure::HttpStatus(410),
         ] {
             assert!(!authorization_denied(failure));
         }
         assert!(authorization_denied(AttemptFailure::HttpStatus(401)));
         assert!(authorization_denied(AttemptFailure::HttpStatus(403)));
+    }
+
+    #[test]
+    fn broker_forbidden_has_no_transport_attribution() {
+        let observation = broker_observation(reqwest::StatusCode::FORBIDDEN);
+        assert_eq!(observation["source"], "broker");
+        assert_eq!(observation["httpStatus"], 403);
+        for key in ["streamID", "connectionID", "connectStatus"] {
+            assert!(observation.get(key).is_none());
+        }
     }
 
     #[test]
