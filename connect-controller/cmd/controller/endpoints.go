@@ -88,7 +88,11 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		}
 		return client.New(rest, client.Options{Scheme: scheme})
 	}
-	project, err := makeClient(options.ProjectConfig)
+	writerConfig, err := serviceProjectWriterConfig(options.ProjectConfig, options.Namespace)
+	if err != nil {
+		return nil, fmt.Errorf("service Project writer configuration: %w", err)
+	}
+	project, err := client.New(writerConfig, client.Options{Scheme: scheme})
 	if err != nil {
 		return nil, err
 	}
