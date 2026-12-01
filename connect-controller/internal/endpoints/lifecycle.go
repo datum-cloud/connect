@@ -37,11 +37,12 @@ type Driver interface {
 }
 
 type Reconciler struct {
-	Project      client.Client
-	Driver       Driver
-	Now          func() time.Time
-	ExpiryMargin time.Duration
-	DNSDrain     time.Duration
+	Project           client.Client
+	Driver            Driver
+	Now               func() time.Time
+	ExpiryMargin      time.Duration
+	DNSDrain          time.Duration
+	ObserveWithdrawal func(context.Context, *connect.ConnectEndpoint) (WithdrawalObservation, error)
 }
 
 func Name(projectUID, gatewayUID, metro string) string {
@@ -106,6 +107,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, key types.NamespacedName) er
 		return r.cleanup(ctx, endpoint)
 	}
 	if endpoint.Status.CleanupStep == "Retired" {
+		drained, err := r.dnsDrained(ctx, endpoint)
+		if err != nil || !drained {
+			return err
+		}
 		endpoint.Status = connect.ConnectEndpointStatus{Revision: endpoint.Status.Revision, DeliveryReceipts: endpoint.Status.DeliveryReceipts, DeliveredSecrets: endpoint.Status.DeliveredSecrets}
 	}
 	if endpoint.Status.CertificateRef.Name == "" {
@@ -178,9 +183,16 @@ func (r *Reconciler) cleanup(ctx context.Context, endpoint *connect.ConnectEndpo
 		endpoint.Status.Revision++
 		endpoint.Status.CleanupStep = "Disable"
 		if endpoint.Spec.Assignment.Cell == "" {
-			endpoint.Status.CleanupStep = "Certificate"
+			endpoint.Status.CleanupStep = "Withdraw"
 		}
 		return r.Project.Status().Update(ctx, endpoint)
+	}
+	switch endpoint.Status.CleanupStep {
+	case "Withdraw", "Drain", "Delivery", "Certificate", "Retired":
+		ready, err := r.dnsDrained(ctx, endpoint)
+		if err != nil || !ready {
+			return err
+		}
 	}
 	switch endpoint.Status.CleanupStep {
 	case "Disable":
@@ -191,18 +203,11 @@ func (r *Reconciler) cleanup(ctx context.Context, endpoint *connect.ConnectEndpo
 			return err
 		}
 		endpoint.Status.CleanupStep = "Withdraw"
-	case "Withdraw":
-		if err := r.Driver.Route(ctx, endpoint, false); err != nil {
-			return err
-		}
-		now := metav1.NewTime(r.Now())
-		endpoint.Status.WithdrawnAt = &now
-		endpoint.Status.CleanupStep = "Drain"
-	case "Drain":
-		if endpoint.Status.WithdrawnAt == nil || r.Now().Before(endpoint.Status.WithdrawnAt.Add(r.DNSDrain)) {
-			return nil
-		}
+	case "Withdraw", "Drain":
 		endpoint.Status.CleanupStep = "Delivery"
+		if endpoint.Spec.Assignment.Cell == "" {
+			endpoint.Status.CleanupStep = "Certificate"
+		}
 	case "Delivery":
 		done, err := r.Driver.RemoveDelivery(ctx, endpoint)
 		if err != nil || !done {

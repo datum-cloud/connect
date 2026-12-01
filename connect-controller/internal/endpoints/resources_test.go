@@ -158,6 +158,9 @@ func TestExactDNS01AndSeparateKeyCustody(t *testing.T) {
 	if delivered.Annotations["masque.galactic.datumapis.com/certificate-revision"] != revision {
 		t.Fatal("missing Galactic certificate revision annotation")
 	}
+	if len(delivered.Labels) != 0 {
+		t.Fatal("delivered key must not inherit fleet-selection labels")
+	}
 	policy := object(policyGVK, "masque", endpoint.Name)
 	if err := karmada.Get(ctx, client.ObjectKeyFromObject(policy), policy); err != nil {
 		t.Fatal(err)
@@ -165,6 +168,21 @@ func TestExactDNS01AndSeparateKeyCustody(t *testing.T) {
 	clusters, _, _ := unstructured.NestedStringSlice(policy.Object, "spec", "placement", "clusterAffinity", "clusterNames")
 	if len(clusters) != 1 || clusters[0] != "cell-a" {
 		t.Fatal("multi-cell delivery", clusters)
+	}
+	selectors, _, _ := unstructured.NestedSlice(policy.Object, "spec", "resourceSelectors")
+	deps, found, err := unstructured.NestedBool(policy.Object, "spec", "propagateDeps")
+	if err != nil || !found || deps || len(selectors) != 2 {
+		t.Fatal("policy must select only the registration and inventoried key without dependencies", policy.Object["spec"])
+	}
+	want := map[string]string{"MASQUEEndpoint": endpoint.Name, "Secret": delivered.Name}
+	for _, entry := range selectors {
+		selector := entry.(map[string]interface{})
+		kind, _ := selector["kind"].(string)
+		name, ok := want[kind]
+		if !ok || selector["name"] != name || len(selector) != 3 {
+			t.Fatal("unexpected delivery selector", selector)
+		}
+		delete(want, kind)
 	}
 	cell, applied := membershipFixture(t, endpoint, now)
 	desired := object(registrationGVK, "masque", endpoint.Name)

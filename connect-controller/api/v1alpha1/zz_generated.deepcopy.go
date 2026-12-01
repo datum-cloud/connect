@@ -241,6 +241,10 @@ func (in *ConnectEndpointStatus) DeepCopyInto(out *ConnectEndpointStatus) {
 		in, out := &in.WithdrawnAt, &out.WithdrawnAt
 		*out = (*in).DeepCopy()
 	}
+	if in.DNSDrainUntil != nil {
+		in, out := &in.DNSDrainUntil, &out.DNSDrainUntil
+		*out = (*in).DeepCopy()
+	}
 	if in.VerifiedAt != nil {
 		in, out := &in.VerifiedAt, &out.VerifiedAt
 		*out = (*in).DeepCopy()

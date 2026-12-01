@@ -325,6 +325,18 @@ withdrawal failures remain pending. A plain external probe propagation failure
 does not withdraw a correctly targeted new CNAME. DNS withdrawal cannot terminate
 cached DNS or existing sessions; endpoint disable and authorization fences remain
 separate obligations.
+
+Retirement and reactivation require a fresh observation from a trusted DNS
+provider covering every serving authority for the exact hostname. The provider
+must attest that no routing answer remains (including aliases or wildcard
+synthesis), supply a conservative historical maximum TTL for all previously
+served routing answers, and identify a continuous absence epoch that changes
+on any republication, including while the controller was offline. Uncertain
+coverage, history or continuity must return an error. Kubernetes NotFound,
+recursive lookups and a configured drain duration are not this evidence.
+Cleanup persists the deadline, never shortens it within an epoch, and checks
+again before destructive cleanup, retirement and reuse. There is currently no
+production provider for this contract: deletion remains pending, not qualified.
 Probe connections dial each pinned IP directly (no DNS redial or proxy) with
 the endpoint hostname as TLS ServerName and HTTP authority. Every family must
 pass fresh H3 and H2 checks. This is a reachability check, not a fallback test or

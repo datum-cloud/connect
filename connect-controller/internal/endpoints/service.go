@@ -3,6 +3,7 @@ package endpoints
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -124,6 +125,19 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 	if !gateway.DeletionTimestamp.IsZero() {
 		metros = nil
 	}
+	var existing connect.ConnectEndpointList
+	if err := s.Reconciler.Project.List(ctx, &existing, client.InNamespace(s.Namespace)); err != nil {
+		return err
+	}
+	for index := range existing.Items {
+		endpoint := &existing.Items[index]
+		if endpoint.Spec.CustomerProjectUID == string(project.GetUID()) && endpoint.Spec.GatewayUID == string(gateway.UID) && endpoint.Spec.Lifecycle == "Active" && !slices.Contains(metros, endpoint.Spec.Metro) {
+			endpoint.Spec.Lifecycle = "Deleting"
+			if err := s.Reconciler.Project.Update(ctx, endpoint); err != nil {
+				return err
+			}
+		}
+	}
 	desired := map[string]*connect.ConnectEndpoint{}
 	for _, metro := range metros {
 		key := client.ObjectKey{Namespace: s.Namespace, Name: Name(string(project.GetUID()), string(gateway.UID), metro)}
@@ -136,6 +150,13 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 			return err
 		}
 		if endpoint.Spec.Lifecycle == "Retired" && endpoint.Status.CleanupStep == "Retired" && s.Provision {
+			drained, err := s.Reconciler.dnsDrained(ctx, endpoint)
+			if err != nil {
+				return err
+			}
+			if !drained {
+				return fmt.Errorf("DNS withdrawal pending before reactivation")
+			}
 			endpoint.Spec.Lifecycle = "Active"
 			if err := s.Reconciler.Project.Update(ctx, endpoint); err != nil {
 				return err
@@ -156,22 +177,6 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 			}
 		}
 		desired[metro] = endpoint
-	}
-	var existing connect.ConnectEndpointList
-	if err := s.Reconciler.Project.List(ctx, &existing, client.InNamespace(s.Namespace)); err != nil {
-		return err
-	}
-	for index := range existing.Items {
-		endpoint := &existing.Items[index]
-		if endpoint.Spec.CustomerProjectUID != string(project.GetUID()) || endpoint.Spec.GatewayUID != string(gateway.UID) || endpoint.Spec.Lifecycle != "Active" {
-			continue
-		}
-		if _, retained := desired[endpoint.Spec.Metro]; !retained {
-			endpoint.Spec.Lifecycle = "Deleting"
-			if err := s.Reconciler.Project.Update(ctx, endpoint); err != nil {
-				return err
-			}
-		}
 	}
 	var placements connect.ConnectGatewayPlacementList
 	if err := customer.List(ctx, &placements, client.InNamespace(gateway.Namespace), client.MatchingLabels{"connect.datum.net/gateway": gateway.Name}); err != nil {

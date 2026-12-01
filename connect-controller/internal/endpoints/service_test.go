@@ -14,6 +14,29 @@ import (
 
 type unavailableReader struct{ client.Client }
 
+func TestBlockedReactivationDoesNotDelayOtherMetroRemoval(t *testing.T) {
+	ctx := context.Background()
+	restored := endpointFixture()
+	restored.Name = Name(restored.Spec.CustomerProjectUID, restored.Spec.GatewayUID, restored.Spec.Metro)
+	restored.Spec.Lifecycle, restored.Status.CleanupStep = "Retired", "Retired"
+	removed := endpointFixture()
+	removed.Spec.Metro, removed.UID = "iad", "other-reservation"
+	removed.Name = Name(removed.Spec.CustomerProjectUID, removed.Spec.GatewayUID, removed.Spec.Metro)
+	project := object(schema.GroupVersionKind{Group: "resourcemanager.miloapis.com", Version: "v1alpha1", Kind: "Project"}, "", "customer")
+	project.SetUID("customer-uid")
+	store := projectFixture(t, restored, removed)
+	service := Service{Root: resourceClient(t, project), Namespace: "service", Provision: true, Reconciler: &Reconciler{Project: store, Driver: &driverFixture{}, Now: time.Now}}
+	gateway := &connect.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Name: "gateway", Namespace: "default", UID: "gateway-uid"}}
+	if err := service.Sync(ctx, resourceClient(t), "customer", gateway, map[string]string{"location-a": restored.Spec.Metro}); err == nil {
+		t.Fatal("reactivation accepted without DNS evidence")
+	}
+	for reservation, want := range map[*connect.ConnectEndpoint]string{restored: "Retired", removed: "Deleting"} {
+		if err := store.Get(ctx, client.ObjectKeyFromObject(reservation), reservation); err != nil || reservation.Spec.Lifecycle != want {
+			t.Fatalf("%s: want %s, got %s (err %v)", reservation.Name, want, reservation.Spec.Lifecycle, err)
+		}
+	}
+}
+
 func TestReachabilityFailsClosed(t *testing.T) {
 	vpc := connect.EndpointVPCReference{Namespace: "vpcs", Name: "one", UID: "vpc-uid"}
 	mapping := Reachability{NetworkUID: "network", Cell: "cell", VPC: vpc}
@@ -119,7 +142,12 @@ func TestRetiredEndpointReactivationStartsNewCredentialEpoch(t *testing.T) {
 	endpoint.Status.DeliveryReceipts = []connect.EndpointDeliveryReceipt{{State: "Removed", APIVersion: "v1", Kind: "Secret", Namespace: "masque", Name: "old-secret", UID: "old-uid", ContentDigest: "old-digest"}}
 	project := projectFixture(t, endpoint)
 	reconciler := &Reconciler{Project: project, Driver: &driverFixture{certificate: Certificate{Revision: "new-cert", NotAfter: now.Add(time.Hour)}}, Now: func() time.Time { return now }, ExpiryMargin: time.Minute}
+	reconciler.ObserveWithdrawal = absentFixture(&now)
 	key := client.ObjectKeyFromObject(endpoint)
+	if err := reconciler.Reconcile(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Minute)
 	if err := reconciler.Reconcile(ctx, key); err != nil {
 		t.Fatal(err)
 	}

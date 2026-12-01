@@ -183,6 +183,7 @@ func TestCleanupWaitsForForwardingAndEveryRemoval(t *testing.T) {
 	project := projectFixture(t, endpoint)
 	driver := &driverFixture{fail: "stopped"}
 	reconciler := &Reconciler{Project: project, Driver: driver, Now: func() time.Time { return now }, DNSDrain: time.Minute}
+	reconciler.ObserveWithdrawal = absentFixture(&now)
 	key := client.ObjectKeyFromObject(endpoint)
 	if err := reconciler.Reconcile(ctx, key); err != nil {
 		t.Fatal(err)
@@ -196,8 +197,22 @@ func TestCleanupWaitsForForwardingAndEveryRemoval(t *testing.T) {
 	if endpoint.Status.CleanupStep != "Disable" || endpoint.Status.Revision != 8 {
 		t.Fatal(endpoint.Status)
 	}
+	driver.fail = "withdraw"
+	if err := reconciler.Reconcile(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(10 * reconciler.DNSDrain)
+	if err := reconciler.Reconcile(ctx, key); err == nil {
+		t.Fatal("failed DNS withdrawal ignored")
+	}
+	if err := project.Get(ctx, key, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	if endpoint.Status.CleanupStep != "Withdraw" || endpoint.Status.WithdrawnAt != nil || endpoint.Spec.Lifecycle != "Deleting" {
+		t.Fatal("started drain or retired during DNS failure", endpoint.Status)
+	}
 	driver.fail = ""
-	for range 3 {
+	for range 2 {
 		if err := reconciler.Reconcile(ctx, key); err != nil {
 			t.Fatal(err)
 		}

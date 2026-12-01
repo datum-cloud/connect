@@ -288,6 +288,11 @@ spec:
                   - uid
                   type: object
                 type: array
+              dnsAbsenceEpoch:
+                type: string
+              dnsDrainUntil:
+                format: date-time
+                type: string
               notAfter:
                 format: date-time
                 type: string

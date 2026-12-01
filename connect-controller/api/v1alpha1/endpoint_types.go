@@ -105,10 +105,12 @@ type ConnectEndpointStatus struct {
 	// Deprecated: ignored; Ready condition and verification freshness are authoritative.
 	Ready bool `json:"ready,omitempty"`
 	// Deprecated: replaced by conditions.
-	Reason      string       `json:"reason,omitempty"`
-	CleanupStep string       `json:"cleanupStep,omitempty"`
-	WithdrawnAt *metav1.Time `json:"withdrawnAt,omitempty"`
-	VerifiedAt  *metav1.Time `json:"verifiedAt,omitempty"`
+	Reason          string       `json:"reason,omitempty"`
+	CleanupStep     string       `json:"cleanupStep,omitempty"`
+	WithdrawnAt     *metav1.Time `json:"withdrawnAt,omitempty"`
+	DNSDrainUntil   *metav1.Time `json:"dnsDrainUntil,omitempty"`
+	DNSAbsenceEpoch string       `json:"dnsAbsenceEpoch,omitempty"`
+	VerifiedAt      *metav1.Time `json:"verifiedAt,omitempty"`
 }
 
 type EndpointDeliveryReceipt struct {
