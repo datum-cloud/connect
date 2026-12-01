@@ -121,7 +121,7 @@ func TestEndpointCRDSchema(t *testing.T) {
 	if err := project.Update(ctx, endpoint); err != nil {
 		t.Fatal(err)
 	}
-	for name, mutate := range map[string]func(*ConnectEndpoint){"identity": func(value *ConnectEndpoint) { value.Spec.GatewayUID = "other" }, "cell": func(value *ConnectEndpoint) { value.Spec.Assignment.Cell = "other" }, "hostname": func(value *ConnectEndpoint) { value.Spec.Hostname = "other.example.test" }} {
+	for name, mutate := range map[string]func(*ConnectEndpoint){"identity": func(value *ConnectEndpoint) { value.Spec.GatewayUID = "other" }, "cell": func(value *ConnectEndpoint) { value.Spec.Assignment.Cell = "other" }, "hostname": func(value *ConnectEndpoint) { value.Spec.Hostname = "other.example.test" }, "listener-migration": func(value *ConnectEndpoint) { value.Spec.Assignment.ListenerRef.UID = "listener-uid" }, "provider-incarnation": func(value *ConnectEndpoint) { value.Spec.Assignment.ProviderUID = "provider-uid" }, "vip": func(value *ConnectEndpoint) { value.Spec.Assignment.Addresses.IPv4 = "192.0.2.10" }} {
 		t.Run(name, func(t *testing.T) {
 			modified := endpoint.DeepCopy()
 			mutate(modified)

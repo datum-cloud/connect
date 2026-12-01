@@ -110,6 +110,9 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 	}
 	for _, capacity := range config.Capacity {
 		assignment := capacity.Assignment
+		if err := endpoints.ValidateAssignment(assignment); err != nil {
+			return nil, err
+		}
 		if capacity.Metro == "" || assignment.Cell == "" || assignment.Provider == "" || assignment.Frontend == "" || cells[assignment.Cell] == nil {
 			return nil, fmt.Errorf("incomplete operator capacity mapping")
 		}

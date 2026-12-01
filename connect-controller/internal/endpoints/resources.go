@@ -6,7 +6,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"strings"
 	"time"
@@ -36,7 +38,8 @@ type KubernetesDriver struct {
 	Zone                 string
 	Domain               string
 	Now                  func() time.Time
-	ProbeEndpoint        func(context.Context, *connect.ConnectEndpoint) error
+	ProbeEndpoint        func(context.Context, *connect.ConnectEndpoint, ListenerObservation) error
+	LookupHost           func(context.Context, string) ([]string, error)
 }
 
 func object(gvk schema.GroupVersionKind, namespace, name string) *unstructured.Unstructured {
@@ -220,6 +223,9 @@ func (d *KubernetesDriver) record(ctx context.Context, endpoint *connect.Connect
 
 func (d *KubernetesDriver) Route(ctx context.Context, endpoint *connect.ConnectEndpoint, enabled bool) error {
 	if enabled {
+		if err := d.frontend(ctx, endpoint); err != nil {
+			return errors.Join(err, d.Route(ctx, endpoint, false))
+		}
 		return d.record(ctx, endpoint, "route", endpoint.Spec.Hostname, endpoint.Spec.Assignment.Frontend)
 	}
 	done, err := remove(ctx, d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-route"))
@@ -227,6 +233,21 @@ func (d *KubernetesDriver) Route(ctx context.Context, endpoint *connect.ConnectE
 		return fmt.Errorf("routing record deletion pending")
 	}
 	return err
+}
+
+func (d *KubernetesDriver) frontend(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	if _, err := d.ObserveListener(ctx, endpoint); err != nil {
+		return err
+	}
+	lookup := d.LookupHost
+	if lookup == nil {
+		lookup = net.DefaultResolver.LookupHost
+	}
+	addresses, err := lookup(ctx, endpoint.Spec.Assignment.Frontend)
+	if err != nil {
+		return err
+	}
+	return MatchPublicAddresses(addresses, endpoint.Spec.Assignment.Addresses)
 }
 
 func (d *KubernetesDriver) Apply(ctx context.Context, endpoint *connect.ConnectEndpoint, enabled bool) error {
@@ -329,7 +350,24 @@ func (d *KubernetesDriver) Probe(ctx context.Context, endpoint *connect.ConnectE
 	if d.ProbeEndpoint == nil {
 		return fmt.Errorf("external probe is not configured")
 	}
-	return d.ProbeEndpoint(ctx, endpoint)
+	before, err := d.ObserveListener(ctx, endpoint)
+	if err != nil {
+		return err
+	}
+	if err := d.ProbeEndpoint(ctx, endpoint, before); err != nil {
+		return err
+	}
+	if err := d.Applied(ctx, endpoint, true); err != nil {
+		return err
+	}
+	after, err := d.ObserveListener(ctx, endpoint)
+	if err != nil {
+		return err
+	}
+	if before != after {
+		return fmt.Errorf("listener changed during external verification")
+	}
+	return nil
 }
 
 func (d *KubernetesDriver) RemoveDelivery(ctx context.Context, endpoint *connect.ConnectEndpoint) (bool, error) {

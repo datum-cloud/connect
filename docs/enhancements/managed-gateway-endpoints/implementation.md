@@ -24,12 +24,16 @@ The certificate revision and runtime delivery identity pins are unchanged.
 The new Galactic dependency is published and pinned below; final-head GitHub CI
 must be verified separately from local tests.
 
-Operator JSON separates `capacity:[{metro,assignment:{cell,provider,frontend}}]`
+Operator JSON separates `capacity:[{metro,assignment:{cell,provider,providerUID,frontend,listenerRef,addresses}}]`
 from `reachability:[{networkUID,cell,vpcRef:{namespace,name,uid}}]`.
 `cells` and `probeURL` retain their existing shape. A binding requires an exact
 reachability mapping in the already selected cell; no roaming is allowed.
-Endpoint probe fields are `endpointRef:{namespace,name}`, `hostname`, `revision`, `certificateRevision`,
-`cell`, `checkedAt`, `h3`, `h2`, `dns`; the old `vpc` boolean is removed.
+Endpoint probe fields include `kind:ListenerReachability`, `endpointUID`, the exact
+trusted `assignment`, `listener:{uid,generation,resourceVersion}`, and
+`addressChecks:[{address,family,h3,h2}]`, plus `endpointRef:{namespace,name}`,
+`hostname`, `revision`, `certificateRevision`, `cell`, `checkedAt`, `h3`, `h2`, `dns`.
+Each configured IPv4/IPv6 address must appear exactly once with the correct family
+and both protocols true. Aggregate booleans alone never establish readiness.
 Network forwarding qualification is separate, per binding.
 
 Public hostname labels are allocated randomly once and stored in the reservation.
@@ -115,6 +119,18 @@ acquireTime. Missing incarnation timestamps fail closed; no UID is copied into
 the acknowledgment. Existing internal Edge membership fields remain unchanged.
 Readiness requires all relevant instances, exact revisions, and fresh external
 DNS/TLS/H3/H2 probes. A Karmada delivery acknowledgment alone is insufficient.
+
+The shared EdgeListener is independently pinned by namespace/name/UID, approved
+EdgeProvider UID, EdgeService namespace/name/UID, explicit TCP/UDP backend ports,
+and canonical public VIPs. It must have current-generation Accepted and Programmed
+conditions and status.observedGeneration, and TCP+UDP public port 443. Every
+reported backend is correlated by attachment UID, service/provider, instance,
+pod, node, private ingress address and host link. Serving attachments additionally
+need current Ready and Programmed conditions; their acknowledgment must be newer
+than attachment creation as well as instance creation and Lease acquireTime.
+Lease provider labels, annotations, owner UID, holder and expiry must be valid.
+All current provider instances still require acknowledgments, including draining
+and nonserving instances. No drain or serving=false exclusion is considered safe.
 
 Infrastructure agreed: per-endpoint Karmada PropagationPolicy exact resource
 selectors for registration and Secret, `propagateDeps:false`, one clusterNames
@@ -258,7 +274,15 @@ not renewal or cleanup. Configuration shape (all values operator supplied):
     "metro": "metro-id",
     "assignment": {
       "cell": "existing-cell", "provider": "existing-provider",
-      "frontend": "existing-cell-frontend.example.test"
+      "providerUID": "operator-pinned-provider-uid",
+      "frontend": "existing-cell-frontend.example.test",
+      "listenerRef": {
+        "namespace": "masque-system", "name": "public",
+        "uid": "operator-pinned-listener-uid",
+        "serviceRef": {"namespace": "ingress", "name": "public", "uid": "operator-pinned-service-uid"},
+        "tcpBackendPort": 8443, "udpBackendPort": 8443
+      },
+      "addresses": {"ipv4": "192.0.2.10", "ipv6": "2001:db8::10"}
     }
   }],
   "reachability": [{
@@ -281,6 +305,41 @@ no older than ten seconds, and `h3`, `h2`, `dns` all true. HTTPS trust comes
 from the controller's configured trust store. The image supplies `/endpoint-probe`,
 but an operator must deploy and qualify its mTLS route and selected API credentials;
 no synthetic success is permitted, and omission fails closed.
+
+The example addresses are documentation-only, never allocated capacity. Supply
+one or both actual public address families, at most one canonical literal each.
+Both frontend and endpoint DNS must resolve to exactly the pinned VIP set; no
+extra or missing family is accepted. Publication checks frontend DNS first.
+If trusted listener verification or frontend membership fails, the reconciler
+withdraws only the endpoint-owned CNAME with UID/resourceVersion deletion
+preconditions and clears Ready; foreign replacement records are preserved and
+withdrawal failures remain pending. A plain external probe propagation failure
+does not withdraw a correctly targeted new CNAME. DNS withdrawal cannot terminate
+cached DNS or existing sessions; endpoint disable and authorization fences remain
+separate obligations.
+Probe connections dial each pinned IP directly (no DNS redial or proxy) with
+the endpoint hostname as TLS ServerName and HTTP authority. Every family must
+pass fresh H3 and H2 checks. This is a reachability check, not a fallback test or
+an authorized CONNECT-IP exchange. Normal clients retain H3-first and H2 fallback
+only for connectivity failure, never authorization or TLS identity failure.
+
+Assignment is immutable after selecting a cell. Existing managed reservations
+without listener identity fail closed and are not silently upgraded, repinned or
+rerouted. Reconcile their drain/removal explicitly before allocating replacement
+reservations. The separate legacy gateway path is unchanged. Shared listener,
+service, provider and VIPs are never endpoint-owned or removed by endpoint cleanup.
+
+The probe echoes exact listener resourceVersion as well as UID/generation. Both
+producer and consumer compare before/after observations, including current
+backend mappings and acknowledgments. Concurrent status updates cause a retry,
+even if generation is unchanged; this deliberately trades availability for
+fail-closed evidence. Multi-object Kubernetes reads are not an atomic snapshot.
+Acknowledgments, probe timestamps and published readiness have a ten-second
+freshness limit. Lease duration is additionally enforced; the controller sweeps
+every two seconds, with API/probe time added. These checks do not promise
+instantaneous withdrawal. Missing shared-listener evidence also blocks cleanup
+confirmation rather than assuming old sessions stopped; independent disable
+delivery still runs first and no shared listener is deleted as a shortcut.
 
 The optional broker requires `--credential-listen-address`,
 `--credential-tls-cert` and `--credential-tls-key`. Its POST route is:
@@ -305,7 +364,8 @@ same observed writer username and UID for its exact writer/Project admission che
 The image supplies a [renewable exec credential helper](../../../connect-controller/cmd/service-account-credential/README.md)
 for these kubeconfigs. Its five-minute local cache is not a five-minute bearer
 revocation guarantee and does not terminate already-open watches.
-Cell observer clients read registration, EdgeInstance and Lease objects;
+Cell observer clients read registration, EdgeInstance, Lease, EdgeListener,
+EdgeAttachment, EdgeService and cluster-scoped EdgeProvider objects;
 Secret GET is also needed to verify cleanup. Central source Secret GET currently
 has namespace scope. Both key-read residual privileges are explicit; they must
 not be granted to customer identities. Grant clients are separate and may update

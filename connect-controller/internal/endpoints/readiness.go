@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
@@ -79,6 +80,7 @@ func (d *KubernetesDriver) Applied(ctx context.Context, endpoint *connect.Connec
 		return err
 	}
 	relevant := 0
+	fenced := map[string]unstructured.Unstructured{}
 	for _, instance := range instances.Items {
 		provider, _, _ := unstructured.NestedString(instance.Object, "spec", "providerRef", "name")
 		if provider != endpoint.Spec.Assignment.Provider {
@@ -104,6 +106,12 @@ func (d *KubernetesDriver) Applied(ctx context.Context, endpoint *connect.Connec
 		if lease.Spec.AcquireTime == nil || lease.Spec.AcquireTime.IsZero() || lease.Spec.AcquireTime.After(now) || lease.DeletionTimestamp != nil {
 			return fmt.Errorf("provider lease incarnation is not established")
 		}
+		renewStart, renewErr := strconv.ParseInt(lease.Annotations["galactic.datumapis.com/edge-renew-start"], 10, 64)
+		_, sequenceErr := strconv.ParseUint(lease.Annotations["galactic.datumapis.com/edge-sequence"], 10, 64)
+		released, releasedErr := strconv.ParseBool(lease.Annotations["galactic.datumapis.com/edge-released"])
+		if lease.Labels["galactic.datumapis.com/edge-provider"] != provider || renewErr != nil || renewStart < 0 || sequenceErr != nil || releasedErr != nil || released || lease.Spec.LeaseDurationSeconds == nil || *lease.Spec.LeaseDurationSeconds <= 0 || (lease.Spec.LeaseTransitions != nil && *lease.Spec.LeaseTransitions < 0) || (lease.Spec.RenewTime != nil && lease.Spec.RenewTime.Before(lease.Spec.AcquireTime)) {
+			return fmt.Errorf("provider lease record is invalid")
+		}
 		if !ownerMatches || lease.UID == "" || lease.Annotations["galactic.datumapis.com/edge-pod-uid"] != podUID || lease.Annotations["galactic.datumapis.com/edge-released"] == "true" || lease.Spec.RenewTime == nil || lease.Spec.LeaseDurationSeconds == nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" || lease.Spec.RenewTime.After(now) || !now.Before(lease.Spec.RenewTime.Add(time.Duration(*lease.Spec.LeaseDurationSeconds)*time.Second)) {
 			return fmt.Errorf("provider membership is not fresh")
 		}
@@ -118,23 +126,67 @@ func (d *KubernetesDriver) Applied(ctx context.Context, endpoint *connect.Connec
 		} else if ack.State != "Disabled" || !ack.ForwardingStopped {
 			return fmt.Errorf("provider forwarding has not stopped")
 		}
+		fenced[instance.GetName()] = instance
 	}
 	if relevant == 0 {
 		return fmt.Errorf("no relevant provider instances")
 	}
-	return nil
+	return d.listenerBackends(ctx, endpoint, fenced, acks)
 }
 
 type ProbeReport struct {
-	EndpointRef         ProbeEndpointReference `json:"endpointRef"`
-	Hostname            string                 `json:"hostname"`
-	Revision            int64                  `json:"revision"`
-	CertificateRevision string                 `json:"certificateRevision"`
-	Cell                string                 `json:"cell"`
-	CheckedAt           time.Time              `json:"checkedAt"`
-	HTTP3               bool                   `json:"h3"`
-	HTTP2               bool                   `json:"h2"`
-	DNS                 bool                   `json:"dns"`
+	AddressChecks       []AddressCheck             `json:"addressChecks"`
+	EndpointUID         string                     `json:"endpointUID"`
+	Assignment          connect.EndpointAssignment `json:"assignment"`
+	Listener            ListenerObservation        `json:"listener"`
+	Kind                string                     `json:"kind"`
+	EndpointRef         ProbeEndpointReference     `json:"endpointRef"`
+	Hostname            string                     `json:"hostname"`
+	Revision            int64                      `json:"revision"`
+	CertificateRevision string                     `json:"certificateRevision"`
+	Cell                string                     `json:"cell"`
+	CheckedAt           time.Time                  `json:"checkedAt"`
+	HTTP3               bool                       `json:"h3"`
+	HTTP2               bool                       `json:"h2"`
+	DNS                 bool                       `json:"dns"`
+}
+
+type AddressCheck struct {
+	Address string `json:"address"`
+	Family  string `json:"family"`
+	HTTP3   bool   `json:"h3"`
+	HTTP2   bool   `json:"h2"`
+}
+
+func VerifiedAddressChecks(addresses connect.EndpointAddresses) []AddressCheck {
+	checks := []AddressCheck{}
+	if addresses.IPv4 != "" {
+		checks = append(checks, AddressCheck{Address: addresses.IPv4, Family: "IPv4", HTTP3: true, HTTP2: true})
+	}
+	if addresses.IPv6 != "" {
+		checks = append(checks, AddressCheck{Address: addresses.IPv6, Family: "IPv6", HTTP3: true, HTTP2: true})
+	}
+	return checks
+}
+
+func validAddressChecks(checks []AddressCheck, addresses connect.EndpointAddresses) bool {
+	expected := VerifiedAddressChecks(addresses)
+	if len(checks) != len(expected) || len(expected) == 0 {
+		return false
+	}
+	seen := map[AddressCheck]bool{}
+	for _, check := range checks {
+		if seen[check] {
+			return false
+		}
+		seen[check] = true
+	}
+	for _, check := range expected {
+		if !seen[check] {
+			return false
+		}
+	}
+	return true
 }
 
 type ProbeEndpointReference struct {
@@ -142,12 +194,12 @@ type ProbeEndpointReference struct {
 	Name      string `json:"name"`
 }
 
-func HTTPProbe(baseURL, runtimeNamespace string, httpClient *http.Client, now func() time.Time) (func(context.Context, *connect.ConnectEndpoint) error, error) {
+func HTTPProbe(baseURL, runtimeNamespace string, httpClient *http.Client, now func() time.Time) (func(context.Context, *connect.ConnectEndpoint, ListenerObservation) error, error) {
 	parsed, err := url.Parse(baseURL)
 	if err != nil || runtimeNamespace == "" || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, fmt.Errorf("probe URL must be trusted HTTPS endpoint")
 	}
-	return func(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	return func(ctx context.Context, endpoint *connect.ConnectEndpoint, listener ListenerObservation) error {
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/"+url.PathEscape(runtimeNamespace)+"/"+url.PathEscape(endpoint.Name), nil)
 		if err != nil {
 			return err
@@ -163,6 +215,9 @@ func HTTPProbe(baseURL, runtimeNamespace string, httpClient *http.Client, now fu
 		var report ProbeReport
 		if err := json.NewDecoder(io.LimitReader(response.Body, 65536)).Decode(&report); err != nil {
 			return fmt.Errorf("invalid probe response")
+		}
+		if !validAddressChecks(report.AddressChecks, endpoint.Spec.Assignment.Addresses) || report.Kind != "ListenerReachability" || report.EndpointUID != string(endpoint.UID) || report.Assignment != endpoint.Spec.Assignment || report.Listener != listener || listener.UID != endpoint.Spec.Assignment.ListenerRef.UID || listener.Generation <= 0 || listener.ResourceVersion == "" {
+			return fmt.Errorf("external listener evidence differs")
 		}
 		if report.EndpointRef.Namespace != runtimeNamespace || report.EndpointRef.Name != endpoint.Name || report.Hostname != endpoint.Spec.Hostname || report.Revision != endpoint.Status.Revision || report.CertificateRevision != endpoint.Status.CertificateRevision || report.Cell != endpoint.Spec.Assignment.Cell || report.CheckedAt.After(now()) || now().Sub(report.CheckedAt) > 10*time.Second || !report.HTTP3 || !report.HTTP2 || !report.DNS {
 			return fmt.Errorf("external verification incomplete or stale")

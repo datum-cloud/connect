@@ -62,7 +62,7 @@ func (fixture *driverFixture) RemoveCertificate(context.Context, *connect.Connec
 }
 
 func endpointFixture() *connect.ConnectEndpoint {
-	return &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "endpoint", Namespace: "service", UID: "reservation-uid"}, Spec: connect.ConnectEndpointSpec{CustomerProjectUID: "customer-uid", GatewayUID: "gateway-uid", Metro: "dfw", Hostname: "endpoint.connect.example.test", CustomerProject: "customer", GatewayNamespace: "default", GatewayName: "gateway", Lifecycle: "Active", Assignment: connect.EndpointAssignment{Cell: "cell-a", Provider: "shared", Frontend: "a.example.test"}}}
+	return &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "endpoint", Namespace: "service", UID: "reservation-uid"}, Spec: connect.ConnectEndpointSpec{CustomerProjectUID: "customer-uid", GatewayUID: "gateway-uid", Metro: "dfw", Hostname: "endpoint.connect.example.test", CustomerProject: "customer", GatewayNamespace: "default", GatewayName: "gateway", Lifecycle: "Active", Assignment: connect.EndpointAssignment{Cell: "cell-a", Provider: "shared", ProviderUID: "provider-uid", Frontend: "a.example.test", ListenerRef: connect.EndpointListenerReference{Namespace: "masque", Name: "public", UID: "listener-uid", ServiceRef: connect.EndpointVPCReference{Namespace: "ingress", Name: "public", UID: "service-uid"}, TCPBackendPort: 8443, UDPBackendPort: 8443}, Addresses: connect.EndpointAddresses{IPv4: "192.0.2.10", IPv6: "2001:db8::10"}}}}
 }
 
 func projectFixture(t *testing.T, objects ...client.Object) client.Client {

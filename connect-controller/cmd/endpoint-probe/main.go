@@ -83,6 +83,14 @@ func run() error {
 		return err
 	}
 	probe.Capacity = config.Capacity
+	for _, capacity := range config.Capacity {
+		if err := endpoints.ValidateAssignment(capacity.Assignment); err != nil {
+			return err
+		}
+		if capacity.Metro == "" || capacity.Assignment.ListenerRef.Namespace != probe.RuntimeNamespace || config.Cells[capacity.Assignment.Cell].Kubeconfig == "" {
+			return fmt.Errorf("incomplete operator capacity mapping")
+		}
+	}
 	probe.Driver = &endpoints.KubernetesDriver{Cells: map[string]client.Client{}, RuntimeNamespace: probe.RuntimeNamespace, Now: time.Now}
 	for name, cell := range config.Cells {
 		probe.Driver.Cells[name], err = makeClient(cell.Kubeconfig)

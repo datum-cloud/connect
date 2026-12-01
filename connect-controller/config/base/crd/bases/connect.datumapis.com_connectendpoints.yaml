@@ -40,19 +40,69 @@ spec:
             properties:
               assignment:
                 properties:
+                  addresses:
+                    properties:
+                      ipv4:
+                        type: string
+                      ipv6:
+                        type: string
+                    type: object
                   cell:
                     maxLength: 253
                     type: string
                   frontend:
                     maxLength: 253
                     type: string
+                  listenerRef:
+                    properties:
+                      name:
+                        type: string
+                      namespace:
+                        type: string
+                      serviceRef:
+                        properties:
+                          name:
+                            maxLength: 253
+                            type: string
+                          namespace:
+                            maxLength: 253
+                            type: string
+                          uid:
+                            maxLength: 253
+                            type: string
+                        required:
+                        - name
+                        - namespace
+                        - uid
+                        type: object
+                      tcpBackendPort:
+                        format: int32
+                        type: integer
+                      udpBackendPort:
+                        format: int32
+                        type: integer
+                      uid:
+                        type: string
+                    required:
+                    - name
+                    - namespace
+                    - serviceRef
+                    - tcpBackendPort
+                    - udpBackendPort
+                    - uid
+                    type: object
                   provider:
                     maxLength: 253
                     type: string
+                  providerUID:
+                    type: string
                 required:
+                - addresses
                 - cell
                 - frontend
+                - listenerRef
                 - provider
+                - providerUID
                 type: object
                 x-kubernetes-validations:
                 - message: selected cell assignment is immutable

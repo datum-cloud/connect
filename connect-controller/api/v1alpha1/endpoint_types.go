@@ -52,9 +52,26 @@ type EndpointAssignment struct {
 	// +kubebuilder:validation:MaxLength=253
 	Cell string `json:"cell"`
 	// +kubebuilder:validation:MaxLength=253
-	Provider string `json:"provider"`
+	Provider    string `json:"provider"`
+	ProviderUID string `json:"providerUID"`
 	// +kubebuilder:validation:MaxLength=253
-	Frontend string `json:"frontend"`
+	Frontend    string                    `json:"frontend"`
+	ListenerRef EndpointListenerReference `json:"listenerRef"`
+	Addresses   EndpointAddresses         `json:"addresses"`
+}
+
+type EndpointListenerReference struct {
+	Namespace      string               `json:"namespace"`
+	Name           string               `json:"name"`
+	UID            string               `json:"uid"`
+	ServiceRef     EndpointVPCReference `json:"serviceRef"`
+	TCPBackendPort int32                `json:"tcpBackendPort"`
+	UDPBackendPort int32                `json:"udpBackendPort"`
+}
+
+type EndpointAddresses struct {
+	IPv4 string `json:"ipv4,omitempty"`
+	IPv6 string `json:"ipv6,omitempty"`
 }
 
 type EndpointVPCReference struct {

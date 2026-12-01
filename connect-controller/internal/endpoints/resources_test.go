@@ -192,6 +192,9 @@ func TestExactDNS01AndSeparateKeyCustody(t *testing.T) {
 		t.Fatal(err)
 	}
 	driver.Cells = map[string]client.Client{"cell-a": cell}
+	driver.LookupHost = func(context.Context, string) ([]string, error) {
+		return PublicAddresses(endpoint.Spec.Assignment.Addresses)
+	}
 	expires := metav1.NewTime(certificate.NotAfter)
 	endpoint.Status.NotAfter = &expires
 	if err := project.Status().Update(ctx, endpoint); err != nil {
@@ -201,7 +204,7 @@ func TestExactDNS01AndSeparateKeyCustody(t *testing.T) {
 	if err := reconciler.Reconcile(ctx, client.ObjectKeyFromObject(endpoint)); err == nil {
 		t.Fatal("delivery and acks without external probe became Ready")
 	}
-	driver.ProbeEndpoint = func(context.Context, *connect.ConnectEndpoint) error { return nil }
+	driver.ProbeEndpoint = func(context.Context, *connect.ConnectEndpoint, ListenerObservation) error { return nil }
 	if err := reconciler.Reconcile(ctx, client.ObjectKeyFromObject(endpoint)); err != nil {
 		t.Fatal(err)
 	}
@@ -240,13 +243,19 @@ func membershipFixture(t *testing.T, endpoint *connect.ConnectEndpoint, now time
 	instance := object(schema.GroupVersionKind{Group: registrationGVK.Group, Version: registrationGVK.Version, Kind: "EdgeInstance"}, "masque", "ei-pod-a")
 	instance.SetUID("instance-a")
 	instance.SetCreationTimestamp(metav1.NewTime(now.Add(-time.Minute)))
-	instance.Object["spec"] = map[string]interface{}{"providerRef": map[string]interface{}{"name": "shared"}, "podUID": "pod-a"}
+	instance.Object["spec"] = map[string]interface{}{"providerRef": map[string]interface{}{"name": "shared"}, "podUID": "pod-a", "nodeName": "node-a"}
 	holder := "pod-a"
 	duration := int32(30)
 	renew := metav1.NewMicroTime(now)
 	acquired := metav1.NewMicroTime(now.Add(-30 * time.Second))
 	lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: instance.GetName(), Namespace: "masque", UID: "lease-a", Annotations: map[string]string{"galactic.datumapis.com/edge-pod-uid": "pod-a"}, OwnerReferences: []metav1.OwnerReference{{Kind: "EdgeInstance", UID: instance.GetUID()}}}, Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &duration, RenewTime: &renew, AcquireTime: &acquired}}
-	return resourceClient(t, registration, instance, lease), registration
+	lease.Labels = map[string]string{"galactic.datumapis.com/edge-provider": "shared"}
+	lease.Annotations["galactic.datumapis.com/edge-renew-start"] = "1"
+	lease.Annotations["galactic.datumapis.com/edge-sequence"] = "1"
+	lease.Annotations["galactic.datumapis.com/edge-released"] = "false"
+	objects := []client.Object{registration, instance, lease}
+	objects = append(objects, listenerFixture(endpoint, instance, now)...)
+	return resourceClient(t, objects...), registration
 }
 
 func TestAcknowledgmentsStayInSelectedControlPlane(t *testing.T) {

@@ -142,6 +142,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, key types.NamespacedName) er
 		return r.blocked(ctx, endpoint, "DistributionPending", err)
 	}
 	if err := r.Driver.Applied(ctx, endpoint, true); err != nil {
+		if withdrawErr := r.Driver.Route(ctx, endpoint, false); withdrawErr != nil {
+			return r.blocked(ctx, endpoint, "DNSWithdrawalPending", withdrawErr)
+		}
 		return r.blocked(ctx, endpoint, "ListenerPending", err)
 	}
 	if err := r.Driver.Route(ctx, endpoint, true); err != nil {

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/endpoints"
@@ -28,7 +29,7 @@ type Server struct {
 	RuntimeNamespace string
 	Domain           string
 	Capacity         []endpoints.Capacity
-	Check            func(context.Context, string, string, string) error
+	Check            func(context.Context, string, string, string, connect.EndpointAddresses) error
 }
 
 func (server *Server) Handler() http.Handler {
@@ -86,11 +87,15 @@ func (server *Server) observe(ctx context.Context, name string) (*endpoints.Prob
 	if err := server.Driver.Applied(ctx, endpoint, true); err != nil {
 		return nil, err
 	}
+	before, err := server.Driver.ObserveListener(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
 	check := server.Check
 	if check == nil {
 		check = CheckPublicEndpoint
 	}
-	if err := check(ctx, hostname, endpoint.Spec.Assignment.Frontend, endpoint.Status.CertificateRevision); err != nil {
+	if err := check(ctx, hostname, endpoint.Spec.Assignment.Frontend, endpoint.Status.CertificateRevision, endpoint.Spec.Assignment.Addresses); err != nil {
 		return nil, err
 	}
 	current := &connect.ConnectEndpoint{}
@@ -103,27 +108,60 @@ func (server *Server) observe(ctx context.Context, name string) (*endpoints.Prob
 	if err := server.Driver.Applied(ctx, current, true); err != nil {
 		return nil, err
 	}
-	return &endpoints.ProbeReport{EndpointRef: endpoints.ProbeEndpointReference{Namespace: server.RuntimeNamespace, Name: name}, Hostname: hostname, Revision: current.Status.Revision, CertificateRevision: current.Status.CertificateRevision, Cell: current.Spec.Assignment.Cell, CheckedAt: time.Now().UTC(), HTTP2: true, HTTP3: true, DNS: true}, nil
+	after, err := server.Driver.ObserveListener(ctx, current)
+	if err != nil {
+		return nil, err
+	}
+	if before != after {
+		return nil, fmt.Errorf("listener changed during observation")
+	}
+	return &endpoints.ProbeReport{AddressChecks: endpoints.VerifiedAddressChecks(current.Spec.Assignment.Addresses), Kind: "ListenerReachability", EndpointUID: string(current.UID), Assignment: current.Spec.Assignment, Listener: after, EndpointRef: endpoints.ProbeEndpointReference{Namespace: server.RuntimeNamespace, Name: name}, Hostname: hostname, Revision: current.Status.Revision, CertificateRevision: current.Status.CertificateRevision, Cell: current.Spec.Assignment.Cell, CheckedAt: time.Now().UTC(), HTTP2: true, HTTP3: true, DNS: true}, nil
 }
 
-func CheckPublicEndpoint(ctx context.Context, hostname, frontend, revision string) error {
-	canonical, err := net.DefaultResolver.LookupCNAME(ctx, hostname)
+type resolver interface {
+	LookupCNAME(context.Context, string) (string, error)
+	LookupHost(context.Context, string) ([]string, error)
+}
+
+func verifyDNS(ctx context.Context, resolver resolver, hostname, frontend string, expectedAddresses connect.EndpointAddresses) error {
+	canonical, err := resolver.LookupCNAME(ctx, hostname)
 	if err != nil {
 		return err
 	}
-	expected, err := net.DefaultResolver.LookupCNAME(ctx, frontend)
+	expected, err := resolver.LookupCNAME(ctx, frontend)
 	if err != nil {
 		return err
 	}
 	if !strings.EqualFold(strings.TrimSuffix(canonical, "."), strings.TrimSuffix(expected, ".")) {
 		return fmt.Errorf("DNS frontend differs")
 	}
-	addresses, err := net.DefaultResolver.LookupHost(ctx, hostname)
-	if err != nil || len(addresses) == 0 {
-		return fmt.Errorf("hostname has no address")
+	for _, name := range []string{hostname, frontend} {
+		addresses, err := resolver.LookupHost(ctx, name)
+		if err != nil {
+			return err
+		}
+		if err := endpoints.MatchPublicAddresses(addresses, expectedAddresses); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func CheckPublicEndpoint(ctx context.Context, hostname, frontend, revision string, expectedAddresses connect.EndpointAddresses) error {
+	if err := verifyDNS(ctx, net.DefaultResolver, hostname, frontend, expectedAddresses); err != nil {
+		return err
+	}
+	addresses, err := endpoints.PublicAddresses(expectedAddresses)
+	if err != nil {
+		return err
 	}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: hostname, VerifyConnection: verifyRevision(revision)}
-	return checkProtocols(ctx, hostname, tlsConfig)
+	for _, address := range addresses {
+		if err := checkProtocolsAt(ctx, hostname, net.JoinHostPort(address, "443"), tlsConfig); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func verifyRevision(revision string) func(tls.ConnectionState) error {
@@ -140,14 +178,26 @@ func verifyRevision(revision string) func(tls.ConnectionState) error {
 }
 
 func checkProtocols(ctx context.Context, authority string, tlsConfig *tls.Config) error {
+	return checkProtocolsAt(ctx, authority, "", tlsConfig)
+}
+
+func checkProtocolsAt(ctx context.Context, authority, address string, tlsConfig *tls.Config) error {
 	h2Transport := &http2.Transport{TLSClientConfig: tlsConfig.Clone()}
 	defer h2Transport.CloseIdleConnections()
 	h3Transport := &http3.Transport{TLSClientConfig: tlsConfig.Clone()}
 	defer h3Transport.Close()
+	if address != "" {
+		h2Transport.DialTLSContext = func(ctx context.Context, network, _ string, config *tls.Config) (net.Conn, error) {
+			return (&tls.Dialer{Config: config}).DialContext(ctx, network, address)
+		}
+		h3Transport.Dial = func(ctx context.Context, _ string, config *tls.Config, options *quic.Config) (*quic.Conn, error) {
+			return quic.DialAddrEarly(ctx, address, config, options)
+		}
+	}
 	for _, protocol := range []struct {
 		transport     http.RoundTripper
 		major, status int
-	}{{h2Transport, 2, http.StatusBadRequest}, {h3Transport, 3, http.StatusMethodNotAllowed}} {
+	}{{h3Transport, 3, http.StatusMethodNotAllowed}, {h2Transport, 2, http.StatusBadRequest}} {
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+authority+"/.well-known/masque/ip/*/*/", nil)
 		if err != nil {
 			return err

@@ -45,18 +45,27 @@ func fixture(t *testing.T) (*Server, *connect.ConnectEndpoint) {
 		t.Fatal(err)
 	}
 	endpoint := &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "reservation", Namespace: "default", UID: "reservation-uid"}, Spec: connect.ConnectEndpointSpec{Lifecycle: "Active", Hostname: "opaque.connect.example.test", Metro: "central", Assignment: connect.EndpointAssignment{Cell: "selected", Provider: "masque", Frontend: "frontend.example.test"}}, Status: connect.ConnectEndpointStatus{Revision: 4, CertificateRevision: "digest"}}
+	endpoint.Spec.Assignment.ProviderUID = "provider-uid"
+	endpoint.Spec.Assignment.ListenerRef = connect.EndpointListenerReference{Namespace: "masque-system", Name: "public", UID: "listener-uid", ServiceRef: connect.EndpointVPCReference{Namespace: "ingress", Name: "public", UID: "service-uid"}, TCPBackendPort: 8443, UDPBackendPort: 8443}
+	endpoint.Spec.Assignment.Addresses = connect.EndpointAddresses{IPv4: "192.0.2.10", IPv6: "2001:db8::10"}
 	registration := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "galactic.datumapis.com/v1alpha1", "kind": "MASQUEEndpoint", "metadata": map[string]any{"name": endpoint.Name, "namespace": "masque-system"}, "spec": map[string]any{"hostname": endpoint.Spec.Hostname, "provider": "masque", "revision": int64(4), "enabled": true, "certificateRef": map[string]any{"name": endpoints.SecretName(endpoint), "revision": "digest"}}, "status": map[string]any{"instances": []any{map[string]any{"instanceName": "ei-pod", "observedRevision": int64(4), "appliedRevision": int64(4), "appliedCertificateRevision": "digest", "state": "Applied", "lastHeartbeatTime": now.Format(time.RFC3339)}}}}}
 	instance := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "galactic.datumapis.com/v1alpha1", "kind": "EdgeInstance", "metadata": map[string]any{"name": "ei-pod", "namespace": "masque-system", "uid": "instance", "creationTimestamp": now.Add(-time.Minute).Format(time.RFC3339)}, "spec": map[string]any{"providerRef": map[string]any{"name": "masque"}, "podUID": "pod"}}}
+	_ = unstructured.SetNestedField(instance.Object, "node", "spec", "nodeName")
 	holder, duration := "holder", int32(30)
 	lease := &coordination.Lease{ObjectMeta: metav1.ObjectMeta{Name: "ei-pod", Namespace: "masque-system", UID: "lease", OwnerReferences: []metav1.OwnerReference{{Kind: "EdgeInstance", UID: "instance"}}, Annotations: map[string]string{"galactic.datumapis.com/edge-pod-uid": "pod"}}, Spec: coordination.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &duration, AcquireTime: &metav1.MicroTime{Time: now.Add(-time.Minute)}, RenewTime: &metav1.MicroTime{Time: now}}}
+	lease.Labels = map[string]string{"galactic.datumapis.com/edge-provider": "masque"}
+	lease.Annotations["galactic.datumapis.com/edge-renew-start"] = "1"
+	lease.Annotations["galactic.datumapis.com/edge-sequence"] = "1"
+	lease.Annotations["galactic.datumapis.com/edge-released"] = "false"
 	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Group: "galactic.datumapis.com", Version: "v1alpha1", Kind: "EdgeInstanceList"}, &unstructured.UnstructuredList{})
 	cell := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(registration, instance, lease).Build()
+	addListenerFixture(t, cell, now)
 	project := fake.NewClientBuilder().WithScheme(scheme).WithObjects(endpoint).Build()
-	return &Server{Project: project, Namespace: "default", RuntimeNamespace: "masque-system", Domain: "connect.example.test", Capacity: []endpoints.Capacity{{Metro: "central", Assignment: endpoint.Spec.Assignment}}, Driver: &endpoints.KubernetesDriver{RuntimeNamespace: "masque-system", Cells: map[string]client.Client{"selected": cell}, Now: func() time.Time { return now }}, Check: func(context.Context, string, string, string) error { return nil }}, endpoint
+	return &Server{Project: project, Namespace: "default", RuntimeNamespace: "masque-system", Domain: "connect.example.test", Capacity: []endpoints.Capacity{{Metro: "central", Assignment: endpoint.Spec.Assignment}}, Driver: &endpoints.KubernetesDriver{RuntimeNamespace: "masque-system", Cells: map[string]client.Client{"selected": cell}, Now: func() time.Time { return now }}, Check: func(context.Context, string, string, string, connect.EndpointAddresses) error { return nil }}, endpoint
 }
 
 func TestProbeOnlyReportsVerifiedSelectedEndpoint(t *testing.T) {
-	for _, scenario := range []string{"valid", "wrong-api", "missing-api", "wrong-capacity", "wrong-domain", "network-failure", "revoked-during-check", "certificate-changed", "membership-disappeared"} {
+	for _, scenario := range []string{"valid", "wrong-api", "missing-api", "wrong-capacity", "wrong-domain", "network-failure", "revoked-during-check", "certificate-changed", "membership-disappeared", "listener-changed", "backend-changed"} {
 		t.Run(scenario, func(t *testing.T) {
 			server, endpoint := fixture(t)
 			switch scenario {
@@ -71,9 +80,24 @@ func TestProbeOnlyReportsVerifiedSelectedEndpoint(t *testing.T) {
 			case "wrong-domain":
 				server.Domain = "evil.example.test"
 			case "network-failure":
-				server.Check = func(context.Context, string, string, string) error { return fmt.Errorf("unreachable") }
-			case "revoked-during-check", "certificate-changed", "membership-disappeared":
-				server.Check = func(ctx context.Context, _, _, _ string) error {
+				server.Check = func(context.Context, string, string, string, connect.EndpointAddresses) error {
+					return fmt.Errorf("unreachable")
+				}
+			case "revoked-during-check", "certificate-changed", "membership-disappeared", "listener-changed", "backend-changed":
+				server.Check = func(ctx context.Context, _, _, _ string, _ connect.EndpointAddresses) error {
+					if scenario == "listener-changed" || scenario == "backend-changed" {
+						listener := &unstructured.Unstructured{}
+						listener.SetGroupVersionKind(schema.GroupVersionKind{Group: "galactic.datumapis.com", Version: "v1alpha1", Kind: "EdgeListener"})
+						if err := server.Driver.Cells["selected"].Get(ctx, client.ObjectKey{Namespace: "masque-system", Name: "public"}, listener); err != nil {
+							return err
+						}
+						if scenario == "listener-changed" {
+							listener.SetAnnotations(map[string]string{"changed": "true"})
+						} else {
+							_ = unstructured.SetNestedSlice(listener.Object, []any{}, "status", "backends")
+						}
+						return server.Driver.Cells["selected"].Update(ctx, listener)
+					}
 					if scenario == "membership-disappeared" {
 						delete(server.Driver.Cells, "selected")
 						return nil
@@ -218,5 +242,64 @@ func TestRealTLSHTTP2AndQUICRequireExactCertificateAndResponses(t *testing.T) {
 				t.Fatal("invalid public protocol observation accepted")
 			}
 		})
+	}
+}
+
+func TestPinnedAddressProtocolsPreserveHostnameTLS(t *testing.T) {
+	for _, network := range []string{"tcp4", "tcp6"} {
+		for _, scenario := range []string{"valid", "wrong-hostname", "udp-blocked"} {
+			t.Run(network+"/"+scenario, func(t *testing.T) {
+				address := "127.0.0.1:0"
+				if network == "tcp6" {
+					address = "[::1]:0"
+				}
+				listener, err := net.Listen(network, address)
+				if err != nil {
+					t.Fatal(err)
+				}
+				handler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+					if request.Host != "example.com" {
+						t.Error("pinned IP replaced hostname authority")
+					}
+					status := http.StatusBadRequest
+					if request.ProtoMajor == 3 {
+						status = http.StatusMethodNotAllowed
+					}
+					writer.WriteHeader(status)
+				})
+				server := httptest.NewUnstartedServer(handler)
+				_ = server.Listener.Close()
+				server.Listener = listener
+				server.EnableHTTP2 = true
+				server.StartTLS()
+				defer server.Close()
+				if scenario != "udp-blocked" {
+					udp, err := net.ListenPacket("udp", listener.Addr().String())
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer udp.Close()
+					quic := &http3.Server{Handler: handler, TLSConfig: &tls.Config{Certificates: server.TLS.Certificates, MinVersion: tls.VersionTLS13}}
+					defer quic.Close()
+					go func() { _ = quic.Serve(udp) }()
+				}
+				digest := sha256.Sum256(server.Certificate().Raw)
+				config := server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+				config.ServerName = "example.com"
+				config.VerifyConnection = verifyRevision(hex.EncodeToString(digest[:]))
+				if scenario == "wrong-hostname" {
+					config.ServerName = "invalid.example.test"
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				err = checkProtocolsAt(ctx, "example.com", listener.Addr().String(), config)
+				if scenario == "valid" && err != nil {
+					t.Fatal(err)
+				}
+				if scenario != "valid" && err == nil {
+					t.Fatal("unverified transport accepted")
+				}
+			})
+		}
 	}
 }

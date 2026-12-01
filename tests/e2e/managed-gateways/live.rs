@@ -70,6 +70,18 @@ async fn attempt(
             .connect_h2(descriptor, cancel)
             .await
             .map(ManagedSession::H2),
+        "auto-h3" | "auto-h2" => {
+            let session = pool.connect_preferred(descriptor, cancel).await?;
+            let matches = matches!(
+                (&session, protocol),
+                (ManagedSession::H3(_), "auto-h3") | (ManagedSession::H2(_), "auto-h2")
+            );
+            if !matches {
+                session.cancel();
+                return Err(AttemptFailure::PlanMismatch);
+            }
+            Ok(session)
+        }
         _ => Err(AttemptFailure::PlanMismatch),
     }
 }
@@ -223,8 +235,11 @@ async fn run() -> Result<()> {
         .nth(1)
         .ok_or("usage: managed-gateway-e2e CONFIG.json")?;
     let mut config: Config = serde_json::from_slice(&std::fs::read(&path)?)?;
-    if !matches!(config.protocol.as_str(), "h2" | "h3") {
-        return Err("protocol must be h2 or h3".into());
+    if !matches!(
+        config.protocol.as_str(),
+        "h2" | "h3" | "auto-h3" | "auto-h2"
+    ) {
+        return Err("protocol must be h2, h3, auto-h3 or auto-h2".into());
     }
     for url in config
         .credential_urls

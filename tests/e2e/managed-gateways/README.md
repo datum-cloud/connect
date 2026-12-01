@@ -47,6 +47,15 @@ nonce-bearing ICMPv6 replies including pseudoheader checksum. It then tests
 cross-VPC credential replay and explicit third-binding Forbidden, checking both
 permitted siblings still forward. No mocks run in this executable.
 
+Run `auto-h3` with UDP available to exercise production transport selection and
+require actual H3 sessions. Run `auto-h2` in an operator-prepared isolated client
+network where UDP to the selected VIPs is blocked but TCP443 remains available;
+this calls the real H3-first selector and requires actual H2 sessions. The runner
+never changes firewall rules. Do not confuse forced `h2` with fallback evidence.
+Repeat qualification from IPv4-only and IPv6-only client networks to establish
+outer-family coverage; ICMPv6 payloads alone do not establish the outer family.
+Keep independent listener/VIP/DNS/probe evidence for each run.
+
 At each prompt, Infra performs the named operation and observes reconciliation;
 type the exact checkpoint only afterward:
 
@@ -117,7 +126,9 @@ the probe's DNS, selected API and public TCP/UDP 443 egress.
 
 Reuse the frozen capacity/cells JSON, but mount **only read credentials**. The
 probe reads ConnectEndpoint from the explicit service Project, MASQUEEndpoint and
-Lease by name, and EdgeInstances in the runtime namespace. No Secret access,
+Lease by name, EdgeInstances in the runtime namespace, the pinned EdgeListener,
+its EdgeAttachments, the cross-namespace EdgeService and cluster-scoped
+EdgeProvider. No Secret access,
 grant writes, Karmada writes or customer Project permissions are needed. The
 probe does not use any grantKubeconfig paths in that JSON.
 
@@ -129,6 +140,22 @@ and requests `/.well-known/masque/ip/*/*/` without credentials. Galactic resolve
 the live endpoint before rejecting this non-CONNECT request: expected H2 400 and
 H3 405; disabled/unknown 421 fails. It then rereads reservation identity/revision
 and all instance acknowledgments before returning the existing ProbeReport.
+
+Reports also require `kind:ListenerReachability`, exact `endpointUID` and trusted
+`assignment`, `listener:{uid,generation,resourceVersion}`, and one
+`addressChecks:[{address,family,h3,h2}]` entry for each configured VIP. Families are
+`IPv4`/`IPv6`; both transport booleans must be true for every entry. The aggregate
+booleans remain required. Frontend and endpoint DNS must each equal the exact VIP
+set. Probes dial pinned VIPs, retaining hostname WebPKI/SNI, and reject concurrent
+listener resourceVersion changes. This intentionally retries on status churn.
+
+Provider/Lease replacement, attachment replacement, stale generation, wrong-cell
+identity, certificate rotation, deletion, and draining fences have local
+controller tests; those fake API observations are not fabric qualification.
+For live drain qualification, keep existing sessions active while Infra drains
+an attachment, rotates/disables the endpoint, and captures every instance's
+fresh certificate/stopped acknowledgment. Never exclude a draining or nonserving
+instance solely from status flags. Unknown eligibility remains fail-closed.
 
 This checks public TLS/protocol endpoint reachability, not authorized packets.
 No circular grant mint is needed to establish endpoint readiness. The packet
