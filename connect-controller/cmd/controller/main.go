@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"os"
 
 	milo "go.miloapis.com/milo/pkg/multicluster-runtime/milo"
@@ -39,6 +40,18 @@ func init() {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "verify-staging-writer" {
+		if len(os.Args) != 2 {
+			fmt.Fprintln(os.Stderr, "verify-staging-writer takes no arguments")
+			os.Exit(2)
+		}
+		if err := verifyStagingWriter(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println("writer identity verified; endpoint create allowed in provider, disallowed in customer")
+		return
+	}
 	var managedEndpoints endpointFlags
 	managedEndpoints.register()
 	var discoveryKubeconfig, projectKubeconfig, providerProject string

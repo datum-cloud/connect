@@ -254,3 +254,15 @@ Creating the ConnectNetworkBinding is the project authorization boundary. Its
 status publishes the client and gateway `/128` addresses, gateway endpoint ID,
 configured routes, and relay URLs. Use an image and relay that match the daemon's
 CONNECT-IP transport. Do not use placeholder values in a staging deployment.
+
+### Verify the staging endpoint writer
+
+Run `/manager verify-staging-writer` as a separate invocation inside the writer-enabled
+manager container. It accepts no arguments, does not start controllers, and never
+creates a ConnectEndpoint. It checks the fixed writer kubeconfig, uses only the
+mounted client key pair and CA, and sends three self-reviews to staging Milo:
+the provider identity must match the configured certificate subject and UID with
+only `system:authenticated`; endpoint creation in `default` must be allowed in
+`connect-managed-svc-staging` and explicitly denied in `datum-cloud`. A forbidden
+review request, evaluation error, or no-opinion result is not proof of denial.
+Exit zero verifies these decisions at that instant, not renewal or an actual write.
