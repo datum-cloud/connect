@@ -32,6 +32,7 @@ type endpointFlags struct {
 	KarmadaConfig         string
 	CertificateConfig     string
 	CertificateWriterUID  string
+	OrdinaryDNS01         bool
 	CertificateNamespace  string
 	RuntimeNamespace      string
 	ConfigFile            string
@@ -56,6 +57,7 @@ func (options *endpointFlags) register() {
 	flag.StringVar(&options.KarmadaConfig, "karmada-kubeconfig", "", "Karmada delivery kubeconfig")
 	flag.StringVar(&options.CertificateConfig, "certificate-kubeconfig", "", "read-only central stored certificate kubeconfig")
 	flag.StringVar(&options.CertificateWriterUID, "certificate-writer-uid", "", "authenticated service Project writer UID")
+	flag.BoolVar(&options.OrdinaryDNS01, "endpoint-ordinary-dns01", false, "request ordinary DNS01 certificates instead of writer-bound certificates; incompatible with certificate-writer-uid")
 	flag.StringVar(&options.CertificateNamespace, "certificate-namespace", "", "stored certificate namespace")
 	flag.StringVar(&options.RuntimeNamespace, "endpoint-runtime-namespace", "masque-system", "existing shared provider namespace")
 	flag.StringVar(&options.ConfigFile, "endpoint-config", "", "operator capacity, cell readers and external probe JSON configuration")
@@ -65,7 +67,10 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 	if !options.Enabled {
 		return nil, nil
 	}
-	if options.ProjectConfig == "" || options.Namespace == "" || options.Domain == "" || options.Zone == "" || options.KarmadaConfig == "" || options.CertificateConfig == "" || options.CertificateWriterUID == "" || options.CertificateNamespace == "" || options.ConfigFile == "" {
+	if options.OrdinaryDNS01 == (options.CertificateWriterUID != "") {
+		return nil, fmt.Errorf("select exactly one of endpoint-ordinary-dns01 and certificate-writer-uid")
+	}
+	if options.ProjectConfig == "" || options.Namespace == "" || options.Domain == "" || options.Zone == "" || options.KarmadaConfig == "" || options.CertificateConfig == "" || options.CertificateNamespace == "" || options.ConfigFile == "" {
 		return nil, fmt.Errorf("managed endpoints require explicit project, certificate, Karmada and configuration flags")
 	}
 	encoded, err := os.ReadFile(options.ConfigFile)

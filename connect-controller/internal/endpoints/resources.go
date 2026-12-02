@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net"
 	"reflect"
 	"strings"
 	"time"
@@ -39,7 +38,6 @@ type KubernetesDriver struct {
 	Domain               string
 	Now                  func() time.Time
 	ProbeEndpoint        func(context.Context, *connect.ConnectEndpoint, ListenerObservation) error
-	LookupHost           func(context.Context, string) ([]string, error)
 }
 
 func object(gvk schema.GroupVersionKind, namespace, name string) *unstructured.Unstructured {
@@ -67,6 +65,11 @@ func ensure(ctx context.Context, target client.Client, endpoint *connect.Connect
 		return fmt.Errorf("resource ownership mismatch: %s", current.GetKind())
 	}
 	if desired.GroupVersionKind() == certificateGVK {
+		_, wantsWriter := desired.Object["spec"].(map[string]interface{})["managedWriterUID"]
+		_, hasWriter, err := unstructured.NestedFieldNoCopy(current.Object, "spec", "managedWriterUID")
+		if err != nil || wantsWriter != hasWriter {
+			return fmt.Errorf("certificate request identity changed")
+		}
 		for field, value := range desired.Object["spec"].(map[string]interface{}) {
 			actual, _, err := unstructured.NestedFieldNoCopy(current.Object, "spec", field)
 			if err != nil || !reflect.DeepEqual(actual, value) {
@@ -106,11 +109,12 @@ func remove(ctx context.Context, target client.Client, endpoint *connect.Connect
 }
 
 func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.ConnectEndpoint) (Certificate, error) {
-	if d.CertificateWriterUID == "" {
-		return Certificate{}, fmt.Errorf("certificate writer UID is not configured")
-	}
 	request := object(certificateGVK, endpoint.Namespace, endpoint.Status.CertificateRef.Name)
-	request.Object["spec"] = map[string]interface{}{"dnsNames": []interface{}{endpoint.Spec.Hostname}, "issuance": "DNS01", "managedWriterUID": d.CertificateWriterUID}
+	spec := map[string]interface{}{"dnsNames": []interface{}{endpoint.Spec.Hostname}, "issuance": "DNS01"}
+	if d.CertificateWriterUID != "" {
+		spec["managedWriterUID"] = d.CertificateWriterUID
+	}
+	request.Object["spec"] = spec
 	if err := ensure(ctx, d.Project, endpoint, request); err != nil {
 		return Certificate{}, err
 	}
@@ -141,7 +145,7 @@ func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.Co
 	if !ok || content == "" {
 		return Certificate{}, fmt.Errorf("missing challenge target")
 	}
-	if err := d.record(ctx, endpoint, "challenge", fmt.Sprint(record["name"]), content); err != nil {
+	if err := d.record(ctx, endpoint, "challenge", fmt.Sprint(record["name"]), "CNAME", content); err != nil {
 		return Certificate{}, err
 	}
 	conditions, _, _ := unstructured.NestedSlice(request.Object, "status", "conditions")
@@ -202,7 +206,7 @@ func ValidateCertificate(secret *corev1.Secret, hostname, revision string, now t
 	return leaf, nil
 }
 
-func (d *KubernetesDriver) record(ctx context.Context, endpoint *connect.ConnectEndpoint, suffix, name, content string) error {
+func (d *KubernetesDriver) record(ctx context.Context, endpoint *connect.ConnectEndpoint, suffix, name, recordType, content string) error {
 	name = strings.TrimSuffix(name, ".")
 	domain := strings.TrimSuffix(d.Domain, ".")
 	zone := object(schema.GroupVersionKind{Group: recordGVK.Group, Version: recordGVK.Version, Kind: "DNSZone"}, endpoint.Namespace, d.Zone)
@@ -217,37 +221,42 @@ func (d *KubernetesDriver) record(ctx context.Context, endpoint *connect.Connect
 		return fmt.Errorf("DNS name outside managed zone")
 	}
 	resource := object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix)
-	resource.Object["spec"] = map[string]interface{}{"dnsZoneRef": map[string]interface{}{"name": d.Zone}, "recordType": "CNAME", "records": []interface{}{map[string]interface{}{"name": strings.TrimSuffix(name, "."+domain), "ttl": int64(60), "cname": map[string]interface{}{"content": content}}}}
+	resource.Object["spec"] = map[string]interface{}{"dnsZoneRef": map[string]interface{}{"name": d.Zone}, "recordType": recordType, "records": []interface{}{map[string]interface{}{"name": strings.TrimSuffix(name, "."+domain), "ttl": int64(60), strings.ToLower(recordType): map[string]interface{}{"content": content}}}}
 	return ensure(ctx, d.Project, endpoint, resource)
 }
 
 func (d *KubernetesDriver) Route(ctx context.Context, endpoint *connect.ConnectEndpoint, enabled bool) error {
 	if enabled {
-		if err := d.frontend(ctx, endpoint); err != nil {
+		if _, err := d.ObserveListener(ctx, endpoint); err != nil {
 			return errors.Join(err, d.Route(ctx, endpoint, false))
 		}
-		return d.record(ctx, endpoint, "route", endpoint.Spec.Hostname, endpoint.Spec.Assignment.Frontend)
 	}
-	done, err := remove(ctx, d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-route"))
-	if err == nil && !done {
-		return fmt.Errorf("routing record deletion pending")
-	}
-	return err
-}
-
-func (d *KubernetesDriver) frontend(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
-	if _, err := d.ObserveListener(ctx, endpoint); err != nil {
+	removeRoute := func(suffix string) error {
+		done, err := remove(ctx, d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix))
+		if err == nil && !done {
+			return fmt.Errorf("%s record deletion pending", suffix)
+		}
 		return err
 	}
-	lookup := d.LookupHost
-	if lookup == nil {
-		lookup = net.DefaultResolver.LookupHost
+	addresses := endpoint.Spec.Assignment.Addresses
+	families := []struct{ suffix, kind, address string }{{"route-a", "A", addresses.IPv4}, {"route-aaaa", "AAAA", addresses.IPv6}}
+	err := removeRoute("route")
+	for _, family := range families {
+		if !enabled || family.address == "" {
+			err = errors.Join(err, removeRoute(family.suffix))
+		}
 	}
-	addresses, err := lookup(ctx, endpoint.Spec.Assignment.Frontend)
-	if err != nil {
+	if err != nil || !enabled {
 		return err
 	}
-	return MatchPublicAddresses(addresses, endpoint.Spec.Assignment.Addresses)
+	for _, family := range families {
+		if family.address != "" {
+			if err := d.record(ctx, endpoint, family.suffix, endpoint.Spec.Hostname, family.kind, family.address); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (d *KubernetesDriver) Apply(ctx context.Context, endpoint *connect.ConnectEndpoint, enabled bool) error {
