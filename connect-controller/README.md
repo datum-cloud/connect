@@ -4,6 +4,33 @@ This module defines the Connect-owned `connect.datumapis.com/v1alpha1` API and
 the Milo multi-cluster controller. The controller provisions VPC gateways and
 bindings; the Rust daemon and `datumctl` plugin consume the binding API.
 
+## Central staging placement certificate and DNS
+
+Leave `--managed-endpoints` off. The separate `--staging-placement-dns` mode
+is off by default and requires the central canary placement flags, the existing
+`--endpoint-project-kubeconfig` with its CSI writer, and
+`--endpoint-domain=connect.datum-staging.net`. It accepts only source placement
+`connect-managed-e2e-staging/default/edge-unattended-canary-us-central-1`, UID
+`0e782803-d75c-4ba4-bc41-e6b585fd7fd8`. It validates the gateway owner and the
+writer's authenticated name and UID, and never reads a certificate Secret.
+
+1. `issue`: create the ordinary exact-host DNS01 TLSCertificate in
+   `connect-managed-svc-staging/default` and reconcile its required CNAME in
+   the staging Connect zone. Keep the public route absent. Delivery of the
+   issued certificate to the regional listener is a separate operation.
+2. `active`: also publish the exact-host CNAME to
+   `us-central-1.connect.datum-staging.net.` only after a current Ready
+   condition and a verified HTTP/3 TLS handshake to that frontend on UDP 443.
+   The leaf must have the exact SAN and match the issued revision. A failed
+   issuance or listener check withdraws the owned public route.
+3. `drain`: remove the owned route, challenge, and certificate, in order,
+   waiting for each object to disappear. Keep the original placement settings
+   and writer mounted until the `connect.datumapis.com/staging-placement-dns`
+   finalizer disappears. Removing the flag is not a substitute for drainage.
+
+Object deletion does not prove that DNS caches have expired. A recreated
+placement needs explicit requalification; it cannot claim this hostname.
+
 ## Shared managed endpoints
 
 The controller refuses `--managed-endpoints` at startup until an authoritative

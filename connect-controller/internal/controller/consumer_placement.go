@@ -32,6 +32,9 @@ type ConsumerPlacement struct {
 	Enabled                                                     bool
 	Project, SourceNamespace, Gateway, Location, Member, Domain string
 	Hub                                                         client.Client
+	StagingDNS                                                  string
+	StagingWriter                                               client.Client
+	verifyFrontend                                              func(context.Context, string) error
 }
 
 func (settings ConsumerPlacement) Validate() error {
@@ -94,6 +97,11 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 		}
 		owner := metav1.GetControllerOf(source)
 		active = err == nil && gateway.DeletionTimestamp.IsZero() && gateway.UID != "" && source.Namespace == gateway.Namespace && source.Spec.GatewayRef == gateway.Name && owner != nil && owner.UID == gateway.UID && owner.Name == gateway.Name && owner.Kind == "ConnectGateway" && owner.APIVersion == connect.GroupVersion.String() && source.Name == placementName(gateway.Name, settings.Location)
+	}
+	if !active {
+		if result, handled, err := settings.stagingLifecycle(ctx, project, projectName, source, false); handled || err != nil {
+			return result, err
+		}
 	}
 	if !active && !tracked {
 		return ctrl.Result{}, nil
@@ -162,6 +170,9 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 				return ctrl.Result{}, err
 			}
 		}
+	}
+	if result, handled, err := settings.stagingLifecycle(ctx, project, projectName, source, true); handled || err != nil {
+		return result, err
 	}
 	return ctrl.Result{RequeueAfter: time.Minute}, nil
 }

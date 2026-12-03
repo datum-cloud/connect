@@ -2,9 +2,11 @@ package main
 
 import (
 	"fmt"
+	"go.datum.net/connect-controller/internal/controller"
 	"net/url"
 	"os"
 	"path/filepath"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -13,6 +15,21 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	clientapi "k8s.io/client-go/tools/clientcmd/api"
 )
+
+func configureStagingWriter(settings *controller.ConsumerPlacement, filename string) error {
+	if err := settings.ValidateStagingDNS(); err != nil {
+		return err
+	}
+	config, err := serviceProjectWriterConfig(filename, "default")
+	if err != nil {
+		return err
+	}
+	if config.Host != "https://milo-apiserver.datum-system.svc.cluster.local:6443/apis/resourcemanager.miloapis.com/v1alpha1/projects/connect-managed-svc-staging/control-plane" || config.CertFile != "/etc/connect/endpoint-project-client/tls.crt" || config.KeyFile != "/etc/connect/endpoint-project-client/tls.key" || config.CAFile != "/etc/kubernetes/pki/trust/ca.crt" {
+		return fmt.Errorf("unexpected staging service Project writer endpoint or mount")
+	}
+	settings.StagingWriter, err = client.New(config, client.Options{Scheme: scheme})
+	return err
+}
 
 func serviceProjectWriterConfig(filename, namespace string) (*rest.Config, error) {
 	encoded, err := os.ReadFile(filename)

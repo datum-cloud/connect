@@ -45,6 +45,7 @@ func main() {
 	var discoveryKubeconfig, projectKubeconfig, providerProject string
 	var internalServiceDiscovery bool
 	var placement controller.ConsumerPlacement
+	flag.StringVar(&placement.StagingDNS, "staging-placement-dns", "", "exact central staging placement DNS lifecycle: issue, active, or drain")
 	flag.BoolVar(&placement.Enabled, "consumer-gateway-placement", false, "project selected placements; disabling drains existing projections using --karmada-kubeconfig")
 	flag.StringVar(&placement.Project, "placement-project", "", "exact consumer project enabled for placement delivery")
 	flag.StringVar(&placement.SourceNamespace, "placement-source-namespace", "", "exact consumer namespace enabled for placement delivery")
@@ -170,6 +171,12 @@ func main() {
 	}
 
 	placement.Domain = managedEndpoints.Domain
+	if placement.StagingDNS != "" {
+		if err := configureStagingWriter(&placement, managedEndpoints.ProjectConfig); err != nil {
+			ctrl.Log.Error(err, "configure staging placement writer")
+			os.Exit(1)
+		}
+	}
 	if err := registerConsumerPlacement(placement, managedEndpoints.KarmadaConfig, func(configured controller.ConsumerPlacement) error { return configured.Setup(consumerManager) }); err != nil {
 		ctrl.Log.Error(err, "setup consumer gateway placements")
 		os.Exit(1)
