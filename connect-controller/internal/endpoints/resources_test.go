@@ -97,6 +97,31 @@ func resourceClient(t *testing.T, objects ...client.Object) client.Client {
 	}}).Build()
 }
 
+func TestOrdinaryDNS01Request(t *testing.T) {
+	ctx := context.Background()
+	endpoint := endpointFixture()
+	endpoint.Status.CertificateRef.Name = endpoint.Name
+	project := resourceClient(t, endpoint)
+	driver := KubernetesDriver{Project: project}
+	_, _ = driver.Certificate(ctx, endpoint)
+	request := object(certificateGVK, endpoint.Namespace, endpoint.Name)
+	if err := project.Get(ctx, client.ObjectKeyFromObject(request), request); err != nil {
+		t.Fatal(err)
+	}
+	spec := request.Object["spec"].(map[string]interface{})
+	names, _, err := unstructured.NestedStringSlice(request.Object, "spec", "dnsNames")
+	if err != nil || len(spec) != 2 || spec["issuance"] != "DNS01" || len(names) != 1 || names[0] != endpoint.Spec.Hostname {
+		t.Fatalf("unexpected ordinary request: %v", spec)
+	}
+	spec["managedWriterUID"] = "existing-writer"
+	if err := project.Update(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := driver.Certificate(ctx, endpoint); err == nil || !strings.Contains(err.Error(), "identity changed") {
+		t.Fatalf("expected writer-bound request rejection, got %v", err)
+	}
+}
+
 func TestExactDNS01AndSeparateKeyCustody(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now()
@@ -210,9 +235,6 @@ func TestExactDNS01AndSeparateKeyCustody(t *testing.T) {
 		t.Fatal(err)
 	}
 	driver.Cells = map[string]client.Client{"cell-a": cell}
-	driver.LookupHost = func(context.Context, string) ([]string, error) {
-		return PublicAddresses(endpoint.Spec.Assignment.Addresses)
-	}
 	expires := metav1.NewTime(certificate.NotAfter)
 	endpoint.Status.NotAfter = &expires
 	if err := project.Status().Update(ctx, endpoint); err != nil {
@@ -232,7 +254,7 @@ func TestExactDNS01AndSeparateKeyCustody(t *testing.T) {
 	if !Ready(endpoint, now, 5*time.Minute) {
 		t.Fatal("complete resource lifecycle did not become Ready")
 	}
-	route := object(recordGVK, endpoint.Namespace, endpoint.Name+"-route")
+	route := object(recordGVK, endpoint.Namespace, endpoint.Name+"-route-a")
 	if err := project.Get(ctx, client.ObjectKeyFromObject(route), route); err != nil {
 		t.Fatal(err)
 	}

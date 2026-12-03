@@ -3,6 +3,8 @@ package endpoints
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -356,7 +358,7 @@ func TestProbeConsumerRejectsConcurrentListenerMutation(t *testing.T) {
 	}
 }
 
-func TestRoutingRejectsWrongFrontendVIPBeforePublication(t *testing.T) {
+func TestRoutingWaitsForLegacyAliasRemovalBeforePublication(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
 	endpoint := endpointFixture()
@@ -367,12 +369,72 @@ func TestRoutingRejectsWrongFrontendVIPBeforePublication(t *testing.T) {
 	if err := project.Create(ctx, route); err != nil {
 		t.Fatal(err)
 	}
-	driver := &KubernetesDriver{Project: project, Cells: map[string]client.Client{"cell-a": cell}, RuntimeNamespace: "masque", Now: func() time.Time { return now }, LookupHost: func(context.Context, string) ([]string, error) { return []string{"192.0.2.11"}, nil }}
+	driver := &KubernetesDriver{Project: project, Cells: map[string]client.Client{"cell-a": cell}, RuntimeNamespace: "masque", Now: func() time.Time { return now }}
 	if driver.Route(ctx, endpoint, true) == nil {
-		t.Fatal("untrusted frontend published")
+		t.Fatal("accepted pending alias removal")
 	}
 	if err := project.Get(ctx, client.ObjectKey{Namespace: endpoint.Namespace, Name: endpoint.Name + "-route"}, object(recordGVK, endpoint.Namespace, endpoint.Name+"-route")); err == nil {
 		t.Fatal("unsafe route retained")
+	}
+	for _, suffix := range []string{"-route-a", "-route-aaaa"} {
+		addr := object(recordGVK, endpoint.Namespace, endpoint.Name+suffix)
+		if err := project.Get(ctx, client.ObjectKeyFromObject(addr), addr); !apierrors.IsNotFound(err) {
+			t.Fatal("address published before alias removal confirmed", err)
+		}
+	}
+}
+
+func TestDirectRouteFamilies(t *testing.T) {
+	for _, mode := range []string{"IPv4", "IPv6", "dual"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			now := time.Now().UTC().Truncate(time.Second)
+			endpoint := endpointFixture()
+			addresses := &endpoint.Spec.Assignment.Addresses
+			if mode == "IPv4" {
+				addresses.IPv6 = ""
+			}
+			if mode == "IPv6" {
+				addresses.IPv4 = ""
+			}
+			cell, _ := membershipFixture(t, endpoint, now)
+			zone := object(recordGVK, endpoint.Namespace, "shared-zone")
+			zone.SetKind("DNSZone")
+			zone.Object["spec"] = map[string]any{"domainName": "connect.example.test"}
+			challenge := object(recordGVK, endpoint.Namespace, endpoint.Name+"-challenge")
+			challenge.SetLabels(map[string]string{OwnerLabel: string(endpoint.UID)})
+			project := resourceClient(t, zone, challenge)
+			driver := KubernetesDriver{Project: project, Cells: map[string]client.Client{"cell-a": cell}, RuntimeNamespace: "masque", Zone: zone.GetName(), Domain: "connect.example.test", Now: func() time.Time { return now }}
+			for range 2 {
+				if err := driver.Route(ctx, endpoint, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for kind, value := range map[string]string{"A": addresses.IPv4, "AAAA": addresses.IPv6} {
+				field := strings.ToLower(kind)
+				route := object(recordGVK, endpoint.Namespace, endpoint.Name+"-route-"+field)
+				err := project.Get(ctx, client.ObjectKeyFromObject(route), route)
+				if value == "" {
+					if !apierrors.IsNotFound(err) {
+						t.Fatalf("unexpected %s: %v", kind, err)
+					}
+					continue
+				}
+				want := map[string]any{"dnsZoneRef": map[string]any{"name": zone.GetName()}, "recordType": kind, "records": []any{map[string]any{"name": "endpoint", "ttl": int64(60), field: map[string]any{"content": value}}}}
+				if err != nil || !owned(endpoint, route) || !reflect.DeepEqual(route.Object["spec"], want) {
+					t.Fatalf("unexpected %s record: %v, %v", kind, route, err)
+				}
+			}
+			if err := driver.Route(ctx, endpoint, false); err == nil {
+				t.Fatal("did not wait for deletion confirmation")
+			}
+			if err := driver.Route(ctx, endpoint, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := project.Get(ctx, client.ObjectKeyFromObject(challenge), challenge); err != nil {
+				t.Fatal("challenge withdrawn with routes", err)
+			}
+		})
 	}
 }
 
@@ -403,7 +465,7 @@ func TestPublishedListenerFailureWithdrawsOnlyOwnedDNS(t *testing.T) {
 			endpoint.Status.NotAfter, endpoint.Status.VerifiedAt = &expires, &verified
 			setReady(endpoint, true, "Ready")
 			cell, _ := membershipFixture(t, endpoint, now)
-			route := object(recordGVK, endpoint.Namespace, endpoint.Name+"-route")
+			route := object(recordGVK, endpoint.Namespace, endpoint.Name+"-route-a")
 			route.SetUID("owned-route")
 			route.SetLabels(map[string]string{OwnerLabel: string(endpoint.UID)})
 			unrelated := object(recordGVK, endpoint.Namespace, "shared-frontend")
@@ -417,15 +479,21 @@ func TestPublishedListenerFailureWithdrawsOnlyOwnedDNS(t *testing.T) {
 			}
 			project := resourceClient(t, endpoint, route, unrelated, zone)
 			driver := listenerLifecycleDriver{KubernetesDriver: &KubernetesDriver{Project: project, Cells: map[string]client.Client{"cell-a": cell}, RuntimeNamespace: "masque", Zone: zone.GetName(), Domain: "connect.example.test", Now: func() time.Time { return now }}, certificate: Certificate{Revision: "cert", NotAfter: expires.Time}}
-			driver.LookupHost = func(context.Context, string) ([]string, error) {
-				return PublicAddresses(endpoint.Spec.Assignment.Addresses)
-			}
 			driver.ProbeEndpoint = func(context.Context, *connect.ConnectEndpoint, ListenerObservation, bool) error {
 				return fmt.Errorf("DNS propagation pending")
 			}
 			switch scenario {
 			case "wrong-vip", "foreign-replacement":
-				driver.LookupHost = func(context.Context, string) ([]string, error) { return []string{"192.0.2.11"}, nil }
+				listener := galacticObject("EdgeListener", "masque", "public")
+				if err := cell.Get(ctx, client.ObjectKeyFromObject(listener), listener); err != nil {
+					t.Fatal(err)
+				}
+				if err := unstructured.SetNestedStringSlice(listener.Object, []string{"192.0.2.11"}, "spec", "addresses"); err != nil {
+					t.Fatal(err)
+				}
+				if err := cell.Update(ctx, listener); err != nil {
+					t.Fatal(err)
+				}
 			case "listener-identity":
 				listener := galacticObject("EdgeListener", "masque", "public")
 				if err := cell.Get(ctx, client.ObjectKeyFromObject(listener), listener); err != nil {

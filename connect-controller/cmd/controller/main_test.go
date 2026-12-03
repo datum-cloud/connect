@@ -3,8 +3,10 @@ package main
 import "testing"
 
 func TestManagedEndpointStartupRequiresWithdrawalEvidence(t *testing.T) {
-	if _, err := (endpointFlags{Enabled: true}).setup(nil, nil, nil); err == nil || err.Error() != "managed endpoints require an authoritative DNS withdrawal observer; none is configured" {
-		t.Fatalf("startup error: %v", err)
+	for _, options := range []endpointFlags{{Enabled: true, OrdinaryDNS01: true}, {Enabled: true, CertificateWriterUID: "writer-uid"}} {
+		if _, err := options.setup(nil, nil, nil); err == nil || err.Error() != "managed endpoints require an authoritative DNS withdrawal observer; none is configured" {
+			t.Fatalf("ordinary=%v: startup error: %v", options.OrdinaryDNS01, err)
+		}
 	}
 	if _, err := (endpointFlags{}).setup(nil, nil, nil); err != nil {
 		t.Fatal(err)

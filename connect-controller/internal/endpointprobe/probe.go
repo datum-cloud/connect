@@ -144,6 +144,13 @@ func verifyDNS(ctx context.Context, resolver resolver, hostname, frontend string
 	if err != nil {
 		return err
 	}
+	if strings.EqualFold(strings.TrimSuffix(canonical, "."), strings.TrimSuffix(hostname, ".")) {
+		addresses, err := resolver.LookupHost(ctx, hostname)
+		if err != nil {
+			return err
+		}
+		return endpoints.MatchPublicAddresses(addresses, expectedAddresses)
+	}
 	expected, err := resolver.LookupCNAME(ctx, frontend)
 	if err != nil {
 		return err

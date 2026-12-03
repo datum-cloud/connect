@@ -66,8 +66,12 @@ is `Active`, `Deleting`, or `Retired`. Assignment pins one existing cell, indepe
 Customer placements share the endpoint when Locations resolve to the same metro.
 Gateway availability counts distinct metros, not duplicate Location placements.
 
-Connect allocates and retires names. It requests one explicit DNS01 name with
-`TLSCertificate.spec.managedWriterUID` set to its qualified service identity.
+Connect allocates and retires names. It requests one explicit DNS01 name through
+the service Project writer. With `--endpoint-ordinary-dns01`, the request uses
+only `dnsNames` and `issuance`; ordinary certificate policy applies. With
+`--certificate-writer-uid`, Connect also sets `TLSCertificate.spec.managedWriterUID`.
+Exactly one mode must be configured. A denied request is not retried in the other mode.
+In writer-bound mode,
 Certificates checks the writer, service Project, namespace and DNS suffix;
 it does not read the reservation. The controller can request **any** name
 inside that boundary. Its local certificate UID pin still prevents delivery
@@ -316,13 +320,16 @@ remains unchanged.
 
 The example addresses are documentation-only, never allocated capacity. Supply
 one or both actual public address families, at most one canonical literal each.
-Both frontend and endpoint DNS must resolve to exactly the pinned VIP set; no
-extra or missing family is accepted. Publication checks frontend DNS first.
-If trusted listener verification or frontend membership fails, the reconciler
-withdraws only the endpoint-owned CNAME with UID/resourceVersion deletion
-preconditions and clears Ready; foreign replacement records are preserved and
-withdrawal failures remain pending. A plain external probe propagation failure
-does not withdraw a correctly targeted new CNAME. DNS withdrawal cannot terminate
+After verifying the selected listener, publish an A and/or AAAA record directly
+at the allocated hostname, one DNSRecordSet per configured family. No regional
+frontend DNS record is required. Before publication, wait for deletion of the
+endpoint-owned legacy routing CNAME and any obsolete family. Foreign records
+are never adopted or deleted. The separate `_acme-challenge` CNAME remains in
+place for certificate renewal. Migration can briefly interrupt DNS resolution.
+If trusted listener verification fails, withdraw owned routing records using
+UID/resourceVersion deletion preconditions and clear Ready; retry incomplete
+withdrawals. External probe propagation failures alone do not withdraw correctly
+targeted records. DNS withdrawal cannot terminate
 cached DNS or existing sessions; endpoint disable and authorization fences remain
 separate obligations.
 

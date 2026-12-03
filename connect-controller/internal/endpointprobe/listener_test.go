@@ -54,6 +54,18 @@ func (fixture dnsFixture) LookupHost(_ context.Context, hostname string) ([]stri
 	return addresses, nil
 }
 
+func TestDirectDNSWithoutRegionalRecord(t *testing.T) {
+	expected := connect.EndpointAddresses{IPv4: "192.0.2.10", IPv6: "2001:db8::10"}
+	fixture := dnsFixture{canonical: map[string]string{"host": "HOST."}, addresses: map[string][]string{"host": {expected.IPv4, expected.IPv6}}}
+	if err := verifyDNS(context.Background(), fixture, "host", "frontend", expected); err != nil {
+		t.Fatal(err)
+	}
+	fixture.addresses["host"] = []string{expected.IPv4}
+	if err := verifyDNS(context.Background(), fixture, "host", "frontend", expected); err == nil {
+		t.Fatal("accepted direct hostname missing its assigned IPv6 address")
+	}
+}
+
 func TestDNSRequiresExactSelectedListenerVIPFamilies(t *testing.T) {
 	for _, scenario := range []string{"valid", "ipv4-only", "ipv6-only", "wrong-cname", "empty", "wrong-endpoint", "wrong-frontend", "extra-vip", "missing-v4", "missing-v6", "mapped-v4", "wrong-family"} {
 		t.Run(scenario, func(t *testing.T) {
