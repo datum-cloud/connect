@@ -2,7 +2,9 @@ package endpoints
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -96,6 +98,56 @@ func TestReflectedCapacityLifecycle(t *testing.T) {
 			}
 		})
 	}
+	t.Run("serving", func(t *testing.T) {
+		digest, other := strings.Repeat("a", 64), strings.Repeat("b", 64)
+		vm.SetGlobal("secret", lua.LString(DemandSecretName(endpoint.Name, digest)))
+		served := fmt.Sprintf("obj.spec.revision=2; obj.spec.certificateRef={name=secret, revision='%s'}; obj.status.phase='Serving'; obj.status.serving={revision=2, certificateRevision='%s'}", digest, digest)
+		source.Object["spec"] = map[string]any{"location": endpoint.Spec.Metro, "hostname": endpoint.Spec.Hostname, "revision": int64(2), "certificateRef": map[string]any{"name": DemandSecretName(endpoint.Name, digest), "revision": digest}}
+		defer func() {
+			source.Object["spec"] = map[string]any{"location": endpoint.Spec.Metro, "hostname": endpoint.Spec.Hostname}
+		}()
+		raw := reflect(served)
+		if serving := verifyReflectedServing(endpoint, source, placement, raw, now); serving == nil || serving.Revision != 2 || serving.CertificateRevision != digest || !serving.ExpiresAt.Equal(now.Add(time.Minute)) {
+			t.Fatalf("valid serving evidence rejected: %s", raw)
+		}
+		if verify(raw, now) == nil {
+			t.Fatal("serving evidence lost capacity")
+		}
+		if verify(good, now) == nil || verifyReflectedServing(endpoint, source, placement, good, now) != nil {
+			t.Fatal("capacity-only evidence misread as serving")
+		}
+		blocked := reflect(served + "; obj.status.phase='CapacityVerified'; obj.status.serving=nil; obj.status.reason='ProviderPending'")
+		if verify(blocked, now) == nil || verifyReflectedServing(endpoint, source, placement, blocked, now) != nil {
+			t.Fatalf("blocked evidence: %s", blocked)
+		}
+		for reason, change := range map[string]string{"no proof": "obj.status.serving=nil", "older revision served": "obj.status.serving.revision=1", "other certificate served": fmt.Sprintf("obj.status.serving.certificateRevision='%s'", other), "no certificate": "obj.spec.certificateRef=nil"} {
+			if raw := reflect(served + "; " + change); string(raw) != `{"phase":"Pending"}` {
+				t.Fatalf("%s not withdrawn: %s", reason, raw)
+			}
+		}
+		for reason, mutate := range map[string]func(map[string]any){
+			"hub revision advanced": func(spec map[string]any) { spec["revision"] = int64(3) },
+			"hub certificate rotated": func(spec map[string]any) {
+				spec["certificateRef"] = map[string]any{"name": DemandSecretName(endpoint.Name, other), "revision": other}
+			},
+			"hub certificate withdrawn": func(spec map[string]any) { delete(spec, "certificateRef") },
+		} {
+			current := source.Object["spec"]
+			spec := map[string]any{}
+			for key, value := range current.(map[string]any) {
+				spec[key] = value
+			}
+			mutate(spec)
+			source.Object["spec"] = spec
+			if verifyReflectedServing(endpoint, source, placement, raw, now) != nil || verify(raw, now) == nil {
+				t.Fatalf("%s: stale serving evidence accepted or capacity lost", reason)
+			}
+			source.Object["spec"] = current
+		}
+		if verifyReflectedServing(endpoint, source, placement, raw, now.Add(time.Minute)) != nil {
+			t.Fatal("expired serving evidence accepted")
+		}
+	})
 	placement.CurrentSince = now.Add(time.Nanosecond)
 	if verify(good, now.Add(time.Second)) != nil {
 		t.Fatal("accepted evidence from before reselection")

@@ -40,6 +40,21 @@ operator standing impersonation rights. The namespace-controller service
 account may delete requests only during termination of `masque-system`; do
 not delete the namespace to drain a request.
 
+## Serving requests
+
+For a request with `certificateRef` the agent also needs `get` on Secrets and
+create/update/delete on `MASQUEEndpoint`s in `masque-system`. It refuses a
+Secret that is missing, not `kubernetes.io/tls`, lacks the revision annotation,
+or whose leaf digest or single DNS name differs from the request. It never
+adopts an endpoint it does not control. Its endpoints carry the
+`connect.datumapis.com/cell-agent-disable` finalizer: withdrawal first sets
+`enabled: false` at a higher revision and the finalizer is released only once
+every live instance reports `Disabled` with forwarding stopped. If the provider
+never acknowledges, the endpoint stays until an operator intervenes.
+`Serving` follows the managed path's acknowledgement rules: state `Applied`
+at the request revision and certificate revision, heartbeat at most 10 seconds
+old, and programmed listener backends.
+
 ## Status contract
 
 The observer rechecks local evidence every round. Changed evidence replaces
@@ -53,8 +68,9 @@ JSON), `capacity.listenerGeneration` (integer) and `capacity.listenerResourceVer
 (opaque string). It means the pinned listener was programmed with at least one
 serving backend backed by a fresh instance lease, **not** that the requested
 hostname works. On failed local evidence `Pending` drops the entire capacity
-record. On API/observer outage, consumers must expire it. A deleted request
-leaves no child, finalizer, registration, certificate, DNS record or grant.
+record. On API/observer outage, consumers must expire it. A deleted
+capacity-only request leaves no child; a served request leaves only its
+endpoint until the provider confirms it is disabled.
 
 Before using a positive observation the hub must authenticate the selected
 member independently, match the current source delivery receipt, bind the member
@@ -62,6 +78,6 @@ incarnation and its spec to that exact source incarnation, match generation,
 and reject future, pre-incarnation or >=60-second-old observations. Never use
 reflected status by name alone. This component implements no status reflection.
 Without a verified binding/transport the hub must leave provisioning pending.
-Private-key sourcing and immutable delivery remain with the separate selected-cell
-writer. Provider acknowledgements, external TLS/protocol probes, DNS readiness
-and teardown are separate checks; capacity is not authorization or retirement.
+Private-key sourcing and Secret delivery remain with the hub controller.
+`Serving` covers in-cell provider acknowledgements only; external TLS/protocol
+probes and DNS readiness are separate checks, and capacity is not authorization.

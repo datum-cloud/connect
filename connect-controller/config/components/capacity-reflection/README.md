@@ -1,6 +1,6 @@
 # Reflecting member capacity (inactive by default)
 
-This Karmada interpreter projects the member observer's status into Work status. It does not aggregate into the source request or install a controller, credentials or permissions. `verifyReflectedCapacity` checks the projected result; it is intentionally **not invoked by the provisioning reconciler**. A positive result means only shared backend capacity. No certificate, registration, DNS record, grant or Ready condition follows from it.
+This Karmada interpreter projects the member observer's status into Work status. It does not aggregate into the source request or install a controller, credentials or permissions. `verifyReflectedCapacity` checks the projected result; it is intentionally **not invoked by the provisioning reconciler**. A positive result means only shared backend capacity. No certificate, registration, DNS record, grant or Ready condition follows from it. `verifyReflectedServing` (also not invoked) accepts a reflected `Serving` only when the member spec revision, certificate reference and served revisions equal the current source spec; it proves in-cell provider acknowledgement, not external reachability.
 
 ## Provenance in Karmada v1.19.0
 

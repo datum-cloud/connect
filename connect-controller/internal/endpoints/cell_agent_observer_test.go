@@ -1,7 +1,6 @@
-package main
+package endpoints
 
 import (
-	"go.datum.net/connect-controller/internal/endpoints"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -13,8 +12,8 @@ import (
 
 func TestInvalidateOnlyLocalIncarnation(t *testing.T) {
 	request := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"location": "dfw", "hostname": "one.example.com"}, "status": map[string]any{"phase": "CapacityVerified", "capacity": map[string]any{}, "observedRequestUID": "old"}}}
-	request.SetGroupVersionKind(requestKind)
-	request.SetNamespace(namespace)
+	request.SetGroupVersionKind(demandGVK)
+	request.SetNamespace(CellNamespace)
 	request.SetName("ce-" + strings.Repeat("a", 40))
 	request.SetCreationTimestamp(metav1.NewTime(time.Now().Add(-time.Minute)))
 	request.SetGeneration(1)
@@ -23,7 +22,7 @@ func TestInvalidateOnlyLocalIncarnation(t *testing.T) {
 	remote.SetName("ce-" + strings.Repeat("b", 40))
 	remote.Object["spec"].(map[string]any)["location"] = "sea"
 	cell := fake.NewClientBuilder().WithStatusSubresource(request).WithObjects(request, remote).Build()
-	if err := reconcile(t.Context(), cell, endpoints.Capacity{Metro: "dfw"}); err == nil {
+	if err := ReconcileCell(t.Context(), cell, Capacity{Metro: "dfw"}); err == nil {
 		t.Fatal("expected unavailable capacity")
 	}
 	for _, item := range []*unstructured.Unstructured{request, remote} {
@@ -39,7 +38,7 @@ func TestInvalidateOnlyLocalIncarnation(t *testing.T) {
 		t.Fatal("foreign location updated")
 	}
 	version := request.GetResourceVersion()
-	if err := reconcile(t.Context(), cell, endpoints.Capacity{Metro: "dfw"}); err == nil {
+	if err := ReconcileCell(t.Context(), cell, Capacity{Metro: "dfw"}); err == nil {
 		t.Fatal("expected unavailable capacity")
 	}
 	if err := cell.Get(t.Context(), client.ObjectKeyFromObject(request), request); err != nil {
