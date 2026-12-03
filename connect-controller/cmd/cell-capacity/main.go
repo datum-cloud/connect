@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"reflect"
 	"regexp"
 	"syscall"
 	"time"
@@ -64,12 +65,30 @@ func reconcile(ctx context.Context, cell client.Client, config endpoints.Capacit
 			status["phase"] = "CapacityVerified"
 			status["capacity"] = map[string]any{"assignment": assignment, "listenerGeneration": observation.Generation, "listenerResourceVersion": observation.ResourceVersion}
 		}
+		if freshUnchanged(request, status, at, time.Now()) {
+			continue
+		}
 		request.Object["status"] = status
 		if err := cell.Status().Update(ctx, request); err != nil {
 			writeErr = errors.Join(writeErr, err)
 		}
 	}
 	return errors.Join(observeErr, writeErr)
+}
+
+func freshUnchanged(request *unstructured.Unstructured, desired map[string]any, snapshot, now time.Time) bool {
+	prior, ok := request.Object["status"].(map[string]any)
+	stamp, _ := prior["observedAt"].(string)
+	observed, err := time.Parse(time.RFC3339Nano, stamp)
+	if !ok || err != nil || observed.Before(request.GetCreationTimestamp().Time) || observed.After(snapshot) || now.Sub(observed) >= 30*time.Second || len(prior) != len(desired) {
+		return false
+	}
+	for key, value := range desired {
+		if key != "observedAt" && !reflect.DeepEqual(value, prior[key]) {
+			return false
+		}
+	}
+	return true
 }
 
 func main() {

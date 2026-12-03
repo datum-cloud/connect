@@ -27,9 +27,25 @@ and replacing the pins; restart the observer after changing configuration.
 4. Pin the built controller image by digest, mount the per-cell config, and
    scale the opt-in Deployment to one replica. Nothing enables it by default.
 
+## Authorized inventory drain
+
+Keep the observer stopped. Withdraw delivery at the trusted source first and let
+the Karmada agent remove its member requests. For an orphan in an active
+namespace, an authorized member administrator may use the site's audited,
+time-limited break-glass procedure to act as the delivery service account.
+Verify the member, namespace, name and UID; delete that request with a UID
+precondition, confirm absence, and revoke temporary access before resuming
+delivery. Do not disable admission, distribute agent tokens, or grant an
+operator standing impersonation rights. The namespace-controller service
+account may delete requests only during termination of `masque-system`; do
+not delete the namespace to drain a request.
+
 ## Status contract
 
-Each observation replaces `/status` using the member object's resourceVersion.
+The observer rechecks local evidence every round. Changed evidence replaces
+`/status` immediately using the member object's resourceVersion. Identical
+status is refreshed once its timestamp reaches 30 seconds, leaving margin
+before the consumer's 60-second expiry; a stalled observer cannot extend it.
 Status carries `observedRequestUID` (member UID), `observedGeneration` (integer),
 `observedAt` (UTC RFC3339) and `phase` (`Pending` or `CapacityVerified`). Only
 `CapacityVerified` includes `capacity.assignment` (the existing EndpointAssignment

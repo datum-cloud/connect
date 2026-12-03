@@ -38,4 +38,45 @@ func TestInvalidateOnlyLocalIncarnation(t *testing.T) {
 	if remote.Object["status"].(map[string]any)["observedRequestUID"] != "old" {
 		t.Fatal("foreign location updated")
 	}
+	version := request.GetResourceVersion()
+	if err := reconcile(t.Context(), cell, endpoints.Capacity{Metro: "dfw"}); err == nil {
+		t.Fatal("expected unavailable capacity")
+	}
+	if err := cell.Get(t.Context(), client.ObjectKeyFromObject(request), request); err != nil {
+		t.Fatal(err)
+	}
+	if request.GetResourceVersion() != version {
+		t.Fatal("unchanged fresh pending status rewritten")
+	}
+}
+
+func TestFreshVerifiedStatus(t *testing.T) {
+	now := time.Now().UTC()
+	request := &unstructured.Unstructured{}
+	request.SetCreationTimestamp(metav1.NewTime(now.Add(-time.Minute)))
+	desired := map[string]any{"observedRequestUID": "member", "observedGeneration": int64(2), "observedAt": now.Format(time.RFC3339Nano), "phase": "CapacityVerified", "capacity": map[string]any{"listenerResourceVersion": "abc"}}
+	for _, tc := range []struct {
+		name        string
+		age         time.Duration
+		key         string
+		replacement any
+		skip        bool
+	}{
+		{"fresh", 29 * time.Second, "", nil, true}, {"refresh", 30 * time.Second, "", nil, false}, {"future", -time.Second, "", nil, false}, {"incarnation", 0, "observedRequestUID", "old", false}, {"generation", 0, "observedGeneration", int64(1), false}, {"listener", 0, "capacity", map[string]any{"listenerResourceVersion": "old"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prior := map[string]any{}
+			for key, value := range desired {
+				prior[key] = value
+			}
+			prior["observedAt"] = now.Add(-tc.age).Format(time.RFC3339Nano)
+			if tc.key != "" {
+				prior[tc.key] = tc.replacement
+			}
+			request.Object["status"] = prior
+			if got := freshUnchanged(request, desired, now, now); got != tc.skip {
+				t.Fatalf("skip=%t", got)
+			}
+		})
+	}
 }
