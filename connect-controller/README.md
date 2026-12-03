@@ -4,6 +4,87 @@ This module defines the Connect-owned `connect.datumapis.com/v1alpha1` API and
 the Milo multi-cluster controller. The controller provisions VPC gateways and
 bindings; the Rust daemon and `datumctl` plugin consume the binding API.
 
+## Shared managed endpoints
+
+The controller refuses `--managed-endpoints` at startup until an authoritative
+DNS withdrawal observer is wired. A missing record object or a negative answer
+from a recursive resolver does not establish a continuous absence epoch or
+the maximum previously served TTL. Leave the flag off for this build.
+
+Legacy managed bindings without `spec.networkRef` inherit only their gateway's
+nonempty `spec.networkRef`; reconciliation pins that name on the binding. A
+policy without `spec.networkRefs` is evaluated against each matching gateway's
+own Network, never against all Networks on a shared gateway. Before removing a
+gateway's Network, verify binding backfill and configure explicit Network grants.
+For selector policies, split policies as needed to preserve the original
+gateway/Network pairs; do not union Networks across matching gateways.
+
+With `--managed-endpoints`, managed-network gateways are logical resources on
+existing Galactic capacity, not Compute Workloads. Each selected Location has
+its own stable hostname and pinned cell, even when two Locations share a city.
+The endpoint key is the Location object's name; no metro topology label is
+required. The existing `metro` capacity and reservation fields carry that name.
+
+Existing metro reservations are not automatically converted. For a live gateway
+with an old reservation, the controller leaves the reservation in place rather
+than withdrawing its hostname or reusing it for a Location. To migrate without
+interrupting clients, provision a separate gateway with Location-specific
+capacity, verify client traffic through it, switch clients, then explicitly
+decommission the old gateway. Do not relabel a reservation or erase a retired
+hostname fence. Before rolling back to a metro-based controller, stop managed
+reconciliation or migrate and drain Location-based reservations first: an old
+controller does not recognize the new allocation scope.
+The customer Project contains intent and
+status; an explicitly configured service-provider Project contains durable
+`ConnectEndpoint` reservations, DNS records, `TLSCertificate` requests and
+credential-free `ConnectGrant` cleanup receipts. TLS keys stay in Certificates,
+Karmada and the selected cell. The older gateway slice described below is a
+separate legacy contract.
+
+Each cell has its own control-plane API. Connect keeps metro/cell placement in
+the service Project and targets one API with scoped credentials and distribution.
+The local `MASQUEEndpoint` has no cell or metro fields; its provider selects a
+named EdgeProvider within that API. Missing selected clients never fall back to
+another control plane for readiness, credentials or cleanup.
+
+For the service Project writer, `--endpoint-project-kubeconfig` must contain one
+context for `--endpoint-namespace`, the HTTPS Project control-plane URL, and
+absolute paths to the trusted server CA and mounted client certificate/key.
+The client passes file paths to client-go so it can reload the renewed pair and
+replace connections. Mount the CSI directory rather than individual `subPath`
+files. Inline keys, alternate credentials, impersonation and TLS verification
+overrides are rejected. This restriction is specific to the writer.
+
+Keep managed reconciliation off until issuance is restricted to the intended
+workload. Through the actual Project endpoint, verify the mounted identity's
+username and ServiceAccount UID, an intended namespaced operation, and denial
+of the equivalent operation in a customer Project. Repeat after renewal on the
+same running Pod; a matching certificate subject alone is not sufficient.
+
+A managed gateway has no fixed Network. Each binding names its gateway,
+Connector and Network; matching policies must explicitly list that Network in
+`spec.networkRefs`. An existing policy without this list denies managed access.
+Endpoint readiness is independent of per-binding VPC reachability. Internal
+grant receipts pin resolved Network and VPC UIDs against name reuse.
+
+The Rust daemon shares one H3 or H2 connection per endpoint and enrolled project
+context, with separately authenticated CONNECT-IP streams. Revoking one binding
+does not revoke its siblings. Local overlapping routes remain prohibited.
+
+Install `config/components/managed-endpoints/crd` as core-global Milo definitions,
+with Project-local instances. First install the fail-closed admission export;
+then configure separate service-Project IAM authorization. Project discovery is
+not authorization, and a write admission policy does not restrict reads. See
+[managed admission bootstrap](config/components/managed-endpoints/admission/README.md).
+This feature is off by default. It requires
+operator-provisioned cells, VPC ledgers, shared DNS zone, separate kubeconfigs
+and a trusted external probe. Missing capacity, credentials, fresh provider
+acknowledgments or a probe keeps readiness false. Disabling new provisioning
+does not stop renewal or durable cleanup.
+
+See [implementation and integration contracts](../docs/enhancements/managed-gateway-endpoints/implementation.md)
+for configuration, exact schemas, dependency commits, tests and rollout gates.
+
 ## Resource ownership
 
 `ConnectorClass` is cluster-scoped platform configuration in the management
@@ -17,7 +98,7 @@ project resources and carry Milo's
 uses `go.miloapis.com/milo/pkg/multicluster-runtime/milo` and registers these
 project controllers with `WithEngageWithLocalCluster(false)`.
 
-The controller provisions the first single-project CONNECT-IP gateway slice:
+The legacy controller provisions the first single-project CONNECT-IP gateway slice:
 
 - ConnectorClass reports whether its transport configuration is valid.
 - Connector checks its hex public key and resolves its class from the
@@ -132,7 +213,7 @@ gateway, and verifies ICMP, TCP, and UDP both across the gateway's IPv6 VPC
 packet path and directly between the devices. Cloud authorization is simulated;
 TUN devices, iroh sessions, forwarding, and packets are real.
 
-The intended staging resources look like this:
+Example resources (replace relay URLs with the operator-configured endpoints):
 
 ```yaml
 apiVersion: connect.datumapis.com/v1alpha1
@@ -143,8 +224,8 @@ spec:
   controllerName: connect.datum.net/gateway-controller
   default: true
   relayURLs:
-    - https://iroh-relay.us-central-1.datum-staging.net
-    - https://iroh-relay.us-east-1.datum-staging.net
+    - https://relay-a.example.test
+    - https://relay-b.example.test
   parametersRef:
     namespace: connect-system
     name: standard-gateway
@@ -171,7 +252,7 @@ spec:
   locationRef: us-central-1
   routes: [fd20:0:27::/48]
   peerRouting: true
-  relayURLs: [https://<staging-relay-host>]
+  relayURLs: [https://relay-a.example.test]
 ---
 apiVersion: connect.datumapis.com/v1alpha1
 kind: ConnectNetworkBinding

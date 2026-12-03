@@ -4,10 +4,10 @@
 //! intentionally shares no field meanings with the legacy iroh gateway path.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fmt,
     net::{Ipv6Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -27,6 +27,9 @@ use async_trait::async_trait;
 pub const TRANSPORT_TYPE: &str = "masque.connect.datum.net/v1";
 pub const CONNECT_IP_PATH: &str = "/.well-known/masque/ip/*/*/";
 pub const EFFECTIVE_MTU: u16 = 1280;
+
+#[cfg(test)]
+mod pool_tests;
 
 #[derive(Clone, Deserialize)]
 #[serde(transparent)]
@@ -304,14 +307,15 @@ const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 pub struct H3Session {
     pub observed: ObservedProviderPlan,
     stream_id: u64,
-    connection: quinn::Connection,
-    endpoint: quinn::Endpoint,
+    transport: Arc<H3Transport>,
     outgoing: mpsc::Sender<Bytes>,
     incoming: Mutex<mpsc::Receiver<Bytes>>,
     cancel: CancellationToken,
 }
 
 pub struct H2Session {
+    transport: Arc<H2Transport>,
+    stream_id: u32,
     pub observed: ObservedProviderPlan,
     outgoing: mpsc::Sender<Bytes>,
     incoming: Mutex<mpsc::Receiver<Bytes>>,
@@ -365,7 +369,7 @@ pub struct ManagedAttachment {
     network: String,
     binding: String,
     authority: String,
-    transport: &'static str,
+    transport: Arc<Mutex<&'static str>>,
     interface_name: String,
     routes: Vec<String>,
     assigned_address: String,
@@ -377,6 +381,9 @@ pub struct ManagedAttachment {
 }
 
 impl ManagedAttachment {
+    pub fn is_finished(&self) -> bool {
+        self.cancel.is_cancelled() || self.task.is_finished()
+    }
     pub async fn status(&self) -> serde_json::Value {
         use std::sync::atomic::Ordering;
         serde_json::json!({
@@ -385,7 +392,7 @@ impl ManagedAttachment {
             "binding_name": self.binding,
             "mode": "gateway",
             "transport_type": TRANSPORT_TYPE,
-            "transport": self.transport,
+            "transport": *self.transport.lock().await,
             "authority": self.authority,
             "assigned_address": self.assigned_address,
             "routes": self.routes,
@@ -411,7 +418,7 @@ impl ManagedAttachment {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn activate(
+pub async fn activate<F, R>(
     project: &str,
     network: &str,
     binding: &str,
@@ -420,10 +427,23 @@ pub async fn activate(
     session: ManagedSession,
     cancel: CancellationToken,
     helper: Option<&std::path::Path>,
-) -> Result<ManagedAttachment, crate::error::ApiError> {
+    rejoin: Arc<tokio::sync::Notify>,
+    renew: F,
+) -> Result<ManagedAttachment, crate::error::ApiError>
+where
+    F: Fn() -> R + Send + Sync + 'static,
+    R: std::future::Future<
+            Output = Result<(ConnectionDescriptor, ManagedSession), crate::error::ApiError>,
+        > + Send,
+{
     use connect_ip_adapter::{IpNet, PacketDevice};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    if descriptor.binding != binding {
+        return Err(crate::error::ApiError::bad_request(
+            "Managed descriptor binding mismatch",
+        ));
+    }
     let verified = descriptor
         .verify_provider_plan(session.observed().assigned, &session.observed().advertised)
         .map_err(|error| {
@@ -473,9 +493,14 @@ pub async fn activate(
     let actual_interface = tun.name().to_owned();
     let attachment_cancel = cancel.child_token();
     let task_cancel = attachment_cancel.clone();
-    let transport = session.transport();
-    let session = Arc::new(session);
-    let task_session = session.clone();
+    let transport = Arc::new(Mutex::new(session.transport()));
+    let current_transport = transport.clone();
+    let mut task_session = session;
+    let mut expires = descriptor.transport.expires_at;
+    let binding_scope = binding.to_owned();
+    let authority = descriptor.transport.authority.clone();
+    let selector = descriptor.transport.vpc_selector.clone();
+    let approved = verified.clone();
     let sent = Arc::new(AtomicU64::new(0));
     let received = Arc::new(AtomicU64::new(0));
     let task_sent = sent.clone();
@@ -485,41 +510,85 @@ pub async fn activate(
     let task = tokio::spawn(async move {
         let mut buffer = vec![0u8; usize::from(EFFECTIVE_MTU)];
         loop {
-            tokio::select! {
-                _ = task_cancel.cancelled() => break,
-                packet = task_session.recv() => {
-                    let Some(packet) = packet else {
-                        *task_failure.lock().await = Some("Galactic CONNECT-IP session ended".into());
-                        break;
-                    };
-                    if let Err(error) = tun.write_packet(&packet).await {
-                        *task_failure.lock().await = Some(format!("write to managed CONNECT-IP interface: {error}"));
-                        break;
-                    }
-                    task_received.fetch_add(1, Ordering::Relaxed);
-                }
-                packet = tun.read_packet(&mut buffer) => {
-                    let length = match packet {
-                        Ok(length) if length > 0 => length,
-                        Ok(_) => {
-                            *task_failure.lock().await = Some("managed CONNECT-IP interface closed".into());
-                            break;
+            let remaining = (expires - Utc::now()).to_std().unwrap_or_default();
+            let deadline = tokio::time::Instant::now() + remaining;
+            let replacement = retry_renewal(
+                deadline - (remaining / 2).min(std::time::Duration::from_secs(30)),
+                &renew,
+            );
+            let forward = async {
+                loop {
+                    tokio::select! {
+                        _ = task_cancel.cancelled() => break,
+                        packet = task_session.recv() => {
+                            let Some(packet) = packet else {
+                                *task_failure.lock().await = Some("Galactic CONNECT-IP session ended".into());
+                                break;
+                            };
+                            if let Err(error) = tun.write_packet(&packet).await {
+                                *task_failure.lock().await = Some(format!("write to managed CONNECT-IP interface: {error}"));
+                                break;
+                            }
+                            task_received.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(error) => {
-                            *task_failure.lock().await = Some(format!("read from managed CONNECT-IP interface: {error}"));
-                            break;
+                        packet = tun.read_packet(&mut buffer) => {
+                            let length = match packet {
+                                Ok(length) if length > 0 => length,
+                                Ok(_) => {
+                                    *task_failure.lock().await = Some("managed CONNECT-IP interface closed".into());
+                                    break;
+                                }
+                                Err(error) => {
+                                    *task_failure.lock().await = Some(format!("read from managed CONNECT-IP interface: {error}"));
+                                    break;
+                                }
+                            };
+                            if task_session.send(Bytes::copy_from_slice(&buffer[..length])).await.is_err() {
+                                *task_failure.lock().await = Some("Galactic CONNECT-IP packet transport ended".into());
+                                break;
+                            }
+                            task_sent.fetch_add(1, Ordering::Relaxed);
                         }
-                    };
-                    if task_session.send(Bytes::copy_from_slice(&buffer[..length])).await.is_err() {
-                        *task_failure.lock().await = Some("Galactic CONNECT-IP packet transport ended".into());
-                        break;
                     }
-                    task_sent.fetch_add(1, Ordering::Relaxed);
                 }
+            };
+            let Some(next) =
+                forward_until_replacement(&task_cancel, deadline, forward, replacement).await
+            else {
+                if !task_cancel.is_cancelled() && tokio::time::Instant::now() >= deadline {
+                    *task_failure.lock().await = Some("Managed grant expired".into());
+                }
+                break;
+            };
+            let Ok((fresh, next_session)) = next else {
+                *task_failure.lock().await = Some("Managed grant renewal failed".into());
+                break;
+            };
+            if !replacement_eligible(
+                &fresh,
+                &binding_scope,
+                &authority,
+                &selector,
+                &approved,
+                next_session.observed(),
+                expires,
+                Utc::now(),
+            ) {
+                *task_failure.lock().await =
+                    Some("Managed grant replacement differs from approved attachment".into());
+                break;
             }
+            expires = fresh.transport.expires_at;
+            task_session.cancel();
+            *current_transport.lock().await = next_session.transport();
+            task_session = next_session;
         }
         task_session.cancel();
+        let unexpected = !task_cancel.is_cancelled();
         task_cancel.cancel();
+        if unexpected {
+            rejoin.notify_one();
+        }
     });
 
     Ok(ManagedAttachment {
@@ -539,7 +608,76 @@ pub async fn activate(
     })
 }
 
+async fn retry_renewal<T, F: std::future::Future<Output = Result<T, crate::error::ApiError>>>(
+    start: tokio::time::Instant,
+    renew: impl Fn() -> F,
+) -> Result<T, crate::error::ApiError> {
+    use tokio::time::{Duration, sleep, sleep_until};
+    sleep_until(start).await;
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match renew().await {
+            Err(error)
+                if matches!(
+                    error.code.as_deref(),
+                    Some(
+                        "managed_broker_unavailable"
+                            | "managed_provider_unavailable"
+                            | "managed_provider_unreachable"
+                    )
+                ) =>
+            {
+                sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(8));
+            }
+            result => return result,
+        }
+    }
+}
+
+async fn forward_until_replacement<T>(
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+    forward: impl std::future::Future<Output = ()>,
+    replacement: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if cancel.is_cancelled() || tokio::time::Instant::now() >= deadline {
+        return None;
+    }
+    tokio::select! { biased;
+        _ = cancel.cancelled() => None,
+        _ = tokio::time::sleep_until(deadline) => None,
+        _ = forward => None,
+        result = replacement => (!cancel.is_cancelled() && tokio::time::Instant::now() < deadline).then_some(result),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replacement_eligible(
+    fresh: &ConnectionDescriptor,
+    binding: &str,
+    authority: &str,
+    selector: &str,
+    approved: &VerifiedPlan,
+    observed: &ObservedProviderPlan,
+    expires: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    expires > now
+        && fresh.transport.expires_at > expires
+        && fresh.binding == binding
+        && fresh.transport.authority == authority
+        && fresh.transport.vpc_selector == selector
+        && fresh
+            .verify_provider_plan(observed.assigned, &observed.advertised)
+            .as_ref()
+            == Ok(approved)
+}
+
 impl H3Session {
+    pub fn connection_id(&self) -> usize {
+        Arc::as_ptr(&self.transport) as usize
+    }
     pub async fn send(&self, packet: impl Into<Bytes>) -> Result<(), AttemptFailure> {
         self.outgoing
             .send(packet.into())
@@ -553,10 +691,6 @@ impl H3Session {
 
     pub fn cancel(&self) {
         self.cancel.cancel();
-        self.connection
-            .close(0u32.into(), b"managed CONNECT-IP closed");
-        self.endpoint
-            .close(0u32.into(), b"managed CONNECT-IP closed");
     }
 
     pub fn stream_id(&self) -> u64 {
@@ -567,12 +701,16 @@ impl H3Session {
 impl Drop for H3Session {
     fn drop(&mut self) {
         self.cancel.cancel();
-        self.connection
-            .close(0u32.into(), b"managed CONNECT-IP dropped");
     }
 }
 
 impl H2Session {
+    pub fn stream_id(&self) -> u32 {
+        self.stream_id
+    }
+    pub fn connection_id(&self) -> usize {
+        Arc::as_ptr(&self.transport) as usize
+    }
     pub async fn send(&self, packet: impl Into<Bytes>) -> Result<(), AttemptFailure> {
         self.outgoing
             .send(packet.into())
@@ -602,39 +740,178 @@ pub async fn connect_h3(
     descriptor: &ConnectionDescriptor,
     cancel: CancellationToken,
 ) -> Result<H3Session, AttemptFailure> {
-    tokio::time::timeout(SETUP_TIMEOUT, connect_h3_inner(descriptor, cancel))
+    TransportPool::default()
+        .connect_h3(descriptor, cancel)
         .await
-        .map_err(|_| AttemptFailure::Connectivity)?
 }
 
-/// Prefer HTTP/3 and use HTTP/2 only when the UDP/QUIC path itself is
-/// unreachable. Provider HTTP responses and plan failures never change
-/// transports because doing so would bypass an authorization decision.
 pub async fn connect_preferred(
     descriptor: &ConnectionDescriptor,
     cancel: CancellationToken,
 ) -> Result<ManagedSession, AttemptFailure> {
-    match connect_h3(descriptor, cancel.child_token()).await {
-        Ok(session) => Ok(ManagedSession::H3(session)),
-        Err(AttemptFailure::Connectivity)
-            if descriptor
-                .transport
-                .transports
-                .iter()
-                .any(|transport| transport == "h2") =>
-        {
-            connect_h2(descriptor, cancel).await.map(ManagedSession::H2)
+    TransportPool::default()
+        .connect_preferred(descriptor, cancel)
+        .await
+}
+
+pub struct TransportPool {
+    selection: Mutex<()>,
+    h3: Mutex<HashMap<String, Weak<H3Transport>>>,
+    h2: Mutex<HashMap<String, Weak<H2Transport>>>,
+    roots: rustls::RootCertStore,
+}
+
+impl Default for TransportPool {
+    fn default() -> Self {
+        Self {
+            selection: Mutex::new(()),
+            h3: Mutex::new(HashMap::new()),
+            h2: Mutex::new(HashMap::new()),
+            roots: rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
         }
-        Err(error) => Err(error),
     }
 }
 
-async fn connect_h3_inner(
-    descriptor: &ConnectionDescriptor,
-    cancel: CancellationToken,
-) -> Result<H3Session, AttemptFailure> {
-    let authority = Url::parse(&format!("https://{}", descriptor.transport.authority))
-        .map_err(|_| AttemptFailure::TlsIdentity)?;
+struct H3Transport {
+    sender: Mutex<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>,
+    connection: quinn::Connection,
+    endpoint: quinn::Endpoint,
+    datagrams: Arc<Mutex<HashMap<u64, mpsc::Sender<Bytes>>>>,
+}
+
+impl Drop for H3Transport {
+    fn drop(&mut self) {
+        self.connection
+            .close(0u32.into(), b"last attachment closed");
+        self.endpoint.close(0u32.into(), b"last attachment closed");
+    }
+}
+
+struct H2Transport {
+    sender: h2::client::SendRequest<Bytes>,
+    closed: CancellationToken,
+}
+
+impl Drop for H2Transport {
+    fn drop(&mut self) {
+        self.closed.cancel();
+    }
+}
+
+impl TransportPool {
+    pub async fn connect_preferred(
+        &self,
+        descriptor: &ConnectionDescriptor,
+        cancel: CancellationToken,
+    ) -> Result<ManagedSession, AttemptFailure> {
+        let _selection = self.selection.lock().await;
+        let http2_active = self
+            .h2
+            .lock()
+            .await
+            .get(&descriptor.transport.authority)
+            .and_then(Weak::upgrade)
+            .is_some_and(|value| !value.closed.is_cancelled());
+        if http2_active
+            && descriptor
+                .transport
+                .transports
+                .iter()
+                .any(|value| value == "h2")
+        {
+            return self
+                .connect_h2(descriptor, cancel)
+                .await
+                .map(ManagedSession::H2);
+        }
+        match self.connect_h3(descriptor, cancel.child_token()).await {
+            Ok(session) => Ok(ManagedSession::H3(session)),
+            Err(AttemptFailure::Connectivity)
+                if descriptor
+                    .transport
+                    .transports
+                    .iter()
+                    .any(|value| value == "h2") =>
+            {
+                self.connect_h2(descriptor, cancel)
+                    .await
+                    .map(ManagedSession::H2)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn connect_h3(
+        &self,
+        descriptor: &ConnectionDescriptor,
+        cancel: CancellationToken,
+    ) -> Result<H3Session, AttemptFailure> {
+        tokio::time::timeout(SETUP_TIMEOUT, async {
+            let mut entries = self.h3.lock().await;
+            entries.retain(|_, value| value.strong_count() > 0);
+            let transport = match entries
+                .get(&descriptor.transport.authority)
+                .and_then(Weak::upgrade)
+                .filter(|value| value.connection.close_reason().is_none())
+            {
+                Some(value) => value,
+                None => {
+                    let value = Arc::new(
+                        dial_h3(&descriptor.transport.authority, self.roots.clone()).await?,
+                    );
+                    entries.insert(
+                        descriptor.transport.authority.clone(),
+                        Arc::downgrade(&value),
+                    );
+                    value
+                }
+            };
+            drop(entries);
+            open_h3(descriptor, cancel, transport).await
+        })
+        .await
+        .map_err(|_| AttemptFailure::Connectivity)?
+    }
+
+    pub async fn connect_h2(
+        &self,
+        descriptor: &ConnectionDescriptor,
+        cancel: CancellationToken,
+    ) -> Result<H2Session, AttemptFailure> {
+        tokio::time::timeout(SETUP_TIMEOUT, async {
+            let mut entries = self.h2.lock().await;
+            entries.retain(|_, value| value.strong_count() > 0);
+            let transport = match entries
+                .get(&descriptor.transport.authority)
+                .and_then(Weak::upgrade)
+                .filter(|value| !value.closed.is_cancelled())
+            {
+                Some(value) => value,
+                None => {
+                    let value = Arc::new(
+                        dial_h2(&descriptor.transport.authority, self.roots.clone()).await?,
+                    );
+                    entries.insert(
+                        descriptor.transport.authority.clone(),
+                        Arc::downgrade(&value),
+                    );
+                    value
+                }
+            };
+            drop(entries);
+            open_h2(descriptor, cancel, transport).await
+        })
+        .await
+        .map_err(|_| AttemptFailure::Connectivity)?
+    }
+}
+
+async fn dial_h3(
+    authority: &str,
+    roots: rustls::RootCertStore,
+) -> Result<H3Transport, AttemptFailure> {
+    let authority =
+        Url::parse(&format!("https://{authority}")).map_err(|_| AttemptFailure::TlsIdentity)?;
     let host = authority.host_str().ok_or(AttemptFailure::TlsIdentity)?;
     let port = authority.port().unwrap_or(443);
     let addresses = tokio::net::lookup_host((host, port))
@@ -648,7 +925,6 @@ async fn connect_h3_inner(
         .or_else(|| addresses.first().copied())
         .ok_or(AttemptFailure::Connectivity)?;
 
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -674,12 +950,48 @@ async fn connect_h3_inner(
         return Err(AttemptFailure::Connectivity);
     }
 
-    let (mut driver, mut sender) = h3::client::builder()
+    let (mut driver, sender) = h3::client::builder()
         .enable_datagram(true)
         .enable_extended_connect(true)
         .build::<_, _, Bytes>(h3_quinn::Connection::new(connection.clone()))
         .await
         .map_err(|_| AttemptFailure::Connectivity)?;
+    let datagrams: Arc<Mutex<HashMap<u64, mpsc::Sender<Bytes>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let destinations = datagrams.clone();
+    let reader = connection.clone();
+    tokio::spawn(async move {
+        let drive = std::future::poll_fn(|cx| driver.poll_close(cx));
+        tokio::pin!(drive);
+        loop {
+            tokio::select! {
+                _ = &mut drive => break,
+                wire = reader.read_datagram() => {
+                    let Ok(wire) = wire else { break };
+                    let Some((quarter_id, _)) = decode_varint(&wire) else { continue };
+                    let Some(stream_id) = quarter_id.checked_mul(4) else { continue };
+                    if let Some(sender) = destinations.lock().await.get(&stream_id) {
+                        let _ = sender.try_send(wire);
+                    }
+                }
+            }
+        }
+        reader.close(0u32.into(), b"transport ended");
+        destinations.lock().await.clear();
+    });
+    Ok(H3Transport {
+        sender: Mutex::new(sender),
+        connection,
+        endpoint,
+        datagrams,
+    })
+}
+
+async fn open_h3(
+    descriptor: &ConnectionDescriptor,
+    cancel: CancellationToken,
+    transport: Arc<H3Transport>,
+) -> Result<H3Session, AttemptFailure> {
     let mut request = Request::builder()
         .method(Method::CONNECT)
         .uri(format!(
@@ -695,7 +1007,10 @@ async fn connect_h3_inner(
         .body(())
         .map_err(|_| AttemptFailure::Connectivity)?;
     request.extensions_mut().insert(Protocol::CONNECT_IP);
-    let mut stream = sender
+    let mut stream = transport
+        .sender
+        .lock()
+        .await
         .send_request(request)
         .await
         .map_err(|_| AttemptFailure::Connectivity)?;
@@ -728,24 +1043,30 @@ async fn connect_h3_inner(
     }
     let advertised = decode_route_advertisement(&routes)?;
 
+    let refresh_after = (descriptor.transport.expires_at - Utc::now())
+        .to_std()
+        .unwrap_or_default();
     let local = cancel.child_token();
     let task_cancel = local.clone();
-    let task_connection = connection.clone();
+    let task_connection = transport.connection.clone();
+    let destinations = transport.datagrams.clone();
+    let (datagram_sender, mut datagram_receiver) = mpsc::channel(64);
+    destinations.lock().await.insert(stream_id, datagram_sender);
     let task_advertised = advertised.clone();
     let (outgoing, mut packets_to_provider) = mpsc::channel::<Bytes>(64);
     let (packets_from_provider, incoming) = mpsc::channel::<Bytes>(64);
     tokio::spawn(async move {
-        let drive = async move {
-            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        };
-        tokio::pin!(drive);
+        let refresh = tokio::time::sleep(refresh_after);
+        tokio::pin!(refresh);
         loop {
             tokio::select! {
                 _ = task_cancel.cancelled() => break,
-                _ = &mut drive => break,
+                _ = &mut refresh => break,
+                _ = task_connection.closed() => break,
                 update = stream.recv_data() => {
                     // Dynamic address or route changes require a fresh descriptor.
-                    if !matches!(update, Ok(None)) { break; }
+                    let _ = update;
+                    break;
                 }
                 packet = packets_to_provider.recv() => {
                     let Some(packet) = packet else { break };
@@ -753,16 +1074,18 @@ async fn connect_h3_inner(
                     let wire = encode_http_datagram(stream_id, &packet);
                     if task_connection.send_datagram(wire).is_err() { break; }
                 }
-                wire = task_connection.read_datagram() => {
-                    let Ok(wire) = wire else { break };
+                wire = datagram_receiver.recv() => {
+                    let Some(wire) = wire else { break };
                     let Ok(Some(packet)) = decode_http_datagram(wire, stream_id) else { continue };
                     if !packet_allowed(&packet, assigned, &task_advertised, false) { continue; }
-                    if packets_from_provider.send(packet).await.is_err() { break; }
+                    if let Err(mpsc::error::TrySendError::Closed(_)) = packets_from_provider.try_send(packet) { break; }
                 }
             }
         }
         task_cancel.cancel();
-        task_connection.close(0u32.into(), b"managed CONNECT-IP ended");
+        destinations.lock().await.remove(&stream_id);
+        stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
     });
 
     Ok(H3Session {
@@ -771,8 +1094,7 @@ async fn connect_h3_inner(
             advertised,
         },
         stream_id,
-        connection,
-        endpoint,
+        transport,
         outgoing,
         incoming: Mutex::new(incoming),
         cancel: local,
@@ -783,17 +1105,17 @@ pub async fn connect_h2(
     descriptor: &ConnectionDescriptor,
     cancel: CancellationToken,
 ) -> Result<H2Session, AttemptFailure> {
-    tokio::time::timeout(SETUP_TIMEOUT, connect_h2_inner(descriptor, cancel))
+    TransportPool::default()
+        .connect_h2(descriptor, cancel)
         .await
-        .map_err(|_| AttemptFailure::Connectivity)?
 }
 
-async fn connect_h2_inner(
-    descriptor: &ConnectionDescriptor,
-    cancel: CancellationToken,
-) -> Result<H2Session, AttemptFailure> {
-    let authority = Url::parse(&format!("https://{}", descriptor.transport.authority))
-        .map_err(|_| AttemptFailure::TlsIdentity)?;
+async fn dial_h2(
+    authority: &str,
+    roots: rustls::RootCertStore,
+) -> Result<H2Transport, AttemptFailure> {
+    let authority =
+        Url::parse(&format!("https://{authority}")).map_err(|_| AttemptFailure::TlsIdentity)?;
     let host = authority.host_str().ok_or(AttemptFailure::TlsIdentity)?;
     let port = authority.port().unwrap_or(443);
     let addresses = tokio::net::lookup_host((host, port))
@@ -813,7 +1135,6 @@ async fn connect_h2_inner(
         }
     }
     let tcp = tcp.ok_or(AttemptFailure::Connectivity)?;
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -828,15 +1149,36 @@ async fn connect_h2_inner(
         .connect(server_name, tcp)
         .await
         .map_err(|_| AttemptFailure::TlsIdentity)?;
-    let (mut sender, connection) = h2::client::handshake(tls)
+    let (sender, connection) = h2::client::handshake(tls)
         .await
         .map_err(|_| AttemptFailure::Connectivity)?;
+    let closed = CancellationToken::new();
+    let task_closed = closed.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = task_closed.cancelled() => {},
+            _ = connection => {},
+        }
+        task_closed.cancel();
+    });
+    Ok(H2Transport { sender, closed })
+}
+
+async fn open_h2(
+    descriptor: &ConnectionDescriptor,
+    cancel: CancellationToken,
+    transport: Arc<H2Transport>,
+) -> Result<H2Session, AttemptFailure> {
+    let mut sender = transport.sender.clone();
     sender = sender
         .ready()
         .await
         .map_err(|_| AttemptFailure::Connectivity)?;
-    if !sender.is_extended_connect_protocol_enabled() {
-        return Err(AttemptFailure::Connectivity);
+    while !sender.is_extended_connect_protocol_enabled() {
+        if transport.closed.is_cancelled() {
+            return Err(AttemptFailure::Connectivity);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
     let mut request = Request::builder()
         .method(Method::CONNECT)
@@ -858,6 +1200,7 @@ async fn connect_h2_inner(
     let (response, mut send_stream) = sender
         .send_request(request, false)
         .map_err(|_| AttemptFailure::Connectivity)?;
+    let stream_id = send_stream.stream_id().as_u32();
     let response = response.await.map_err(|_| AttemptFailure::Connectivity)?;
     if !response.status().is_success() {
         return Err(AttemptFailure::HttpStatus(response.status().as_u16()));
@@ -883,18 +1226,23 @@ async fn connect_h2_inner(
     }
     let advertised = decode_route_advertisement(&routes)?;
 
+    let refresh_after = (descriptor.transport.expires_at - Utc::now())
+        .to_std()
+        .unwrap_or_default();
     let local = cancel.child_token();
     let task_cancel = local.clone();
     let task_advertised = advertised.clone();
     let (outgoing, mut packets_to_provider) = mpsc::channel::<Bytes>(64);
     let (packets_from_provider, incoming) = mpsc::channel::<Bytes>(64);
+    let transport_closed = transport.closed.clone();
     tokio::spawn(async move {
-        let drive = connection;
-        tokio::pin!(drive);
+        let refresh = tokio::time::sleep(refresh_after);
+        tokio::pin!(refresh);
         loop {
             tokio::select! {
                 _ = task_cancel.cancelled() => break,
-                _ = &mut drive => break,
+                _ = &mut refresh => break,
+                _ = transport_closed.cancelled() => break,
                 capsule = next_h2_capsule(&mut recv_stream, &mut capsule_bytes) => {
                     let Ok((kind, payload)) = capsule else { break };
                     if kind != 0 { break; }
@@ -902,7 +1250,7 @@ async fn connect_h2_inner(
                     if context != 0 { continue; }
                     let packet = payload.slice(context_len..);
                     if !packet_allowed(&packet, assigned, &task_advertised, false) { continue; }
-                    if packets_from_provider.send(packet).await.is_err() { break; }
+                    if let Err(mpsc::error::TrySendError::Closed(_)) = packets_from_provider.try_send(packet) { break; }
                 }
                 packet = packets_to_provider.recv() => {
                     let Some(packet) = packet else { break };
@@ -911,7 +1259,11 @@ async fn connect_h2_inner(
                     encode_varint(0, &mut payload);
                     payload.extend_from_slice(&packet);
                     let capsule = encode_capsule(0, &payload);
-                    if send_h2_data(&mut send_stream, capsule).await.is_err() { break; }
+                    tokio::select! { biased;
+                        _ = task_cancel.cancelled() => break,
+                        _ = &mut refresh => break,
+                        result = send_h2_data(&mut send_stream, capsule) => if result.is_err() {break;},
+                    }
                 }
             }
         }
@@ -920,6 +1272,8 @@ async fn connect_h2_inner(
     });
 
     Ok(H2Session {
+        transport,
+        stream_id,
         observed: ObservedProviderPlan {
             assigned,
             advertised,
@@ -1192,6 +1546,121 @@ mod tests {
         let rendered = format!("{descriptor:?}");
         assert!(!rendered.contains("opaque-secret"));
         assert!(rendered.contains("REDACTED"));
+    }
+
+    #[tokio::test]
+    async fn renewal_cannot_outlive_session_or_authorization() {
+        use std::future::{pending, ready};
+        use tokio::time::{Duration, Instant};
+        let cancel = CancellationToken::new();
+        let future = Instant::now() + Duration::from_secs(3);
+        assert_eq!(
+            forward_until_replacement(&cancel, future, pending(), ready(Ok::<_, ()>(2))).await,
+            Some(Ok(2))
+        );
+        assert_eq!(
+            forward_until_replacement(&cancel, future, pending(), ready(Err::<(), _>(403))).await,
+            Some(Err(403))
+        );
+        assert_eq!(
+            forward_until_replacement(&cancel, future, ready(()), ready(2)).await,
+            None
+        );
+        assert_eq!(
+            forward_until_replacement(&cancel, Instant::now(), pending(), pending::<u8>()).await,
+            None
+        );
+        cancel.cancel();
+        assert_eq!(
+            forward_until_replacement(&cancel, future, pending(), ready(2)).await,
+            None
+        );
+    }
+
+    #[test]
+    fn renewal_requires_same_approved_plan_and_fresh_scoped_grant() {
+        let fresh = descriptor();
+        let observed = ObservedProviderPlan {
+            assigned: fresh.network_plan.expected_prefix,
+            advertised: fresh.network_plan.destination_prefixes.clone(),
+        };
+        let approved = fresh
+            .verify_provider_plan(observed.assigned, &observed.advertised)
+            .unwrap();
+        let expires = fresh.transport.expires_at - chrono::Duration::seconds(5);
+        let check = |candidate: &ConnectionDescriptor, now| {
+            replacement_eligible(
+                candidate,
+                &fresh.binding,
+                &fresh.transport.authority,
+                &fresh.transport.vpc_selector,
+                &approved,
+                &observed,
+                expires,
+                now,
+            )
+        };
+        assert!(check(&fresh, now()));
+        assert!(!check(&fresh, expires));
+        let mut changed = fresh.clone();
+        changed.binding.push('x');
+        assert!(!check(&changed, now()));
+        let mut changed = fresh.clone();
+        changed.network_plan.destination_prefixes.clear();
+        assert!(!check(&changed, now()));
+        let mut changed = fresh.clone();
+        changed.transport.vpc_selector.push('x');
+        assert!(!check(&changed, now()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_transient_renewals_but_not_denial_or_mismatch() {
+        use crate::error::ApiError;
+        use tokio::time::{Duration, Instant};
+        for final_error in [
+            None,
+            Some("managed_authorization_revoked"),
+            Some("managed_provider_plan_invalid"),
+        ] {
+            let start = Instant::now();
+            let attempts = std::cell::RefCell::new(Vec::new());
+            let result = retry_renewal(start, || {
+                let mut attempts = attempts.borrow_mut();
+                attempts.push(start.elapsed().as_secs());
+                let code = if attempts.len() < 3 {
+                    Some("managed_broker_unavailable")
+                } else {
+                    final_error
+                };
+                std::future::ready(match code {
+                    Some(code) => Err(ApiError::internal("test").with_code(code)),
+                    None => Ok(()),
+                })
+            })
+            .await;
+            assert_eq!(
+                result.err().and_then(|error| error.code).as_deref(),
+                final_error
+            );
+            assert_eq!(*attempts.borrow(), [0, 1, 3]);
+        }
+        let start = Instant::now();
+        let attempts = std::cell::Cell::new(0);
+        let result = forward_until_replacement(
+            &CancellationToken::new(),
+            start + Duration::from_secs(10),
+            std::future::pending(),
+            retry_renewal(start, || {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(Err::<(), _>(
+                    ApiError::internal("test").with_code("managed_provider_unreachable"),
+                ))
+            }),
+        )
+        .await;
+        assert!(result.is_none());
+        assert_eq!(attempts.get(), 4);
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
     }
 
     #[test]

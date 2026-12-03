@@ -37,9 +37,11 @@ import (
 	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
 
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
+	"go.datum.net/connect-controller/internal/endpoints"
 )
 
 type ConnectReconciler struct {
+	Endpoints   *endpoints.Service
 	mgr         mcmanager.Manager
 	kind        string
 	classClient client.Client
@@ -78,7 +80,7 @@ func (r *ConnectReconciler) SetupWithManager(mgr mcmanager.Manager) error {
 		if item.name == "connectgateway" {
 			builder = builder.Owns(&connectv1alpha1.ConnectGatewayPlacement{})
 		}
-		if err := builder.Complete(&ConnectReconciler{mgr: mgr, kind: item.name, classClient: local.GetClient()}); err != nil {
+		if err := builder.Complete(&ConnectReconciler{mgr: mgr, kind: item.name, classClient: local.GetClient(), Endpoints: r.Endpoints}); err != nil {
 			return fmt.Errorf("register %s controller: %w", item.name, err)
 		}
 	}
@@ -177,9 +179,26 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			if listErr != nil {
 				return ctrl.Result{}, listErr
 			}
-			if err := reconcileManagedGatewayPlacements(ctx, c, &obj, locations); err != nil {
+			if err := reconcileManagedGatewayPlacements(ctx, c, &obj, locations, r.Endpoints != nil); err != nil {
 				logger.Error(err, "reconcile managed ConnectGateway placements")
 				return ctrl.Result{}, err
+			}
+			if r.Endpoints != nil {
+				if err := validateManagedGatewaySpec(obj.Spec); err != nil {
+					return ctrl.Result{}, nil
+				}
+				selector, err := metav1.LabelSelectorAsSelector(&obj.Spec.Placement.LocationSelector)
+				if err != nil {
+					return ctrl.Result{}, err
+				}
+				selected := selectedEndpointLocations(selector, locations)
+				if err := r.Endpoints.Sync(ctx, c, string(req.ClusterName), &obj, selected); err != nil {
+					return ctrl.Result{}, err
+				}
+				if err := updateManagedEndpointStatus(ctx, c, &obj, selected); err != nil {
+					return ctrl.Result{}, err
+				}
+				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 			}
 			return ctrl.Result{RequeueAfter: time.Minute}, nil
 		}
@@ -211,7 +230,7 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 		var gateway connectv1alpha1.ConnectGateway
 		gatewayErr := c.Get(ctx, types.NamespacedName{Namespace: obj.Namespace, Name: obj.Spec.GatewayRef}, &gateway)
 		if gatewayErr == nil && effectiveGatewayContract(gateway.Spec) == managedGatewayContract {
-			if err := reconcileManagedNetworkBinding(ctx, c, &obj, &gateway); err != nil {
+			if err := reconcileManagedNetworkBinding(ctx, c, &obj, &gateway, r.Endpoints); err != nil {
 				return ctrl.Result{}, err
 			}
 			return ctrl.Result{RequeueAfter: 20 * time.Second}, nil

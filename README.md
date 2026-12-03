@@ -12,9 +12,11 @@ to use the existing service publication APIs. See the
 For manual installation, follow the [installation guide](docs/INSTALL.txt).
 It covers plugin trust, checksum verification, first use, and upgrades.
 
-Managed VPC join creates a gateway automatically when the named Network does
-not have one. It uses the nearest Datum location and the project's Ready default
-`ConnectGatewayClass`, then waits for the gateway and binding to become usable.
+Managed VPC join uses a shared logical gateway and creates a name-based binding
+for the requested Network. Each Network requires explicit policy permission;
+bindings share a transport connection, never authorization. If no managed
+gateway exists, the legacy path creates a network-specific gateway using the
+nearest Datum location and the project's Ready default `ConnectGatewayClass`.
 
 ## Quickstart
 
@@ -98,9 +100,8 @@ custom daemon URLs, Windows, or root. Those paths retain explicit daemon setup
 and `up`. No command silently grants automation access to the setup token.
 The platform's MASQUE ConnectorClass requirement still applies.
 
-Sessions pinned to `https://api.staging.env.datum.net` use Datum's staging relays:
-`https://iroh-relay.us-central-1.datum-staging.net` and
-`https://iroh-relay.us-east-1.datum-staging.net`. Other API environments retain
+Sessions pinned to the recognized staging API origin use Datum's staging relays.
+Other API environments retain
 iroh's preset relays. The daemon accepts `--relay-urls URL,URL` or
 `DATUM_CONNECT_RELAY_URLS` to override this selection. Set environment overrides
 on the daemon service, not just the shell running the plugin. Invalid overrides
@@ -199,7 +200,7 @@ component internals.
 | --- | --- |
 | `connect-plugin/commands` | Flat CLI commands and daemon HTTP requests |
 | `connect-plugin/internal/daemonservice` | Native service installation and lifecycle |
-| `connect-controller` | Connect APIs, project reconciliation, and managed gateway Workloads |
+| `connect-controller` | Connect APIs, project reconciliation, and shared managed endpoints (legacy gateway Workloads remain separate) |
 | `connect-lib/daemon` | Loopback API, authorization, durable intent, reconciliation, and diagnostics |
 | `connect-lib/transport` | iroh 1.0, HTTP/3 CONNECT, CONNECT-UDP, local CONNECT-IP, and peer access policy |
 | `connect-lib/network-helper` | Separate privileged service executable; no cloud credentials or Connector keys |
