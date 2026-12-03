@@ -17,7 +17,7 @@ import (
 )
 
 func TestConsumerPlacementLifecycle(t *testing.T) {
-	for _, mode := range []string{"selected", "changed-filter", "disabled"} {
+	for _, mode := range []string{"selected", "changed-filter", "disabled", "disabled-with-filters"} {
 		t.Run(mode, func(t *testing.T) { testPlacementLifecycle(t, mode) })
 	}
 }
@@ -115,12 +115,22 @@ func testPlacementLifecycle(t *testing.T, mode string) {
 	}
 	if mode == "disabled" {
 		settings = ConsumerPlacement{Hub: original.Hub}
+	}
+	if mode == "disabled-with-filters" {
+		settings.Enabled = false
+	}
+	if mode != "selected" {
 		sync()
 		sync()
 		sync()
 		live := &connect.ConnectGatewayPlacement{}
-		if err := project.Get(ctx, key, live); err != nil || len(live.Finalizers) != 0 {
-			t.Fatalf("disabled did not drain: %v", err)
+		if err := project.Get(ctx, key, live); err != nil || live.DeletionTimestamp != nil || len(live.Finalizers) != 0 {
+			t.Fatalf("live placement did not drain: %v, finalizers=%v", err, live.Finalizers)
+		}
+		for _, child := range children {
+			if err := settings.Hub.Get(ctx, client.ObjectKeyFromObject(child), child); !apierrors.IsNotFound(err) {
+				t.Fatalf("hub child %s survived live drain: %v", child.GetKind(), err)
+			}
 		}
 	}
 	if err := project.Delete(ctx, source); err != nil {
@@ -194,6 +204,26 @@ func TestConsumerPlacementIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	project := fake.NewClientBuilder().WithScheme(scheme).WithObjects(source, gateway).Build()
+	t.Run("valid owner in another project", func(t *testing.T) {
+		valid := source.DeepCopy()
+		valid.OwnerReferences[0].UID = gateway.UID
+		other := fake.NewClientBuilder().WithScheme(scheme).WithObjects(valid, gateway).Build()
+		settings := settings
+		settings.Hub = fake.NewClientBuilder().Build()
+		for range 2 {
+			if _, err := settings.sync(t.Context(), other, "project-b", selected); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := other.Get(t.Context(), selected, valid); err != nil || len(valid.Finalizers) != 0 {
+			t.Fatalf("unexpected finalizer in project-b: %v, finalizers=%v", err, valid.Finalizers)
+		}
+		for _, child := range settings.children("project-b", valid) {
+			if err := settings.Hub.Get(t.Context(), client.ObjectKeyFromObject(child), child); !apierrors.IsNotFound(err) {
+				t.Fatalf("unexpected hub %s for project-b: %v", child.GetKind(), err)
+			}
+		}
+	})
 	if _, err := settings.sync(t.Context(), project, settings.Project, selected); err != nil {
 		t.Fatal(err)
 	}
