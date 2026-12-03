@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use connect_lib::successor::GatewayChoice as JoinChoice;
 use serde::Serialize;
 
 use crate::{
@@ -69,7 +70,7 @@ pub trait Control: Send + Sync + 'static {
         &self,
         _project: &str,
         _network: &str,
-        _gateway: Option<&str>,
+        _gateway: JoinChoice<'_>,
     ) -> Result<serde_json::Value, ApiError> {
         Err(ApiError::new(
             axum::http::StatusCode::NOT_IMPLEMENTED,
@@ -93,7 +94,7 @@ pub trait Control: Send + Sync + 'static {
         &self,
         _project: &str,
         _network: &str,
-        _gateway: Option<&str>,
+        _gateway: JoinChoice<'_>,
     ) -> Result<Option<serde_json::Value>, ApiError> {
         Ok(None)
     }

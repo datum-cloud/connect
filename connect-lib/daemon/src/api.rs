@@ -1,3 +1,4 @@
+use connect_lib::successor::GatewayChoice as JoinChoice;
 use std::sync::Arc;
 
 use axum::{
@@ -1113,7 +1114,7 @@ fn join_gateway_choice<'a>(
     project: Option<&'a crate::model::ProjectState>,
     network: &str,
     requested: Option<&'a str>,
-) -> Result<Option<&'a str>, ApiError> {
+) -> Result<JoinChoice<'a>, ApiError> {
     if requested.is_some() && project.is_some_and(|p| p.peer_networks.contains_key(network)) {
         return Err(ApiError::bad_request(
             "Cannot select a gateway for a direct peer attachment",
@@ -1127,7 +1128,7 @@ fn join_gateway_choice<'a>(
             "Leave the network before changing its gateway",
         ));
     }
-    Ok(requested.or(saved))
+    Ok(requested.map_or_else(|| JoinChoice::cached(saved), JoinChoice::Explicit))
 }
 
 async fn network_setup(
@@ -1870,7 +1871,11 @@ async fn reconcile_project(state: &AppState, project: &str) {
     {
         match state
             .control
-            .join_network(project, &network.network, network.gateway.as_deref())
+            .join_network(
+                project,
+                &network.network,
+                JoinChoice::cached(network.gateway.as_deref()),
+            )
             .await
         {
             Ok(status) => {
@@ -1881,9 +1886,8 @@ async fn reconcile_project(state: &AppState, project: &str) {
                             .managed_networks
                             .get_mut(&network.network)
                         {
-                            if current.gateway.is_none() {
-                                current.gateway =
-                                    status["gateway_resource"].as_str().map(str::to_owned);
+                            if let Some(name) = status["gateway_resource"].as_str() {
+                                current.gateway = Some(name.to_owned());
                             }
                             current.running = true;
                             current.state = "connected".into();

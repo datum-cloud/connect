@@ -3,6 +3,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 enum Reply {
     Json(u16, Value),
+    Text(u16, String),
     EchoCreated,
 }
 
@@ -49,6 +50,7 @@ async fn server(replies: Vec<Reply>) -> (String, tokio::task::JoinHandle<Vec<(St
             let body = serde_json::from_slice::<Value>(&bytes[header_end..]).unwrap_or(Value::Null);
             let (status, response) = match reply {
                 Reply::Json(status, value) => (status, value.to_string()),
+                Reply::Text(status, value) => (status, value),
                 Reply::EchoCreated => {
                     let mut value = body.clone();
                     value["metadata"]["uid"] = json!("service-uid");
@@ -79,6 +81,14 @@ fn client(base: &str) -> CloudConnector {
         iroh::SecretKey::from_bytes(&[7; 32]).public().to_string(),
     )
     .unwrap()
+}
+
+fn set_edge_url(cloud: &mut CloudConnector, base: &str) {
+    cloud.edge_info_url = format!("{base}/edge");
+}
+
+fn edge_location() -> Reply {
+    Reply::Text(200, "colo=DAL\nloc=US\nregion=us-central-1\n".into())
 }
 
 fn connect_connector() -> Value {
@@ -149,7 +159,11 @@ async fn joining_managed_network_waits_for_transient_connector_not_ready() {
     .await;
     let cloud = client(&base);
     let result = cloud
-        .join_gateway_network("staging-vpc", None, &ConnectionDetails::default())
+        .join_gateway_network(
+            "staging-vpc",
+            GatewayChoice::Auto,
+            &ConnectionDetails::default(),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -210,7 +224,11 @@ async fn managed_network_contract_returns_binding_and_mints_sensitive_descriptor
     .await;
     let cloud = client(&base);
     let status = cloud
-        .join_gateway_network("staging-vpc", None, &ConnectionDetails::default())
+        .join_gateway_network(
+            "staging-vpc",
+            GatewayChoice::Auto,
+            &ConnectionDetails::default(),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -233,6 +251,210 @@ async fn managed_network_contract_returns_binding_and_mints_sensitive_descriptor
 }
 
 #[tokio::test]
+async fn joining_network_creates_a_gateway_in_the_edge_selected_location() {
+    let peer = iroh::SecretKey::from_bytes(&[7; 32]).public().to_string();
+    let connector = json!({
+        "metadata":{"name":format!("connect-{}", &peer[..40]),"uid":"connect-uid","generation":1},
+        "spec":{"publicKey":peer},
+        "status":{"conditions":[{"type":"Ready","status":"True","observedGeneration":1}]}
+    });
+    let class = json!({
+        "metadata":{"name":"standard","generation":1},
+        "spec":{
+            "controllerName":"connect.datum.net/gateway-controller",
+            "default":true,
+            "relayURLs":["https://relay.staging.datum.net/"]
+        },
+        "status":{"conditions":[{"type":"Ready","status":"True","observedGeneration":1}]}
+    });
+    let gateway_name = network_gateway_name("staging-vpc", "us-central-1");
+    let binding_name = network_binding_name("staging-vpc", &format!("connect-{}", &peer[..40]));
+    let binding = json!({
+        "metadata":{"name":binding_name,"uid":"binding-uid","resourceVersion":"1","generation":1},
+        "spec":{"gatewayRef":gateway_name,"connectorRef":format!("connect-{}", &peer[..40])},
+        "status":{"endpointID":iroh::SecretKey::from_bytes(&[9; 32]).public().to_string(),"assignedAddress":"fd79::1/128","peerAddress":"fd79::2/128","routes":["fd20:0:27::/48"],"conditions":[{"type":"Accepted","status":"True","reason":"Approved","observedGeneration":1}]}
+    });
+    let (base, task) = server(vec![
+        token(),
+        Reply::Json(200, json!({"items":[]})),
+        Reply::Json(
+            200,
+            json!({"status":{"ipam":{"ipv6Prefix":"fd20:0:27::/48"}}}),
+        ),
+        Reply::Json(404, json!({})),
+        edge_location(),
+        // Get-before-create of the deterministic gateway name.
+        Reply::Json(404, json!({})),
+        Reply::Json(200, json!({"items":[class]})),
+        Reply::EchoCreated,
+        Reply::Json(200, connector),
+        Reply::Json(201, binding),
+    ])
+    .await;
+    let mut cloud = client(&base);
+    set_edge_url(&mut cloud, &base);
+    let result = cloud
+        .join_gateway_network(
+            "staging-vpc",
+            GatewayChoice::Auto,
+            &ConnectionDetails::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["network"], "staging-vpc");
+    assert_eq!(result["gateway"], gateway_name);
+    assert_eq!(result["gateway_location"], "us-central-1");
+    assert_eq!(
+        result["gatewayEndpointID"],
+        iroh::SecretKey::from_bytes(&[9; 32]).public().to_string()
+    );
+    let requests = task.await.unwrap();
+    let create_gateway = requests
+        .iter()
+        .find(|(line, _)| line.starts_with("POST ") && line.contains("connectgateways"))
+        .expect("join creates a gateway");
+    assert_eq!(create_gateway.1["metadata"]["name"], gateway_name);
+    assert_eq!(create_gateway.1["spec"]["gatewayClassRef"], "standard");
+    assert_eq!(create_gateway.1["spec"]["networkRef"], "staging-vpc");
+    assert_eq!(create_gateway.1["spec"]["locationRef"], "us-central-1");
+    assert_eq!(
+        create_gateway.1["spec"]["routes"],
+        json!(["fd20:0:27::/48"])
+    );
+    assert_eq!(
+        create_gateway.1["spec"]["relayURLs"],
+        json!(["https://relay.staging.datum.net/"])
+    );
+    let create_binding = requests
+        .iter()
+        .position(|(line, _)| line.starts_with("POST ") && line.contains("connectnetworkbindings"))
+        .expect("join creates a Connector binding");
+    assert!(
+        requests
+            .iter()
+            .position(|(line, _)| line.starts_with("POST ") && line.contains("connectgateways"))
+            .unwrap()
+            < create_binding
+    );
+}
+
+#[tokio::test]
+async fn joining_reuses_existing_gateway_name_when_location_ref_was_corrected() {
+    // Regression: an existing gateway's spec.locationRef no longer matches the
+    // edge-reported location, so the list filter misses it. A create would be
+    // rejected with 403 by quota admission instead of 409.
+    let gateway_name = network_gateway_name("staging-vpc", "us-central-1");
+    let existing = json!({
+        "metadata":{"name":gateway_name,"generation":1},
+        "spec":{"networkRef":"staging-vpc","locationRef":"us-east-1"}
+    });
+    let (base, task) = server(vec![
+        token(),
+        Reply::Json(200, json!({"items":[existing.clone()]})),
+        Reply::Json(
+            200,
+            json!({"status":{"ipam":{"ipv6Prefix":"fd20:0:27::/48"}}}),
+        ),
+        Reply::Json(404, json!({})),
+        edge_location(),
+        Reply::Json(200, existing),
+        // Stop right after selection; the Connector lookup fails the join.
+        Reply::Json(500, json!({})),
+    ])
+    .await;
+    let mut cloud = client(&base);
+    set_edge_url(&mut cloud, &base);
+    let result = cloud
+        .join_gateway_network(
+            "staging-vpc",
+            GatewayChoice::Auto,
+            &ConnectionDetails::default(),
+        )
+        .await;
+    let requests = task.await.unwrap();
+    assert!(matches!(result, Err(Error::Api(500))));
+    assert!(requests.last().unwrap().0.contains("/connectors/"));
+    assert!(
+        !requests
+            .iter()
+            .any(|(line, _)| line.starts_with("POST ") && line.contains("connectgateways")),
+        "must not POST a ConnectGateway that already exists: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn gateway_create_only_recovers_quota_with_a_matching_gateway() {
+    let network = "example";
+    let location = "us-central-1";
+    let name = network_gateway_name(network, location);
+    let gateway =
+        json!({"metadata":{"name":name},"spec":{"networkRef":network,"locationRef":"corrected"}});
+    let quota = "connectgateways is forbidden: exceeded quota: project, requested: count=1";
+    for (denial, lookup, expected) in [
+        (quota, Some((200, gateway.clone())), "reuse"),
+        (quota, Some((404, json!({}))), "quota"),
+        (
+            "admission webhook denied the request: You've reached your quota for this resource type. Delete unused resources to free up capacity, or request a higher limit.",
+            Some((404, json!({}))),
+            "quota",
+        ),
+        (
+            "Your request took too long to be checked against your quota. Please try again in a moment.",
+            None,
+            "forbidden",
+        ),
+        (quota, Some((403, json!({}))), "forbidden"),
+        (
+            quota,
+            Some((
+                200,
+                json!({"metadata":{"name":name},"spec":{"networkRef":"other"}}),
+            )),
+            "ownership",
+        ),
+        (
+            "User quota-reader cannot create connectgateways",
+            None,
+            "forbidden",
+        ),
+    ] {
+        let class = json!({"metadata":{"name":"standard","generation":1},"spec":{"controllerName":GATEWAY_CONTROLLER},"status":{"conditions":[{"type":"Ready","status":"True","observedGeneration":1}]}});
+        let mut replies = vec![
+            token(),
+            Reply::Json(200, json!({"items":[class]})),
+            Reply::Json(403, json!({"message":denial})),
+        ];
+        let needs_get = lookup.is_some();
+        if let Some((status, value)) = lookup {
+            replies.push(Reply::Json(status, value));
+        }
+        let (base, task) = server(replies).await;
+        let result = client(&base)
+            .create_network_gateway(
+                network,
+                location,
+                &json!({"status":{"ipam":{"ipv6Prefix":"fd20::/48"}}}),
+            )
+            .await;
+        match expected {
+            "reuse" => assert_eq!(result.unwrap(), gateway),
+            "quota" => assert!(matches!(result, Err(Error::QuotaExceeded(_)))),
+            "ownership" => assert!(matches!(result, Err(Error::Ownership(_)))),
+            _ => assert!(matches!(result, Err(Error::Api(403)))),
+        }
+        let requests = task.await.unwrap();
+        assert!(requests[2].0.starts_with("POST "));
+        if needs_get {
+            assert!(
+                requests[3].0.starts_with("GET ")
+                    && requests[3].0.contains(&format!("/connectgateways/{name} "))
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn joining_a_missing_network_stops_before_edge_lookup_or_gateway_creation() {
     let (base, task) = server(vec![
         token(),
@@ -241,7 +463,11 @@ async fn joining_a_missing_network_stops_before_edge_lookup_or_gateway_creation(
     ])
     .await;
     let error = client(&base)
-        .join_gateway_network("not-a-real-network", None, &ConnectionDetails::default())
+        .join_gateway_network(
+            "not-a-real-network",
+            GatewayChoice::Auto,
+            &ConnectionDetails::default(),
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, Error::NotFound(_)));
@@ -372,7 +598,11 @@ async fn joining_managed_network_binds_while_gateway_is_provisioning() {
     .await;
     let cloud = client(&base);
     let result = cloud
-        .join_gateway_network("staging-vpc", None, &ConnectionDetails::default())
+        .join_gateway_network(
+            "staging-vpc",
+            GatewayChoice::Auto,
+            &ConnectionDetails::default(),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -783,28 +1013,78 @@ async fn absent_gateway_approval_does_not_enable_public_access() {
 }
 
 #[test]
-fn join_gateway_requires_named_default_and_respects_existing_binding() {
+fn selection_preserves_binding_and_only_recovers_absent_cached_choices() {
+    use GatewayChoice::*;
     let default = json!({"metadata":{"name":"shared","labels":{"policy.connect.datum.net/default-gateway":"true"}},"spec":{"contractVersion":"managed-network-v1"}});
     let other =
         json!({"metadata":{"name":"other"},"spec":{"contractVersion":"managed-network-v1"}});
-    let items = [other.clone(), default.clone()];
-    let binding = json!({"spec":{"gatewayRef":"other","networkRef":"vpc","connectorRef":"device"}});
+    let legacy = json!({"metadata":{"name":"old"},"spec":{"networkRef":"vpc"}});
+    let items = [default.clone(), other.clone(), legacy.clone()];
+    let binding = json!({"spec":{"gatewayRef":"old","connectorRef":"device"}});
+    let select = |binding: Option<&Value>, choice, network: &str| {
+        select_join_gateway(&items, binding, choice, "device", network)
+    };
+    assert_eq!(select(None, Auto, "vpc").unwrap(), Some(&default));
+    assert_eq!(select(None, Explicit("old"), "vpc").unwrap(), Some(&legacy));
     assert_eq!(
-        select_join_gateway(&items, None, None, "device", "vpc").unwrap(),
-        &default
+        select(Some(&binding), Cached("shared"), "vpc").unwrap(),
+        Some(&legacy)
     );
+    assert!(select(Some(&binding), Explicit("shared"), "vpc").is_err());
+    assert!(select(None, Cached("old"), "wrong").is_err());
+    assert_eq!(select(None, Cached("gone"), "vpc").unwrap(), Some(&default));
+    assert_eq!(select(None, Cached("other"), "vpc").unwrap(), Some(&other));
+    assert!(select(None, Explicit("gone"), "vpc").is_err());
+    assert!(
+        select_join_gateway(&items[..2], Some(&binding), Cached("old"), "device", "vpc").is_err()
+    );
+    assert!(select_join_gateway(&items, Some(&binding), Auto, "stranger", "vpc").is_err());
     assert_eq!(
-        select_join_gateway(&items, None, Some("other"), "device", "vpc").unwrap(),
-        &other
+        select_join_gateway(&items[1..], None, Auto, "device", "vpc").unwrap(),
+        Some(&other)
     );
-    assert_eq!(
-        select_join_gateway(&items, Some(&binding), None, "device", "vpc").unwrap(),
-        &other
-    );
-    assert!(select_join_gateway(&items, Some(&binding), Some("shared"), "device", "vpc").is_err());
-    assert!(select_join_gateway(&items, Some(&binding), None, "different", "vpc").is_err());
-    assert!(select_join_gateway(&items, Some(&binding), None, "device", "different").is_err());
-    assert!(select_join_gateway(&items[..1], None, None, "device", "vpc").is_err());
-    assert!(select_join_gateway(&[default.clone(), default], None, None, "device", "vpc").is_err());
-    assert!(select_join_gateway(&items, None, Some("missing"), "device", "vpc").is_err());
+    for duplicates in [[other.clone(), other], [default.clone(), default]] {
+        assert!(select_join_gateway(&duplicates, None, Auto, "device", "vpc").is_err());
+    }
+}
+
+#[tokio::test]
+async fn managed_selection_without_gateway_never_attempts_legacy_creation() {
+    let (base, task) = server(vec![
+        token(),
+        Reply::Json(200, json!({"items":[]})),
+        Reply::Json(
+            200,
+            json!({"metadata":{"labels":{"policy.connect.datum.net/gateway-selection":"managed"}}}),
+        ),
+        Reply::Json(404, json!({})),
+    ])
+    .await;
+    let result = client(&base)
+        .join_gateway_network("vpc", GatewayChoice::Auto, &ConnectionDetails::default())
+        .await;
+    assert!(matches!(result, Err(Error::NotFound(_))));
+    assert_eq!(task.await.unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn cached_choice_does_not_recover_from_failed_binding_lookup() {
+    for code in [403, 503] {
+        let (base, task) = server(vec![
+            token(),
+            Reply::Json(200, json!({"items":[]})),
+            Reply::Json(200, json!({})),
+            Reply::Json(code, json!({})),
+        ])
+        .await;
+        let result = client(&base)
+            .join_gateway_network(
+                "vpc",
+                GatewayChoice::Cached("gone"),
+                &ConnectionDetails::default(),
+            )
+            .await;
+        assert!(matches!(result,Err(Error::Api(status)) if status == code));
+        assert_eq!(task.await.unwrap().len(), 4);
+    }
 }

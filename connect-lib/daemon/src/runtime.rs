@@ -1,3 +1,4 @@
+use connect_lib::successor::GatewayChoice as JoinChoice;
 use std::{
     collections::{HashMap, HashSet},
     net::Ipv4Addr,
@@ -123,7 +124,7 @@ impl RealControl {
         runtime: &ProjectRuntime,
         project: &str,
         network: &str,
-        gateway: Option<&str>,
+        gateway: JoinChoice<'_>,
     ) -> Result<Option<serde_json::Value>, ApiError> {
         if self
             .store
@@ -133,7 +134,7 @@ impl RealControl {
             .get(project)
             .is_some_and(|state| state.peer_networks.contains_key(network))
         {
-            if gateway.is_some() {
+            if gateway.name().is_some() {
                 return Err(ApiError::bad_request(
                     "Cannot select a gateway for a direct peer attachment",
                 ));
@@ -423,7 +424,7 @@ impl RealControl {
                                 if network_backoff.get(&network).is_some_and(|(next, _)| tokio::time::Instant::now() < *next) {
                                     continue;
                                 }
-                                let observed = control.join_network(&project, &network, gateway.as_deref()).await;
+                                let observed = control.join_network(&project, &network, JoinChoice::cached(gateway.as_deref())).await;
                                 match &observed {
                                     Ok(_) => { network_backoff.remove(&network); }
                                     Err(error) => {
@@ -444,7 +445,7 @@ impl RealControl {
                                     if let Some(current) = root.projects.get_mut(&project).and_then(|state| state.managed_networks.get_mut(&network)) {
                                         match &observed {
                                             Ok(status) => {
-                                                if current.gateway.is_none() { current.gateway = status["gateway_resource"].as_str().map(str::to_owned); }
+                                                if let Some(name) = status["gateway_resource"].as_str() { current.gateway = Some(name.to_owned()); }
                                                 current.running = true;
                                                 current.state = "connected".into();
                                                 current.last_error = None;
@@ -691,7 +692,7 @@ impl Control for RealControl {
         &self,
         project: &str,
         network: &str,
-        gateway: Option<&str>,
+        gateway: JoinChoice<'_>,
     ) -> Result<Option<serde_json::Value>, ApiError> {
         #[cfg(unix)]
         {
@@ -1133,7 +1134,7 @@ impl Control for RealControl {
         &self,
         project: &str,
         network: &str,
-        gateway: Option<&str>,
+        gateway: JoinChoice<'_>,
     ) -> Result<serde_json::Value, ApiError> {
         let runtime = self.project(project).await?;
         // Prefer the project-scoped Connect API. The resource controller owns

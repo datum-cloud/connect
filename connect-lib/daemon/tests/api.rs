@@ -1,3 +1,4 @@
+use connect_lib::successor::GatewayChoice as JoinChoice;
 use std::{
     path::Path,
     sync::{
@@ -131,9 +132,9 @@ impl Control for MockControl {
         &self,
         project: &str,
         network: &str,
-        gateway: Option<&str>,
+        gateway: JoinChoice<'_>,
     ) -> Result<Value, ApiError> {
-        *self.last_join_gateway.lock().unwrap() = gateway.map(str::to_owned);
+        *self.last_join_gateway.lock().unwrap() = gateway.name().map(str::to_owned);
         self.network_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_network.load(Ordering::SeqCst) {
             let error = ApiError::new(
@@ -151,7 +152,7 @@ impl Control for MockControl {
             });
         }
         Ok(
-            json!({"project":project,"network":network,"running":true,"gateway_resource":gateway.unwrap_or("default"),"managed_gateway":true,"persistent":true,"ephemeral":false}),
+            json!({"project":project,"network":network,"running":true,"gateway_resource":gateway.name().unwrap_or("default"),"managed_gateway":true,"persistent":true,"ephemeral":false}),
         )
     }
     async fn leave_network(&self, _project: &str, network: &str) -> Result<Value, ApiError> {
