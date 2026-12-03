@@ -10,6 +10,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -32,6 +33,15 @@ func TestEndpointCRDSchema(t *testing.T) {
 		}
 		environment.CRDs = append(environment.CRDs, crd)
 	}
+	encoded, err := os.ReadFile(filepath.Join("..", "..", "config", "components", "gateway-demand", "gatewayprovisioningrequests.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requestCRD apiextensionsv1.CustomResourceDefinition
+	if err := yaml.Unmarshal(encoded, &requestCRD); err != nil {
+		t.Fatal(err)
+	}
+	environment.CRDs = append(environment.CRDs, &requestCRD)
 	config, err := environment.Start()
 	if err != nil {
 		t.Fatal(err)
@@ -51,6 +61,19 @@ func TestEndpointCRDSchema(t *testing.T) {
 	ctx := context.Background()
 	if err := project.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "service"}}); err != nil {
 		t.Fatal(err)
+	}
+	request := &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": GroupVersion.String(), "kind": "GatewayProvisioningRequest", "metadata": map[string]interface{}{"namespace": "service", "name": "opaque"}, "spec": map[string]interface{}{"location": "east", "hostname": "opaque.example.test"}}}
+	if err := project.Create(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	status := map[string]interface{}{"observedGeneration": int64(1), "observedRequestUID": string(request.GetUID()), "observedAt": "2026-12-02T12:00:00Z", "phase": "Pending"}
+	request.Object["status"] = status
+	if err := project.Status().Update(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	request.Object["status"].(map[string]interface{})["phase"] = "CapacityVerified"
+	if err := project.Status().Update(ctx, request); !apierrors.IsInvalid(err) {
+		t.Fatal("accepted capacity without evidence", err)
 	}
 	gateway := &ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: "shared"}, Spec: ConnectGatewaySpec{ContractVersion: "managed-network-v1", Placement: &ConnectGatewayPlacementPolicy{LocationSelector: metav1.LabelSelector{}}}}
 	if err := project.Create(ctx, gateway); err != nil {

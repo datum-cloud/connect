@@ -11,6 +11,8 @@ import (
 	"sort"
 	"time"
 
+	connect "go.datum.net/connect-controller/api/v1alpha1"
+	"go.datum.net/connect-controller/internal/controller"
 	"go.datum.net/connect-controller/internal/endpointprobe"
 	"go.datum.net/connect-controller/internal/endpoints"
 	"k8s.io/client-go/rest"
@@ -21,6 +23,9 @@ import (
 
 type endpointFlags struct {
 	Demand                bool
+	WithdrawalProviderKey string
+	WithdrawalReceipt     string
+	observeWithdrawal     func(context.Context, *connect.ConnectEndpoint) (endpoints.WithdrawalObservation, error)
 	CredentialAddress     string
 	CredentialCertificate string
 	CredentialKey         string
@@ -44,6 +49,8 @@ type endpointFlags struct {
 
 func (options *endpointFlags) register() {
 	flag.BoolVar(&options.Demand, "gateway-demand", false, "deliver project-selected gateway provisioning requests through Karmada (no cell credentials)")
+	flag.StringVar(&options.WithdrawalProviderKey, "staging-withdrawal-provider-key", "", "base64 Ed25519 public key of the staging zone evidence provider")
+	flag.StringVar(&options.WithdrawalReceipt, "staging-withdrawal-receipt", "", "read-only provider withdrawal receipt file for the exact acceptance hostname")
 	flag.StringVar(&options.ProbeCA, "endpoint-probe-ca", "", "trusted probe serving CA")
 	flag.StringVar(&options.ProbeCertificate, "endpoint-probe-client-cert", "", "probe mTLS client certificate")
 	flag.StringVar(&options.ProbeKey, "endpoint-probe-client-key", "", "probe mTLS client key")
@@ -85,11 +92,12 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		if err != nil {
 			return nil, err
 		}
-		hub, err := client.New(hubConfig, client.Options{Scheme: scheme})
+		hub, err := client.NewWithWatch(hubConfig, client.Options{Scheme: scheme})
 		if err != nil {
 			return nil, err
 		}
 		service := &endpoints.Service{Demand: &endpoints.KubernetesDriver{Project: project, Karmada: hub, RuntimeNamespace: options.RuntimeNamespace}, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
+		service.PresenceNetworks = controller.GatewayPresenceNetworks
 		if err := registerEndpointService(mgr, service); err != nil {
 			return nil, err
 		}
@@ -100,6 +108,19 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 	}
 	if options.OrdinaryDNS01 == (options.CertificateWriterUID != "") {
 		return nil, fmt.Errorf("select exactly one of endpoint-ordinary-dns01 and certificate-writer-uid")
+	}
+	if options.WithdrawalProviderKey != "" || options.WithdrawalReceipt != "" {
+		if options.Domain != endpoints.StagingWithdrawalZone || options.Zone != endpoints.StagingWithdrawalZone {
+			return nil, fmt.Errorf("staging withdrawal requires the acceptance zone")
+		}
+		observer, err := endpoints.StagingWithdrawalObserver(options.WithdrawalProviderKey, options.WithdrawalReceipt)
+		if err != nil {
+			return nil, err
+		}
+		options.observeWithdrawal = observer
+	}
+	if options.observeWithdrawal == nil {
+		return nil, fmt.Errorf("managed endpoints require an authoritative DNS withdrawal observer; none is configured")
 	}
 	if options.ProjectConfig == "" || options.Namespace == "" || options.Domain == "" || options.Zone == "" || options.KarmadaConfig == "" || options.CertificateConfig == "" || options.CertificateNamespace == "" || options.ConfigFile == "" {
 		return nil, fmt.Errorf("managed endpoints require explicit project, certificate, Karmada and configuration flags")
@@ -179,7 +200,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 			return nil, err
 		}
 	}
-	service := &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: project, Driver: driver, Now: time.Now, ExpiryMargin: 5 * time.Minute, DNSDrain: 2 * time.Minute}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Capacity: config.Capacity, Reachability: config.Reachability, Provision: options.Provision}
+	service := &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: project, Driver: driver, Now: time.Now, ExpiryMargin: 5 * time.Minute, DNSDrain: 2 * time.Minute, ObserveWithdrawal: options.observeWithdrawal}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Capacity: config.Capacity, Reachability: config.Reachability, Provision: options.Provision}
 	if err := registerEndpointService(mgr, service); err != nil {
 		return nil, err
 	}

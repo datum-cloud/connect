@@ -31,6 +31,7 @@ type Driver interface {
 	Applied(context.Context, *connect.ConnectEndpoint, bool) error
 	Route(context.Context, *connect.ConnectEndpoint, bool) error
 	Probe(context.Context, *connect.ConnectEndpoint) error
+	ProbePrevious(context.Context, *connect.ConnectEndpoint) error
 	Prune(context.Context, *connect.ConnectEndpoint) error
 	RemoveDelivery(context.Context, *connect.ConnectEndpoint) (bool, error)
 	RemoveCertificate(context.Context, *connect.ConnectEndpoint) (bool, error)
@@ -122,22 +123,36 @@ func (r *Reconciler) Reconcile(ctx context.Context, key types.NamespacedName) er
 		setReady(endpoint, false, "CertificatePending")
 		return r.Project.Status().Update(ctx, endpoint)
 	}
-	if endpoint.Status.NotAfter != nil && !endpoint.Status.NotAfter.After(r.Now().Add(r.ExpiryMargin)) {
+	if endpoint.Status.NotAfter != nil && !endpoint.Status.NotAfter.After(r.Now().Add(r.ExpiryMargin)) && !r.priorStillServing(ctx, endpoint) {
 		if err := r.Driver.Route(ctx, endpoint, false); err != nil {
 			return r.blocked(ctx, endpoint, "DNSWithdrawalPending", err)
 		}
 	}
 	certificate, err := r.Driver.Certificate(ctx, endpoint)
 	if err != nil {
+		if endpoint.Status.PreviousServing != nil {
+			return r.rotationPending(ctx, endpoint, "CertificatePending", err)
+		}
 		return r.blocked(ctx, endpoint, "CertificatePending", err)
 	}
 	if !certificate.NotAfter.After(r.Now().Add(r.ExpiryMargin)) {
+		if certificate.Revision != endpoint.Status.CertificateRevision && r.currentStillServing(ctx, endpoint) || r.priorStillServing(ctx, endpoint) {
+			return r.blocked(ctx, endpoint, "CertificateExpiring", fmt.Errorf("replacement certificate inside expiry margin"))
+		}
 		if err := r.Driver.Route(ctx, endpoint, false); err != nil {
 			return r.blocked(ctx, endpoint, "DNSWithdrawalPending", err)
 		}
 		return r.blocked(ctx, endpoint, "CertificateExpiring", fmt.Errorf("certificate inside expiry margin"))
 	}
 	if certificate.Revision != endpoint.Status.CertificateRevision {
+		if r.currentStillServing(ctx, endpoint) {
+			endpoint.Status.PreviousServing = &connect.ServingCertificate{Generation: endpoint.Generation, Revision: endpoint.Status.Revision, CertificateRevision: endpoint.Status.CertificateRevision, NotAfter: *endpoint.Status.NotAfter}
+		} else if endpoint.Status.Revision > 0 && !r.priorStillServing(ctx, endpoint) {
+			if err := r.Driver.Route(ctx, endpoint, false); err != nil {
+				return r.blocked(ctx, endpoint, "DNSWithdrawalPending", err)
+			}
+			endpoint.Status.PreviousServing = nil
+		}
 		setReady(endpoint, false, "ListenerPending")
 		endpoint.Status.VerifiedAt = nil
 		endpoint.Status.Revision++
@@ -147,27 +162,53 @@ func (r *Reconciler) Reconcile(ctx context.Context, key types.NamespacedName) er
 		return r.Project.Status().Update(ctx, endpoint)
 	}
 	if err := r.Driver.Apply(ctx, endpoint, true); err != nil {
+		if endpoint.Status.PreviousServing != nil {
+			return r.rotationPending(ctx, endpoint, "DistributionPending", err)
+		}
 		return r.blocked(ctx, endpoint, "DistributionPending", err)
 	}
 	if err := r.Driver.Applied(ctx, endpoint, true); err != nil {
-		if withdrawErr := r.Driver.Route(ctx, endpoint, false); withdrawErr != nil {
-			return r.blocked(ctx, endpoint, "DNSWithdrawalPending", withdrawErr)
-		}
-		return r.blocked(ctx, endpoint, "ListenerPending", err)
+		return r.rotationPending(ctx, endpoint, "ListenerPending", err)
 	}
 	if err := r.Driver.Route(ctx, endpoint, true); err != nil {
 		return r.blocked(ctx, endpoint, "DNSPending", err)
 	}
 	if err := r.Driver.Probe(ctx, endpoint); err != nil {
+		if endpoint.Status.PreviousServing != nil {
+			return r.rotationPending(ctx, endpoint, "ProbePending", err)
+		}
 		return r.blocked(ctx, endpoint, "ProbePending", err)
 	}
 	if err := r.Driver.Prune(ctx, endpoint); err != nil {
 		return r.blocked(ctx, endpoint, "PreviousCertificateCleanupPending", err)
 	}
 	setReady(endpoint, true, "Ready")
+	endpoint.Status.PreviousServing = nil
 	verified := metav1.NewTime(r.Now())
 	endpoint.Status.VerifiedAt = &verified
 	return r.Project.Status().Update(ctx, endpoint)
+}
+
+func (r *Reconciler) priorStillServing(ctx context.Context, endpoint *connect.ConnectEndpoint) bool {
+	prior := endpoint.Status.PreviousServing
+	if prior == nil || prior.Revision <= 0 || prior.CertificateRevision == "" || !prior.NotAfter.After(r.Now().Add(r.ExpiryMargin)) {
+		return false
+	}
+	return r.Driver.ProbePrevious(ctx, endpoint) == nil && prior.NotAfter.After(r.Now().Add(r.ExpiryMargin))
+}
+
+func (r *Reconciler) currentStillServing(ctx context.Context, endpoint *connect.ConnectEndpoint) bool {
+	status := &endpoint.Status
+	return status.Revision > 0 && status.CertificateRevision != "" && status.NotAfter != nil && status.NotAfter.After(r.Now().Add(r.ExpiryMargin)) && r.Driver.Applied(ctx, endpoint, true) == nil && r.Driver.Probe(ctx, endpoint) == nil && status.NotAfter.After(r.Now().Add(r.ExpiryMargin))
+}
+
+func (r *Reconciler) rotationPending(ctx context.Context, endpoint *connect.ConnectEndpoint, reason string, cause error) error {
+	if !r.priorStillServing(ctx, endpoint) {
+		if err := r.Driver.Route(ctx, endpoint, false); err != nil {
+			return r.blocked(ctx, endpoint, "DNSWithdrawalPending", err)
+		}
+	}
+	return r.blocked(ctx, endpoint, reason, cause)
 }
 
 func (r *Reconciler) blocked(ctx context.Context, endpoint *connect.ConnectEndpoint, reason string, cause error) error {

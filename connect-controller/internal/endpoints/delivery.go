@@ -99,9 +99,15 @@ func (d *KubernetesDriver) rememberDelivery(ctx context.Context, endpoint *conne
 			if err != nil || digest != receipt.ContentDigest {
 				return fmt.Errorf("pending delivery content changed")
 			}
-			receipt.UID = string(resource.GetUID())
-			receipt.State = "Created"
-			return d.Project.Status().Update(ctx, endpoint)
+			updated := endpoint.DeepCopy()
+			confirmed := deliveryReceipt(updated, resource)
+			confirmed.UID = string(resource.GetUID())
+			confirmed.State = "Created"
+			if err := d.Project.Status().Update(ctx, updated); err != nil {
+				return err
+			}
+			*endpoint = *updated
+			return nil
 		}
 		if receipt.UID != string(resource.GetUID()) {
 			return fmt.Errorf("delivery incarnation changed")
@@ -163,12 +169,17 @@ func inventorySecretNames(endpoint *connect.ConnectEndpoint, includeRemoved bool
 }
 
 func (d *KubernetesDriver) markRemoved(ctx context.Context, endpoint *connect.ConnectEndpoint, resource client.Object) error {
-	receipt := deliveryReceipt(endpoint, resource)
+	updated := endpoint.DeepCopy()
+	receipt := deliveryReceipt(updated, resource)
 	if receipt == nil || receipt.State == "Removed" {
 		return nil
 	}
 	receipt.State = "Removed"
-	return d.Project.Status().Update(ctx, endpoint)
+	if err := d.Project.Status().Update(ctx, updated); err != nil {
+		return err
+	}
+	*endpoint = *updated
+	return nil
 }
 
 func (d *KubernetesDriver) ensureDelivery(ctx context.Context, endpoint *connect.ConnectEndpoint, desired *unstructured.Unstructured) error {
@@ -244,11 +255,19 @@ func (d *KubernetesDriver) removeDeliveryResource(ctx context.Context, endpoint 
 		if err := d.rememberDelivery(ctx, endpoint, resource); err != nil {
 			return false, err
 		}
+		receipt = deliveryReceipt(endpoint, resource)
 	}
+	return d.deleteRecordedDelivery(ctx, receipt, resource)
+}
+
+func (d *KubernetesDriver) deleteRecordedDelivery(ctx context.Context, receipt *connect.EndpointDeliveryReceipt, resource client.Object) (bool, error) {
 	if receipt == nil || receipt.UID == "" || receipt.UID != string(resource.GetUID()) {
 		return false, fmt.Errorf("refusing to delete unrecorded or replaced delivery")
 	}
 	uid, version := resource.GetUID(), resource.GetResourceVersion()
+	if version == "" {
+		return false, fmt.Errorf("delivery has no resource version")
+	}
 	err := d.Karmada.Delete(ctx, resource, &client.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &version}})
 	return false, client.IgnoreNotFound(err)
 }

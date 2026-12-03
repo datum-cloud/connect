@@ -31,10 +31,11 @@ func TestProbeRequiresCurrentCompleteExternalEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := probe(context.Background(), endpoint, listener); err != nil {
+	if err := probe(context.Background(), endpoint, listener, false); err != nil {
 		t.Fatal(err)
 	}
 	for name, mutate := range map[string]func(*ProbeReport){
+		"continuity only":     func(value *ProbeReport) { value.PreviousRevision, value.PreviousCertificateRevision = 3, "prior" },
 		"stale":               func(value *ProbeReport) { value.CheckedAt = now.Add(-11 * time.Second) },
 		"future":              func(value *ProbeReport) { value.CheckedAt = now.Add(time.Second) },
 		"revision":            func(value *ProbeReport) { value.Revision-- },
@@ -75,7 +76,7 @@ func TestProbeRequiresCurrentCompleteExternalEvidence(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			report = valid
 			mutate(&report)
-			if err := probe(context.Background(), endpoint, listener); err == nil {
+			if err := probe(context.Background(), endpoint, listener, false); err == nil {
 				t.Fatal("incomplete evidence accepted")
 			}
 		})

@@ -34,6 +34,57 @@ use crate::{
     store::{Store, atomic_write_private},
 };
 
+#[derive(Default)]
+struct NetworkBackoff(HashMap<String, (tokio::time::Instant, Duration)>);
+
+async fn wait_for_refresh(
+    interval: &mut tokio::time::Interval,
+    wake: &tokio::sync::Notify,
+    next_wake: &mut tokio::time::Instant,
+) {
+    tokio::select! {
+        _ = interval.tick() => (),
+        _ = async { tokio::time::sleep_until(*next_wake).await; wake.notified().await } => {
+            *next_wake = tokio::time::Instant::now() + Duration::from_secs(5);
+        }
+    }
+}
+
+impl NetworkBackoff {
+    fn retain_desired(&mut self, desired: &[String]) {
+        self.0.retain(|name, _| desired.contains(name));
+    }
+
+    fn due(&self, network: &str, now: tokio::time::Instant) -> bool {
+        self.0.get(network).is_none_or(|(next, _)| now >= *next)
+    }
+
+    fn record(
+        &mut self,
+        network: &str,
+        now: tokio::time::Instant,
+        error: Option<&ApiError>,
+    ) -> Option<Duration> {
+        let Some(error) = error else {
+            self.0.remove(network);
+            return None;
+        };
+        let (floor, cap) = if error.code.as_deref() == Some("quota_exceeded") {
+            (300, 3600)
+        } else {
+            (30, 600)
+        };
+        let floor = Duration::from_secs(floor);
+        let delay = self.0.get(network).map_or(floor, |(_, previous)| {
+            previous
+                .saturating_mul(2)
+                .clamp(floor, Duration::from_secs(cap))
+        });
+        self.0.insert(network.into(), (now + delay, delay));
+        Some(delay)
+    }
+}
+
 #[derive(Clone)]
 pub struct RealControl {
     repo: PathBuf,
@@ -46,6 +97,7 @@ pub struct RealControl {
 }
 
 struct ProjectRuntime {
+    managed_rejoin: Arc<tokio::sync::Notify>,
     managed_pool: crate::galactic_masque::TransportPool,
     underlay: Option<std::net::IpAddr>,
     cloud: CloudConnector,
@@ -295,14 +347,14 @@ impl RealControl {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             // Per-network retry backoff for managed VPC re-joins, so a
             // persistent failure is not retried on every refresh tick.
-            let mut network_backoff: HashMap<String, (tokio::time::Instant, Duration)> =
-                HashMap::new();
+            let mut network_backoff = NetworkBackoff::default();
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
+            let mut next_wake = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     _ = runtime.cancel.cancelled() => break,
-                    _ = interval.tick() => {
+                    _ = wait_for_refresh(&mut interval, &runtime.managed_rejoin, &mut next_wake) => {
                         let _mutation_guard = tokio::select! {
                             _ = runtime.cancel.cancelled() => break,
                             guard = control.mutation_lock.lock() => guard,
@@ -389,27 +441,15 @@ impl RealControl {
                             let desired_networks: Vec<_> = control.store.snapshot().await.projects
                                 .get(&project).into_iter().flat_map(|state| state.managed_networks.values())
                                 .filter(|network| network.desired_attached).map(|network| network.network.clone()).collect();
-                            network_backoff.retain(|name, _| desired_networks.contains(name));
+                            network_backoff.retain_desired(&desired_networks);
                             for network in desired_networks {
-                                if network_backoff.get(&network).is_some_and(|(next, _)| tokio::time::Instant::now() < *next) {
+                                if !network_backoff.due(&network, tokio::time::Instant::now()) {
                                     continue;
                                 }
                                 let observed = control.join_network(&project, &network).await;
-                                match &observed {
-                                    Ok(_) => { network_backoff.remove(&network); }
-                                    Err(error) => {
-                                        let (floor, cap) = if error.code.as_deref() == Some("quota_exceeded") {
-                                            (Duration::from_secs(5 * 60), Duration::from_secs(60 * 60))
-                                        } else {
-                                            (Duration::from_secs(30), Duration::from_secs(10 * 60))
-                                        };
-                                        let delay = network_backoff.get(&network)
-                                            .map(|(_, previous)| std::cmp::min(previous.saturating_mul(2), cap))
-                                            .unwrap_or(floor)
-                                            .max(floor);
-                                        tracing::warn!(project = %project, network = %network, retry_in_s = delay.as_secs(), error = %error.message, stage = "network_reconcile_backoff", "managed network re-join failed; backing off");
-                                        network_backoff.insert(network.clone(), (tokio::time::Instant::now() + delay, delay));
-                                    }
+                                let error = observed.as_ref().err();
+                                if let (Some(error), Some(delay)) = (error, network_backoff.record(&network, tokio::time::Instant::now(), error)) {
+                                    tracing::warn!(project = %project, network = %network, retry_in_s = delay.as_secs(), error = %error.message, stage = "network_reconcile_backoff", "managed network re-join failed; backing off");
                                 }
                                 let _ = control.store.transact(|root| {
                                     if let Some(current) = root.projects.get_mut(&project).and_then(|state| state.managed_networks.get_mut(&network)) {
@@ -630,6 +670,7 @@ impl RealControl {
         }
         let runtime = Arc::new(ProjectRuntime {
             managed_pool: crate::galactic_masque::TransportPool::default(),
+            managed_rejoin: Arc::default(),
             underlay,
             cloud,
             transport,
@@ -1161,6 +1202,11 @@ impl Control for RealControl {
                 let helper_socket = Some(crate::networking::helper_socket()?);
                 #[cfg(not(unix))]
                 let helper_socket: Option<PathBuf> = None;
+                let renewal_runtime = Arc::downgrade(&runtime);
+                let renewal_binding = binding_name.clone();
+                let renewal_authority = descriptor.transport.authority.clone();
+                let renewal_selector = descriptor.transport.vpc_selector.clone();
+                let original_plan = session.observed().clone();
                 let attachment = crate::local_ip::NetworkAttachment::Galactic(
                     crate::galactic_masque::activate(
                         project,
@@ -1171,6 +1217,48 @@ impl Control for RealControl {
                         session,
                         runtime.cancel.child_token(),
                         helper_socket.as_deref(),
+                        runtime.managed_rejoin.clone(),
+                        move || {
+                            let runtime = renewal_runtime.upgrade();
+                            let binding = renewal_binding.clone();
+                            let authority = renewal_authority.clone();
+                            let selector = renewal_selector.clone();
+                            let plan = original_plan.clone();
+                            async move {
+                                let runtime =
+                                    runtime.ok_or_else(|| ApiError::internal("project stopped"))?;
+                                require_network_authorization(
+                                    &runtime.authorized,
+                                    &runtime.cancel,
+                                )?;
+                                let descriptor =
+                                    mint_managed_descriptor(&runtime.cloud, &binding).await?;
+                                if descriptor.binding != binding
+                                    || descriptor.transport.authority != authority
+                                    || descriptor.transport.vpc_selector != selector
+                                    || descriptor
+                                        .verify_provider_plan(plan.assigned, &plan.advertised)
+                                        .is_err()
+                                {
+                                    return Err(managed_connect_error(
+                                        crate::galactic_masque::AttemptFailure::PlanMismatch,
+                                    ));
+                                }
+                                let attempt = runtime.cancel.child_token();
+                                let guard = attempt.clone().drop_guard();
+                                let session = runtime
+                                    .managed_pool
+                                    .connect_preferred(&descriptor, attempt)
+                                    .await
+                                    .map_err(managed_connect_error)?;
+                                require_network_authorization(
+                                    &runtime.authorized,
+                                    &runtime.cancel,
+                                )?;
+                                guard.disarm();
+                                Ok((descriptor, session))
+                            }
+                        },
                     )
                     .await?,
                 );
@@ -1485,7 +1573,7 @@ async fn mint_managed_descriptor(
     let bytes = cloud
         .mint_network_credentials(binding)
         .await
-        .map_err(cloud_error)?;
+        .map_err(managed_mint_error)?;
     crate::galactic_masque::ConnectionDescriptor::parse(&bytes, chrono::Utc::now()).map_err(
         |error| {
             ApiError::new(
@@ -1495,6 +1583,27 @@ async fn mint_managed_descriptor(
             .with_code("managed_descriptor_invalid")
         },
     )
+}
+
+fn managed_mint_error(error: connect_lib::successor::Error) -> ApiError {
+    use connect_lib::successor::Error;
+    let transient = match &error {
+        Error::Api(status) | Error::Authentication(status) => transient_status(*status),
+        Error::Http(error) => {
+            error.is_connect() || error.is_timeout() || error.is_body() || error.is_request()
+        }
+        _ => false,
+    };
+    let error = cloud_error(error);
+    if transient {
+        error.with_code("managed_broker_unavailable")
+    } else {
+        error
+    }
+}
+
+fn transient_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
 }
 
 fn managed_connect_error(failure: crate::galactic_masque::AttemptFailure) -> ApiError {
@@ -1510,7 +1619,7 @@ fn managed_connect_error(failure: crate::galactic_masque::AttemptFailure) -> Api
             "Galactic authorization was revoked or the VPC selector no longer matches",
         )
         .with_code("managed_authorization_revoked"),
-        AttemptFailure::HttpStatus(503) => ApiError::new(
+        AttemptFailure::HttpStatus(status) if transient_status(status) => ApiError::new(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "Galactic managed-network capacity is temporarily unavailable",
         )
@@ -1934,6 +2043,83 @@ fn transport_error(error: connect_transport::Error) -> ApiError {
         axum::http::StatusCode::BAD_GATEWAY,
         format!("transport failure: {error}"),
     )
+}
+
+#[cfg(test)]
+mod network_backoff_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn attachment_exit_wakes_refresh_before_tick_and_coalesces_repeats() {
+        let start = tokio::time::Instant::now();
+        let mut next = start;
+        let wake = tokio::sync::Notify::new();
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.tick().await;
+        wake.notify_one();
+        wait_for_refresh(&mut interval, &wake, &mut next).await;
+        assert!(start.elapsed() < Duration::from_millis(10));
+        wake.notify_one();
+        wake.notify_one();
+        wait_for_refresh(&mut interval, &wake, &mut next).await;
+        assert_eq!(start.elapsed().as_secs(), 5);
+        wait_for_refresh(&mut interval, &wake, &mut next).await;
+        assert_eq!(start.elapsed().as_secs(), 30);
+    }
+
+    #[test]
+    fn mint_denial_is_not_classified_as_unavailable() {
+        use connect_lib::successor::Error;
+        for error in [Error::Api(403), Error::Authentication(401), Error::Api(404)] {
+            assert_ne!(
+                managed_mint_error(error).code.as_deref(),
+                Some("managed_broker_unavailable")
+            );
+        }
+        for status in [429, 503] {
+            assert_eq!(
+                managed_mint_error(Error::Api(status)).code.as_deref(),
+                Some("managed_broker_unavailable")
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_backoff_caps_and_resets_per_network() {
+        let quota = cloud_error(connect_lib::successor::Error::QuotaExceeded(
+            "gateways".into(),
+        ));
+        assert_eq!(quota.status, axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(quota.code.as_deref(), Some("quota_exceeded"));
+        let forbidden = cloud_error(connect_lib::successor::Error::Api(403));
+        for (error, delays) in [
+            (&quota, &[300, 600, 1200, 2400, 3600, 3600][..]),
+            (&forbidden, &[30, 60, 120, 240, 480, 600, 600][..]),
+        ] {
+            let mut backoff = NetworkBackoff::default();
+            let mut now = tokio::time::Instant::now();
+            for &seconds in delays {
+                assert!(backoff.due("one", now));
+                assert_eq!(
+                    backoff.record("one", now, Some(error)),
+                    Some(Duration::from_secs(seconds))
+                );
+                now += Duration::from_secs(seconds);
+                assert!(!backoff.due("one", now - Duration::from_nanos(1)));
+                assert!(backoff.due("two", now));
+            }
+            backoff.record("one", now, None);
+            assert!(backoff.due("one", now));
+            assert_eq!(
+                backoff.record("one", now, Some(error)),
+                Some(Duration::from_secs(delays[0]))
+            );
+            backoff.record("two", now, Some(error));
+            backoff.retain_desired(&["two".into()]);
+            assert!(backoff.due("one", now));
+            assert!(!backoff.due("two", now));
+        }
+    }
 }
 
 #[cfg(test)]

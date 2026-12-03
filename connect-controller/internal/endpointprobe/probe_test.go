@@ -61,7 +61,7 @@ func fixture(t *testing.T) (*Server, *connect.ConnectEndpoint) {
 	cell := fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(registration, instance, lease).Build()
 	addListenerFixture(t, cell, now)
 	project := fake.NewClientBuilder().WithScheme(scheme).WithObjects(endpoint).Build()
-	return &Server{Project: project, Namespace: "default", RuntimeNamespace: "masque-system", Domain: "connect.example.test", Capacity: []endpoints.Capacity{{Metro: "central", Assignment: endpoint.Spec.Assignment}}, Driver: &endpoints.KubernetesDriver{RuntimeNamespace: "masque-system", Cells: map[string]client.Client{"selected": cell}, Now: func() time.Time { return now }}, Check: func(context.Context, string, string, string, connect.EndpointAddresses) error { return nil }}, endpoint
+	return &Server{Project: project, Namespace: "default", RuntimeNamespace: "masque-system", Domain: "connect.example.test", Capacity: []endpoints.Capacity{{Metro: "central", Assignment: endpoint.Spec.Assignment}}, Driver: &endpoints.KubernetesDriver{RuntimeNamespace: "masque-system", Cells: map[string]client.Client{"selected": cell}, Now: func() time.Time { return now }}, Check: func(context.Context, string, string, []string, connect.EndpointAddresses) error { return nil }}, endpoint
 }
 
 func TestProbeOnlyReportsVerifiedSelectedEndpoint(t *testing.T) {
@@ -80,11 +80,11 @@ func TestProbeOnlyReportsVerifiedSelectedEndpoint(t *testing.T) {
 			case "wrong-domain":
 				server.Domain = "evil.example.test"
 			case "network-failure":
-				server.Check = func(context.Context, string, string, string, connect.EndpointAddresses) error {
+				server.Check = func(context.Context, string, string, []string, connect.EndpointAddresses) error {
 					return fmt.Errorf("unreachable")
 				}
 			case "revoked-during-check", "certificate-changed", "membership-disappeared", "listener-changed", "backend-changed":
-				server.Check = func(ctx context.Context, _, _, _ string, _ connect.EndpointAddresses) error {
+				server.Check = func(ctx context.Context, _, _ string, _ []string, _ connect.EndpointAddresses) error {
 					if scenario == "listener-changed" || scenario == "backend-changed" {
 						listener := &unstructured.Unstructured{}
 						listener.SetGroupVersionKind(schema.GroupVersionKind{Group: "galactic.datumapis.com", Version: "v1alpha1", Kind: "EdgeListener"})
@@ -134,6 +134,48 @@ func TestProbeClientRequiresExplicitTrust(t *testing.T) {
 		if _, err := ClientTLS(paths[0], paths[1], paths[2]); err == nil {
 			t.Fatal("missing trust accepted")
 		}
+	}
+}
+
+func TestPreviousProbeRoundTrip(t *testing.T) {
+	server, endpoint := fixture(t)
+	ctx := context.Background()
+	if err := server.Project.Get(ctx, client.ObjectKeyFromObject(endpoint), endpoint); err != nil {
+		t.Fatal(err)
+	}
+	endpoint.Generation = 1
+	endpoint.Status.PreviousServing = &connect.ServingCertificate{Generation: 1, Revision: 4, CertificateRevision: "digest", NotAfter: metav1.NewTime(server.Driver.Now().Add(time.Hour))}
+	endpoint.Status.Revision, endpoint.Status.CertificateRevision = 5, "next"
+	if err := server.Project.(client.Client).Update(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	server.Check = func(_ context.Context, _, _ string, revision []string, _ connect.EndpointAddresses) error {
+		if len(revision) != 2 || revision[0] != "digest" || revision[1] != "next" {
+			t.Fatalf("unexpected certificate %q", revision)
+		}
+		return nil
+	}
+	httpServer := httptest.NewTLSServer(server.Handler())
+	defer httpServer.Close()
+	probe, err := endpoints.HTTPProbe(httpServer.URL+"/endpoints", server.RuntimeNamespace, httpServer.Client(), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.Driver.ProbeEndpoint = probe
+	if err := server.Driver.ProbePrevious(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	stale := endpoint.DeepCopy()
+	stale.Status.CertificateRevision = "different-replacement"
+	if err := server.Driver.ProbePrevious(ctx, stale); err == nil {
+		t.Fatal("continuity report for another replacement certificate accepted")
+	}
+	server.Check = func(ctx context.Context, _, _ string, _ []string, _ connect.EndpointAddresses) error {
+		endpoint.Status.PreviousServing = nil
+		return server.Project.(client.Client).Update(ctx, endpoint)
+	}
+	if err := server.Driver.ProbePrevious(ctx, endpoint); err == nil {
+		t.Fatal("withdrawn prior revision accepted")
 	}
 }
 
@@ -228,7 +270,7 @@ func TestRealTLSHTTP2AndQUICRequireExactCertificateAndResponses(t *testing.T) {
 				revision = "other"
 			}
 			config := tcp.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
-			config.VerifyConnection = verifyRevision(revision)
+			config.VerifyConnection = verifyRevision("another-pinned-leaf", revision)
 			if scenario == "untrusted-certificate" {
 				config.RootCAs = nil
 			}
