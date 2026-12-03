@@ -1215,6 +1215,8 @@ impl Control for RealControl {
                 let helper_socket = Some(crate::networking::helper_socket()?);
                 #[cfg(not(unix))]
                 let helper_socket: Option<PathBuf> = None;
+                let renewal_runtime = Arc::downgrade(&runtime);
+                let renewal_binding = binding_name.clone();
                 let attachment = crate::local_ip::NetworkAttachment::Galactic(
                     crate::galactic_masque::activate(
                         project,
@@ -1225,6 +1227,30 @@ impl Control for RealControl {
                         session,
                         runtime.cancel.child_token(),
                         helper_socket.as_deref(),
+                        move || {
+                            let runtime = renewal_runtime.upgrade();
+                            let binding = renewal_binding.clone();
+                            async move {
+                                let runtime =
+                                    runtime.ok_or_else(|| ApiError::internal("project stopped"))?;
+                                require_network_authorization(
+                                    &runtime.authorized,
+                                    &runtime.cancel,
+                                )?;
+                                let descriptor =
+                                    mint_managed_descriptor(&runtime.cloud, &binding).await?;
+                                let session = runtime
+                                    .managed_pool
+                                    .connect_preferred(&descriptor, runtime.cancel.child_token())
+                                    .await
+                                    .map_err(managed_connect_error)?;
+                                require_network_authorization(
+                                    &runtime.authorized,
+                                    &runtime.cancel,
+                                )?;
+                                Ok((descriptor, session))
+                            }
+                        },
                     )
                     .await?,
                 );

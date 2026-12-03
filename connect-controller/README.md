@@ -6,6 +6,19 @@ bindings; the Rust daemon and `datumctl` plugin consume the binding API.
 
 ## Shared managed endpoints
 
+The controller refuses `--managed-endpoints` at startup until an authoritative
+DNS withdrawal observer is wired. A missing record object or a negative answer
+from a recursive resolver does not establish a continuous absence epoch or
+the maximum previously served TTL. Leave the flag off for this build.
+
+Legacy managed bindings without `spec.networkRef` inherit only their gateway's
+nonempty `spec.networkRef`; reconciliation pins that name on the binding. A
+policy without `spec.networkRefs` is evaluated against each matching gateway's
+own Network, never against all Networks on a shared gateway. Before removing a
+gateway's Network, verify binding backfill and configure explicit Network grants.
+For selector policies, split policies as needed to preserve the original
+gateway/Network pairs; do not union Networks across matching gateways.
+
 With `--managed-endpoints`, managed-network gateways are logical resources on
 existing Galactic capacity, not Compute Workloads. Each selected Location has
 its own stable hostname and pinned cell, even when two Locations share a city.

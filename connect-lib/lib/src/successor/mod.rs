@@ -625,8 +625,7 @@ impl CloudConnector {
             let spec = &binding["spec"];
             if spec["gatewayRef"] != gateway_name
                 || spec["connectorRef"] != self.name
-                || ((contract_version == "managed-network-v1" || !spec["networkRef"].is_null())
-                    && spec["networkRef"] != network)
+                || !binding_matches_network(spec, &gateway, network)
             {
                 return Err(Error::Ownership(format!(
                     "network binding {binding_name} no longer matches requested attachment"
@@ -1508,6 +1507,11 @@ fn available_gateway(gateway: &Value) -> Result<&Value> {
     Ok(gateway)
 }
 
+fn binding_matches_network(spec: &Value, gateway: &Value, network: &str) -> bool {
+    spec["networkRef"] == network
+        || (spec["networkRef"].is_null() && gateway["spec"]["networkRef"] == network)
+}
+
 fn select_join_gateway<'a>(
     items: &'a [Value],
     binding: Option<&Value>,
@@ -1516,6 +1520,10 @@ fn select_join_gateway<'a>(
     network: &str,
 ) -> Result<Option<&'a Value>> {
     let managed = |gateway: &Value| gateway["spec"]["contractVersion"] == "managed-network-v1";
+    let in_scope = |gateway: &Value| {
+        gateway["spec"]["networkRef"] == network
+            || (managed(gateway) && gateway["spec"]["networkRef"].is_null())
+    };
     let designated = |gateway: &Value| {
         gateway["metadata"]["labels"]["policy.connect.datum.net/default-gateway"] == "true"
     };
@@ -1525,9 +1533,9 @@ fn select_join_gateway<'a>(
             .find(|gateway| gateway["metadata"]["name"] == name)
     };
     let eligible = |gateway: &'a Value| {
-        if !managed(gateway) && gateway["spec"]["networkRef"] != network {
+        if !in_scope(gateway) {
             return Err(Error::Ownership(format!(
-                "legacy gateway does not belong to network {network:?}"
+                "gateway does not belong to network {network:?}"
             )));
         }
         available_gateway(gateway).map(Some)
@@ -1544,10 +1552,8 @@ fn select_join_gateway<'a>(
             )));
         }
         let gateway = named(&name).ok_or_else(|| Error::NotFound(format!("existing binding references missing gateway {name:?}; leave before changing gateways")))?;
-        if managed(gateway) && spec["networkRef"] != network {
-            return Err(Error::Ownership(
-                "managed binding networkRef mismatch".into(),
-            ));
+        if !binding_matches_network(spec, gateway, network) {
+            return Err(Error::Ownership("binding networkRef mismatch".into()));
         }
         return eligible(gateway);
     }
@@ -1561,7 +1567,9 @@ fn select_join_gateway<'a>(
             )));
         }
     }
-    let mut defaults = items.iter().filter(|gateway| designated(gateway));
+    let mut defaults = items
+        .iter()
+        .filter(|gateway| designated(gateway) && (!managed(gateway) || in_scope(gateway)));
     if let Some(default) = defaults.next() {
         if defaults.next().is_some() {
             return Err(Error::Unsupported(
@@ -1575,12 +1583,19 @@ fn select_join_gateway<'a>(
         }
         return eligible(default);
     }
-    let mut candidates = items.iter().filter(|gateway| managed(gateway));
+    let mut candidates = items
+        .iter()
+        .filter(|gateway| managed(gateway) && in_scope(gateway));
     let only = candidates.next();
     if candidates.next().is_some() {
         return Err(Error::Unsupported(
             "multiple managed gateways and no designated default; specify --gateway NAME".into(),
         ));
+    }
+    if only.is_none() && items.iter().any(managed) {
+        return Err(Error::NotFound(format!(
+            "no managed gateway for network {network:?}"
+        )));
     }
     only.map(available_gateway).transpose()
 }

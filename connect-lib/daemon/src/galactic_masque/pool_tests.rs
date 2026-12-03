@@ -189,8 +189,9 @@ async fn verify_pool(
     exchange(&first, 1).await;
     exchange(&second, 2).await;
     let mut expiring = descriptor(&authority, 2);
-    expiring.transport.expires_at = Utc::now() + chrono::Duration::milliseconds(30_010);
+    expiring.transport.expires_at = Utc::now() + chrono::Duration::seconds(1);
     let expired = open(&pool, protocol, &expiring).await.unwrap();
+    exchange(&expired, 2).await;
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(3), expired.recv())
             .await
