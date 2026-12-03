@@ -29,6 +29,7 @@ const (
 )
 
 type ConsumerPlacement struct {
+	Enabled                                                     bool
 	Project, SourceNamespace, Gateway, Location, Member, Domain string
 	Hub                                                         client.Client
 }
@@ -44,14 +45,11 @@ func (settings ConsumerPlacement) Validate() error {
 
 func (settings ConsumerPlacement) Setup(mgr mcmanager.Manager) error {
 	return mcbuilder.ControllerManagedBy(mgr).Named("consumer-gateway-placement").For(&connect.ConnectGatewayPlacement{}, mcbuilder.WithEngageWithLocalCluster(false)).Complete(mcreconcile.Func(func(ctx context.Context, req mcreconcile.Request) (ctrl.Result, error) {
-		if !settings.selected(string(req.ClusterName), req.NamespacedName) {
-			return ctrl.Result{}, nil
-		}
 		cluster, err := mgr.GetCluster(ctx, req.ClusterName)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		return settings.sync(ctx, cluster.GetClient(), req.NamespacedName)
+		return settings.sync(ctx, cluster.GetClient(), string(req.ClusterName), req.NamespacedName)
 	}))
 }
 
@@ -59,8 +57,8 @@ func (settings ConsumerPlacement) selected(project string, key client.ObjectKey)
 	return project == settings.Project && key.Namespace == settings.SourceNamespace && key.Name == placementName(settings.Gateway, settings.Location)
 }
 
-func (settings ConsumerPlacement) children(source *connect.ConnectGatewayPlacement) []*unstructured.Unstructured {
-	digest := sha256.Sum256([]byte(settings.Project + "\x00" + source.Namespace + "\x00" + source.Name + "\x00" + string(source.UID)))
+func (settings ConsumerPlacement) children(projectName string, source *connect.ConnectGatewayPlacement) []*unstructured.Unstructured {
+	digest := sha256.Sum256([]byte(projectName + "\x00" + source.Namespace + "\x00" + source.Name + "\x00" + string(source.UID)))
 	name := fmt.Sprintf("cp-%x", digest[:20])
 	placementKind := connect.GroupVersion.WithKind("ConnectGatewayPlacement")
 	build := func(kind schema.GroupVersionKind, spec map[string]any) *unstructured.Unstructured {
@@ -81,13 +79,13 @@ func (settings ConsumerPlacement) children(source *connect.ConnectGatewayPlaceme
 	return []*unstructured.Unstructured{placement, policy}
 }
 
-func (settings ConsumerPlacement) sync(ctx context.Context, project client.Client, key client.ObjectKey) (ctrl.Result, error) {
+func (settings ConsumerPlacement) sync(ctx context.Context, project client.Client, projectName string, key client.ObjectKey) (ctrl.Result, error) {
 	source := &connect.ConnectGatewayPlacement{}
 	if err := project.Get(ctx, key, source); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	tracked := controllerutil.ContainsFinalizer(source, projectionFinalizer)
-	active := source.DeletionTimestamp.IsZero() && source.Spec.GatewayRef == settings.Gateway && source.Spec.LocationRef == settings.Location
+	active := settings.Enabled && settings.selected(projectName, key) && source.DeletionTimestamp.IsZero() && source.Spec.GatewayRef == settings.Gateway && source.Spec.LocationRef == settings.Location
 	if active {
 		gateway := &connect.ConnectGateway{}
 		err := project.Get(ctx, client.ObjectKey{Namespace: key.Namespace, Name: source.Spec.GatewayRef}, gateway)
@@ -107,8 +105,12 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 		controllerutil.AddFinalizer(source, projectionFinalizer)
 		return ctrl.Result{RequeueAfter: time.Second}, project.Update(ctx, source)
 	}
-	children := settings.children(source)
+	if settings.Hub == nil {
+		return ctrl.Result{}, fmt.Errorf("restore --karmada-kubeconfig to reconcile finalized placement %s", key)
+	}
+	children := settings.children(projectName, source)
 	missing := make([]bool, len(children))
+	repairs := make([]*unstructured.Unstructured, 0, len(children))
 	for index, desired := range children {
 		current := &unstructured.Unstructured{}
 		current.SetGroupVersionKind(desired.GroupVersionKind())
@@ -138,13 +140,21 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 		if current.GetDeletionTimestamp() != nil {
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
-		if !reflect.DeepEqual(current.Object["spec"], desired.Object["spec"]) || current.GetAnnotations()[projectionHostname] != desired.GetAnnotations()[projectionHostname] {
-			return ctrl.Result{}, fmt.Errorf("unexpected spec or hostname on hub %s %s", desired.GetKind(), desired.GetName())
+		if repairChild(current, desired) {
+			if current.GetUID() == "" || current.GetResourceVersion() == "" {
+				return ctrl.Result{}, fmt.Errorf("hub child lacks update preconditions")
+			}
+			repairs = append(repairs, current)
 		}
 	}
 	if !active {
 		controllerutil.RemoveFinalizer(source, projectionFinalizer)
 		return ctrl.Result{}, project.Update(ctx, source)
+	}
+	for _, current := range repairs {
+		if err := settings.Hub.Update(ctx, current); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	for index, desired := range children {
 		if missing[index] {
@@ -154,4 +164,35 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 		}
 	}
 	return ctrl.Result{RequeueAfter: time.Minute}, nil
+}
+
+func repairChild(current, desired *unstructured.Unstructured) bool {
+	before := current.DeepCopy()
+	spec, _ := current.Object["spec"].(map[string]any)
+	if spec == nil {
+		spec = map[string]any{}
+		current.Object["spec"] = spec
+	}
+	for field, value := range desired.Object["spec"].(map[string]any) {
+		if field == "placement" {
+			placement, _ := spec[field].(map[string]any)
+			if placement == nil {
+				placement = map[string]any{}
+				spec[field] = placement
+			}
+			delete(placement, "clusterAffinities")
+			placement["clusterAffinity"] = value.(map[string]any)["clusterAffinity"]
+		} else {
+			spec[field] = value
+		}
+	}
+	if hostname, owned := desired.GetAnnotations()[projectionHostname]; owned {
+		annotations := current.GetAnnotations()
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+		annotations[projectionHostname] = hostname
+		current.SetAnnotations(annotations)
+	}
+	return !reflect.DeepEqual(current.Object, before.Object)
 }

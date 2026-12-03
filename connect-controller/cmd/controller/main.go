@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"os"
 
 	milo "go.miloapis.com/milo/pkg/multicluster-runtime/milo"
@@ -44,8 +45,7 @@ func main() {
 	var discoveryKubeconfig, projectKubeconfig, providerProject string
 	var internalServiceDiscovery bool
 	var placement controller.ConsumerPlacement
-	var projectPlacements bool
-	flag.BoolVar(&projectPlacements, "consumer-gateway-placement", false, "project engaged consumer gateway placements to a single Karmada member")
+	flag.BoolVar(&placement.Enabled, "consumer-gateway-placement", false, "project selected placements; disabling drains existing projections using --karmada-kubeconfig")
 	flag.StringVar(&placement.Project, "placement-project", "", "exact consumer project enabled for placement delivery")
 	flag.StringVar(&placement.SourceNamespace, "placement-source-namespace", "", "exact consumer namespace enabled for placement delivery")
 	flag.StringVar(&placement.Gateway, "placement-gateway", "", "exact consumer gateway enabled for placement delivery")
@@ -169,26 +169,10 @@ func main() {
 		os.Exit(1)
 	}
 
-	if projectPlacements {
-		placement.Domain = managedEndpoints.Domain
-		if err := placement.Validate(); err != nil || managedEndpoints.KarmadaConfig == "" {
-			ctrl.Log.Error(err, "consumer placement requires valid project, location, member, endpoint domain and explicit Karmada kubeconfig")
-			os.Exit(1)
-		}
-		hubConfig, err := restConfig(managedEndpoints.KarmadaConfig)
-		if err != nil {
-			ctrl.Log.Error(err, "load placement hub config")
-			os.Exit(1)
-		}
-		placement.Hub, err = client.New(hubConfig, client.Options{Scheme: scheme})
-		if err != nil {
-			ctrl.Log.Error(err, "create placement hub client")
-			os.Exit(1)
-		}
-		if err := placement.Setup(consumerManager); err != nil {
-			ctrl.Log.Error(err, "setup consumer gateway placements")
-			os.Exit(1)
-		}
+	placement.Domain = managedEndpoints.Domain
+	if err := registerConsumerPlacement(placement, managedEndpoints.KarmadaConfig, func(configured controller.ConsumerPlacement) error { return configured.Setup(consumerManager) }); err != nil {
+		ctrl.Log.Error(err, "setup consumer gateway placements")
+		os.Exit(1)
 	}
 	ctx := ctrl.SetupSignalHandler()
 	go func() {
@@ -249,4 +233,26 @@ func restConfig(path string) (*rest.Config, error) {
 		return ctrl.GetConfig()
 	}
 	return clientcmd.BuildConfigFromFlags("", path)
+}
+
+func registerConsumerPlacement(placement controller.ConsumerPlacement, kubeconfig string, register func(controller.ConsumerPlacement) error) error {
+	if placement.Enabled {
+		if err := placement.Validate(); err != nil {
+			return err
+		}
+		if kubeconfig == "" {
+			return fmt.Errorf("consumer placement requires explicit --karmada-kubeconfig")
+		}
+	}
+	if kubeconfig != "" {
+		config, err := restConfig(kubeconfig)
+		if err != nil {
+			return fmt.Errorf("load placement hub config: %w", err)
+		}
+		placement.Hub, err = client.New(config, client.Options{Scheme: scheme})
+		if err != nil {
+			return fmt.Errorf("create placement hub client: %w", err)
+		}
+	}
+	return register(placement)
 }

@@ -17,8 +17,15 @@ import (
 )
 
 func TestConsumerPlacementLifecycle(t *testing.T) {
+	for _, mode := range []string{"selected", "changed-filter", "disabled"} {
+		t.Run(mode, func(t *testing.T) { testPlacementLifecycle(t, mode) })
+	}
+}
+
+func testPlacementLifecycle(t *testing.T, mode string) {
 	ctx := t.Context()
-	settings := ConsumerPlacement{Project: "canary-project", SourceNamespace: "default", Gateway: "edge-unattended-canary", Location: "us-central-1", Member: "central-only", Domain: "example.test"}
+	const projectName = "canary-project"
+	settings := ConsumerPlacement{Enabled: true, Project: projectName, SourceNamespace: "default", Gateway: "edge-unattended-canary", Location: "us-central-1", Member: "central-only", Domain: "example.test"}
 	if err := settings.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -32,6 +39,16 @@ func TestConsumerPlacementLifecycle(t *testing.T) {
 	settings.Hub = fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, hub client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 		obj.SetUID(types.UID(obj.GetName() + obj.GetObjectKind().GroupVersionKind().Kind))
 		return hub.Create(ctx, obj, opts...)
+	}, Update: func(ctx context.Context, hub client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		old := &unstructured.Unstructured{}
+		old.SetGroupVersionKind(obj.GetObjectKind().GroupVersionKind())
+		if err := hub.Get(ctx, client.ObjectKeyFromObject(obj), old); err != nil {
+			return err
+		}
+		if obj.GetUID() == "" || obj.GetUID() != old.GetUID() || obj.GetResourceVersion() != old.GetResourceVersion() {
+			t.Fatal("update not fenced")
+		}
+		return hub.Update(ctx, obj, opts...)
 	}, Delete: func(ctx context.Context, hub client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 		options := (&client.DeleteOptions{}).ApplyOptions(opts)
 		if options.Preconditions == nil || *options.Preconditions.UID != obj.GetUID() || *options.Preconditions.ResourceVersion != obj.GetResourceVersion() {
@@ -42,13 +59,13 @@ func TestConsumerPlacementLifecycle(t *testing.T) {
 	key := client.ObjectKeyFromObject(source)
 	sync := func() {
 		t.Helper()
-		if _, err := settings.sync(ctx, project, key); err != nil {
+		if _, err := settings.sync(ctx, project, projectName, key); err != nil {
 			t.Fatal(err)
 		}
 	}
 	sync()
 	sync()
-	children := settings.children(source)
+	children := settings.children(projectName, source)
 	read := func(want *unstructured.Unstructured) *unstructured.Unstructured {
 		t.Helper()
 		obj := &unstructured.Unstructured{}
@@ -71,6 +88,41 @@ func TestConsumerPlacementLifecycle(t *testing.T) {
 	if read(children[0]).GetResourceVersion() != placement.GetResourceVersion() || read(children[1]).GetResourceVersion() != policy.GetResourceVersion() {
 		t.Fatal("idempotent sync rewrote children")
 	}
+	if err := unstructured.SetNestedField(policy.Object, false, "spec", "propagateDeps"); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.Hub.Update(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	settings.Member = "new-member"
+	settings.Domain = "new.invalid"
+	sync()
+	policy = read(children[1])
+	members, _, _ := unstructured.NestedStringSlice(policy.Object, "spec", "placement", "clusterAffinity", "clusterNames")
+	if !reflect.DeepEqual(members, []string{"new-member"}) || read(children[0]).GetAnnotations()[projectionHostname] != placement.GetName()+".new.invalid" {
+		t.Fatal("failed to retarget")
+	}
+	if _, exists, _ := unstructured.NestedBool(policy.Object, "spec", "propagateDeps"); !exists {
+		t.Fatal("dropped defaulted field")
+	}
+	sync()
+	if read(children[1]).GetResourceVersion() != policy.GetResourceVersion() {
+		t.Fatal("churn after defaulting")
+	}
+	original := settings
+	if mode == "changed-filter" {
+		settings.Project = "new-project"
+	}
+	if mode == "disabled" {
+		settings = ConsumerPlacement{Hub: original.Hub}
+		sync()
+		sync()
+		sync()
+		live := &connect.ConnectGatewayPlacement{}
+		if err := project.Get(ctx, key, live); err != nil || len(live.Finalizers) != 0 {
+			t.Fatalf("disabled did not drain: %v", err)
+		}
+	}
 	if err := project.Delete(ctx, source); err != nil {
 		t.Fatal(err)
 	}
@@ -85,6 +137,7 @@ func TestConsumerPlacementLifecycle(t *testing.T) {
 			t.Fatalf("old child not removed: %v", err)
 		}
 	}
+	settings = original
 	source.UID = "source-two"
 	source.ResourceVersion = ""
 	if err := project.Create(ctx, source); err != nil {
@@ -92,7 +145,7 @@ func TestConsumerPlacementLifecycle(t *testing.T) {
 	}
 	sync()
 	sync()
-	newChildren := settings.children(source)
+	newChildren := settings.children(projectName, source)
 	if read(newChildren[0]).GetName() == placement.GetName() {
 		t.Fatal("new source reused old identity")
 	}
@@ -101,14 +154,19 @@ func TestConsumerPlacementLifecycle(t *testing.T) {
 	if err := settings.Hub.Update(ctx, foreign); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := settings.sync(ctx, project, key); err == nil {
+	settings.Domain = "drift.invalid"
+	beforeCollision := read(newChildren[0]).GetResourceVersion()
+	if _, err := settings.sync(ctx, project, projectName, key); err == nil {
 		t.Fatal("accepted foreign policy")
+	}
+	if read(newChildren[0]).GetResourceVersion() != beforeCollision {
+		t.Fatal("repaired placement despite policy collision")
 	}
 	if err := project.Delete(ctx, source); err != nil {
 		t.Fatal(err)
 	}
 	sync()
-	if _, err := settings.sync(ctx, project, key); err == nil {
+	if _, err := settings.sync(ctx, project, projectName, key); err == nil {
 		t.Fatal("removed foreign policy")
 	}
 	if read(newChildren[1]).GetLabels()[projectionUID] != "another-source" {
@@ -117,7 +175,7 @@ func TestConsumerPlacementLifecycle(t *testing.T) {
 }
 
 func TestConsumerPlacementIsolation(t *testing.T) {
-	settings := ConsumerPlacement{Project: "project-a", SourceNamespace: "default", Gateway: "edge-unattended-canary", Location: "us-central-1"}
+	settings := ConsumerPlacement{Enabled: true, Project: "project-a", SourceNamespace: "default", Gateway: "edge-unattended-canary", Location: "us-central-1"}
 	selected := client.ObjectKey{Namespace: "default", Name: placementName(settings.Gateway, settings.Location)}
 	if !settings.selected("project-a", selected) {
 		t.Fatal("canary not selected")
@@ -136,7 +194,7 @@ func TestConsumerPlacementIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	project := fake.NewClientBuilder().WithScheme(scheme).WithObjects(source, gateway).Build()
-	if _, err := settings.sync(t.Context(), project, selected); err != nil {
+	if _, err := settings.sync(t.Context(), project, settings.Project, selected); err != nil {
 		t.Fatal(err)
 	}
 	if err := project.Get(t.Context(), selected, source); err != nil || len(source.Finalizers) != 0 {
