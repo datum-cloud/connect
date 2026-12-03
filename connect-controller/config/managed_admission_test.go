@@ -14,6 +14,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -30,7 +31,7 @@ func TestManagedAdmissionDirectAPI(t *testing.T) {
 		}
 		t.Skip("real API requires KUBEBUILDER_ASSETS")
 	}
-	environment := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("base", "crd", "bases")}}
+	environment := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("base", "crd", "bases"), filepath.Join("components", "gateway-demand", "gatewayprovisioningrequests.yaml")}}
 	config, err := environment.Start()
 	if err != nil {
 		t.Fatal(err)
@@ -92,6 +93,9 @@ func TestManagedAdmissionDirectAPI(t *testing.T) {
 		return result
 	}
 	writer := actor("controller@service-project.identity.miloapis.com", "writer-incarnation", extra("service-project"))
+	t.Run("cell capacity admission", func(t *testing.T) {
+		testCellCapacityAdmission(t, admin, func(username string) client.Client { return actor(username, "", nil) })
+	})
 	denied := func(err error) bool {
 		return err != nil && (apierrors.IsForbidden(err) || apierrors.IsInvalid(err)) && strings.Contains(err.Error(), "ValidatingAdmissionPolicy 'connect-managed-service-scope'")
 	}
@@ -246,4 +250,77 @@ func TestManagedAdmissionDirectAPI(t *testing.T) {
 	await(func() bool {
 		return denied(writer.Create(ctx, endpoint("guard-failed", "service"), client.DryRunAll))
 	})
+}
+
+func testCellCapacityAdmission(t *testing.T, admin client.Client, actor func(string) client.Client) {
+	ctx := t.Context()
+	encoded, err := os.ReadFile(filepath.Join("components", "cell-capacity", "admission.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, manifest := range strings.Split(string(encoded), "\n---\n") {
+		resource := &unstructured.Unstructured{}
+		if err := yaml.Unmarshal([]byte(manifest), &resource.Object); err != nil {
+			t.Fatal(err)
+		}
+		if err := admin.Create(ctx, resource); err != nil {
+			t.Fatal(err)
+		}
+	}
+	namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "masque-system"}}
+	if err := admin.Create(ctx, namespace); err != nil {
+		t.Fatal(err)
+	}
+	request := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "connect.datumapis.com/v1alpha1", "kind": "GatewayProvisioningRequest", "metadata": map[string]any{"name": "sample", "namespace": namespace.Name}, "spec": map[string]any{"location": "central", "hostname": "test.example"}}}
+	cleanup := actor("system:serviceaccount:kube-system:namespace-controller")
+	delivery := actor("system:serviceaccount:karmada-agent-system:karmada-agent")
+	observer := actor("system:serviceaccount:masque-system:connect-cell-capacity")
+	operator := actor("drain-operator")
+	denied := func(err error) bool {
+		return apierrors.IsInvalid(err) && strings.Contains(err.Error(), "connect-cell-demand") || apierrors.IsForbidden(err) && strings.Contains(err.Error(), "connect-cell-demand")
+	}
+	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 15*time.Second, true, func(context.Context) (bool, error) {
+		return denied(cleanup.Create(ctx, request.DeepCopy(), client.DryRunAll)), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := delivery.Create(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	request.SetLabels(map[string]string{"test": "changed"})
+	request.Object["status"] = map[string]any{"phase": "Pending", "observedRequestUID": string(request.GetUID()), "observedGeneration": int64(1), "observedAt": time.Now().UTC().Format(time.RFC3339)}
+	for _, identity := range []client.Client{cleanup, operator, observer} {
+		if err := identity.Delete(ctx, request, client.DryRunAll); !denied(err) {
+			t.Fatalf("active delete: %v", err)
+		}
+		if err := identity.Update(ctx, request.DeepCopy(), client.DryRunAll); !denied(err) {
+			t.Fatalf("main resource update: %v", err)
+		}
+	}
+	for _, identity := range []client.Client{cleanup, operator, delivery} {
+		if err := identity.Status().Update(ctx, request.DeepCopy(), client.DryRunAll); !denied(err) {
+			t.Fatalf("status update: %v", err)
+		}
+	}
+	if err := observer.Status().Update(ctx, request.DeepCopy(), client.DryRunAll); err != nil {
+		t.Fatal(err)
+	}
+	if err := delivery.Delete(ctx, request, client.DryRunAll); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.Delete(ctx, namespace); err != nil {
+		t.Fatal(err)
+	}
+	if err := operator.Delete(ctx, request, client.DryRunAll); !denied(err) {
+		t.Fatalf("operator during termination: %v", err)
+	}
+	if err := cleanup.Delete(ctx, request, client.DryRunAll); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanup.DeleteAllOf(ctx, request, client.InNamespace(namespace.Name)); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.Get(ctx, client.ObjectKeyFromObject(request), request); !apierrors.IsNotFound(err) {
+		t.Fatalf("collection cleanup: %v", err)
+	}
 }

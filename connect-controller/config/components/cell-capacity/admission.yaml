@@ -1,0 +1,31 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: connect-cell-demand
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [connect.datumapis.com]
+        apiVersions: [v1alpha1]
+        resources: [gatewayprovisioningrequests, gatewayprovisioningrequests/status]
+        operations: [CREATE, UPDATE, DELETE]
+  validations:
+    - expression: request.namespace == 'masque-system'
+      message: Demand is restricted to the member runtime namespace.
+    - expression: >-
+        has(request.subResource) && request.subResource == 'status'
+          ? request.userInfo.username == 'system:serviceaccount:masque-system:connect-cell-capacity'
+          : request.userInfo.username == 'system:serviceaccount:karmada-agent-system:karmada-agent'
+            || ((!has(request.subResource) || request.subResource == '') && request.operation == 'DELETE'
+                && request.userInfo.username == 'system:serviceaccount:kube-system:namespace-controller'
+                && namespaceObject != null && has(namespaceObject.metadata.deletionTimestamp))
+      message: Only member delivery may manage demand, the namespace controller may delete during namespace termination, and only the local observer may write status.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: connect-cell-demand
+spec:
+  policyName: connect-cell-demand
+  validationActions: [Deny]

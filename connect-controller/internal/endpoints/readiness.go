@@ -95,6 +95,29 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 		}
 		acks[ack.InstanceName] = ack
 	}
+	listener, err := d.listener(ctx, endpoint)
+	if err != nil {
+		return err
+	}
+	return d.verifyBackends(ctx, endpoint, listener, func(instance *unstructured.Unstructured, lease *coordinationv1.Lease, now time.Time) (time.Time, error) {
+		ack, exists := acks[instance.GetName()]
+		if !exists || !ack.LastHeartbeatTime.After(instance.GetCreationTimestamp().Time) || !ack.LastHeartbeatTime.After(lease.Spec.AcquireTime.Time) || ack.LastHeartbeatTime.After(now) || now.Sub(ack.LastHeartbeatTime.Time) > 10*time.Second || !ack.matchesRevision(endpoint, delivered, enabled) {
+			return time.Time{}, fmt.Errorf("provider has not acknowledged current registration")
+		}
+		if enabled {
+			if ack.State != "Applied" || ack.ForwardingStopped {
+				return time.Time{}, fmt.Errorf("provider certificate not applied")
+			}
+		} else if ack.State != "Disabled" || !ack.ForwardingStopped {
+			return time.Time{}, fmt.Errorf("provider forwarding has not stopped")
+		}
+		return ack.LastHeartbeatTime.Time, nil
+	})
+}
+
+func (d *KubernetesDriver) verifyBackends(ctx context.Context, endpoint *connect.ConnectEndpoint, listener *unstructured.Unstructured, evidence func(*unstructured.Unstructured, *coordinationv1.Lease, time.Time) (time.Time, error)) error {
+	cell := d.Cells[endpoint.Spec.Assignment.Cell]
+	heartbeats := map[string]time.Time{}
 	instances := &unstructured.UnstructuredList{}
 	instances.SetGroupVersionKind(schema.GroupVersionKind{Group: registrationGVK.Group, Version: registrationGVK.Version, Kind: "EdgeInstanceList"})
 	if err := cell.List(ctx, instances, client.InNamespace(d.RuntimeNamespace)); err != nil {
@@ -136,23 +159,17 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 		if !ownerMatches || lease.UID == "" || lease.Annotations["galactic.datumapis.com/edge-pod-uid"] != podUID || lease.Annotations["galactic.datumapis.com/edge-released"] == "true" || lease.Spec.RenewTime == nil || lease.Spec.LeaseDurationSeconds == nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" || lease.Spec.RenewTime.After(now) || !now.Before(lease.Spec.RenewTime.Add(time.Duration(*lease.Spec.LeaseDurationSeconds)*time.Second)) {
 			return fmt.Errorf("provider membership is not fresh")
 		}
-		ack, exists := acks[instance.GetName()]
-		if !exists || !ack.LastHeartbeatTime.After(created.Time) || !ack.LastHeartbeatTime.After(lease.Spec.AcquireTime.Time) || ack.LastHeartbeatTime.After(now) || now.Sub(ack.LastHeartbeatTime.Time) > 10*time.Second || !ack.matchesRevision(endpoint, delivered, enabled) {
-			return fmt.Errorf("provider has not acknowledged current registration")
+		stamp, err := evidence(&instance, lease, now)
+		if err != nil {
+			return err
 		}
-		if enabled {
-			if ack.State != "Applied" || ack.ForwardingStopped {
-				return fmt.Errorf("provider certificate not applied")
-			}
-		} else if ack.State != "Disabled" || !ack.ForwardingStopped {
-			return fmt.Errorf("provider forwarding has not stopped")
-		}
+		heartbeats[instance.GetName()] = stamp
 		fenced[instance.GetName()] = instance
 	}
 	if relevant == 0 {
 		return fmt.Errorf("no relevant provider instances")
 	}
-	return d.listenerBackends(ctx, endpoint, fenced, acks)
+	return d.listenerBackends(ctx, endpoint, listener, fenced, heartbeats)
 }
 
 func (ack InstanceAck) matchesRevision(view, delivered *connect.ConnectEndpoint, enabled bool) bool {
