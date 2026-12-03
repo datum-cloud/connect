@@ -27,14 +27,24 @@ clusters: [{name: hub, cluster: {server: https://hub.invalid}}]
 	}
 }
 
-func TestManagedEndpointStartupRequiresWithdrawalEvidence(t *testing.T) {
+// Without a withdrawal provider, startup proceeds to the ordinary flag checks;
+// retirement and reuse are fenced inside the reconciler instead.
+func TestManagedEndpointStartupWithoutWithdrawalProvider(t *testing.T) {
+	const remainingFlagsError = "managed endpoints require explicit project, certificate, Karmada and configuration flags"
 	for _, options := range []endpointFlags{{Enabled: true, OrdinaryDNS01: true}, {Enabled: true, CertificateWriterUID: "writer-uid"}} {
-		if _, err := options.setup(nil, nil, nil); err == nil || err.Error() != "managed endpoints require an authoritative DNS withdrawal observer; none is configured" {
+		if _, err := options.setup(nil, nil, nil); err == nil || err.Error() != remainingFlagsError {
 			t.Fatalf("ordinary=%v: startup error: %v", options.OrdinaryDNS01, err)
 		}
 	}
 	if _, err := (endpointFlags{}).setup(nil, nil, nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStagingWithdrawalProviderRemainsZoneFenced(t *testing.T) {
+	options := endpointFlags{Enabled: true, OrdinaryDNS01: true, WithdrawalProviderKey: "key", WithdrawalReceipt: "/receipt", Domain: "connect.example.test", Zone: "connect.example.test"}
+	if _, err := options.setup(nil, nil, nil); err == nil || err.Error() != "staging withdrawal requires the acceptance zone" {
+		t.Fatalf("startup error: %v", err)
 	}
 }
 

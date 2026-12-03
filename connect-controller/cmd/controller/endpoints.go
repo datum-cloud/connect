@@ -16,6 +16,7 @@ import (
 	"go.datum.net/connect-controller/internal/endpointprobe"
 	"go.datum.net/connect-controller/internal/endpoints"
 	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
 	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
@@ -119,8 +120,11 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		}
 		options.observeWithdrawal = observer
 	}
+	// Without withdrawal evidence the reconciler still issues, serves and renews
+	// endpoints. Cleanup stops after disabling the endpoint and deleting its DNS
+	// records, so a retired hostname is never released or reused.
 	if options.observeWithdrawal == nil {
-		return nil, fmt.Errorf("managed endpoints require an authoritative DNS withdrawal observer; none is configured")
+		ctrl.Log.Info("managed endpoints running without a DNS withdrawal provider; endpoint retirement and hostname reuse stay pending")
 	}
 	if options.ProjectConfig == "" || options.Namespace == "" || options.Domain == "" || options.Zone == "" || options.KarmadaConfig == "" || options.CertificateConfig == "" || options.CertificateNamespace == "" || options.ConfigFile == "" {
 		return nil, fmt.Errorf("managed endpoints require explicit project, certificate, Karmada and configuration flags")

@@ -267,7 +267,12 @@ create credentials, change RBAC or add flags; Infra supplies those separately.
 --certificate-namespace=<central-certificate-secret-namespace>
 --endpoint-runtime-namespace=masque-system
 --endpoint-config=<operator-config.json>
+--endpoint-ordinary-dns01 | --certificate-writer-uid=<writer-uid>  (exactly one)
+--endpoint-probe-ca, --endpoint-probe-client-cert, --endpoint-probe-client-key  (when probeURL is set)
 ```
+
+`--staging-withdrawal-provider-key` and `--staging-withdrawal-receipt` are
+optional; see the retirement paragraph below.
 
 `--endpoint-provisioning=false` stops new reservation creation/reactivation,
 not renewal or cleanup. Configuration shape (all values operator supplied):
@@ -343,7 +348,10 @@ coverage, history or continuity must return an error. Kubernetes NotFound,
 recursive lookups and a configured drain duration are not this evidence.
 Cleanup persists the deadline, never shortens it within an epoch, and checks
 again before destructive cleanup, retirement and reuse. There is currently no
-production provider for this contract: deletion remains pending, not qualified.
+production provider for this contract. The controller starts without one:
+issuance, serving and renewal proceed, while cleanup stops at the `Withdraw`
+step after disable and DNS removal. Delivery, certificate and hostname are kept,
+and the hostname is never reactivated or reused.
 Probe connections dial each pinned IP directly (no DNS redial or proxy) with
 the endpoint hostname as TLS ServerName and HTTP authority. Every family must
 pass fresh H3 and H2 checks. This is a reachability check, not a fallback test or
@@ -399,12 +407,13 @@ only operator-provisioned named ledgers, never endpoint fences.
 
 ## Validation and release gates
 
-Keep `--endpoint-provisioning=false` until infra qualifies all three cleanup and
-delivery gates:
+Outside staging, keep `--endpoint-provisioning=false` until infra qualifies all
+three cleanup and delivery gates. Staging may provision before the first gate,
+accepting that deleted endpoints keep their key and hostname:
 
-- Wire the controller's `ObserveWithdrawal` to authoritative DNS evidence. It is
-  currently unset: cleanup fails closed at DNS drain and cannot release the key
-  or hostname. A successful reachability probe is not proof of withdrawal.
+- Wire the controller's `ObserveWithdrawal` to authoritative DNS evidence.
+  Without it, cleanup fails closed at DNS drain and cannot release the key or
+  hostname. A successful reachability probe is not proof of withdrawal.
 - Use a key-free deletion receipt or limit the cell reader's Secret GET to the
   exact inventoried names. The current cleanup reads the Secret; this repo does
   not establish the deployed reader's RBAC scope.

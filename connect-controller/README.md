@@ -6,8 +6,11 @@ bindings; the Rust daemon and `datumctl` plugin consume the binding API.
 
 ## Shared managed endpoints
 
-Leave `--managed-endpoints` off unless the provider evidence path and the serving
-scope have been qualified. The optional staging observer is fenced to project
+`--managed-endpoints` does not need a DNS withdrawal provider to start. Without
+one, endpoints are still issued, served and renewed. Cleanup disables the
+endpoint and deletes its DNS records, then stops: the delivered key, certificate
+and hostname are kept and the hostname is never reused. Accept that before
+enabling provisioning. The optional staging observer is fenced to project
 `connect-managed-e2e-staging`, host `cp-53a4ae5dfe89c5aea13e6b07088da2306597c4c6.connect.datum-staging.net`,
 and zone/domain `connect.datum-staging.net`. Its fence limits withdrawal evidence,
 not issuance or serving. It cannot qualify other managed hostnames.

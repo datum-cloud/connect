@@ -3,6 +3,7 @@ package endpoints
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -77,6 +78,64 @@ func TestWithdrawalRestartAndReappearance(t *testing.T) {
 	step("Delivery", false)
 	now = endpoint.Status.DNSDrainUntil.Time
 	step("Certificate", false)
+}
+
+// Staging runs without a withdrawal provider: endpoints must still become Ready
+// and renew, while cleanup stops after disable and DNS removal and the hostname
+// is never released for reuse.
+func TestNoWithdrawalProviderServesButNeverReleases(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	endpoint := endpointFixture()
+	endpoint.Name = Name(endpoint.Spec.CustomerProjectUID, endpoint.Spec.GatewayUID, endpoint.Spec.Metro)
+	project := projectFixture(t, endpoint)
+	key := client.ObjectKeyFromObject(endpoint)
+	driver := &driverFixture{removed: true, certificate: Certificate{Revision: "first", NotAfter: now.Add(24 * time.Hour)}}
+	reconciler := &Reconciler{Project: project, Driver: driver, Now: func() time.Time { return now }, ExpiryMargin: 5 * time.Minute, DNSDrain: time.Minute}
+	for range 3 {
+		if err := reconciler.Reconcile(ctx, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := project.Get(ctx, key, endpoint); err != nil || !Ready(endpoint, now, reconciler.ExpiryMargin) {
+		t.Fatal("endpoint not ready without a withdrawal provider", err, endpoint.Status)
+	}
+	driver.certificate = Certificate{Revision: "renewed", NotAfter: now.Add(48 * time.Hour)}
+	for range 2 {
+		if err := reconciler.Reconcile(ctx, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := project.Get(ctx, key, endpoint); err != nil || !Ready(endpoint, now, reconciler.ExpiryMargin) || endpoint.Status.CertificateRevision != "renewed" {
+		t.Fatal("renewal blocked without a withdrawal provider", err, endpoint.Status)
+	}
+	endpoint.Spec.Lifecycle = "Deleting"
+	if err := project.Update(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	driver.calls = nil
+	for range 4 {
+		_ = reconciler.Reconcile(ctx, key)
+	}
+	if err := project.Get(ctx, key, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	if endpoint.Spec.Lifecycle != "Deleting" || endpoint.Status.CleanupStep != "Withdraw" {
+		t.Fatal("cleanup passed DNS drain without evidence", endpoint.Spec.Lifecycle, endpoint.Status.CleanupStep)
+	}
+	for _, want := range []string{"disable", "stopped", "withdraw"} {
+		if !slices.Contains(driver.calls, want) {
+			t.Fatalf("cleanup skipped %s: %v", want, driver.calls)
+		}
+	}
+	for _, forbidden := range []string{"remove-delivery", "remove-certificate"} {
+		if slices.Contains(driver.calls, forbidden) {
+			t.Fatalf("cleanup ran %s without evidence: %v", forbidden, driver.calls)
+		}
+	}
+	if _, err := Reserve(ctx, project, endpoint.Namespace, "connect.example.test", endpoint.Spec); err == nil {
+		t.Fatal("draining reservation reactivated")
+	}
 }
 
 func TestLegacyCleanupWithoutAuthorityCannotRelease(t *testing.T) {
