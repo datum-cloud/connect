@@ -43,6 +43,14 @@ func main() {
 	managedEndpoints.register()
 	var discoveryKubeconfig, projectKubeconfig, providerProject string
 	var internalServiceDiscovery bool
+	var placement controller.ConsumerPlacement
+	var projectPlacements bool
+	flag.BoolVar(&projectPlacements, "consumer-gateway-placement", false, "project engaged consumer gateway placements to a single Karmada member")
+	flag.StringVar(&placement.Project, "placement-project", "", "exact consumer project enabled for placement delivery")
+	flag.StringVar(&placement.SourceNamespace, "placement-source-namespace", "", "exact consumer namespace enabled for placement delivery")
+	flag.StringVar(&placement.Gateway, "placement-gateway", "", "exact consumer gateway enabled for placement delivery")
+	flag.StringVar(&placement.Location, "placement-location", "", "exact source Location enabled for placement delivery")
+	flag.StringVar(&placement.Member, "placement-member", "", "Karmada member assigned to the enabled Location")
 	flag.StringVar(&discoveryKubeconfig, "discovery-kubeconfig", "", "kubeconfig for Milo project discovery (defaults to in-cluster credentials)")
 	flag.StringVar(&projectKubeconfig, "project-kubeconfig", "", "kubeconfig template for project control planes (defaults to in-cluster credentials)")
 	flag.StringVar(&providerProject, "provider-project", "datum-cloud", "project that owns the Connect ServiceConsumer records")
@@ -161,6 +169,27 @@ func main() {
 		os.Exit(1)
 	}
 
+	if projectPlacements {
+		placement.Domain = managedEndpoints.Domain
+		if err := placement.Validate(); err != nil || managedEndpoints.KarmadaConfig == "" {
+			ctrl.Log.Error(err, "consumer placement requires valid project, location, member, endpoint domain and explicit Karmada kubeconfig")
+			os.Exit(1)
+		}
+		hubConfig, err := restConfig(managedEndpoints.KarmadaConfig)
+		if err != nil {
+			ctrl.Log.Error(err, "load placement hub config")
+			os.Exit(1)
+		}
+		placement.Hub, err = client.New(hubConfig, client.Options{Scheme: scheme})
+		if err != nil {
+			ctrl.Log.Error(err, "create placement hub client")
+			os.Exit(1)
+		}
+		if err := placement.Setup(consumerManager); err != nil {
+			ctrl.Log.Error(err, "setup consumer gateway placements")
+			os.Exit(1)
+		}
+	}
 	ctx := ctrl.SetupSignalHandler()
 	go func() {
 		if err := consumer.WaitProviderProjectReady(ctx, discoveryConfig, providerProject); err != nil {
