@@ -94,6 +94,13 @@ func (s *Service) syncPresence(ctx context.Context, endpoint *connect.ConnectEnd
 	if string(gateway.UID) != endpoint.Spec.GatewayUID || gateway.DeletionTimestamp != nil {
 		return fmt.Errorf("gateway identity changed")
 	}
+	gone, err := demandLocationGone(ctx, project, gateway, endpoint.Spec.Metro)
+	if err != nil {
+		return err
+	}
+	if gone {
+		return fmt.Errorf("gateway no longer selects Location %s for managed demand", endpoint.Spec.Metro)
+	}
 	networks, err := s.PresenceNetworks(ctx, project, gateway)
 	if err != nil {
 		return err
