@@ -38,6 +38,10 @@ pub enum Error {
         reason: String,
         fields: String,
     },
+    /// Admission quota denied a create. Quota admission runs before the
+    /// storage AlreadyExists check, so this can also mask a 409.
+    #[error("project quota exceeded for {0}; delete unused resources or request a higher limit")]
+    QuotaExceeded(String),
     #[error("resource is not owned by this Connector: {0}")]
     Ownership(String),
     #[error("{0}")]
@@ -118,6 +122,21 @@ fn validate_ipv6_prefix(value: &str) -> std::result::Result<(), ()> {
     Ok(())
 }
 
+fn checked_legacy_gateway(gateway: Value, network: &str, location: &str) -> Result<Value> {
+    let name = network_gateway_name(network, location);
+    if gateway["metadata"]["name"] != name
+        || gateway["spec"]["networkRef"] != network
+        || gateway["spec"]["contractVersion"] == "managed-network-v1"
+    {
+        return Err(Error::Ownership(name));
+    }
+    let actual = string(&gateway, "/spec/locationRef")?;
+    if actual != location {
+        tracing::warn!(gateway = %name, network, location, gateway_location = %actual, "reusing gateway at its corrected location");
+    }
+    Ok(gateway)
+}
+
 fn network_gateway_name(network: &str, location: &str) -> String {
     let hash = sha2::Sha256::digest(format!("{network}/{location}").as_bytes());
     let suffix = hex::encode(&hash[..5]);
@@ -180,6 +199,8 @@ impl CloudConnector {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
+            // Identify the client to the API server.
+            .user_agent(crate::http_user_agent::datum_http_user_agent())
             .build()?;
         Ok(Self {
             tokens: TokenProvider::new(credentials, client.clone()),
@@ -573,6 +594,11 @@ impl CloudConnector {
             }
             let gateway = if let Some(gateway) = matches.into_iter().next() {
                 gateway
+            } else if let Some(existing) = self
+                .connect_get("connectgateways", &network_gateway_name(network, &location))
+                .await?
+            {
+                checked_legacy_gateway(existing, network, &location)?
             } else {
                 self.create_network_gateway(network, &location, &network_object)
                     .await?
@@ -899,7 +925,14 @@ impl CloudConnector {
             stage = "gateway_create",
             "creating ConnectGateway for project network"
         );
-        self.connect_create("connectgateways", &desired).await
+        let gateway = match self.connect_create("connectgateways", &desired).await {
+            Err(error @ Error::QuotaExceeded(_)) => self
+                .connect_get("connectgateways", &name)
+                .await?
+                .ok_or(error)?,
+            result => result?,
+        };
+        checked_legacy_gateway(gateway, network, location)
     }
 
     pub async fn leave_gateway_network(&self, network: &str) -> Result<bool> {
@@ -1019,6 +1052,26 @@ impl CloudConnector {
                     .strip_prefix(&self.base)
                     .unwrap_or("control-plane resource");
                 tracing::warn!(%method, resource, status, "control_plane_request_rejected");
+                if status == 403 && method == Method::POST {
+                    let body = bounded_body(response).await?;
+                    let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let quota = value["message"].as_str().is_some_and(|message| {
+                        message.split(": ").any(|part| {
+                            part == "exceeded quota"
+                                || part.starts_with(
+                                    "You've reached your quota for this resource type.",
+                                )
+                                || part.starts_with(
+                                    "You've reached your quota for this resource type (",
+                                )
+                        })
+                    });
+                    return Err(if quota {
+                        Error::QuotaExceeded(resource.to_owned())
+                    } else {
+                        Error::Api(status)
+                    });
+                }
                 if status == 422 {
                     // Only return bounded field paths and reason identifiers. Kubernetes
                     // messages can echo rejected values, so never expose raw response bodies.
