@@ -37,7 +37,7 @@ func TestDemandHubRoles(t *testing.T) {
 	if runtime.Kind != "Role" || runtime.Namespace != "masque-system" || !reflect.DeepEqual(runtime.Rules, []rbac.PolicyRule{
 		rule("connect.datumapis.com", "gatewayprovisioningrequests", "get", "create", "update", "delete"),
 		rule("policy.karmada.io", "propagationpolicies", "get", "create", "update", "delete"),
-		rule("", "secrets", "create", "update", "delete"),
+		rule("", "secrets", "get", "create", "update", "delete"),
 	}) {
 		t.Fatalf("unexpected runtime permissions: %+v", runtime)
 	}

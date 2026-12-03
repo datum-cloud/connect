@@ -165,12 +165,27 @@ spec:
       expression: >-
         variables.target != 'connect.datumapis.com/gatewayprovisioningrequests' || (
           variables.obj.metadata.name.matches('^ce-[0-9a-f]{40}$') &&
-          has(variables.obj.spec) && variables.obj.spec.size() == 2 &&
-          variables.obj.spec.all(k, k in ['location', 'hostname']) &&
+          has(variables.obj.spec) &&
+          variables.obj.spec.all(k, k in ['location', 'hostname', 'revision', 'certificateRef']) &&
+          has(variables.obj.spec.location) && has(variables.obj.spec.hostname) &&
           variables.obj.spec.location.matches('^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$') &&
           variables.obj.spec.hostname.matches('^gw-[0-9a-f]{40}[.]') &&
           variables.obj.spec.hostname.endsWith('.' + variables.domain) &&
           variables.obj.spec.hostname.size() == 44 + variables.domain.size())
+
+    # Mirrors the request CRD's certificate contract so admission agrees with it
+    # whether or not the installed CRD already declares these optional fields.
+    - message: GatewayProvisioningRequest certificate reference must name the request's own revision Secret and carry a revision.
+      reason: Forbidden
+      expression: >-
+        variables.target != 'connect.datumapis.com/gatewayprovisioningrequests' || request.operation == 'DELETE' || (
+          (!has(object.spec.revision) || (type(object.spec.revision) == int && object.spec.revision >= 1)) &&
+          (!has(object.spec.certificateRef) || (
+            has(object.spec.revision) &&
+            object.spec.certificateRef.size() == 2 &&
+            has(object.spec.certificateRef.name) && has(object.spec.certificateRef.revision) &&
+            object.spec.certificateRef.revision.matches('^[0-9a-f]{64}$') &&
+            object.spec.certificateRef.name == object.metadata.name + '-' + object.spec.certificateRef.revision)))
 
     - message: PropagationPolicy must place only its same-named request and that endpoint's TLS Secrets on exactly one gateway cluster in the Location.
       reason: Forbidden
@@ -224,11 +239,16 @@ spec:
         variables.target != 'policy.karmada.io/propagationpolicies' || request.operation != 'UPDATE' ||
         object.spec.placement.clusterAffinity == oldObject.spec.placement.clusterAffinity
 
-    - message: Update may not change a GatewayProvisioningRequest's Location or hostname.
+    - message: Update may change only a GatewayProvisioningRequest's revision and certificate reference, and only forward.
       reason: Forbidden
       expression: >-
-        variables.target != 'connect.datumapis.com/gatewayprovisioningrequests' || request.operation != 'UPDATE' ||
-        object.spec == oldObject.spec
+        variables.target != 'connect.datumapis.com/gatewayprovisioningrequests' || request.operation != 'UPDATE' || (
+          object.spec.location == oldObject.spec.location &&
+          object.spec.hostname == oldObject.spec.hostname &&
+          (!has(oldObject.spec.revision) || (has(object.spec.revision) && object.spec.revision >= oldObject.spec.revision)) &&
+          ((has(object.spec.certificateRef) == has(oldObject.spec.certificateRef) &&
+              (!has(object.spec.certificateRef) || object.spec.certificateRef == oldObject.spec.certificateRef)) ||
+            (has(object.spec.revision) && (!has(oldObject.spec.revision) || object.spec.revision > oldObject.spec.revision))))
 
     - message: Endpoint Secret must be a kubernetes.io/tls Secret named for its certificate revision.
       reason: Forbidden

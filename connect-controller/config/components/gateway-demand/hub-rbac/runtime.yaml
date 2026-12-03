@@ -10,8 +10,8 @@ rules:
   - apiGroups: [policy.karmada.io]
     resources: [propagationpolicies]
     verbs: [get, create, update, delete]
-  # Endpoint certificate delivery. No get or list: RBAC cannot narrow reads to
-  # the controller's own Secrets, and admission does not see reads.
+  # Endpoint certificate delivery. get lets the controller read before create
+  # and confirm deletion; no list or watch. Admission limits writes.
   - apiGroups: [""]
     resources: [secrets]
-    verbs: [create, update, delete]
+    verbs: [get, create, update, delete]

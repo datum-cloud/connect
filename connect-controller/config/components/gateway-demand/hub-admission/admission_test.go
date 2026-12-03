@@ -86,6 +86,15 @@ func request(namespace, name string, spec object, extra object) object {
 
 func requestSpec(host string) object { return object{"location": "dfw", "hostname": host} }
 
+// certified adds the certificate contract fields the cell agent PR adds to the request CRD.
+func certified(spec object, revision int, name, digest string) object {
+	spec["revision"] = revision
+	if digest != "" {
+		spec["certificateRef"] = object{"name": name + "-" + digest, "revision": digest}
+	}
+	return spec
+}
+
 func requestSelector(name string) object {
 	return object{"apiVersion": "connect.datumapis.com/v1alpha1", "kind": "GatewayProvisioningRequest", "namespace": "masque-system", "name": name}
 }
@@ -314,7 +323,42 @@ func TestDemandHubAdmission(t *testing.T) {
 	deny("request with nested hostname", create(requests, request("masque-system", endpoint, requestSpec("gw-"+strings.Repeat("c", 40)+".x."+domain), nil)), "GatewayProvisioningRequest must name")
 	deny("request with wrong name", create(requests, request("masque-system", "demo", requestSpec(hostname), nil)), "GatewayProvisioningRequest must name")
 	deny("request with labels", create(requests, request("masque-system", endpoint, requestSpec(hostname), object{"labels": object{"team": "x"}})), "may not set labels")
-	deny("request hostname change", replace(requests, endpoint, "", request("masque-system", endpoint, requestSpec("gw-"+strings.Repeat("d", 40)+"."+domain), nil)), "immutable")
+	deny("request hostname change with shipped CRD", replace(requests, endpoint, "", request("masque-system", endpoint, requestSpec("gw-"+strings.Repeat("d", 40)+"."+domain), nil)), "immutable")
+
+	// Drop the request CRD's own rules and pruning so admission alone is
+	// shown to enforce the certificate contract, whichever CRD is installed.
+	must("", "patch", "crd", "gatewayprovisioningrequests.connect.datumapis.com", "--type=json", "-p",
+		`[{"op":"replace","path":"/spec/versions/0/schema/openAPIV3Schema","value":{"type":"object","x-kubernetes-preserve-unknown-fields":true}}]`)
+	first, second := strings.Repeat("1", 64), strings.Repeat("2", 64)
+	must(encode(request("masque-system", other, certified(requestSpec(hostname), 2, other, first), nil)), "replace", "-f", "-")
+	allow("set first certificate reference", replace(requests, endpoint, "", request("masque-system", endpoint, certified(requestSpec(hostname), 1, endpoint, first), nil)))
+	fresh := "ce-" + strings.Repeat("d", 40)
+	allow("create with certificate reference", create(requests, request("masque-system", fresh, certified(requestSpec(hostname), 1, fresh, first), nil)))
+	allow("rotate certificate reference", replace(requests, other, "", request("masque-system", other, certified(requestSpec(hostname), 3, other, second), nil)))
+	allow("withdraw certificate reference", replace(requests, other, "", request("masque-system", other, certified(requestSpec(hostname), 3, other, ""), nil)))
+	allow("bump revision only", replace(requests, other, "", request("masque-system", other, certified(requestSpec(hostname), 3, other, first), nil)))
+	const forward = "Update may change only"
+	const contract = "certificate reference must name"
+	deny("request hostname change", replace(requests, other, "", request("masque-system", other, certified(requestSpec("gw-"+strings.Repeat("d", 40)+"."+domain), 3, other, first), nil)), forward)
+	deny("request location change", replace(requests, other, "", request("masque-system", other, certified(object{"location": "ord", "hostname": hostname}, 3, other, first), nil)), forward)
+	deny("revision decreased", replace(requests, other, "", request("masque-system", other, certified(requestSpec(hostname), 1, other, first), nil)), forward)
+	deny("revision removed", replace(requests, other, "", request("masque-system", other, requestSpec(hostname), nil)), forward)
+	deny("rotation without higher revision", replace(requests, other, "", request("masque-system", other, certified(requestSpec(hostname), 2, other, second), nil)), forward)
+	deny("withdrawal without higher revision", replace(requests, other, "", request("masque-system", other, certified(requestSpec(hostname), 2, other, ""), nil)), forward)
+	unrevised := requestSpec(hostname)
+	unrevised["certificateRef"] = object{"name": endpoint + "-" + first, "revision": first}
+	deny("reference without revision", replace(requests, endpoint, "", request("masque-system", endpoint, unrevised, nil)), contract)
+	deny("reference to another request's Secret", replace(requests, endpoint, "", request("masque-system", endpoint, certified(requestSpec(hostname), 1, other, first), nil)), contract)
+	upper := certified(requestSpec(hostname), 1, endpoint, "")
+	upper["certificateRef"] = object{"name": endpoint + "-" + strings.ToUpper(strings.Repeat("a", 64)), "revision": strings.ToUpper(strings.Repeat("a", 64))}
+	deny("uppercase certificate digest", replace(requests, endpoint, "", request("masque-system", endpoint, upper, nil)), contract)
+	deny("zero revision", replace(requests, endpoint, "", request("masque-system", endpoint, certified(requestSpec(hostname), 0, endpoint, ""), nil)), contract)
+	extra := certified(requestSpec(hostname), 1, endpoint, first)
+	extra["certificateRef"].(object)["namespace"] = "elsewhere"
+	deny("reference with extra field", replace(requests, endpoint, "", request("masque-system", endpoint, extra, nil)), contract)
+	unknown := requestSpec(hostname)
+	unknown["listener"] = "x"
+	deny("request with unknown field", create(requests, request("masque-system", endpoint, unknown, nil)), "GatewayProvisioningRequest must name")
 
 	deny("policy selecting a foreign request", create(policies, policy(policySpec(placement("dfw"), requestSelector(other)))), "PropagationPolicy must place")
 	deny("policy selecting a second request", create(policies, policy(policySpec(placement("dfw"), requestSelector(endpoint), requestSelector(other)))), "PropagationPolicy must place")
