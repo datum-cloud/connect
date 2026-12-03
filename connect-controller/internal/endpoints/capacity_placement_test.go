@@ -3,6 +3,7 @@ package endpoints
 import (
 	"context"
 	"encoding/json"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -161,23 +162,23 @@ func TestMonitorCandidateLifecycle(t *testing.T) {
 				changes := make(chan struct{})
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				var current *reflectedCapacity
+				var current atomic.Pointer[reflectedCapacity]
 				done := make(chan error, 1)
 				go func() {
-					done <- readers.monitorCandidates(ctx, client.ObjectKeyFromObject(fixture.endpoint), clock.RealClock{}, changes, func(observation *reflectedCapacity) { current = observation })
+					done <- readers.monitorCandidates(ctx, client.ObjectKeyFromObject(fixture.endpoint), clock.RealClock{}, changes, current.Store)
 				}()
 				synctest.Wait()
 				time.Sleep(time.Second)
 				changes <- struct{}{}
 				synctest.Wait()
-				if current == nil {
+				if current.Load() == nil {
 					t.Fatal("expected fresh candidate")
 				}
 				switch scenario {
 				case "silence":
 					time.Sleep(time.Minute - time.Nanosecond)
 					synctest.Wait()
-					if current == nil {
+					if current.Load() == nil {
 						t.Fatal("expired early")
 					}
 					time.Sleep(time.Nanosecond)
@@ -218,7 +219,7 @@ func TestMonitorCandidateLifecycle(t *testing.T) {
 					changes <- struct{}{}
 				}
 				synctest.Wait()
-				if current != nil {
+				if current.Load() != nil {
 					t.Fatal("retained stale capacity")
 				}
 				cancel()
