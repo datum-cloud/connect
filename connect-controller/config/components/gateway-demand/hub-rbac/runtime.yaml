@@ -6,7 +6,12 @@ metadata:
 rules:
   - apiGroups: [connect.datumapis.com]
     resources: [gatewayprovisioningrequests]
-    verbs: [get, create, delete]
+    verbs: [get, create, update, delete]
   - apiGroups: [policy.karmada.io]
     resources: [propagationpolicies]
-    verbs: [get, create, delete]
+    verbs: [get, create, update, delete]
+  # Endpoint certificate delivery. No get or list: RBAC cannot narrow reads to
+  # the controller's own Secrets, and admission does not see reads.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create, update, delete]

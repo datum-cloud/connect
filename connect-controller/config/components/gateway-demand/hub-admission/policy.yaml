@@ -1,3 +1,7 @@
+# Confines the dedicated gateway-demand hub identity to the exact objects demand
+# mode writes. Every create, update, delete and connect by that identity on any
+# resource or subresource is matched; anything not listed below is denied even
+# if RBAC is later widened. The managed domain must be configured (see README).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -7,49 +11,263 @@ spec:
   matchConstraints:
     matchPolicy: Equivalent
     resourceRules:
-      - apiGroups: ['']
-        apiVersions: [v1]
+      - apiGroups: ['*']
+        apiVersions: ['*']
+        operations: [CREATE, UPDATE, DELETE, CONNECT]
+        resources: ['*/*']
+        scope: '*'
+    # Identity introspection is harmless and lets operators run auth can-i.
+    excludeResourceRules:
+      - apiGroups: [authorization.k8s.io]
+        apiVersions: ['*']
         operations: [CREATE]
-        resources: [namespaces]
-        scope: Cluster
-      - apiGroups: [networking.datumapis.com]
+        resources: [selfsubjectaccessreviews, selfsubjectrulesreviews]
+      - apiGroups: [authentication.k8s.io]
         apiVersions: ['*']
-        operations: [CREATE, DELETE]
-        resources: [networkbindings]
-        scope: Namespaced
-      - apiGroups: [connect.datumapis.com]
-        apiVersions: ['*']
-        operations: [CREATE, DELETE]
-        resources: [connectgatewayplacements, gatewayprovisioningrequests]
-        scope: Namespaced
-      - apiGroups: [policy.karmada.io]
-        apiVersions: ['*']
-        operations: [CREATE, DELETE]
-        resources: [propagationpolicies]
-        scope: Namespaced
+        operations: [CREATE]
+        resources: [selfsubjectreviews]
   matchConditions:
     - name: dedicated-hub-writer
       expression: request.userInfo.username == 'system:serviceaccount:masque-system:connect-gateway-demand'
+  variables:
+    # Set to the controller's --endpoint-domain without a trailing dot.
+    - name: domain
+      expression: "'UNCONFIGURED'"
+    # Must match --endpoint-runtime-namespace, the Role namespace and the account namespace.
+    - name: runtimeNamespace
+      expression: "'masque-system'"
+    - name: target
+      expression: request.resource.group + '/' + request.resource.resource
+    - name: subresource
+      expression: "has(request.subResource) ? request.subResource : ''"
+    - name: obj
+      expression: "request.operation == 'DELETE' ? oldObject : object"
+    - name: nonce
+      expression: "'connect.datumapis.com/create-attempt'"
+    - name: revision
+      expression: "'masque.galactic.datumapis.com/certificate-revision'"
   validations:
-    - message: Namespace must have Milo mapped namespace shape and routing labels.
+    - message: The managed gateway domain is not configured for gateway demand admission.
+      reason: Forbidden
       expression: >-
-        request.resource.resource != 'namespaces' || request.operation != 'CREATE' || (
-          object.metadata.name.startsWith('ns-') && object.metadata.name.size() > 3 &&
-          object.metadata.name != 'masque-system' &&
+        variables.domain != 'UNCONFIGURED' &&
+        variables.domain.matches('^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?([.][a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)+$')
+
+    - messageExpression: "'gateway demand may not ' + request.operation + ' ' + variables.target + (variables.subresource == '' ? '' : '/' + variables.subresource)"
+      reason: Forbidden
+      expression: >-
+        variables.subresource == '' && (
+          (variables.target == '/namespaces' && request.operation == 'CREATE') ||
+          (variables.target in ['connect.datumapis.com/connectgatewayplacements', 'networking.datumapis.com/networkbindings'] &&
+            request.operation in ['CREATE', 'DELETE']) ||
+          (variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', '/secrets'] &&
+            request.operation in ['CREATE', 'UPDATE', 'DELETE']))
+
+    - message: Deletes must be pinned to the observed UID and resourceVersion.
+      reason: Forbidden
+      expression: >-
+        request.operation != 'DELETE' || (
+          request.options != null && has(request.options.preconditions) &&
+          has(request.options.preconditions.uid) && has(request.options.preconditions.resourceVersion) &&
+          request.options.preconditions.uid == oldObject.metadata.uid &&
+          request.options.preconditions.resourceVersion == oldObject.metadata.resourceVersion)
+
+    - message: Runtime objects must live in the hub runtime namespace; presence objects in a Milo mapped namespace.
+      reason: Forbidden
+      expression: >-
+        variables.target == '/namespaces' ||
+        (variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', '/secrets'] &&
+          request.namespace == variables.runtimeNamespace) ||
+        (variables.target in ['connect.datumapis.com/connectgatewayplacements', 'networking.datumapis.com/networkbindings'] &&
+          request.namespace.matches('^ns-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'))
+
+    # Milo maps an upstream Namespace to ns-<upstream Namespace UID>. CEL cannot
+    # confirm the UID or labels against Milo; the controller refuses a namespace
+    # whose routing labels disagree with its own lookup, and the identity cannot
+    # update or delete namespaces.
+    - message: Namespace must have Milo mapped namespace shape and routing labels.
+      reason: Forbidden
+      expression: >-
+        variables.target != '/namespaces' || (
+          object.metadata.name.matches('^ns-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') &&
+          !has(object.metadata.annotations) &&
+          has(object.metadata.labels) &&
           object.metadata.labels.all(k, k in ['meta.datumapis.com/upstream-cluster-name',
             'meta.datumapis.com/upstream-namespace', 'kubernetes.io/metadata.name']) &&
+          'meta.datumapis.com/upstream-cluster-name' in object.metadata.labels &&
           object.metadata.labels['meta.datumapis.com/upstream-cluster-name'].matches('^cluster-.+$') &&
+          'meta.datumapis.com/upstream-namespace' in object.metadata.labels &&
           object.metadata.labels['meta.datumapis.com/upstream-namespace'] != '')
-    - message: Delete requires a mapped namespace, gateway placement controller and matching delete preconditions.
+
+    - message: Gateway placement must be a bare endpoint-named mirror of a gateway and Location.
+      reason: Forbidden
       expression: >-
-        request.resource.resource != 'networkbindings' || request.operation != 'DELETE' || (
-          request.namespace.startsWith('ns-') && request.namespace != 'masque-system' &&
-          oldObject != null &&
-          request.options.preconditions.uid == oldObject.metadata.uid &&
-          request.options.preconditions.resourceVersion == oldObject.metadata.resourceVersion &&
+        variables.target != 'connect.datumapis.com/connectgatewayplacements' || (
+          variables.obj.metadata.name.matches('^ce-[0-9a-f]{40}$') &&
+          !has(variables.obj.metadata.ownerReferences) &&
+          has(variables.obj.spec) && variables.obj.spec.size() == 2 &&
+          variables.obj.spec.all(k, k in ['gatewayRef', 'locationRef']) &&
+          variables.obj.spec.gatewayRef.matches('^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$') &&
+          variables.obj.spec.locationRef.matches('^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$') &&
+          (request.operation == 'DELETE' || (
+            !has(object.metadata.labels) && !has(object.metadata.finalizers) &&
+            (!has(object.metadata.annotations) || object.metadata.annotations.all(k, k == variables.nonce)))))
+
+    - message: Network binding must be a gateway presence claim controlled by one gateway placement.
+      reason: Forbidden
+      expression: >-
+        variables.target != 'networking.datumapis.com/networkbindings' || request.operation != 'CREATE' || (
+          object.metadata.name.matches('^ce-[0-9a-f]{40}$') &&
+          !has(object.metadata.finalizers) &&
+          has(object.metadata.labels) &&
+          object.metadata.labels.all(k, k in ['connect.datumapis.com/presence-manager',
+            'networking.datumapis.com/location', 'networking.datumapis.com/network']) &&
+          'connect.datumapis.com/presence-manager' in object.metadata.labels &&
+          object.metadata.labels['connect.datumapis.com/presence-manager'] == 'gateway' &&
+          has(object.metadata.annotations) && object.metadata.annotations.size() == 1 &&
+          'connect.datumapis.com/presence-network-uid' in object.metadata.annotations &&
+          object.metadata.annotations['connect.datumapis.com/presence-network-uid'] != '' &&
+          has(object.metadata.ownerReferences) && object.metadata.ownerReferences.size() == 1 &&
+          object.metadata.ownerReferences.all(ref,
+            ref.apiVersion == 'connect.datumapis.com/v1alpha1' && ref.kind == 'ConnectGatewayPlacement' &&
+            ref.name.matches('^ce-[0-9a-f]{40}$') && ref.uid != '' &&
+            has(ref.controller) && ref.controller &&
+            (!has(ref.blockOwnerDeletion) || !ref.blockOwnerDeletion)) &&
+          has(object.spec) && object.spec.size() == 3 &&
+          object.spec.all(k, k in ['network', 'location', 'consumer']) &&
+          object.spec.consumer.size() == 3 &&
+          object.spec.consumer.apiGroup == 'connect.datumapis.com' &&
+          object.spec.consumer.kind == 'ConnectGatewayPlacement' &&
+          object.spec.consumer.name == object.metadata.ownerReferences[0].name &&
+          object.spec.network.all(k, k == 'name' || (k == 'namespace' && object.spec.network.namespace == request.namespace)) &&
+          object.spec.network.name != '' &&
+          object.spec.location.all(k, k == 'name') &&
+          object.spec.location.name != '' &&
+          'networking.datumapis.com/location' in object.metadata.labels &&
+          object.metadata.labels['networking.datumapis.com/location'] == object.spec.location.name &&
+          (!('networking.datumapis.com/network' in object.metadata.labels) ||
+            object.metadata.labels['networking.datumapis.com/network'] == object.spec.network.name))
+
+    - message: Delete requires a gateway presence binding controlled by a gateway placement.
+      reason: Forbidden
+      expression: >-
+        variables.target != 'networking.datumapis.com/networkbindings' || request.operation != 'DELETE' || (
+          has(oldObject.metadata.labels) &&
+          'connect.datumapis.com/presence-manager' in oldObject.metadata.labels &&
           oldObject.metadata.labels['connect.datumapis.com/presence-manager'] == 'gateway' &&
+          has(oldObject.metadata.ownerReferences) &&
           oldObject.metadata.ownerReferences.exists(ref,
             has(ref.controller) && ref.controller && ref.apiVersion == 'connect.datumapis.com/v1alpha1' &&
             ref.kind == 'ConnectGatewayPlacement' && ref.uid != '' && ref.name.matches('^ce-[0-9a-f]{40}$')))
-    - message: Trusted live mapping and receipt authority is not installed; gateway demand remains locked.
-      expression: 'false'
+
+    - messageExpression: "'GatewayProvisioningRequest must name one Location and a hostname directly under ' + variables.domain"
+      reason: Forbidden
+      expression: >-
+        variables.target != 'connect.datumapis.com/gatewayprovisioningrequests' || (
+          variables.obj.metadata.name.matches('^ce-[0-9a-f]{40}$') &&
+          has(variables.obj.spec) && variables.obj.spec.size() == 2 &&
+          variables.obj.spec.all(k, k in ['location', 'hostname']) &&
+          variables.obj.spec.location.matches('^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$') &&
+          variables.obj.spec.hostname.matches('^gw-[0-9a-f]{40}[.]') &&
+          variables.obj.spec.hostname.endsWith('.' + variables.domain) &&
+          variables.obj.spec.hostname.size() == 44 + variables.domain.size())
+
+    - message: PropagationPolicy must place only its same-named request and that endpoint's TLS Secrets on exactly one gateway cluster in the Location.
+      reason: Forbidden
+      expression: >-
+        variables.target != 'policy.karmada.io/propagationpolicies' || (
+          variables.obj.metadata.name.matches('^ce-[0-9a-f]{40}$') &&
+          has(variables.obj.spec) &&
+          variables.obj.spec.all(k, k in ['priority', 'preemption', 'schedulerName', 'conflictResolution',
+            'resourceSelectors', 'placement', 'propagateDeps']) &&
+          (!has(variables.obj.spec.priority) || variables.obj.spec.priority == 0) &&
+          (!has(variables.obj.spec.preemption) || variables.obj.spec.preemption == 'Never') &&
+          (!has(variables.obj.spec.schedulerName) || variables.obj.spec.schedulerName == 'default-scheduler') &&
+          (!has(variables.obj.spec.conflictResolution) || variables.obj.spec.conflictResolution == 'Abort') &&
+          (!has(variables.obj.spec.propagateDeps) || variables.obj.spec.propagateDeps == false) &&
+          has(variables.obj.spec.resourceSelectors) &&
+          variables.obj.spec.resourceSelectors.size() >= 1 && variables.obj.spec.resourceSelectors.size() <= 8 &&
+          variables.obj.spec.resourceSelectors.exists_one(s, s.kind == 'GatewayProvisioningRequest') &&
+          variables.obj.spec.resourceSelectors.all(s,
+            s.all(k, k in ['apiVersion', 'kind', 'namespace', 'name']) &&
+            has(s.name) && (!has(s.namespace) || s.namespace == variables.runtimeNamespace) && (
+              (s.apiVersion == 'connect.datumapis.com/v1alpha1' && s.kind == 'GatewayProvisioningRequest' &&
+                s.name == variables.obj.metadata.name) ||
+              (s.apiVersion == 'v1' && s.kind == 'Secret' &&
+                s.name.matches('^ce-[0-9a-f]{40}-[0-9a-f]{64}$') &&
+                s.name.startsWith(variables.obj.metadata.name + '-')))) &&
+          has(variables.obj.spec.placement) &&
+          variables.obj.spec.placement.all(k, k in ['clusterAffinity', 'spreadConstraints', 'clusterTolerations']) &&
+          has(variables.obj.spec.placement.clusterAffinity) &&
+          variables.obj.spec.placement.clusterAffinity.all(k, k == 'labelSelector') &&
+          has(variables.obj.spec.placement.clusterAffinity.labelSelector) &&
+          variables.obj.spec.placement.clusterAffinity.labelSelector.all(k, k == 'matchLabels') &&
+          has(variables.obj.spec.placement.clusterAffinity.labelSelector.matchLabels) &&
+          variables.obj.spec.placement.clusterAffinity.labelSelector.matchLabels.size() == 2 &&
+          variables.obj.spec.placement.clusterAffinity.labelSelector.matchLabels.all(k,
+            (k == 'infra.datum.net/gateways' &&
+              variables.obj.spec.placement.clusterAffinity.labelSelector.matchLabels[k] == 'enabled') ||
+            (k == 'topology.datum.net/location' &&
+              variables.obj.spec.placement.clusterAffinity.labelSelector.matchLabels[k].matches('^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$'))) &&
+          has(variables.obj.spec.placement.spreadConstraints) &&
+          variables.obj.spec.placement.spreadConstraints.size() == 1 &&
+          variables.obj.spec.placement.spreadConstraints.all(c,
+            c.size() == 3 && c.spreadByField == 'cluster' && c.minGroups == 1 && c.maxGroups == 1) &&
+          (!has(variables.obj.spec.placement.clusterTolerations) ||
+            variables.obj.spec.placement.clusterTolerations.all(t,
+              has(t.key) && t.key in ['cluster.karmada.io/not-ready', 'cluster.karmada.io/unreachable'] &&
+              has(t.effect) && t.effect == 'NoExecute')))
+
+    - message: Update may not move a PropagationPolicy to another Location.
+      reason: Forbidden
+      expression: >-
+        variables.target != 'policy.karmada.io/propagationpolicies' || request.operation != 'UPDATE' ||
+        object.spec.placement.clusterAffinity == oldObject.spec.placement.clusterAffinity
+
+    - message: Update may not change a GatewayProvisioningRequest's Location or hostname.
+      reason: Forbidden
+      expression: >-
+        variables.target != 'connect.datumapis.com/gatewayprovisioningrequests' || request.operation != 'UPDATE' ||
+        object.spec == oldObject.spec
+
+    - message: Endpoint Secret must be a kubernetes.io/tls Secret named for its certificate revision.
+      reason: Forbidden
+      expression: >-
+        variables.target != '/secrets' || (
+          variables.obj.type == 'kubernetes.io/tls' &&
+          variables.obj.metadata.name.matches('^ce-[0-9a-f]{40}-[0-9a-f]{64}$') &&
+          has(variables.obj.metadata.annotations) &&
+          variables.revision in variables.obj.metadata.annotations &&
+          variables.obj.metadata.annotations[variables.revision].matches('^[0-9a-f]{64}$') &&
+          variables.obj.metadata.name.endsWith('-' + variables.obj.metadata.annotations[variables.revision]) &&
+          (request.operation != 'CREATE' || object.metadata.annotations.all(k, k in [variables.revision, variables.nonce])) &&
+          (request.operation == 'DELETE' || (
+            has(object.data) && object.data.size() == 2 &&
+            object.data.all(k, k in ['tls.crt', 'tls.key']))))
+
+    - message: Delivered certificate content and revision are immutable.
+      reason: Forbidden
+      expression: >-
+        variables.target != '/secrets' || request.operation != 'UPDATE' || (
+          object.data == oldObject.data &&
+          has(oldObject.metadata.annotations) && variables.revision in oldObject.metadata.annotations &&
+          object.metadata.annotations[variables.revision] == oldObject.metadata.annotations[variables.revision])
+
+    # Labels steer other selectors; finalizers and owners change lifecycles.
+    - message: Gateway demand may not set labels, finalizers or owners on runtime objects.
+      reason: Forbidden
+      expression: >-
+        !(variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', '/secrets']) ||
+        request.operation == 'DELETE' || (
+          request.operation == 'CREATE' ? (
+            (!has(object.metadata.labels) || (variables.target == 'policy.karmada.io/propagationpolicies' &&
+              object.metadata.labels.all(k, k == 'propagationpolicy.karmada.io/permanent-id'))) &&
+            !has(object.metadata.finalizers) && !has(object.metadata.ownerReferences) &&
+            (variables.target == '/secrets' || !has(object.metadata.annotations) ||
+              object.metadata.annotations.all(k, k == variables.nonce))) : (
+            has(object.metadata.labels) == has(oldObject.metadata.labels) &&
+            (!has(object.metadata.labels) || object.metadata.labels == oldObject.metadata.labels) &&
+            has(object.metadata.finalizers) == has(oldObject.metadata.finalizers) &&
+            (!has(object.metadata.finalizers) || object.metadata.finalizers == oldObject.metadata.finalizers) &&
+            has(object.metadata.ownerReferences) == has(oldObject.metadata.ownerReferences) &&
+            (!has(object.metadata.ownerReferences) || object.metadata.ownerReferences == oldObject.metadata.ownerReferences)))

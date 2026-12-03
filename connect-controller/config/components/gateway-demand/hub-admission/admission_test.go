@@ -2,7 +2,7 @@ package admission_test
 
 import (
 	"context"
-	"fmt"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +15,132 @@ import (
 	kubeconfig "k8s.io/client-go/tools/clientcmd/api"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
+
+type object = map[string]any
+
+type resource struct{ prefix, plural, namespace string }
+
+var (
+	namespaces  = resource{"api/v1", "namespaces", ""}
+	secrets     = resource{"api/v1", "secrets", "masque-system"}
+	configMaps  = resource{"api/v1", "configmaps", "masque-system"}
+	requests    = resource{"apis/connect.datumapis.com/v1alpha1", "gatewayprovisioningrequests", "masque-system"}
+	policies    = resource{"apis/policy.karmada.io/v1alpha1", "propagationpolicies", "masque-system"}
+	placements  = resource{"apis/connect.datumapis.com/v1alpha1", "connectgatewayplacements", mapped}
+	bindings    = resource{"apis/networking.datumapis.com/v1alpha", "networkbindings", mapped}
+	endpoint    = "ce-" + strings.Repeat("a", 40)
+	other       = "ce-" + strings.Repeat("e", 40)
+	revision    = strings.Repeat("b", 64)
+	secretName  = endpoint + "-" + revision
+	hostname    = "gw-" + strings.Repeat("c", 40) + "." + domain
+	placementID = "ce-" + strings.Repeat("1", 40)
+)
+
+const (
+	actor  = "--as=system:serviceaccount:masque-system:connect-gateway-demand"
+	domain = "connect.example.test"
+	mapped = "ns-11111111-2222-3333-4444-555555555555"
+	nonce  = "connect.datumapis.com/create-attempt"
+)
+
+func (r resource) in(namespace string) resource { r.namespace = namespace; return r }
+
+func (r resource) uri(name, subresource string) string {
+	uri := "/" + r.prefix
+	if r.namespace != "" {
+		uri += "/namespaces/" + r.namespace
+	}
+	uri += "/" + r.plural
+	if name != "" {
+		uri += "/" + name
+	}
+	if subresource != "" {
+		uri += "/" + subresource
+	}
+	return uri + "?dryRun=All"
+}
+
+func meta(apiVersion, kind, namespace, name string, extra object) object {
+	metadata := object{"name": name}
+	if namespace != "" {
+		metadata["namespace"] = namespace
+	}
+	result := object{"apiVersion": apiVersion, "kind": kind, "metadata": metadata}
+	for key, value := range extra {
+		if key == "labels" || key == "annotations" || key == "ownerReferences" {
+			metadata[key] = value
+			continue
+		}
+		result[key] = value
+	}
+	return result
+}
+
+func request(namespace, name string, spec object, extra object) object {
+	if extra == nil {
+		extra = object{}
+	}
+	extra["spec"] = spec
+	return meta("connect.datumapis.com/v1alpha1", "GatewayProvisioningRequest", namespace, name, extra)
+}
+
+func requestSpec(host string) object { return object{"location": "dfw", "hostname": host} }
+
+func requestSelector(name string) object {
+	return object{"apiVersion": "connect.datumapis.com/v1alpha1", "kind": "GatewayProvisioningRequest", "namespace": "masque-system", "name": name}
+}
+
+func secretSelector(name string) object {
+	return object{"apiVersion": "v1", "kind": "Secret", "namespace": "masque-system", "name": name}
+}
+
+func placement(location string) object {
+	return object{
+		"clusterAffinity":   object{"labelSelector": object{"matchLabels": object{"topology.datum.net/location": location, "infra.datum.net/gateways": "enabled"}}},
+		"spreadConstraints": []any{object{"spreadByField": "cluster", "minGroups": 1, "maxGroups": 1}},
+	}
+}
+
+func policySpec(placementSpec object, selectors ...object) object {
+	list := []any{}
+	for _, selector := range selectors {
+		list = append(list, selector)
+	}
+	return object{"priority": 0, "preemption": "Never", "schedulerName": "default-scheduler", "conflictResolution": "Abort", "resourceSelectors": list, "placement": placementSpec}
+}
+
+func policy(spec object) object {
+	return meta("policy.karmada.io/v1alpha1", "PropagationPolicy", "masque-system", endpoint, object{"spec": spec, "annotations": object{nonce: "first"}})
+}
+
+func secret(namespace, name, kind, rev, attempt string) object {
+	annotations := object{"masque.galactic.datumapis.com/certificate-revision": rev}
+	if attempt != "" {
+		annotations[nonce] = attempt
+	}
+	return meta("v1", "Secret", namespace, name, object{"type": kind, "annotations": annotations, "data": object{"tls.crt": "Y2VydA==", "tls.key": "a2V5"}})
+}
+
+func gatewayPlacement(extra object) object {
+	if extra == nil {
+		extra = object{}
+	}
+	extra["spec"] = object{"gatewayRef": "edge", "locationRef": "dfw"}
+	return meta("connect.datumapis.com/v1alpha1", "ConnectGatewayPlacement", mapped, endpoint, extra)
+}
+
+func binding(namespace, name, ownerKind string) object {
+	return meta("networking.datumapis.com/v1alpha", "NetworkBinding", namespace, name, object{
+		"labels":          object{"connect.datumapis.com/presence-manager": "gateway", "networking.datumapis.com/location": "dfw", "networking.datumapis.com/network": "vpc"},
+		"annotations":     object{"connect.datumapis.com/presence-network-uid": "network-uid"},
+		"ownerReferences": []any{object{"apiVersion": "connect.datumapis.com/v1alpha1", "kind": ownerKind, "name": placementID, "uid": "placement-uid", "controller": true}},
+		"spec":            object{"network": object{"name": "vpc"}, "location": object{"name": "dfw"}, "consumer": object{"apiGroup": "connect.datumapis.com", "kind": "ConnectGatewayPlacement", "name": placementID}},
+	})
+}
+
+func namespace(name, cluster string) object {
+	return meta("v1", "Namespace", "", name, object{"labels": object{"meta.datumapis.com/upstream-cluster-name": cluster, "meta.datumapis.com/upstream-namespace": "default"}})
+}
 
 func TestDemandHubAdmission(t *testing.T) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
@@ -52,28 +178,46 @@ func TestDemandHubAdmission(t *testing.T) {
 		}
 		return out
 	}
-	for _, dir := range []string{"..", "../../../default"} {
-		rendered := must("", "kustomize", dir)
-		if strings.Contains(rendered, "name: connect-gateway-demand-hub") || strings.Contains(rendered, "name: connect-gateway-demand-presence") {
-			t.Fatalf("hub privileges or policy included in %s", dir)
+	encode := func(value object) string {
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	type call func() (string, error)
+	create := func(r resource, body object) call {
+		return func() (string, error) { return run(encode(body), actor, "create", "--raw", r.uri("", ""), "-f", "-") }
+	}
+	// live reads the stored identity as the cluster admin, as the controller's cache would.
+	live := func(r resource, name string) (uid, version string) {
+		var stored struct {
+			Metadata struct{ UID, ResourceVersion string } `json:"metadata"`
+		}
+		if err := json.Unmarshal([]byte(must("", "get", "--raw", strings.TrimSuffix(r.uri(name, ""), "?dryRun=All"))), &stored); err != nil {
+			t.Fatal(err)
+		}
+		return stored.Metadata.UID, stored.Metadata.ResourceVersion
+	}
+	replace := func(r resource, name, subresource string, body object) call {
+		return func() (string, error) {
+			_, version := live(r, name)
+			body["metadata"].(object)["resourceVersion"] = version
+			return run(encode(body), actor, "replace", "--raw", r.uri(name, subresource), "-f", "-")
 		}
 	}
-	must("", "create", "namespace", "masque-system")
-	must("", "apply", "-f", "testdata/binding-crd.yaml")
-	must("", "wait", "--for=condition=Established", "crd/networkbindings.networking.datumapis.com")
-	identity := must("", "kustomize", "../hub-identity")
-	for _, kind := range []string{"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"} {
-		if !strings.Contains(identity, "kind: "+kind+"\n") {
-			t.Fatalf("identity bundle missing %s", kind)
+	remove := func(r resource, name string, pinned bool) call {
+		return func() (string, error) {
+			options := object{"apiVersion": "v1", "kind": "DeleteOptions", "dryRun": []any{"All"}}
+			if pinned {
+				uid, version := live(r, name)
+				options["preconditions"] = object{"uid": uid, "resourceVersion": version}
+			}
+			return run(encode(options), actor, "delete", "--raw", r.uri(name, ""), "-f", "-")
 		}
 	}
-	must("", "apply", "-k", "../hub-identity")
-	const actor = "--as=system:serviceaccount:masque-system:connect-gateway-demand"
-	ns := func(name, cluster string) string {
-		return fmt.Sprintf(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":%q,"labels":{"meta.datumapis.com/upstream-cluster-name":%q,"meta.datumapis.com/upstream-namespace":"default"}}}`, name, cluster)
-	}
-	create := func(input string) (string, error) { return run(input, actor, "create", "--dry-run=server", "-f", "-") }
-	await := func(check func() (string, error), want string) {
+	// await polls because policy, binding and RBAC changes reach admission asynchronously.
+	await := func(name string, check call, want string) {
 		t.Helper()
 		var last string
 		err := wait.PollUntilContextTimeout(context.Background(), 100*time.Millisecond, 20*time.Second, true, func(context.Context) (bool, error) {
@@ -85,49 +229,130 @@ func TestDemandHubAdmission(t *testing.T) {
 			return err != nil && strings.Contains(out, want), nil
 		})
 		if err != nil {
-			t.Fatalf("waiting for %q: %s", want, last)
+			t.Fatalf("%s: waiting for %q: %s", name, want, last)
 		}
 	}
-	good := ns("ns-upstream-uid", "cluster-project")
-	await(func() (string, error) { return create(good) }, "Trusted live mapping")
-	must(good, "create", "-f", "-")
-	binding := func(name, kind string) string {
-		return fmt.Sprintf(`{"apiVersion":"networking.datumapis.com/v1alpha","kind":"NetworkBinding","metadata":{"namespace":"ns-upstream-uid","name":%q,"labels":{"connect.datumapis.com/presence-manager":"gateway"},"ownerReferences":[{"apiVersion":"connect.datumapis.com/v1alpha1","kind":%q,"name":"ce-%s","uid":"placement-uid","controller":true}]}}`, name, kind, strings.Repeat("1", 40))
-	}
-	remove := func(name string, preconditions bool) (string, error) {
-		uri := "/apis/networking.datumapis.com/v1alpha/namespaces/ns-upstream-uid/networkbindings/" + name + "?dryRun=All"
-		opts := `{"apiVersion":"v1","kind":"DeleteOptions","dryRun":["All"]}`
-		if preconditions {
-			identity := must("", "get", "networkbindings.networking.datumapis.com", name, "-n", "ns-upstream-uid", "-o", `jsonpath={.metadata.uid}/{.metadata.resourceVersion}`)
-			uid, rv, _ := strings.Cut(identity, "/")
-			opts = fmt.Sprintf(`{"apiVersion":"v1","kind":"DeleteOptions","dryRun":["All"],"preconditions":{"uid":%q,"resourceVersion":%q}}`, uid, rv)
+	allow := func(name string, check call) { t.Helper(); await(name, check, "") }
+	deny := func(name string, check call, want string) { t.Helper(); await(name, check, want) }
+
+	for _, dir := range []string{"..", "../../../default"} {
+		rendered := must("", "kustomize", dir)
+		if strings.Contains(rendered, "name: connect-gateway-demand-hub") || strings.Contains(rendered, "name: connect-gateway-demand-presence") {
+			t.Fatalf("hub privileges or policy included in %s", dir)
 		}
-		return run(opts, actor, "delete", "--raw", uri, "-f", "-")
 	}
-	must(binding("owned", "ConnectGatewayPlacement"), "create", "-f", "-")
-	must(binding("foreign", "Deployment"), "create", "-f", "-")
-	await(func() (string, error) { return create(binding("new-binding", "ConnectGatewayPlacement")) }, "Trusted live mapping")
-	for _, resource := range []struct{ group, version, kind, plural, namespace string }{
-		{"connect.datumapis.com", "v1alpha1", "ConnectGatewayPlacement", "connectgatewayplacements", "ns-upstream-uid"},
-		{"connect.datumapis.com", "v1alpha1", "GatewayProvisioningRequest", "gatewayprovisioningrequests", "masque-system"},
-		{"policy.karmada.io", "v1alpha1", "PropagationPolicy", "propagationpolicies", "masque-system"},
-	} {
-		crd := fmt.Sprintf(`{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"%s.%s"},"spec":{"group":%q,"names":{"plural":%q,"kind":%q},"scope":"Namespaced","versions":[{"name":%q,"served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object"}}}]}}`, resource.plural, resource.group, resource.group, resource.plural, resource.kind, resource.version)
-		must(crd, "create", "-f", "-")
-		must("", "wait", "--for=condition=Established", "crd/"+resource.plural+"."+resource.group)
-		manifest := fmt.Sprintf(`{"apiVersion":"%s/%s","kind":%q,"metadata":{"name":"example","namespace":%q}}`, resource.group, resource.version, resource.kind, resource.namespace)
-		await(func() (string, error) { return create(manifest) }, "Trusted live mapping")
-		must(manifest, "create", "-f", "-")
-		await(func() (string, error) { return run(manifest, actor, "delete", "--dry-run=server", "-f", "-") }, "Trusted live mapping")
+	identity := must("", "kustomize", "../hub-identity")
+	for _, kind := range []string{"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"} {
+		if !strings.Contains(identity, "kind: "+kind+"\n") {
+			t.Fatalf("identity bundle missing %s", kind)
+		}
 	}
-	await(func() (string, error) { return remove("owned", true) }, "Trusted live mapping")
-	// Isolate the structural checks ONLY on this disposable API server.
-	must("", "patch", "validatingadmissionpolicy", "connect-gateway-demand-hub", "--type=json", "-p", `[{"op":"test","path":"/spec/validations/2/expression","value":"false"},{"op":"remove","path":"/spec/validations/2"}]`)
-	await(func() (string, error) { return create(ns("ns-second", "cluster-project")) }, "")
-	await(func() (string, error) { return remove("owned", true) }, "")
-	for _, input := range []string{ns("unmapped", "cluster-project"), ns("ns-second", "unrouted")} {
-		await(func() (string, error) { return create(input) }, "Namespace must have Milo")
+	must("", "create", "namespace", "masque-system")
+	must("", "apply", "-f", "testdata/hub-crds.yaml")
+	must("", "apply", "-k", "..")
+	must("", "apply", "-f", "../../../base/crd/bases/connect.datumapis.com_connectgatewayplacements.yaml")
+	for _, crd := range []string{"networkbindings.networking.datumapis.com", "propagationpolicies.policy.karmada.io", "gatewayprovisioningrequests.connect.datumapis.com", "connectgatewayplacements.connect.datumapis.com"} {
+		must("", "wait", "--for=condition=Established", "crd/"+crd)
 	}
-	await(func() (string, error) { return remove("foreign", true) }, "Delete requires")
-	await(func() (string, error) { return remove("owned", false) }, "connect-gateway-demand-hub")
+	must("", "apply", "-k", "../hub-identity")
+
+	// The shipped policy fails closed until the managed domain is configured.
+	goodRequest := request("masque-system", endpoint, requestSpec(hostname), object{"annotations": object{nonce: "first"}})
+	deny("unconfigured domain", create(requests, goodRequest), "domain is not configured")
+	must("", "patch", "validatingadmissionpolicy", "connect-gateway-demand-hub", "--type=json", "-p",
+		`[{"op":"test","path":"/spec/variables/0/name","value":"domain"},{"op":"replace","path":"/spec/variables/0/expression","value":"'`+domain+`'"}]`)
+
+	// Every write demand mode performs succeeds with only the shipped roles.
+	allow("create request", create(requests, goodRequest))
+	goodPolicy := policy(policySpec(placement("dfw"), requestSelector(endpoint)))
+	allow("create policy", create(policies, goodPolicy))
+	allow("create policy with TLS Secret", create(policies, policy(policySpec(placement("dfw"), requestSelector(endpoint), secretSelector(secretName)))))
+	goodSecret := secret("masque-system", secretName, "kubernetes.io/tls", revision, "first")
+	allow("create TLS Secret", create(secrets, goodSecret))
+	allow("create mapped namespace", create(namespaces, namespace("ns-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "cluster-project")))
+	must(encode(namespace(mapped, "cluster-project")), "create", "-f", "-")
+	allow("create placement", create(placements, gatewayPlacement(object{"annotations": object{nonce: "first"}})))
+	allow("create binding", create(bindings, binding(mapped, endpoint, "ConnectGatewayPlacement")))
+
+	must(encode(goodRequest), "create", "-f", "-")
+	must(encode(goodPolicy), "create", "-f", "-")
+	must(encode(goodSecret), "create", "-f", "-")
+	must(encode(gatewayPlacement(nil)), "create", "-f", "-")
+	must(encode(binding(mapped, "owned", "ConnectGatewayPlacement")), "create", "-f", "-")
+	must(encode(binding(mapped, "foreign", "Deployment")), "create", "-f", "-")
+	must(encode(request("masque-system", other, requestSpec(hostname), nil)), "create", "-f", "-")
+
+	allow("update request metadata", replace(requests, endpoint, "", request("masque-system", endpoint, requestSpec(hostname), object{"annotations": object{nonce: "second"}})))
+	allow("add TLS Secret to policy", replace(policies, endpoint, "", policy(policySpec(placement("dfw"), requestSelector(endpoint), secretSelector(secretName)))))
+	allow("update TLS Secret metadata", replace(secrets, secretName, "", secret("masque-system", secretName, "kubernetes.io/tls", revision, "second")))
+	for _, item := range []struct {
+		r    resource
+		name string
+	}{{requests, endpoint}, {policies, endpoint}, {secrets, secretName}, {placements, endpoint}, {bindings, "owned"}} {
+		allow("pinned delete "+item.r.plural, remove(item.r, item.name, true))
+	}
+
+	// Prove the remaining denials come from admission, not from RBAC.
+	must("", "create", "clusterrolebinding", "test-demand-admin", "--clusterrole=cluster-admin", "--serviceaccount=masque-system:connect-gateway-demand")
+	deny("other resource", create(configMaps, meta("v1", "ConfigMap", "masque-system", "x", nil)), "gateway demand may not CREATE /configmaps")
+	deny("namespace delete", remove(namespaces.in(""), mapped, true), "gateway demand may not DELETE /namespaces")
+	deny("placement update", replace(placements, endpoint, "", gatewayPlacement(nil)), "gateway demand may not UPDATE")
+	deny("request status", replace(requests, endpoint, "status", request("masque-system", endpoint, requestSpec(hostname), object{"status": object{"observedRequestUID": "x", "observedGeneration": 1, "observedAt": "2026-01-01T00:00:00Z", "phase": "Pending"}})), "gatewayprovisioningrequests/status")
+	for _, r := range []resource{requests, policies, secrets, placements, bindings} {
+		name := endpoint
+		switch r.plural {
+		case "secrets":
+			name = secretName
+		case "networkbindings":
+			name = "owned"
+		}
+		deny("unpinned delete "+r.plural, remove(r, name, false), "Deletes must be pinned")
+	}
+
+	deny("request outside runtime namespace", create(requests.in(mapped), request(mapped, endpoint, requestSpec(hostname), nil)), "Runtime objects must live")
+	deny("request with foreign hostname", create(requests, request("masque-system", endpoint, requestSpec("gw-"+strings.Repeat("c", 40)+".attacker.example"), nil)), "GatewayProvisioningRequest must name")
+	deny("request with nested hostname", create(requests, request("masque-system", endpoint, requestSpec("gw-"+strings.Repeat("c", 40)+".x."+domain), nil)), "GatewayProvisioningRequest must name")
+	deny("request with wrong name", create(requests, request("masque-system", "demo", requestSpec(hostname), nil)), "GatewayProvisioningRequest must name")
+	deny("request with labels", create(requests, request("masque-system", endpoint, requestSpec(hostname), object{"labels": object{"team": "x"}})), "may not set labels")
+	deny("request hostname change", replace(requests, endpoint, "", request("masque-system", endpoint, requestSpec("gw-"+strings.Repeat("d", 40)+"."+domain), nil)), "immutable")
+
+	deny("policy selecting a foreign request", create(policies, policy(policySpec(placement("dfw"), requestSelector(other)))), "PropagationPolicy must place")
+	deny("policy selecting a second request", create(policies, policy(policySpec(placement("dfw"), requestSelector(endpoint), requestSelector(other)))), "PropagationPolicy must place")
+	deny("policy selecting a ConfigMap", create(policies, policy(policySpec(placement("dfw"), requestSelector(endpoint), object{"apiVersion": "v1", "kind": "ConfigMap", "name": "x"}))), "PropagationPolicy must place")
+	deny("policy selecting another endpoint's Secret", create(policies, policy(policySpec(placement("dfw"), requestSelector(endpoint), secretSelector(other+"-"+revision)))), "PropagationPolicy must place")
+	deny("policy selecting by label", create(policies, policy(policySpec(placement("dfw"), object{"apiVersion": "v1", "kind": "Secret", "labelSelector": object{}, "name": secretName}, requestSelector(endpoint)))), "PropagationPolicy must place")
+	pinned := placement("dfw")
+	pinned["clusterAffinity"].(object)["clusterNames"] = []any{"cell-a"}
+	deny("policy pinned to a cluster name", create(policies, policy(policySpec(pinned, requestSelector(endpoint)))), "PropagationPolicy must place")
+	wide := placement("dfw")
+	wide["spreadConstraints"] = []any{object{"spreadByField": "cluster", "minGroups": 1, "maxGroups": 2}}
+	deny("policy spreading to two clusters", create(policies, policy(policySpec(wide, requestSelector(endpoint)))), "PropagationPolicy must place")
+	unspread := placement("dfw")
+	delete(unspread, "spreadConstraints")
+	deny("policy without a spread limit", create(policies, policy(policySpec(unspread, requestSelector(endpoint)))), "PropagationPolicy must place")
+	extraLabel := placement("dfw")
+	extraLabel["clusterAffinity"].(object)["labelSelector"].(object)["matchLabels"].(object)["tenant"] = "x"
+	deny("policy with extra cluster label", create(policies, policy(policySpec(extraLabel, requestSelector(endpoint)))), "PropagationPolicy must place")
+	deps := policySpec(placement("dfw"), requestSelector(endpoint))
+	deps["propagateDeps"] = true
+	deny("policy propagating dependencies", create(policies, policy(deps)), "PropagationPolicy must place")
+	deny("policy moved to another Location", replace(policies, endpoint, "", policy(policySpec(placement("ord"), requestSelector(endpoint)))), "Update may not move")
+
+	deny("Secret of another type", create(secrets, secret("masque-system", secretName, "Opaque", revision, "")), "Endpoint Secret must be")
+	deny("Secret named for another revision", create(secrets, secret("masque-system", secretName, "kubernetes.io/tls", strings.Repeat("f", 64), "")), "Endpoint Secret must be")
+	deny("Secret outside runtime namespace", create(secrets.in(mapped), secret(mapped, secretName, "kubernetes.io/tls", revision, "")), "Runtime objects must live")
+	changed := secret("masque-system", secretName, "kubernetes.io/tls", revision, "")
+	changed["data"].(object)["tls.key"] = "b3RoZXI="
+	deny("Secret content change", replace(secrets, secretName, "", changed), "immutable")
+	unrelated := meta("v1", "Secret", "masque-system", "registry", object{"type": "kubernetes.io/tls", "data": object{"tls.crt": "Y2VydA==", "tls.key": "a2V5"}})
+	must(encode(unrelated), "create", "-f", "-")
+	deny("delete unrelated TLS Secret", remove(secrets, "registry", true), "Endpoint Secret must be")
+
+	deny("namespace outside Milo shape", create(namespaces, namespace("ns-upstream-uid", "cluster-project")), "Namespace must have Milo")
+	deny("namespace without routing", create(namespaces, namespace("ns-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "unrouted")), "Namespace must have Milo")
+	deny("placement outside mapped namespace", create(placements.in("masque-system"), meta("connect.datumapis.com/v1alpha1", "ConnectGatewayPlacement", "masque-system", endpoint, object{"spec": object{"gatewayRef": "edge", "locationRef": "dfw"}})), "Runtime objects must live")
+	deny("placement with owner", create(placements, gatewayPlacement(object{"ownerReferences": []any{object{"apiVersion": "v1", "kind": "ConfigMap", "name": "x", "uid": "y"}}})), "Gateway placement must be")
+	deny("binding outside mapped namespace", create(bindings.in("masque-system"), binding("masque-system", endpoint, "ConnectGatewayPlacement")), "Runtime objects must live")
+	deny("binding with foreign controller", create(bindings, binding(mapped, endpoint, "Deployment")), "Network binding must be")
+	deny("delete foreign binding", remove(bindings, "foreign", true), "Delete requires a gateway presence")
 }
