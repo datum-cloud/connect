@@ -314,6 +314,10 @@ func (s *Service) ownerGone(ctx context.Context, endpoint *connect.ConnectEndpoi
 	if s.Demand == nil {
 		return false, nil
 	}
+	return demandLocationGone(ctx, customer, gateway, endpoint.Spec.Metro)
+}
+
+func demandLocationGone(ctx context.Context, customer client.Client, gateway *connect.ConnectGateway, metro string) (bool, error) {
 	if gateway.Spec.ContractVersion != "managed-network-v1" || gateway.Spec.Placement == nil {
 		return true, nil
 	}
@@ -321,7 +325,7 @@ func (s *Service) ownerGone(ctx context.Context, endpoint *connect.ConnectEndpoi
 	if err != nil || selector.Empty() {
 		return true, nil
 	}
-	location := object(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", endpoint.Spec.Metro)
+	location := object(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", metro)
 	if err := customer.Get(ctx, client.ObjectKeyFromObject(location), location); err != nil {
 		return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
 	}

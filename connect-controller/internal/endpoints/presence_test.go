@@ -9,14 +9,51 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+func TestIneligibleGatewayCannotCreatePresenceNamespace(t *testing.T) {
+	ctx := context.Background()
+	placement := &connect.ConnectGatewayPlacementPolicy{LocationSelector: metav1.LabelSelector{MatchLabels: map[string]string{"region": "west"}}}
+	for name, spec := range map[string]connect.ConnectGatewaySpec{
+		"legacy":              {ContractVersion: "legacy-v1", Placement: placement},
+		"no placement":        {ContractVersion: "managed-network-v1"},
+		"deselected location": {ContractVersion: "managed-network-v1", Placement: placement},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gateway := &connect.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gw", UID: "gw-uid"}, Spec: spec}
+			location := object(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", "home")
+			location.Object["spec"] = map[string]interface{}{"topology": map[string]interface{}{"region": "east"}}
+			project := resourceClient(t, gateway, location, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "tenant-ns"}})
+			hub := resourceClient(t)
+			svc := &Service{Customer: func(context.Context, string) (client.Client, error) { return project, nil }, Demand: &KubernetesDriver{Karmada: hub}, PresenceNetworks: func(context.Context, client.Client, *connect.ConnectGateway) (map[string]string, error) {
+				t.Fatal("resolved networks for ineligible gateway")
+				return nil, nil
+			}}
+			ep := &connect.ConnectEndpoint{Spec: connect.ConnectEndpointSpec{CustomerProject: "tenant", GatewayNamespace: "default", GatewayName: "gw", GatewayUID: "gw-uid", Metro: "home"}}
+			if err := svc.syncPresence(ctx, ep); err == nil {
+				t.Fatal("accepted ineligible gateway")
+			}
+			if err := hub.Get(ctx, client.ObjectKey{Name: "ns-tenant-ns"}, &corev1.Namespace{}); !apierrors.IsNotFound(err) {
+				t.Fatalf("expected absent mapped namespace, got %v", err)
+			}
+		})
+	}
+}
 
 func TestMappedPresenceWithoutWorkloads(t *testing.T) {
 	ctx := context.Background()
 	projectNamespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "tenant-ns"}}
 	project := resourceClient(t, projectNamespace)
+	for _, name := range []string{"west", "east"} {
+		location := object(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", name)
+		location.Object["spec"] = map[string]interface{}{"topology": map[string]interface{}{"region": "selected"}}
+		if err := project.Create(ctx, location); err != nil {
+			t.Fatal(err)
+		}
+	}
 	hub := resourceClient(t)
 	store := resourceClient(t)
 	svc := &Service{Customer: func(context.Context, string) (client.Client, error) { return project, nil }, Reconciler: &Reconciler{Project: store}, Demand: &KubernetesDriver{Project: store, Karmada: hub, RuntimeNamespace: "runtime"}, PresenceNetworks: func(context.Context, client.Client, *connect.ConnectGateway) (map[string]string, error) {
@@ -24,7 +61,7 @@ func TestMappedPresenceWithoutWorkloads(t *testing.T) {
 	}}
 	allocate := func(name, location string) *connect.ConnectEndpoint {
 		t.Helper()
-		gateway := &connect.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name, UID: types.UID("gateway-" + name)}}
+		gateway := &connect.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name, UID: types.UID("gateway-" + name)}, Spec: connect.ConnectGatewaySpec{ContractVersion: "managed-network-v1", Placement: &connect.ConnectGatewayPlacementPolicy{LocationSelector: metav1.LabelSelector{MatchLabels: map[string]string{"region": "selected"}}}}}
 		if err := project.Create(ctx, gateway); err != nil && !apierrors.IsAlreadyExists(err) {
 			t.Fatal(err)
 		}
