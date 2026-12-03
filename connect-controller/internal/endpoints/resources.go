@@ -231,6 +231,12 @@ func (d *KubernetesDriver) Route(ctx context.Context, endpoint *connect.ConnectE
 			return errors.Join(err, d.Route(ctx, endpoint, false))
 		}
 	}
+	return d.publishRoutes(ctx, endpoint, enabled)
+}
+
+// publishRoutes converges the hostname's A/AAAA records on the endpoint's
+// assignment addresses, or removes them. Callers supply the serving evidence.
+func (d *KubernetesDriver) publishRoutes(ctx context.Context, endpoint *connect.ConnectEndpoint, enabled bool) error {
 	removeRoute := func(suffix string) error {
 		done, err := remove(ctx, d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix))
 		if err == nil && !done {

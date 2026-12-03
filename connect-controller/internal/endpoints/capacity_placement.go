@@ -19,7 +19,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-type capacityReaders struct{ reservations, locations, hub client.Reader }
+type capacityReaders struct {
+	reservations, locations, hub client.Reader
+	// deleting also resolves reservations that are draining, so cleanup can
+	// read the member's report on the disabled revision.
+	deleting bool
+}
 
 type placementEpoch struct {
 	reservation, source, policy, binding, cluster, location, work types.UID
@@ -55,10 +60,11 @@ func (readers capacityReaders) read(ctx context.Context, key client.ObjectKey) (
 	if err := readers.reservations.Get(ctx, key, endpoint); err != nil {
 		return nil, err
 	}
-	if endpoint.UID == "" || endpoint.DeletionTimestamp != nil || endpoint.Spec.Lifecycle != "Active" || endpoint.Annotations[allocationScopeAnnotation] != demandScope || endpoint.Spec.Assignment.Cell != "" || endpoint.Status.CertificateRef.Name != "" || endpoint.Name != Name(endpoint.Spec.CustomerProjectUID, endpoint.Spec.GatewayUID, endpoint.Spec.Metro) {
+	active := endpoint.Spec.Lifecycle == "Active" || (readers.deleting && endpoint.Spec.Lifecycle == "Deleting")
+	if endpoint.UID == "" || endpoint.DeletionTimestamp != nil || !active || endpoint.Annotations[allocationScopeAnnotation] != demandScope || endpoint.Name != Name(endpoint.Spec.CustomerProjectUID, endpoint.Spec.GatewayUID, endpoint.Spec.Metro) {
 		return nil, fmt.Errorf("inactive demand reservation")
 	}
-	source, policy := demandChildren(endpoint, "masque-system")
+	source, policy := demandChildren(endpoint, CellNamespace)
 	for _, child := range []*unstructured.Unstructured{source, policy} {
 		desired := child.DeepCopy()
 		if err := readers.hub.Get(ctx, client.ObjectKeyFromObject(desired), child); err != nil {

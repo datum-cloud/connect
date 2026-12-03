@@ -35,9 +35,19 @@ func TestDemandHubRoles(t *testing.T) {
 	var runtime rbac.Role
 	read("runtime.yaml", &runtime)
 	if runtime.Kind != "Role" || runtime.Namespace != "masque-system" || !reflect.DeepEqual(runtime.Rules, []rbac.PolicyRule{
-		rule("connect.datumapis.com", "gatewayprovisioningrequests", "get", "create", "delete"),
-		rule("policy.karmada.io", "propagationpolicies", "get", "create", "delete"),
+		rule("connect.datumapis.com", "gatewayprovisioningrequests", "get", "create", "update", "delete"),
+		rule("policy.karmada.io", "propagationpolicies", "get", "create", "update", "delete"),
+		rule("", "secrets", "get", "create", "delete"),
+		rule("work.karmada.io", "resourcebindings", "list"),
 	}) {
 		t.Fatalf("unexpected runtime permissions: %+v", runtime)
+	}
+	var evidence rbac.ClusterRole
+	read("evidence.yaml", &evidence)
+	if evidence.Kind != "ClusterRole" || evidence.AggregationRule != nil || !reflect.DeepEqual(evidence.Rules, []rbac.PolicyRule{
+		rule("work.karmada.io", "works", "list"),
+		rule("cluster.karmada.io", "clusters", "get"),
+	}) {
+		t.Fatalf("unexpected evidence permissions: %+v", evidence)
 	}
 }

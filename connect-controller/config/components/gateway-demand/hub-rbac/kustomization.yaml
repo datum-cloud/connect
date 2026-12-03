@@ -3,3 +3,4 @@ kind: Kustomization
 resources:
   - presence.yaml
   - runtime.yaml
+  - evidence.yaml

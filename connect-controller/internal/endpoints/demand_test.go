@@ -24,7 +24,7 @@ func TestProjectGatewayDemandLifecycle(t *testing.T) {
 	}
 	customer := resourceClient(t, gateway, location("a"), location("b"))
 	store, hub := resourceClient(t), resourceClient(t)
-	driver := &KubernetesDriver{Project: store, Karmada: hub, RuntimeNamespace: "runtime"}
+	driver := &KubernetesDriver{Project: store, Karmada: hub, Certificates: resourceClient(t), CertificateNamespace: "certificates", RuntimeNamespace: "runtime"}
 	svc := &Service{Demand: driver, Reconciler: &Reconciler{Project: store, Now: time.Now}, Root: resourceClient(t, project), Customer: func(context.Context, string) (client.Client, error) { return customer, nil }, Namespace: "service", Domain: "example.test", Provision: true}
 	syncLocation := func(loc string) {
 		t.Helper()
@@ -68,6 +68,13 @@ func TestProjectGatewayDemandLifecycle(t *testing.T) {
 	syncLocation("b")
 	if err := hub.Get(ctx, client.ObjectKeyFromObject(a), a); !apierrors.IsNotFound(err) {
 		t.Fatal("removed Location not drained", err)
+	}
+	retired := &connect.ConnectEndpoint{}
+	if err := store.Get(ctx, client.ObjectKey{Namespace: "service", Name: a.GetName()}, retired); err != nil || retired.Spec.Lifecycle != "Retired" || retired.Status.CertificateRef.Name == "" {
+		t.Fatal("removed Location not retired after its certificate request", err, retired.Spec.Lifecycle)
+	}
+	if err := store.Get(ctx, client.ObjectKey{Namespace: "service", Name: retired.Status.CertificateRef.Name}, object(certificateGVK, "service", retired.Status.CertificateRef.Name)); !apierrors.IsNotFound(err) {
+		t.Fatal("certificate request outlived the retired reservation", err)
 	}
 	if err := hub.Get(ctx, client.ObjectKeyFromObject(b), b); err != nil {
 		t.Fatal(err)

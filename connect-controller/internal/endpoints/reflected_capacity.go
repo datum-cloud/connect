@@ -42,47 +42,77 @@ func verifyReflectedServing(endpoint *connect.ConnectEndpoint, source *unstructu
 }
 
 func verifyReflection(endpoint *connect.ConnectEndpoint, source *unstructured.Unstructured, selected capacityPlacement, reflection json.RawMessage, now time.Time) (*reflectedCapacity, *reflectedServing) {
-	var evidence struct {
-		Phase, MemberUID, SourceUID, BindingID, WorkID, Namespace, Name, Location, Hostname string
-		MemberGeneration, Revision                                                          int64
-		MemberCreated, ObservedAt                                                           time.Time
-		CertificateRef                                                                      *DemandCertificateRef
-		Capacity                                                                            *reflectedCapacity
-		Serving                                                                             *reflectedServing
-	}
-	if endpoint == nil || source == nil || source.GroupVersionKind() != demandGVK || source.GetDeletionTimestamp() != nil || endpoint.DeletionTimestamp != nil || endpoint.Spec.Lifecycle != "Active" || endpoint.UID == "" || endpoint.Annotations[allocationScopeAnnotation] != demandScope || endpoint.Spec.Assignment.Cell != "" || endpoint.Name != Name(endpoint.Spec.CustomerProjectUID, endpoint.Spec.GatewayUID, endpoint.Spec.Metro) || source.GetName() != endpoint.Name || source.GetNamespace() != "masque-system" {
+	if endpoint == nil || endpoint.Spec.Lifecycle != "Active" {
 		return nil, nil
+	}
+	state := verifyReflectedState(endpoint, source, selected, reflection, now)
+	if state == nil || state.Capacity == nil {
+		return nil, nil
+	}
+	return state.Capacity, state.Serving
+}
+
+// reflectedState is authenticated, fresh member status for the current hub
+// source: the member revision and certificate it saw, its phase and reason,
+// and capacity or serving proof when the phase carries them.
+type reflectedState struct {
+	Phase, Reason  string
+	Revision       int64
+	CertificateRef *DemandCertificateRef
+	ExpiresAt      time.Time
+	Capacity       *reflectedCapacity
+	Serving        *reflectedServing
+}
+
+// verifyReflectedState authenticates a reflection against the hub source and
+// the selected placement. It accepts Active and Deleting reservations so that
+// cleanup can observe the member's report on the disabled revision; an
+// endpoint that already persisted an assignment must still be on that cell.
+// The bare Pending reflection carries no identity and is never authentic.
+func verifyReflectedState(endpoint *connect.ConnectEndpoint, source *unstructured.Unstructured, selected capacityPlacement, reflection json.RawMessage, now time.Time) *reflectedState {
+	var evidence struct {
+		Phase, Reason, MemberUID, SourceUID, BindingID, WorkID, Namespace, Name, Location, Hostname string
+		MemberGeneration, Revision                                                                  int64
+		MemberCreated, ObservedAt                                                                   time.Time
+		CertificateRef                                                                              *DemandCertificateRef
+		Capacity                                                                                    *reflectedCapacity
+		Serving                                                                                     *reflectedServing
+	}
+	if endpoint == nil || source == nil || source.GroupVersionKind() != demandGVK || source.GetDeletionTimestamp() != nil || endpoint.DeletionTimestamp != nil || (endpoint.Spec.Lifecycle != "Active" && endpoint.Spec.Lifecycle != "Deleting") || endpoint.UID == "" || endpoint.Annotations[allocationScopeAnnotation] != demandScope || (endpoint.Spec.Assignment.Cell != "" && endpoint.Spec.Assignment.Cell != selected.Cell) || endpoint.Name != Name(endpoint.Spec.CustomerProjectUID, endpoint.Spec.GatewayUID, endpoint.Spec.Metro) || source.GetName() != endpoint.Name || source.GetNamespace() != CellNamespace {
+		return nil
 	}
 	receipt := deliveryReceipt(endpoint, source)
 	if receipt == nil || receipt.State != "Created" || receipt.UID == "" || receipt.UID != string(source.GetUID()) {
-		return nil, nil
+		return nil
 	}
 	if json.Unmarshal(reflection, &evidence) != nil || (evidence.Phase != "CapacityVerified" && evidence.Phase != "Serving") || evidence.Capacity == nil || evidence.MemberUID == "" || evidence.MemberGeneration <= 0 || evidence.SourceUID != receipt.UID || evidence.Name != source.GetName() || evidence.Namespace != source.GetNamespace() {
-		return nil, nil
+		return nil
 	}
 	location, _, _ := unstructured.NestedString(source.Object, "spec", "location")
 	hostname, _, _ := unstructured.NestedString(source.Object, "spec", "hostname")
 	if location == "" || location != endpoint.Spec.Metro || location != selected.Location || location != evidence.Location || hostname == "" || hostname != endpoint.Spec.Hostname || hostname != evidence.Hostname {
-		return nil, nil
+		return nil
 	}
 	if selected.WorkID == "" || evidence.WorkID != selected.WorkID || selected.BindingID == "" || evidence.BindingID != selected.BindingID || selected.Cell != evidence.Capacity.Assignment.Cell {
-		return nil, nil
+		return nil
 	}
 	created := source.GetCreationTimestamp()
 	if created.IsZero() || !evidence.MemberCreated.After(created.Time) || selected.CurrentSince.IsZero() || evidence.ObservedAt.Before(selected.CurrentSince) || evidence.ObservedAt.Before(evidence.MemberCreated) || evidence.ObservedAt.After(now) || now.Sub(evidence.ObservedAt) >= time.Minute {
-		return nil, nil
+		return nil
 	}
 	if evidence.Capacity.ListenerGeneration <= 0 || evidence.Capacity.ListenerResourceVersion == "" || ValidateAssignment(evidence.Capacity.Assignment) != nil {
-		return nil, nil
+		return nil
 	}
 	evidence.Capacity.ExpiresAt = evidence.ObservedAt.Add(time.Minute)
+	state := &reflectedState{Phase: evidence.Phase, Reason: evidence.Reason, Revision: evidence.Revision, CertificateRef: evidence.CertificateRef, ExpiresAt: evidence.Capacity.ExpiresAt, Capacity: evidence.Capacity}
 	spec := DemandSpec{}
 	if evidence.Phase != "Serving" || evidence.Serving == nil || runtime.DefaultUnstructuredConverter.FromUnstructured(nestedMap(source.Object, "spec"), &spec) != nil || spec.CertificateRef == nil || evidence.CertificateRef == nil {
-		return evidence.Capacity, nil
+		return state
 	}
 	if spec.Revision <= 0 || spec.Revision != evidence.Revision || spec.Revision != evidence.Serving.Revision || *spec.CertificateRef != *evidence.CertificateRef || spec.CertificateRef.Revision != evidence.Serving.CertificateRevision {
-		return evidence.Capacity, nil
+		return state
 	}
 	evidence.Serving.ExpiresAt = evidence.Capacity.ExpiresAt
-	return evidence.Capacity, evidence.Serving
+	state.Serving = evidence.Serving
+	return state
 }
