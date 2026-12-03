@@ -552,24 +552,34 @@ impl CloudConnector {
         let mut managed = items
             .iter()
             .copied()
-            .filter(|gateway| gateway["spec"]["contractVersion"] == "managed-network-v1")
+            .filter(|gateway| {
+                gateway["spec"]["contractVersion"] == "managed-network-v1"
+                    && (gateway["spec"]["networkRef"].is_null()
+                        || gateway["spec"]["networkRef"] == network)
+            })
             .cloned()
             .collect::<Vec<_>>();
-        if managed.len() > 1
+        let mut pinned_legacy = None;
+        if items.len() > 1
+            && !managed.is_empty()
             && let Some(binding) = self
                 .connect_get(
                     "connectnetworkbindings",
                     &network_binding_name(network, &self.name),
                 )
                 .await?
-            && binding["spec"]["connectorRef"] == self.name
-            && binding["spec"]["networkRef"] == network
         {
+            if binding["spec"]["connectorRef"] != self.name
+                || (!binding["spec"]["networkRef"].is_null()
+                    && binding["spec"]["networkRef"] != network)
+            {
+                return Err(Error::Ownership(
+                    "existing binding belongs to another connector or network".into(),
+                ));
+            }
             managed.retain(|gateway| gateway["metadata"]["name"] == binding["spec"]["gatewayRef"]);
             if managed.is_empty() {
-                return Err(Error::Ownership(
-                    "existing network binding references an unavailable managed gateway".into(),
-                ));
+                pinned_legacy = Some(items.iter().copied().find(|gateway| gateway["metadata"]["name"] == binding["spec"]["gatewayRef"] && gateway["spec"]["contractVersion"] != "managed-network-v1" && gateway["spec"]["networkRef"] == network).ok_or_else(|| Error::Ownership("existing binding references an unavailable or incompatible gateway".into()))?.clone());
             }
         }
         if managed.len() > 1 {
@@ -584,6 +594,9 @@ impl CloudConnector {
         }
         let (gateway, selected_location) = if let Some(gateway) = managed.into_iter().next() {
             (gateway, None)
+        } else if let Some(gateway) = pinned_legacy {
+            let location = string(&gateway, "/spec/locationRef")?;
+            (gateway, Some(location))
         } else {
             let location = self.edge_location().await?;
             let matches = items
@@ -641,7 +654,7 @@ impl CloudConnector {
             Some(value) => {
                 if value["spec"]["connectorRef"] != self.name
                     || value["spec"]["gatewayRef"] != gateway_name
-                    || (gateway["spec"]["contractVersion"] == "managed-network-v1" && value["spec"]["networkRef"] != network)
+                    || (value["spec"]["networkRef"] != network && !(value["spec"]["networkRef"].is_null() && gateway["spec"]["networkRef"] == network))
                 {
                     return Err(Error::Ownership(format!(
                         "network binding {binding_name} already targets another Connector or gateway; remove it with `datumctl connect leave {network}` first"

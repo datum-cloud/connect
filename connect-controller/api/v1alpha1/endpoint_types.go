@@ -98,6 +98,7 @@ type ConnectEndpointStatus struct {
 	Revision            int64                        `json:"revision,omitempty"`
 	ActivationRevision  int64                        `json:"activationRevision,omitempty"`
 	CertificateRevision string                       `json:"certificateRevision,omitempty"`
+	PreviousServing     *ServingCertificate          `json:"previousServing,omitempty"`
 	// Deprecated: migrated losslessly into deliveryReceipts before delivery or cleanup.
 	DeliveredSecrets []string                  `json:"deliveredSecrets,omitempty"`
 	DeliveryReceipts []EndpointDeliveryReceipt `json:"deliveryReceipts,omitempty"`
@@ -111,6 +112,12 @@ type ConnectEndpointStatus struct {
 	DNSDrainUntil   *metav1.Time `json:"dnsDrainUntil,omitempty"`
 	DNSAbsenceEpoch string       `json:"dnsAbsenceEpoch,omitempty"`
 	VerifiedAt      *metav1.Time `json:"verifiedAt,omitempty"`
+}
+
+type ServingCertificate struct {
+	Revision            int64       `json:"revision"`
+	CertificateRevision string      `json:"certificateRevision"`
+	NotAfter            metav1.Time `json:"notAfter"`
 }
 
 type EndpointDeliveryReceipt struct {

@@ -369,7 +369,7 @@ pub struct ManagedAttachment {
     network: String,
     binding: String,
     authority: String,
-    transport: &'static str,
+    transport: Arc<Mutex<&'static str>>,
     interface_name: String,
     routes: Vec<String>,
     assigned_address: String,
@@ -389,7 +389,7 @@ impl ManagedAttachment {
             "binding_name": self.binding,
             "mode": "gateway",
             "transport_type": TRANSPORT_TYPE,
-            "transport": self.transport,
+            "transport": *self.transport.lock().await,
             "authority": self.authority,
             "assigned_address": self.assigned_address,
             "routes": self.routes,
@@ -415,7 +415,7 @@ impl ManagedAttachment {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn activate(
+pub async fn activate<F, R>(
     project: &str,
     network: &str,
     binding: &str,
@@ -424,10 +424,22 @@ pub async fn activate(
     session: ManagedSession,
     cancel: CancellationToken,
     helper: Option<&std::path::Path>,
-) -> Result<ManagedAttachment, crate::error::ApiError> {
+    renew: F,
+) -> Result<ManagedAttachment, crate::error::ApiError>
+where
+    F: Fn() -> R + Send + Sync + 'static,
+    R: std::future::Future<
+            Output = Result<(ConnectionDescriptor, ManagedSession), crate::error::ApiError>,
+        > + Send,
+{
     use connect_ip_adapter::{IpNet, PacketDevice};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    if descriptor.binding != binding {
+        return Err(crate::error::ApiError::bad_request(
+            "Managed descriptor binding mismatch",
+        ));
+    }
     let verified = descriptor
         .verify_provider_plan(session.observed().assigned, &session.observed().advertised)
         .map_err(|error| {
@@ -477,9 +489,14 @@ pub async fn activate(
     let actual_interface = tun.name().to_owned();
     let attachment_cancel = cancel.child_token();
     let task_cancel = attachment_cancel.clone();
-    let transport = session.transport();
-    let session = Arc::new(session);
-    let task_session = session.clone();
+    let transport = Arc::new(Mutex::new(session.transport()));
+    let current_transport = transport.clone();
+    let mut task_session = session;
+    let mut expires = descriptor.transport.expires_at;
+    let binding_scope = binding.to_owned();
+    let authority = descriptor.transport.authority.clone();
+    let selector = descriptor.transport.vpc_selector.clone();
+    let approved = verified.clone();
     let sent = Arc::new(AtomicU64::new(0));
     let received = Arc::new(AtomicU64::new(0));
     let task_sent = sent.clone();
@@ -489,38 +506,78 @@ pub async fn activate(
     let task = tokio::spawn(async move {
         let mut buffer = vec![0u8; usize::from(EFFECTIVE_MTU)];
         loop {
-            tokio::select! {
-                _ = task_cancel.cancelled() => break,
-                packet = task_session.recv() => {
-                    let Some(packet) = packet else {
-                        *task_failure.lock().await = Some("Galactic CONNECT-IP session ended".into());
-                        break;
-                    };
-                    if let Err(error) = tun.write_packet(&packet).await {
-                        *task_failure.lock().await = Some(format!("write to managed CONNECT-IP interface: {error}"));
-                        break;
-                    }
-                    task_received.fetch_add(1, Ordering::Relaxed);
-                }
-                packet = tun.read_packet(&mut buffer) => {
-                    let length = match packet {
-                        Ok(length) if length > 0 => length,
-                        Ok(_) => {
-                            *task_failure.lock().await = Some("managed CONNECT-IP interface closed".into());
-                            break;
+            let remaining = (expires - Utc::now()).to_std().unwrap_or_default();
+            let deadline = tokio::time::Instant::now() + remaining;
+            let replacement = async {
+                tokio::time::sleep_until(
+                    deadline - remaining.min(std::time::Duration::from_secs(30)),
+                )
+                .await;
+                renew().await
+            };
+            let forward = async {
+                loop {
+                    tokio::select! {
+                        _ = task_cancel.cancelled() => break,
+                        packet = task_session.recv() => {
+                            let Some(packet) = packet else {
+                                *task_failure.lock().await = Some("Galactic CONNECT-IP session ended".into());
+                                break;
+                            };
+                            if let Err(error) = tun.write_packet(&packet).await {
+                                *task_failure.lock().await = Some(format!("write to managed CONNECT-IP interface: {error}"));
+                                break;
+                            }
+                            task_received.fetch_add(1, Ordering::Relaxed);
                         }
-                        Err(error) => {
-                            *task_failure.lock().await = Some(format!("read from managed CONNECT-IP interface: {error}"));
-                            break;
+                        packet = tun.read_packet(&mut buffer) => {
+                            let length = match packet {
+                                Ok(length) if length > 0 => length,
+                                Ok(_) => {
+                                    *task_failure.lock().await = Some("managed CONNECT-IP interface closed".into());
+                                    break;
+                                }
+                                Err(error) => {
+                                    *task_failure.lock().await = Some(format!("read from managed CONNECT-IP interface: {error}"));
+                                    break;
+                                }
+                            };
+                            if task_session.send(Bytes::copy_from_slice(&buffer[..length])).await.is_err() {
+                                *task_failure.lock().await = Some("Galactic CONNECT-IP packet transport ended".into());
+                                break;
+                            }
+                            task_sent.fetch_add(1, Ordering::Relaxed);
                         }
-                    };
-                    if task_session.send(Bytes::copy_from_slice(&buffer[..length])).await.is_err() {
-                        *task_failure.lock().await = Some("Galactic CONNECT-IP packet transport ended".into());
-                        break;
                     }
-                    task_sent.fetch_add(1, Ordering::Relaxed);
                 }
+            };
+            let Some(next) =
+                forward_until_replacement(&task_cancel, deadline, forward, replacement).await
+            else {
+                break;
+            };
+            let Ok((fresh, next_session)) = next else {
+                *task_failure.lock().await = Some("Managed grant renewal failed".into());
+                break;
+            };
+            if !replacement_eligible(
+                &fresh,
+                &binding_scope,
+                &authority,
+                &selector,
+                &approved,
+                next_session.observed(),
+                expires,
+                Utc::now(),
+            ) {
+                *task_failure.lock().await =
+                    Some("Managed grant replacement differs from approved attachment".into());
+                break;
             }
+            expires = fresh.transport.expires_at;
+            task_session.cancel();
+            *current_transport.lock().await = next_session.transport();
+            task_session = next_session;
         }
         task_session.cancel();
         task_cancel.cancel();
@@ -541,6 +598,42 @@ pub async fn activate(
         received,
         failure,
     })
+}
+
+async fn forward_until_replacement<T>(
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+    forward: impl std::future::Future<Output = ()>,
+    replacement: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! { biased;
+        _ = cancel.cancelled() => None,
+        _ = tokio::time::sleep_until(deadline) => None,
+        _ = forward => None,
+        result = replacement => Some(result),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replacement_eligible(
+    fresh: &ConnectionDescriptor,
+    binding: &str,
+    authority: &str,
+    selector: &str,
+    approved: &VerifiedPlan,
+    observed: &ObservedProviderPlan,
+    expires: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    expires > now
+        && fresh.transport.expires_at > expires
+        && fresh.binding == binding
+        && fresh.transport.authority == authority
+        && fresh.transport.vpc_selector == selector
+        && fresh
+            .verify_provider_plan(observed.assigned, &observed.advertised)
+            .as_ref()
+            == Ok(approved)
 }
 
 impl H3Session {
@@ -912,10 +1005,9 @@ async fn open_h3(
     }
     let advertised = decode_route_advertisement(&routes)?;
 
-    let refresh_after =
-        (descriptor.transport.expires_at - Utc::now() - chrono::Duration::seconds(30))
-            .to_std()
-            .unwrap_or_default();
+    let refresh_after = (descriptor.transport.expires_at - Utc::now())
+        .to_std()
+        .unwrap_or_default();
     let local = cancel.child_token();
     let task_cancel = local.clone();
     let task_connection = transport.connection.clone();
@@ -1096,10 +1188,9 @@ async fn open_h2(
     }
     let advertised = decode_route_advertisement(&routes)?;
 
-    let refresh_after =
-        (descriptor.transport.expires_at - Utc::now() - chrono::Duration::seconds(30))
-            .to_std()
-            .unwrap_or_default();
+    let refresh_after = (descriptor.transport.expires_at - Utc::now())
+        .to_std()
+        .unwrap_or_default();
     let local = cancel.child_token();
     let task_cancel = local.clone();
     let task_advertised = advertised.clone();
@@ -1130,7 +1221,11 @@ async fn open_h2(
                     encode_varint(0, &mut payload);
                     payload.extend_from_slice(&packet);
                     let capsule = encode_capsule(0, &payload);
-                    if send_h2_data(&mut send_stream, capsule).await.is_err() { break; }
+                    tokio::select! { biased;
+                        _ = task_cancel.cancelled() => break,
+                        _ = &mut refresh => break,
+                        result = send_h2_data(&mut send_stream, capsule) => if result.is_err() {break;},
+                    }
                 }
             }
         }
@@ -1413,6 +1508,71 @@ mod tests {
         let rendered = format!("{descriptor:?}");
         assert!(!rendered.contains("opaque-secret"));
         assert!(rendered.contains("REDACTED"));
+    }
+
+    #[tokio::test]
+    async fn renewal_cannot_outlive_session_or_authorization() {
+        use std::future::{pending, ready};
+        use tokio::time::{Duration, Instant};
+        let cancel = CancellationToken::new();
+        let future = Instant::now() + Duration::from_secs(3);
+        assert_eq!(
+            forward_until_replacement(&cancel, future, pending(), ready(Ok::<_, ()>(2))).await,
+            Some(Ok(2))
+        );
+        assert_eq!(
+            forward_until_replacement(&cancel, future, pending(), ready(Err::<(), _>(403))).await,
+            Some(Err(403))
+        );
+        assert_eq!(
+            forward_until_replacement(&cancel, future, ready(()), ready(2)).await,
+            None
+        );
+        assert_eq!(
+            forward_until_replacement(&cancel, Instant::now(), pending(), pending::<u8>()).await,
+            None
+        );
+        cancel.cancel();
+        assert_eq!(
+            forward_until_replacement(&cancel, future, pending(), ready(2)).await,
+            None
+        );
+    }
+
+    #[test]
+    fn renewal_requires_same_approved_plan_and_fresh_scoped_grant() {
+        let fresh = descriptor();
+        let observed = ObservedProviderPlan {
+            assigned: fresh.network_plan.expected_prefix,
+            advertised: fresh.network_plan.destination_prefixes.clone(),
+        };
+        let approved = fresh
+            .verify_provider_plan(observed.assigned, &observed.advertised)
+            .unwrap();
+        let expires = fresh.transport.expires_at - chrono::Duration::seconds(5);
+        let check = |candidate: &ConnectionDescriptor, now| {
+            replacement_eligible(
+                candidate,
+                &fresh.binding,
+                &fresh.transport.authority,
+                &fresh.transport.vpc_selector,
+                &approved,
+                &observed,
+                expires,
+                now,
+            )
+        };
+        assert!(check(&fresh, now()));
+        assert!(!check(&fresh, expires));
+        let mut changed = fresh.clone();
+        changed.binding.push('x');
+        assert!(!check(&changed, now()));
+        let mut changed = fresh.clone();
+        changed.network_plan.destination_prefixes.clear();
+        assert!(!check(&changed, now()));
+        let mut changed = fresh.clone();
+        changed.transport.vpc_selector.push('x');
+        assert!(!check(&changed, now()));
     }
 
     #[test]

@@ -30,6 +30,10 @@ func GrantStillAuthorized(ctx context.Context, customer client.Client, endpoint 
 	if string(gateway.UID) != endpoint.Spec.GatewayUID || !gateway.DeletionTimestamp.IsZero() {
 		return false, nil
 	}
+	binding.Spec.NetworkRef = managedBindingNetwork(binding, gateway)
+	if binding.Spec.NetworkRef == "" {
+		return false, nil
+	}
 	connector := &connect.Connector{}
 	if err := customer.Get(ctx, client.ObjectKey{Namespace: binding.Namespace, Name: binding.Spec.ConnectorRef}, connector); err != nil {
 		return false, client.IgnoreNotFound(err)
@@ -84,6 +88,10 @@ func (resolver ManagedBindingResolver) Resolve(ctx context.Context, name string)
 		return credentials.Binding{}, err
 	}
 	if !gateway.DeletionTimestamp.IsZero() || effectiveGatewayContract(gateway.Spec) != managedGatewayContract {
+		return credentials.Binding{}, credentials.ErrUnavailable
+	}
+	binding.Spec.NetworkRef = managedBindingNetwork(binding, gateway)
+	if binding.Spec.NetworkRef == "" {
 		return credentials.Binding{}, credentials.ErrUnavailable
 	}
 	connector := &connect.Connector{}

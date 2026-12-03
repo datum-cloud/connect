@@ -2,6 +2,15 @@ package main
 
 import "testing"
 
+func TestManagedEndpointStartupRequiresWithdrawalEvidence(t *testing.T) {
+	if _, err := (endpointFlags{Enabled: true}).setup(nil, nil, nil); err == nil || err.Error() != "managed endpoints require an authoritative DNS withdrawal observer; none is configured" {
+		t.Fatalf("startup error: %v", err)
+	}
+	if _, err := (endpointFlags{}).setup(nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestConnectConsumerProviderOptionsScopesEntitledDiscovery(t *testing.T) {
 	opts := connectConsumerProviderOptions(nil)
 	if len(opts.ServiceNames) != 1 || opts.ServiceNames[0] != connectServiceName {

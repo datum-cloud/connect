@@ -372,6 +372,32 @@ async fn joining_reuses_existing_gateway_name_when_location_ref_was_corrected() 
 }
 
 #[tokio::test]
+async fn mixed_catalog_keeps_bound_gateway_without_an_explicit_network_ref() {
+    let connector = connect_connector();
+    for managed in [false, true] {
+        let mut gateway = json!({"metadata":{"name":"old"},"spec":{"locationRef":"west","networkRef":"staging-vpc"}});
+        if managed {
+            gateway["spec"]["contractVersion"] = json!("managed-network-v1");
+        }
+        let binding = json!({"metadata":{"name":"binding","generation":1},"spec":{"connectorRef":connector["metadata"]["name"],"gatewayRef":"old"},"status":{"conditions":[{"type":if managed {"Ready"} else {"Accepted"},"status":"True","observedGeneration":1}]}});
+        let (base, task)=server(vec![token(),Reply::Json(200,json!({"items":[{"metadata":{"name":"shared"},"spec":{"contractVersion":"managed-network-v1"}},gateway,{"metadata":{"name":"foreign"},"spec":{"contractVersion":"managed-network-v1","networkRef":"other"}}]})),Reply::Json(200,json!({})),Reply::Json(200,binding.clone()),Reply::Json(200,connector.clone()),Reply::Json(200,binding)]).await;
+        let result = client(&base)
+            .join_gateway_network("staging-vpc", &ConnectionDetails::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["gateway"], "old");
+        assert!(
+            !task
+                .await
+                .unwrap()
+                .iter()
+                .any(|(line, _)| line.starts_with("POST ") && line.contains("connectgateways"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn gateway_create_only_recovers_quota_with_a_matching_gateway() {
     let network = "example";
     let location = "us-central-1";
