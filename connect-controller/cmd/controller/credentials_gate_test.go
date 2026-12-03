@@ -122,6 +122,7 @@ func TestCredentialHandlerAuthorization(t *testing.T) {
 		{"invalid namespace", "fixture-allowed", strings.ReplaceAll(gateBindingPath, "/default/", "/BAD/") + "/connection-credentials", 403, 0, 0},
 		{"query", "fixture-allowed", gateBindingPath + "/connection-credentials?extra=1", 403, 0, 0},
 		{"wrong network", "fixture-allowed", "", 403, 1, 1},
+		{"unowned placement", "fixture-allowed", "", 403, 1, 1},
 		{"withdrawn", "fixture-allowed", "", 403, 1, 1},
 		{"missing evidence", "fixture-allowed", "", 403, 1, 1},
 		{"review outage", "fixture-allowed", "", 503, 1, 0},
@@ -224,6 +225,9 @@ func gateFixture(t *testing.T, upstream *connect.ConnectNetworkBinding, scenario
 	}
 	gateway := &connect.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "default", UID: "gateway-uid"}, Spec: connect.ConnectGatewaySpec{ContractVersion: "managed-network-v1"}}
 	placement := &connect.ConnectGatewayPlacement{ObjectMeta: metav1.ObjectMeta{Name: "shared-dfw", Namespace: "default"}, Spec: connect.ConnectGatewayPlacementSpec{GatewayRef: "shared"}, Status: connect.ConnectGatewayPlacementStatus{Metro: "dfw"}}
+	if scenario != "unowned placement" {
+		placement.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(gateway, connect.GroupVersion.WithKind("ConnectGateway"))}
+	}
 	connector := &connect.Connector{ObjectMeta: metav1.ObjectMeta{Name: "laptop", Namespace: "default", Labels: map[string]string{"policy.connect.datum.net/team": "one"}}, Status: connect.ConnectorStatus{Conditions: []metav1.Condition{ready}}}
 	policyNetwork := "blue"
 	if scenario == "wrong network" {

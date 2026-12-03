@@ -129,7 +129,7 @@ func TestServiceLocationAllocationsAndDurableOwnership(t *testing.T) {
 	network := object(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "Network"}, "default", "network")
 	network.SetUID("network-uid")
 	gateway := &connect.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gateway", UID: "gateway-uid"}, Spec: connect.ConnectGatewaySpec{NetworkRef: "network"}}
-	placement := &connect.ConnectGatewayPlacement{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "placement", Labels: map[string]string{"connect.datum.net/gateway": "gateway"}}, Spec: connect.ConnectGatewayPlacementSpec{GatewayRef: "gateway", LocationRef: "location-a"}, Status: connect.ConnectGatewayPlacementStatus{AssignmentRef: "private-reservation"}}
+	placement := &connect.ConnectGatewayPlacement{ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(gateway, connect.GroupVersion.WithKind("ConnectGateway"))}, Namespace: "default", Name: "placement", Labels: map[string]string{"connect.datum.net/gateway": "gateway"}}, Spec: connect.ConnectGatewayPlacementSpec{GatewayRef: "gateway", LocationRef: "location-a"}, Status: connect.ConnectGatewayPlacementStatus{AssignmentRef: "private-reservation"}}
 	second := placement.DeepCopy()
 	second.Name, second.Spec.LocationRef = "placement-b", "location-b"
 	customer := resourceClient(t, gateway, network, placement, second)

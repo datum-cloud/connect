@@ -1,0 +1,77 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: gatewayprovisioningrequests.connect.datumapis.com
+spec:
+  group: connect.datumapis.com
+  names:
+    kind: GatewayProvisioningRequest
+    plural: gatewayprovisioningrequests
+    singular: gatewayprovisioningrequest
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources: {status: {}}
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [location, hostname]
+              x-kubernetes-validations:
+                - rule: self == oldSelf
+                  message: Provisioning request identity is immutable.
+              properties:
+                location: {type: string, minLength: 1, maxLength: 63}
+                hostname: {type: string, minLength: 1, maxLength: 253}
+            status:
+              type: object
+              required: [observedRequestUID, observedGeneration, observedAt, phase]
+              x-kubernetes-validations:
+                - rule: "(self.phase == 'CapacityVerified') == has(self.capacity)"
+                  message: Only CapacityVerified carries an assignment.
+              properties:
+                observedRequestUID: {type: string, minLength: 1, maxLength: 253}
+                observedGeneration: {type: integer, format: int64, minimum: 1}
+                observedAt: {type: string, format: date-time}
+                phase: {type: string, enum: [Pending, CapacityVerified]}
+                capacity:
+                  type: object
+                  required: [assignment, listenerGeneration, listenerResourceVersion]
+                  properties:
+                    listenerGeneration: {type: integer, format: int64, minimum: 1}
+                    listenerResourceVersion: {type: string, minLength: 1, maxLength: 253}
+                    assignment:
+                      type: object
+                      required: [cell, provider, providerUID, frontend, listenerRef, addresses]
+                      properties:
+                        cell: {type: string, minLength: 1, maxLength: 253}
+                        provider: {type: string, minLength: 1, maxLength: 253}
+                        providerUID: {type: string, minLength: 1, maxLength: 253}
+                        frontend: {type: string, minLength: 1, maxLength: 253}
+                        addresses:
+                          type: object
+                          minProperties: 1
+                          properties:
+                            ipv4: {type: string, maxLength: 15}
+                            ipv6: {type: string, maxLength: 39}
+                        listenerRef:
+                          type: object
+                          required: [namespace, name, uid, serviceRef, tcpBackendPort, udpBackendPort]
+                          properties:
+                            namespace: {type: string, minLength: 1, maxLength: 63}
+                            name: {type: string, minLength: 1, maxLength: 253}
+                            uid: {type: string, minLength: 1, maxLength: 253}
+                            tcpBackendPort: {type: integer, format: int32, minimum: 1, maximum: 65535}
+                            udpBackendPort: {type: integer, format: int32, minimum: 1, maximum: 65535}
+                            serviceRef:
+                              type: object
+                              required: [namespace, name, uid]
+                              properties:
+                                namespace: {type: string, minLength: 1, maxLength: 63}
+                                name: {type: string, minLength: 1, maxLength: 253}
+                                uid: {type: string, minLength: 1, maxLength: 253}

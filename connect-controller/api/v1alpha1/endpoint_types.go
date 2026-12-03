@@ -130,6 +130,7 @@ type EndpointDeliveryReceipt struct {
 	Name          string `json:"name"`
 	UID           string `json:"uid"`
 	ContentDigest string `json:"contentDigest,omitempty"`
+	AttemptNonce  string `json:"attemptNonce,omitempty"`
 }
 
 // +kubebuilder:object:root=true

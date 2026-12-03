@@ -10,6 +10,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -32,6 +33,15 @@ func TestEndpointCRDSchema(t *testing.T) {
 		}
 		environment.CRDs = append(environment.CRDs, crd)
 	}
+	encoded, err := os.ReadFile(filepath.Join("..", "..", "config", "components", "gateway-demand", "gatewayprovisioningrequests.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requestCRD apiextensionsv1.CustomResourceDefinition
+	if err := yaml.Unmarshal(encoded, &requestCRD); err != nil {
+		t.Fatal(err)
+	}
+	environment.CRDs = append(environment.CRDs, &requestCRD)
 	config, err := environment.Start()
 	if err != nil {
 		t.Fatal(err)
@@ -51,6 +61,19 @@ func TestEndpointCRDSchema(t *testing.T) {
 	ctx := context.Background()
 	if err := project.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "service"}}); err != nil {
 		t.Fatal(err)
+	}
+	request := &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": GroupVersion.String(), "kind": "GatewayProvisioningRequest", "metadata": map[string]interface{}{"namespace": "service", "name": "opaque"}, "spec": map[string]interface{}{"location": "east", "hostname": "opaque.example.test"}}}
+	if err := project.Create(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	status := map[string]interface{}{"observedGeneration": int64(1), "observedRequestUID": string(request.GetUID()), "observedAt": "2026-12-02T12:00:00Z", "phase": "Pending"}
+	request.Object["status"] = status
+	if err := project.Status().Update(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	request.Object["status"].(map[string]interface{})["phase"] = "CapacityVerified"
+	if err := project.Status().Update(ctx, request); !apierrors.IsInvalid(err) {
+		t.Fatal("accepted capacity without evidence", err)
 	}
 	gateway := &ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: "shared"}, Spec: ConnectGatewaySpec{ContractVersion: "managed-network-v1", Placement: &ConnectGatewayPlacementPolicy{LocationSelector: metav1.LabelSelector{}}}}
 	if err := project.Create(ctx, gateway); err != nil {
@@ -82,9 +105,13 @@ func TestEndpointCRDSchema(t *testing.T) {
 	endpoint.Status.Phase, endpoint.Status.Ready = "", false
 	endpoint.Status.DeliveredSecrets = nil
 	endpoint.Status.DeliveryReceipts[0].State = "Created"
+	endpoint.Status.DeliveryReceipts = append(endpoint.Status.DeliveryReceipts, EndpointDeliveryReceipt{State: "Planned", APIVersion: "connect.datumapis.com/v1alpha1", Kind: "GatewayProvisioningRequest", Namespace: "runtime", Name: "request", ContentDigest: "digest", AttemptNonce: "test-attempt"})
 	endpoint.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionFalse, Reason: "MigrationPending", Message: "verification required", LastTransitionTime: metav1.Now(), ObservedGeneration: endpoint.Generation}}
 	if err := project.Status().Update(ctx, endpoint); err != nil {
 		t.Fatal("condition/inventory migration rejected", err)
+	}
+	if err := project.Get(ctx, client.ObjectKeyFromObject(endpoint), endpoint); err != nil || len(endpoint.Status.DeliveryReceipts) != 2 || endpoint.Status.DeliveryReceipts[1].AttemptNonce != "test-attempt" {
+		t.Fatal("schema lost planned attempt nonce", err)
 	}
 	grant := &ConnectGrant{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: "grant"}, Spec: ConnectGrantSpec{NetworkName: "network", NetworkUID: "network-uid", VPC: EndpointVPCReference{Namespace: "vpcs", Name: "network", UID: "vpc-uid"}, EndpointName: endpoint.Name, EndpointUID: string(endpoint.UID), BindingName: "one", BindingUID: "binding-uid", PolicyRevision: "policy", ConnectorID: "connector", Cell: "cell"}}
 	if err := project.Create(ctx, grant); err != nil {
