@@ -34,6 +34,44 @@ use crate::{
     store::{Store, atomic_write_private},
 };
 
+#[derive(Default)]
+struct NetworkBackoff(HashMap<String, (tokio::time::Instant, Duration)>);
+
+impl NetworkBackoff {
+    fn retain_desired(&mut self, desired: &[String]) {
+        self.0.retain(|name, _| desired.contains(name));
+    }
+
+    fn due(&self, network: &str, now: tokio::time::Instant) -> bool {
+        self.0.get(network).is_none_or(|(next, _)| now >= *next)
+    }
+
+    fn record(
+        &mut self,
+        network: &str,
+        now: tokio::time::Instant,
+        error: Option<&ApiError>,
+    ) -> Option<Duration> {
+        let Some(error) = error else {
+            self.0.remove(network);
+            return None;
+        };
+        let (floor, cap) = if error.code.as_deref() == Some("quota_exceeded") {
+            (300, 3600)
+        } else {
+            (30, 600)
+        };
+        let floor = Duration::from_secs(floor);
+        let delay = self.0.get(network).map_or(floor, |(_, previous)| {
+            previous
+                .saturating_mul(2)
+                .clamp(floor, Duration::from_secs(cap))
+        });
+        self.0.insert(network.into(), (now + delay, delay));
+        Some(delay)
+    }
+}
+
 #[derive(Clone)]
 pub struct RealControl {
     repo: PathBuf,
@@ -294,8 +332,7 @@ impl RealControl {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             // Per-network retry backoff for managed VPC re-joins, so a
             // persistent failure is not retried on every refresh tick.
-            let mut network_backoff: HashMap<String, (tokio::time::Instant, Duration)> =
-                HashMap::new();
+            let mut network_backoff = NetworkBackoff::default();
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval.tick().await;
             loop {
@@ -388,27 +425,15 @@ impl RealControl {
                             let desired_networks: Vec<_> = control.store.snapshot().await.projects
                                 .get(&project).into_iter().flat_map(|state| state.managed_networks.values())
                                 .filter(|network| network.desired_attached).map(|network| network.network.clone()).collect();
-                            network_backoff.retain(|name, _| desired_networks.contains(name));
+                            network_backoff.retain_desired(&desired_networks);
                             for network in desired_networks {
-                                if network_backoff.get(&network).is_some_and(|(next, _)| tokio::time::Instant::now() < *next) {
+                                if !network_backoff.due(&network, tokio::time::Instant::now()) {
                                     continue;
                                 }
                                 let observed = control.join_network(&project, &network).await;
-                                match &observed {
-                                    Ok(_) => { network_backoff.remove(&network); }
-                                    Err(error) => {
-                                        let (floor, cap) = if error.code.as_deref() == Some("quota_exceeded") {
-                                            (Duration::from_secs(5 * 60), Duration::from_secs(60 * 60))
-                                        } else {
-                                            (Duration::from_secs(30), Duration::from_secs(10 * 60))
-                                        };
-                                        let delay = network_backoff.get(&network)
-                                            .map(|(_, previous)| std::cmp::min(previous.saturating_mul(2), cap))
-                                            .unwrap_or(floor)
-                                            .max(floor);
-                                        tracing::warn!(project = %project, network = %network, retry_in_s = delay.as_secs(), error = %error.message, stage = "network_reconcile_backoff", "managed network re-join failed; backing off");
-                                        network_backoff.insert(network.clone(), (tokio::time::Instant::now() + delay, delay));
-                                    }
+                                let error = observed.as_ref().err();
+                                if let (Some(error), Some(delay)) = (error, network_backoff.record(&network, tokio::time::Instant::now(), error)) {
+                                    tracing::warn!(project = %project, network = %network, retry_in_s = delay.as_secs(), error = %error.message, stage = "network_reconcile_backoff", "managed network re-join failed; backing off");
                                 }
                                 let _ = control.store.transact(|root| {
                                     if let Some(current) = root.projects.get_mut(&project).and_then(|state| state.managed_networks.get_mut(&network)) {
@@ -1934,6 +1959,48 @@ fn transport_error(error: connect_transport::Error) -> ApiError {
         axum::http::StatusCode::BAD_GATEWAY,
         format!("transport failure: {error}"),
     )
+}
+
+#[cfg(test)]
+mod network_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_backoff_caps_and_resets_per_network() {
+        let quota = cloud_error(connect_lib::successor::Error::QuotaExceeded(
+            "gateways".into(),
+        ));
+        assert_eq!(quota.status, axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(quota.code.as_deref(), Some("quota_exceeded"));
+        let forbidden = cloud_error(connect_lib::successor::Error::Api(403));
+        for (error, delays) in [
+            (&quota, &[300, 600, 1200, 2400, 3600, 3600][..]),
+            (&forbidden, &[30, 60, 120, 240, 480, 600, 600][..]),
+        ] {
+            let mut backoff = NetworkBackoff::default();
+            let mut now = tokio::time::Instant::now();
+            for &seconds in delays {
+                assert!(backoff.due("one", now));
+                assert_eq!(
+                    backoff.record("one", now, Some(error)),
+                    Some(Duration::from_secs(seconds))
+                );
+                now += Duration::from_secs(seconds);
+                assert!(!backoff.due("one", now - Duration::from_nanos(1)));
+                assert!(backoff.due("two", now));
+            }
+            backoff.record("one", now, None);
+            assert!(backoff.due("one", now));
+            assert_eq!(
+                backoff.record("one", now, Some(error)),
+                Some(Duration::from_secs(delays[0]))
+            );
+            backoff.record("two", now, Some(error));
+            backoff.retain_desired(&["two".into()]);
+            assert!(backoff.due("one", now));
+            assert!(!backoff.due("two", now));
+        }
+    }
 }
 
 #[cfg(test)]

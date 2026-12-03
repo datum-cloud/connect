@@ -351,16 +351,89 @@ async fn joining_reuses_existing_gateway_name_when_location_ref_was_corrected() 
     .await;
     let mut cloud = client(&base);
     set_edge_url(&mut cloud, &base);
-    let _ = cloud
+    let result = cloud
         .join_gateway_network("staging-vpc", &ConnectionDetails::default())
         .await;
     let requests = task.await.unwrap();
+    assert!(matches!(result, Err(Error::Api(500))));
+    assert!(requests.last().unwrap().0.contains("/connectors/"));
     assert!(
         !requests
             .iter()
             .any(|(line, _)| line.starts_with("POST ") && line.contains("connectgateways")),
         "must not POST a ConnectGateway that already exists: {requests:?}"
     );
+}
+
+#[tokio::test]
+async fn gateway_create_only_recovers_quota_with_a_matching_gateway() {
+    let network = "example";
+    let location = "us-central-1";
+    let name = network_gateway_name(network, location);
+    let gateway =
+        json!({"metadata":{"name":name},"spec":{"networkRef":network,"locationRef":"corrected"}});
+    let quota = "connectgateways is forbidden: exceeded quota: project, requested: count=1";
+    for (denial, lookup, expected) in [
+        (quota, Some((200, gateway.clone())), "reuse"),
+        (quota, Some((404, json!({}))), "quota"),
+        (
+            "admission webhook denied the request: You've reached your quota for this resource type. Delete unused resources to free up capacity, or request a higher limit.",
+            Some((404, json!({}))),
+            "quota",
+        ),
+        (
+            "Your request took too long to be checked against your quota. Please try again in a moment.",
+            None,
+            "forbidden",
+        ),
+        (quota, Some((403, json!({}))), "forbidden"),
+        (
+            quota,
+            Some((
+                200,
+                json!({"metadata":{"name":name},"spec":{"networkRef":"other"}}),
+            )),
+            "ownership",
+        ),
+        (
+            "User quota-reader cannot create connectgateways",
+            None,
+            "forbidden",
+        ),
+    ] {
+        let class = json!({"metadata":{"name":"standard","generation":1},"spec":{"controllerName":GATEWAY_CONTROLLER},"status":{"conditions":[{"type":"Ready","status":"True","observedGeneration":1}]}});
+        let mut replies = vec![
+            token(),
+            Reply::Json(200, json!({"items":[class]})),
+            Reply::Json(403, json!({"message":denial})),
+        ];
+        let needs_get = lookup.is_some();
+        if let Some((status, value)) = lookup {
+            replies.push(Reply::Json(status, value));
+        }
+        let (base, task) = server(replies).await;
+        let result = client(&base)
+            .create_network_gateway(
+                network,
+                location,
+                &json!({"status":{"ipam":{"ipv6Prefix":"fd20::/48"}}}),
+            )
+            .await;
+        match expected {
+            "reuse" => assert_eq!(result.unwrap(), gateway),
+            "quota" => assert!(matches!(result, Err(Error::QuotaExceeded(_)))),
+            "ownership" => assert!(matches!(result, Err(Error::Ownership(_)))),
+            _ => assert!(matches!(result, Err(Error::Api(403)))),
+        }
+        let requests = task.await.unwrap();
+        assert!(requests[2].0.starts_with("POST "));
+        if needs_get {
+            assert!(
+                requests[3].0.starts_with("GET ")
+                    && requests[3].0.contains(&format!("/connectgateways/{name} "))
+            );
+        }
+    }
 }
 
 #[tokio::test]
