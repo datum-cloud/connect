@@ -23,7 +23,27 @@ func demandUIDAnnotation(child *unstructured.Unstructured) string {
 	return "connect.datumapis.com/created-" + strings.ToLower(child.GetKind()) + "-uid"
 }
 
+// demandLocation returns the Location a hub request or policy targets. Hub
+// admission cannot read the request while admitting its policy, so the
+// controller ties the two to the endpoint's Location itself.
+func demandLocation(child *unstructured.Unstructured) (string, bool) {
+	switch child.GroupVersionKind() {
+	case demandGVK:
+		location, found, err := unstructured.NestedString(child.Object, "spec", "location")
+		return location, found && err == nil
+	case policyGVK:
+		location, found, err := unstructured.NestedString(child.Object, "spec", "placement", "clusterAffinity", "labelSelector", "matchLabels", "topology.datum.net/location")
+		return location, found && err == nil
+	}
+	return "", false
+}
+
 func (driver *KubernetesDriver) verifyDemandChild(ctx context.Context, endpoint *connect.ConnectEndpoint, desired, current *unstructured.Unstructured) error {
+	if kind := desired.GroupVersionKind(); kind == demandGVK || kind == policyGVK {
+		if location, ok := demandLocation(current); !ok || location != endpoint.Spec.Metro {
+			return fmt.Errorf("hub %s %s targets Location %q, not %q", desired.GetKind(), desired.GetName(), location, endpoint.Spec.Metro)
+		}
+	}
 	receipt := deliveryReceipt(endpoint, desired)
 	digest, err := deliveryDigest(current)
 	want, wantErr := deliveryDigest(desired)
