@@ -1,6 +1,12 @@
 package main
 
-import "testing"
+import (
+	"context"
+	"testing"
+
+	connect "go.datum.net/connect-controller/api/v1alpha1"
+	"go.datum.net/connect-controller/internal/endpoints"
+)
 
 func TestEndpointCertificateModeSelection(t *testing.T) {
 	const modeError = "select exactly one of endpoint-ordinary-dns01 and certificate-writer-uid"
@@ -18,6 +24,9 @@ func TestEndpointCertificateModeSelection(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			options := endpointFlags{Enabled: true, OrdinaryDNS01: test.ordinary, CertificateWriterUID: test.uid}
+			options.observeWithdrawal = func(context.Context, *connect.ConnectEndpoint) (endpoints.WithdrawalObservation, error) {
+				panic("startup validation must not call the observer")
+			}
 			_, err := options.setup(nil, nil, nil)
 			if err == nil || err.Error() != test.want {
 				t.Fatalf("setup error = %v, want %q", err, test.want)

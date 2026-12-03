@@ -21,6 +21,63 @@ type driverFixture struct {
 	removed     bool
 }
 
+type rotatingDriver struct {
+	driverFixture
+	priorProbeFails bool
+}
+
+func (driver *rotatingDriver) Applied(_ context.Context, endpoint *connect.ConnectEndpoint, _ bool) error {
+	if endpoint.Status.CertificateRevision != "old" {
+		return errors.New("new registration pending")
+	}
+	return nil
+}
+
+func (driver *rotatingDriver) Probe(_ context.Context, endpoint *connect.ConnectEndpoint) error {
+	if driver.priorProbeFails || endpoint.Status.CertificateRevision != "old" || endpoint.Status.Revision != 1 {
+		return errors.New("no fresh evidence")
+	}
+	return nil
+}
+
+func TestRotationPreservesDNSOnlyForVerifiedUnexpiredPriorRevision(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	endpoint := endpointFixture()
+	endpoint.Status.CertificateRef.Name = endpoint.Name
+	endpoint.Status.Revision = 1
+	endpoint.Status.CertificateRevision = "old"
+	expires := metav1.NewTime(now.Add(time.Hour))
+	endpoint.Status.NotAfter = &expires
+	project := projectFixture(t, endpoint)
+	driver := &rotatingDriver{driverFixture: driverFixture{certificate: Certificate{Revision: "new", NotAfter: now.Add(2 * time.Hour)}}}
+	key := client.ObjectKeyFromObject(endpoint)
+	reconcile := func() error {
+		r := Reconciler{Project: project, Driver: driver, Now: func() time.Time { return now }, ExpiryMargin: 5 * time.Minute}
+		return r.Reconcile(ctx, key)
+	}
+	if err := reconcile(); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcile(); err == nil || slices.Contains(driver.calls, "withdraw") {
+		t.Fatal("eligible serving revision was withdrawn", driver.calls, err)
+	}
+	if err := project.Get(ctx, key, endpoint); err != nil || Ready(endpoint, now, 5*time.Minute) {
+		t.Fatal("pending revision advertised ready", err)
+	}
+	driver.priorProbeFails = true
+	driver.calls = nil
+	if err := reconcile(); err == nil || !slices.Contains(driver.calls, "withdraw") {
+		t.Fatal("unverified prior retained DNS", driver.calls, err)
+	}
+	driver.priorProbeFails = false
+	driver.calls = nil
+	now = now.Add(56 * time.Minute)
+	if err := reconcile(); err == nil || !slices.Contains(driver.calls, "withdraw") {
+		t.Fatal("expiring prior retained DNS", driver.calls, err)
+	}
+}
+
 func (fixture *driverFixture) call(name string) error {
 	fixture.calls = append(fixture.calls, name)
 	if fixture.fail == name {

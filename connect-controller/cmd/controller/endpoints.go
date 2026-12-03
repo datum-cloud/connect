@@ -11,6 +11,7 @@ import (
 	"sort"
 	"time"
 
+	connect "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/endpointprobe"
 	"go.datum.net/connect-controller/internal/endpoints"
 	"k8s.io/client-go/rest"
@@ -20,6 +21,7 @@ import (
 )
 
 type endpointFlags struct {
+	observeWithdrawal     func(context.Context, *connect.ConnectEndpoint) (endpoints.WithdrawalObservation, error)
 	CredentialAddress     string
 	CredentialCertificate string
 	CredentialKey         string
@@ -69,6 +71,9 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 	}
 	if options.OrdinaryDNS01 == (options.CertificateWriterUID != "") {
 		return nil, fmt.Errorf("select exactly one of endpoint-ordinary-dns01 and certificate-writer-uid")
+	}
+	if options.observeWithdrawal == nil {
+		return nil, fmt.Errorf("managed endpoints require an authoritative DNS withdrawal observer; none is configured")
 	}
 	if options.ProjectConfig == "" || options.Namespace == "" || options.Domain == "" || options.Zone == "" || options.KarmadaConfig == "" || options.CertificateConfig == "" || options.CertificateNamespace == "" || options.ConfigFile == "" {
 		return nil, fmt.Errorf("managed endpoints require explicit project, certificate, Karmada and configuration flags")
@@ -148,7 +153,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 			return nil, err
 		}
 	}
-	service := &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: project, Driver: driver, Now: time.Now, ExpiryMargin: 5 * time.Minute, DNSDrain: 2 * time.Minute}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Capacity: config.Capacity, Reachability: config.Reachability, Provision: options.Provision}
+	service := &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: project, Driver: driver, Now: time.Now, ExpiryMargin: 5 * time.Minute, DNSDrain: 2 * time.Minute, ObserveWithdrawal: options.observeWithdrawal}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Capacity: config.Capacity, Reachability: config.Reachability, Provision: options.Provision}
 	service.Customer = func(ctx context.Context, project string) (client.Client, error) {
 		cluster, err := mgr.GetCluster(ctx, multicluster.ClusterName(project))
 		if err != nil {
