@@ -885,7 +885,7 @@ impl Control for RealControl {
         }
         #[cfg(not(unix))]
         {
-            let _ = (project, network);
+            let _ = (project, network, gateway);
             Ok(None)
         }
     }
