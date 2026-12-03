@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"go.datum.net/galactic/pkg/masquegrant"
 	auth "k8s.io/api/authorization/v1"
 	rbac "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/rest"
@@ -44,6 +46,18 @@ func (issuer *gateIssuer) Mint(ctx context.Context, binding credentials.Binding)
 }
 
 type gateAuthority struct{ credentials.GrantAPI }
+
+type gateProjectReader struct {
+	client.Client
+	outage *atomic.Bool
+}
+
+func (reader gateProjectReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if reader.outage.Load() {
+		return apierrors.NewTimeoutError("resolver timeout", 0)
+	}
+	return reader.Client.Get(ctx, key, obj, opts...)
+}
 
 func (gateAuthority) Create(_ context.Context, request masquegrant.CreateRequest) (masquegrant.Issued, error) {
 	return masquegrant.Issued{Connector: request.Connector, VPC: request.VPC.Namespace + "/" + request.VPC.Name, Prefix: netip.MustParsePrefix("fd00::/96"), Expires: time.Now().Add(time.Minute), Credential: "fixture-issued"}, nil
@@ -98,17 +112,44 @@ func TestCredentialHandlerAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, test := range []struct {
-		name, token string
-		want        int
+		name, token, path    string
+		want, reviews, reads int
 	}{
-		{"authorized", "fixture-allowed", 200}, {"wrong identity", "fixture-other", 403}, {"wrong network", "fixture-allowed", 403}, {"withdrawn", "fixture-allowed", 403}, {"missing evidence", "fixture-allowed", 403}, {"upstream binding read failure", "fixture-allowed", 403},
+		{"authorized", "fixture-allowed", "", 200, 1, 1},
+		{"wrong identity", "fixture-other", "", 403, 1, 0},
+		{"bad bearer", "invalid", "", 403, 1, 0},
+		{"invalid binding", "fixture-allowed", strings.ReplaceAll(gateBindingPath, "/binding", "/BAD") + "/connection-credentials", 403, 0, 0},
+		{"invalid namespace", "fixture-allowed", strings.ReplaceAll(gateBindingPath, "/default/", "/BAD/") + "/connection-credentials", 403, 0, 0},
+		{"query", "fixture-allowed", gateBindingPath + "/connection-credentials?extra=1", 403, 0, 0},
+		{"wrong network", "fixture-allowed", "", 403, 1, 1},
+		{"withdrawn", "fixture-allowed", "", 403, 1, 1},
+		{"missing evidence", "fixture-allowed", "", 403, 1, 1},
+		{"review outage", "fixture-allowed", "", 503, 1, 0},
+		{"unknown review error", "fixture-allowed", "", 403, 1, 0},
+		{"binding outage", "fixture-allowed", "", 503, 1, 1},
+		{"resolver outage", "fixture-allowed", "", 503, 1, 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			var upstreamReads atomic.Int32
+			var upstreamReads, reviews atomic.Int32
+			var outage atomic.Bool
+			outage.Store(test.want == 503)
 			projectAPI := httptest.NewTLSServer(http.StripPrefix(gateProjectPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == gateBindingPath && r.Method == http.MethodGet {
+				if strings.HasSuffix(r.URL.Path, "/selfsubjectaccessreviews") && r.Method == http.MethodPost {
+					reviews.Add(1)
+					if test.name == "unknown review error" {
+						http.Error(w, "unknown", http.StatusInternalServerError)
+						return
+					}
+					if test.name == "review outage" && outage.Load() {
+						http.Error(w, "unavailable", 503)
+						return
+					}
+				} else if test.name == "bad bearer" && r.Method == http.MethodGet && !strings.Contains(r.URL.Path, "/connectnetworkbindings/") {
+					r.Header.Set("Authorization", "Bearer fixture-allowed")
+				}
+				if strings.Contains(r.URL.Path, "/connectnetworkbindings/") && r.Method == http.MethodGet {
 					upstreamReads.Add(1)
-					if test.name == "upstream binding read failure" {
+					if test.name == "binding outage" && outage.Load() {
 						http.Error(w, "unavailable", 503)
 						return
 					}
@@ -118,10 +159,18 @@ func TestCredentialHandlerAuthorization(t *testing.T) {
 			defer projectAPI.Close()
 			callerConfig := &rest.Config{Host: projectAPI.URL, TLSClientConfig: rest.TLSClientConfig{CAData: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: projectAPI.Certificate().Raw})}}
 			service, issuer := gateFixture(t, binding, test.name)
-			req := httptest.NewRequest(http.MethodPost, gateProjectPath+gateBindingPath+"/connection-credentials", nil)
+			if test.name == "resolver outage" {
+				service.Root = gateProjectReader{service.Root, &outage}
+			}
+			path := test.path
+			if path == "" {
+				path = gateBindingPath + "/connection-credentials"
+			}
+			req := httptest.NewRequest(http.MethodPost, gateProjectPath+path, nil)
 			req.Header.Set("Authorization", "Bearer "+test.token)
 			response := httptest.NewRecorder()
-			credentialHandler(service, issuer, callerConfig).ServeHTTP(response, req)
+			handler := credentialHandler(service, issuer, callerConfig)
+			handler.ServeHTTP(response, req)
 			if response.Code != test.want || response.Header().Get("Cache-Control") != "no-store" {
 				t.Fatalf("response status=%d cache=%q", response.Code, response.Header().Get("Cache-Control"))
 			}
@@ -129,14 +178,24 @@ func TestCredentialHandlerAuthorization(t *testing.T) {
 			if err := service.Reconciler.Project.List(t.Context(), &grants); err != nil {
 				t.Fatal(err)
 			}
-			if reads := upstreamReads.Load(); (reads == 0) != (test.name == "wrong identity") {
-				t.Fatalf("unexpected binding GET count: %d", reads)
+			if int(upstreamReads.Load()) != test.reads || int(reviews.Load()) != test.reviews {
+				t.Fatalf("binding GETs=%d reviews=%d", upstreamReads.Load(), reviews.Load())
 			}
 			if test.want != 200 {
-				if issuer.calls != 0 || len(grants.Items) != 0 || response.Body.String() != "Forbidden\n" {
+				if issuer.calls != 0 || len(grants.Items) != 0 || response.Body.String() != http.StatusText(test.want)+"\n" {
 					t.Fatalf("denial: issuer calls=%d grants=%d", issuer.calls, len(grants.Items))
 				}
-				return
+				if !outage.Swap(false) {
+					return
+				}
+				response = httptest.NewRecorder()
+				handler.ServeHTTP(response, req.Clone(t.Context()))
+				if response.Code != 200 {
+					t.Fatalf("after recovery: status=%d", response.Code)
+				}
+				if err := service.Reconciler.Project.List(t.Context(), &grants); err != nil {
+					t.Fatal(err)
+				}
 			}
 			var descriptor credentials.Descriptor
 			if err := json.Unmarshal(response.Body.Bytes(), &descriptor); err != nil {

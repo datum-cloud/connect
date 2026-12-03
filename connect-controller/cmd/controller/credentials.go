@@ -114,6 +114,10 @@ func credentialHandler(service *endpoints.Service, issuer credentials.Issuer, pr
 		writer.Header().Set("Cache-Control", "no-store")
 		writer.Header().Set("Pragma", "no-cache")
 		deny := func() { http.Error(writer, "Forbidden", http.StatusForbidden) }
+		accessFailure := func(err error) {
+			status := credentials.AccessFailureStatus(err)
+			http.Error(writer, http.StatusText(status), status)
+		}
 		if request.URL.RawQuery != "" {
 			deny()
 			return
@@ -142,18 +146,22 @@ func credentialHandler(service *endpoints.Service, issuer credentials.Issuer, pr
 			return
 		}
 		access := &authorizationv1.SelfSubjectAccessReview{Spec: authorizationv1.SelfSubjectAccessReviewSpec{ResourceAttributes: &authorizationv1.ResourceAttributes{Namespace: namespace, Verb: "create", Group: connect.GroupVersion.Group, Version: connect.GroupVersion.Version, Resource: "connectnetworkbindings", Subresource: "connection-credentials", Name: bindingName}}}
-		if err := caller.Create(ctx, access); err != nil || !access.Status.Allowed || access.Status.Denied {
+		if err := caller.Create(ctx, access); err != nil {
+			accessFailure(err)
+			return
+		}
+		if !access.Status.Allowed || access.Status.Denied {
 			deny()
 			return
 		}
 		binding := &connect.ConnectNetworkBinding{}
 		if err := caller.Get(ctx, client.ObjectKey{Namespace: namespace, Name: bindingName}, binding); err != nil {
-			deny()
+			accessFailure(err)
 			return
 		}
 		customer, err := service.Customer(ctx, project)
 		if err != nil {
-			http.Error(writer, "Unavailable", http.StatusServiceUnavailable)
+			accessFailure(err)
 			return
 		}
 		broker := &credentials.Broker{Resolver: controller.ManagedBindingResolver{Customer: customer, Service: service, ProjectName: project, Namespace: namespace, Now: time.Now}, Authenticator: authenticatedConnector(binding.Spec.ConnectorRef), Issuer: issuer, Now: time.Now}

@@ -38,7 +38,7 @@ type KubernetesDriver struct {
 	Zone                 string
 	Domain               string
 	Now                  func() time.Time
-	ProbeEndpoint        func(context.Context, *connect.ConnectEndpoint, ListenerObservation) error
+	ProbeEndpoint        func(context.Context, *connect.ConnectEndpoint, ListenerObservation, bool) error
 	LookupHost           func(context.Context, string) ([]string, error)
 }
 
@@ -362,11 +362,11 @@ func (d *KubernetesDriver) probe(ctx context.Context, endpoint *connect.ConnectE
 	if err != nil {
 		return err
 	}
-	view, err := d.ServingView(ctx, endpoint, previous)
+	_, err = d.ServingView(ctx, endpoint, previous)
 	if err != nil {
 		return err
 	}
-	if err := d.ProbeEndpoint(ctx, view, before); err != nil {
+	if err := d.ProbeEndpoint(ctx, endpoint, before, previous); err != nil {
 		return err
 	}
 	if _, err := d.ServingView(ctx, endpoint, previous); err != nil {

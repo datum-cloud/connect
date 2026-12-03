@@ -137,11 +137,11 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 			return fmt.Errorf("provider membership is not fresh")
 		}
 		ack, exists := acks[instance.GetName()]
-		if !exists || !ack.LastHeartbeatTime.After(created.Time) || !ack.LastHeartbeatTime.After(lease.Spec.AcquireTime.Time) || ack.LastHeartbeatTime.After(now) || now.Sub(ack.LastHeartbeatTime.Time) > 10*time.Second || ack.ObservedRevision != endpoint.Status.Revision || ack.AppliedRevision != endpoint.Status.Revision {
+		if !exists || !ack.LastHeartbeatTime.After(created.Time) || !ack.LastHeartbeatTime.After(lease.Spec.AcquireTime.Time) || ack.LastHeartbeatTime.After(now) || now.Sub(ack.LastHeartbeatTime.Time) > 10*time.Second || !ack.matchesRevision(endpoint, delivered, enabled) {
 			return fmt.Errorf("provider has not acknowledged current registration")
 		}
 		if enabled {
-			if ack.State != "Applied" || ack.ForwardingStopped || ack.AppliedCertificateRevision != endpoint.Status.CertificateRevision {
+			if ack.State != "Applied" || ack.ForwardingStopped {
 				return fmt.Errorf("provider certificate not applied")
 			}
 		} else if ack.State != "Disabled" || !ack.ForwardingStopped {
@@ -155,21 +155,35 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 	return d.listenerBackends(ctx, endpoint, fenced, acks)
 }
 
+func (ack InstanceAck) matchesRevision(view, delivered *connect.ConnectEndpoint, enabled bool) bool {
+	if ack.ObservedRevision != view.Status.Revision && ack.ObservedRevision != delivered.Status.Revision || ack.ObservedRevision < ack.AppliedRevision {
+		return false
+	}
+	for _, candidate := range []*connect.ConnectEndpoint{view, delivered} {
+		if ack.AppliedRevision == candidate.Status.Revision && (!enabled || ack.AppliedCertificateRevision == candidate.Status.CertificateRevision) {
+			return true
+		}
+	}
+	return false
+}
+
 type ProbeReport struct {
-	AddressChecks       []AddressCheck             `json:"addressChecks"`
-	EndpointUID         string                     `json:"endpointUID"`
-	Assignment          connect.EndpointAssignment `json:"assignment"`
-	Listener            ListenerObservation        `json:"listener"`
-	Kind                string                     `json:"kind"`
-	EndpointRef         ProbeEndpointReference     `json:"endpointRef"`
-	Hostname            string                     `json:"hostname"`
-	Revision            int64                      `json:"revision"`
-	CertificateRevision string                     `json:"certificateRevision"`
-	Cell                string                     `json:"cell"`
-	CheckedAt           time.Time                  `json:"checkedAt"`
-	HTTP3               bool                       `json:"h3"`
-	HTTP2               bool                       `json:"h2"`
-	DNS                 bool                       `json:"dns"`
+	PreviousRevision            int64                      `json:"previousRevision,omitempty"`
+	PreviousCertificateRevision string                     `json:"previousCertificateRevision,omitempty"`
+	AddressChecks               []AddressCheck             `json:"addressChecks"`
+	EndpointUID                 string                     `json:"endpointUID"`
+	Assignment                  connect.EndpointAssignment `json:"assignment"`
+	Listener                    ListenerObservation        `json:"listener"`
+	Kind                        string                     `json:"kind"`
+	EndpointRef                 ProbeEndpointReference     `json:"endpointRef"`
+	Hostname                    string                     `json:"hostname"`
+	Revision                    int64                      `json:"revision"`
+	CertificateRevision         string                     `json:"certificateRevision"`
+	Cell                        string                     `json:"cell"`
+	CheckedAt                   time.Time                  `json:"checkedAt"`
+	HTTP3                       bool                       `json:"h3"`
+	HTTP2                       bool                       `json:"h2"`
+	DNS                         bool                       `json:"dns"`
 }
 
 type AddressCheck struct {
@@ -215,14 +229,14 @@ type ProbeEndpointReference struct {
 	Name      string `json:"name"`
 }
 
-func HTTPProbe(baseURL, runtimeNamespace string, httpClient *http.Client, now func() time.Time) (func(context.Context, *connect.ConnectEndpoint, ListenerObservation) error, error) {
+func HTTPProbe(baseURL, runtimeNamespace string, httpClient *http.Client, now func() time.Time) (func(context.Context, *connect.ConnectEndpoint, ListenerObservation, bool) error, error) {
 	parsed, err := url.Parse(baseURL)
 	if err != nil || runtimeNamespace == "" || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, fmt.Errorf("probe URL must be trusted HTTPS endpoint")
 	}
-	return func(ctx context.Context, endpoint *connect.ConnectEndpoint, listener ListenerObservation) error {
+	return func(ctx context.Context, endpoint *connect.ConnectEndpoint, listener ListenerObservation, previous bool) error {
 		path := baseURL + "/" + url.PathEscape(runtimeNamespace) + "/" + url.PathEscape(endpoint.Name)
-		if prior := endpoint.Status.PreviousServing; prior != nil && prior.Revision == endpoint.Status.Revision {
+		if previous {
 			path += "/previous"
 		}
 		request, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
@@ -240,6 +254,14 @@ func HTTPProbe(baseURL, runtimeNamespace string, httpClient *http.Client, now fu
 		var report ProbeReport
 		if err := json.NewDecoder(io.LimitReader(response.Body, 65536)).Decode(&report); err != nil {
 			return fmt.Errorf("invalid probe response")
+		}
+		if previous {
+			prior := endpoint.Status.PreviousServing
+			if prior == nil || report.PreviousRevision != prior.Revision || report.PreviousCertificateRevision != prior.CertificateRevision {
+				return fmt.Errorf("external continuity evidence differs")
+			}
+		} else if report.PreviousRevision != 0 || report.PreviousCertificateRevision != "" {
+			return fmt.Errorf("continuity evidence cannot establish readiness")
 		}
 		if !validAddressChecks(report.AddressChecks, endpoint.Spec.Assignment.Addresses) || report.Kind != "ListenerReachability" || report.EndpointUID != string(endpoint.UID) || report.Assignment != endpoint.Spec.Assignment || report.Listener != listener || listener.UID != endpoint.Spec.Assignment.ListenerRef.UID || listener.Generation <= 0 || listener.ResourceVersion == "" {
 			return fmt.Errorf("external listener evidence differs")

@@ -6,11 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 const TransportType = "masque.connect.datum.net/v1"
@@ -95,6 +97,14 @@ type Broker struct {
 	Now           func() time.Time
 }
 
+func AccessFailureStatus(err error) int {
+	var timeout net.Error
+	if apierrors.IsServiceUnavailable(err) || apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || (errors.As(err, &timeout) && timeout.Timeout()) {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusForbidden
+}
+
 func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
@@ -127,7 +137,11 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	binding, err := b.Resolver.Resolve(ctx, name)
-	if err != nil || binding.Connector != connector || binding.PolicyRevision == "" {
+	if err != nil {
+		fail(AccessFailureStatus(err))
+		return
+	}
+	if binding.Connector != connector || binding.PolicyRevision == "" {
 		fail(http.StatusForbidden)
 		return
 	}
@@ -138,7 +152,11 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if binding.Endpoint != nil {
 		current, err := b.Resolver.Resolve(ctx, name)
-		if err != nil || current.UID != binding.UID || current.NetworkUID != binding.NetworkUID || current.VPC != binding.VPC || current.Connector != binding.Connector || current.PolicyRevision != binding.PolicyRevision || current.Endpoint == nil || current.Endpoint.UID != binding.Endpoint.UID || current.Endpoint.Status.ActivationRevision != binding.Endpoint.Status.ActivationRevision {
+		if err != nil {
+			fail(AccessFailureStatus(err))
+			return
+		}
+		if current.UID != binding.UID || current.NetworkUID != binding.NetworkUID || current.VPC != binding.VPC || current.Connector != binding.Connector || current.PolicyRevision != binding.PolicyRevision || current.Endpoint == nil || current.Endpoint.UID != binding.Endpoint.UID || current.Endpoint.Status.ActivationRevision != binding.Endpoint.Status.ActivationRevision {
 			fail(http.StatusForbidden)
 			return
 		}

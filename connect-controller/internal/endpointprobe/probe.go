@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,7 +30,7 @@ type Server struct {
 	RuntimeNamespace string
 	Domain           string
 	Capacity         []endpoints.Capacity
-	Check            func(context.Context, string, string, string, connect.EndpointAddresses) error
+	Check            func(context.Context, string, string, []string, connect.EndpointAddresses) error
 }
 
 func (server *Server) Handler() http.Handler {
@@ -98,7 +99,11 @@ func (server *Server) observe(ctx context.Context, name string, previous bool) (
 	if check == nil {
 		check = CheckPublicEndpoint
 	}
-	if err := check(ctx, hostname, endpoint.Spec.Assignment.Frontend, view.Status.CertificateRevision, endpoint.Spec.Assignment.Addresses); err != nil {
+	revisions := []string{view.Status.CertificateRevision}
+	if previous {
+		revisions = append(revisions, endpoint.Status.CertificateRevision)
+	}
+	if err := check(ctx, hostname, endpoint.Spec.Assignment.Frontend, revisions, endpoint.Spec.Assignment.Addresses); err != nil {
 		return nil, err
 	}
 	current := &connect.ConnectEndpoint{}
@@ -122,7 +127,11 @@ func (server *Server) observe(ctx context.Context, name string, previous bool) (
 	if before != after {
 		return nil, fmt.Errorf("listener changed during observation")
 	}
-	return &endpoints.ProbeReport{AddressChecks: endpoints.VerifiedAddressChecks(current.Spec.Assignment.Addresses), Kind: "ListenerReachability", EndpointUID: string(current.UID), Assignment: current.Spec.Assignment, Listener: after, EndpointRef: endpoints.ProbeEndpointReference{Namespace: server.RuntimeNamespace, Name: name}, Hostname: hostname, Revision: current.Status.Revision, CertificateRevision: current.Status.CertificateRevision, Cell: current.Spec.Assignment.Cell, CheckedAt: time.Now().UTC(), HTTP2: true, HTTP3: true, DNS: true}, nil
+	report := &endpoints.ProbeReport{AddressChecks: endpoints.VerifiedAddressChecks(current.Spec.Assignment.Addresses), Kind: "ListenerReachability", EndpointUID: string(current.UID), Assignment: current.Spec.Assignment, Listener: after, EndpointRef: endpoints.ProbeEndpointReference{Namespace: server.RuntimeNamespace, Name: name}, Hostname: hostname, Revision: endpoint.Status.Revision, CertificateRevision: endpoint.Status.CertificateRevision, Cell: current.Spec.Assignment.Cell, CheckedAt: time.Now().UTC(), HTTP2: true, HTTP3: true, DNS: true}
+	if previous {
+		report.PreviousRevision, report.PreviousCertificateRevision = view.Status.Revision, view.Status.CertificateRevision
+	}
+	return report, nil
 }
 
 type resolver interface {
@@ -154,7 +163,7 @@ func verifyDNS(ctx context.Context, resolver resolver, hostname, frontend string
 	return nil
 }
 
-func CheckPublicEndpoint(ctx context.Context, hostname, frontend, revision string, expectedAddresses connect.EndpointAddresses) error {
+func CheckPublicEndpoint(ctx context.Context, hostname, frontend string, revisions []string, expectedAddresses connect.EndpointAddresses) error {
 	if err := verifyDNS(ctx, net.DefaultResolver, hostname, frontend, expectedAddresses); err != nil {
 		return err
 	}
@@ -162,7 +171,7 @@ func CheckPublicEndpoint(ctx context.Context, hostname, frontend, revision strin
 	if err != nil {
 		return err
 	}
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: hostname, VerifyConnection: verifyRevision(revision)}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: hostname, VerifyConnection: verifyRevision(revisions...)}
 	for _, address := range addresses {
 		if err := checkProtocolsAt(ctx, hostname, net.JoinHostPort(address, "443"), tlsConfig); err != nil {
 			return err
@@ -171,13 +180,13 @@ func CheckPublicEndpoint(ctx context.Context, hostname, frontend, revision strin
 	return nil
 }
 
-func verifyRevision(revision string) func(tls.ConnectionState) error {
+func verifyRevision(revisions ...string) func(tls.ConnectionState) error {
 	return func(connection tls.ConnectionState) error {
 		if len(connection.VerifiedChains) == 0 || len(connection.PeerCertificates) == 0 {
 			return fmt.Errorf("unverified certificate")
 		}
 		digest := sha256.Sum256(connection.PeerCertificates[0].Raw)
-		if hex.EncodeToString(digest[:]) != revision {
+		if !slices.Contains(revisions, hex.EncodeToString(digest[:])) {
 			return fmt.Errorf("certificate revision differs")
 		}
 		return nil
