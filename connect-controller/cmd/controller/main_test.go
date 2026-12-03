@@ -54,3 +54,14 @@ func TestConnectConsumerProviderLeavesProvisionedClassRemovalToCatalog(t *testin
 		t.Fatalf("provider cleanup=%v teardowns=%d, want service-catalog to own provisioned ConnectorClass removal", opts.ManagedResources, len(opts.Teardowns))
 	}
 }
+
+func TestGatewayDemandExcludesConsumerPlacement(t *testing.T) {
+	if err := exclusiveHubWriters(true, true); err == nil {
+		t.Fatal("gateway demand and consumer placement started together")
+	}
+	for _, flags := range [][2]bool{{true, false}, {false, true}, {false, false}} {
+		if err := exclusiveHubWriters(flags[0], flags[1]); err != nil {
+			t.Fatalf("demand=%v placement=%v: %v", flags[0], flags[1], err)
+		}
+	}
+}

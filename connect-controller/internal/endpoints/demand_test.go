@@ -8,6 +8,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"strings"
 	"testing"
 	"time"
 )
@@ -102,5 +103,49 @@ func TestProjectGatewayDemandLifecycle(t *testing.T) {
 	pending := &connect.ConnectEndpoint{}
 	if err := store.Get(ctx, client.ObjectKey{Namespace: "service", Name: b.GetName()}, pending); err != nil || pending.Spec.Lifecycle != "Deleting" {
 		t.Fatal("cleanup reported prematurely", err)
+	}
+}
+
+// Hub admission cannot compare a policy's Location label with its request, so
+// the controller refuses to adopt either child when it targets another Location.
+func TestDemandRefusesChildForAnotherLocation(t *testing.T) {
+	for _, kind := range []schema.GroupVersionKind{demandGVK, policyGVK} {
+		t.Run(kind.Kind, func(t *testing.T) {
+			ctx := context.Background()
+			store := resourceClient(t)
+			endpoint, err := reserve(ctx, store, "service", "example.test", connect.ConnectEndpointSpec{CustomerProject: "tenant", CustomerProjectUID: "p", GatewayUID: "g", GatewayNamespace: "default", GatewayName: "gw", Metro: "west"}, demandScope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request, policy := demandChildren(endpoint, "runtime")
+			foreign := request
+			if kind == policyGVK {
+				foreign = policy
+				if err := unstructured.SetNestedField(foreign.Object, "east", "spec", "placement", "clusterAffinity", "labelSelector", "matchLabels", "topology.datum.net/location"); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				foreign.Object["spec"].(map[string]interface{})["location"] = "east"
+			}
+			foreign.SetUID("foreign")
+			hub := resourceClient(t, foreign)
+			driver := &KubernetesDriver{Project: store, Karmada: hub, RuntimeNamespace: "runtime"}
+			if err := driver.syncDemand(ctx, endpoint); err == nil || !strings.Contains(err.Error(), `targets Location "east", not "west"`) {
+				t.Fatalf("adopted %s for another Location: %v", kind.Kind, err)
+			}
+			stored := object(kind, "runtime", endpoint.Name)
+			if err := hub.Get(ctx, client.ObjectKeyFromObject(stored), stored); err != nil || stored.GetUID() != "foreign" {
+				t.Fatal("foreign child changed", err)
+			}
+			if location, _ := demandLocation(stored); location != "east" {
+				t.Fatal("foreign child rewritten", location)
+			}
+			if receipt := deliveryReceipt(endpoint, stored); receipt != nil && receipt.UID != "" {
+				t.Fatalf("receipt recorded foreign child: %+v", receipt)
+			}
+			if endpoint.Annotations[demandUIDAnnotation(stored)] == "foreign" {
+				t.Fatal("foreign UID remembered")
+			}
+		})
 	}
 }

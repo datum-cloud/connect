@@ -10,8 +10,9 @@ rules:
   - apiGroups: [policy.karmada.io]
     resources: [propagationpolicies]
     verbs: [get, create, update, delete]
-  # Certificate Secret names are content-addressed, so access cannot be
-  # pinned by resourceNames; there is no list or watch.
+  # Endpoint certificate delivery. Secrets are immutable once created, so no
+  # update. get lets the controller read before create and confirm deletion;
+  # no list or watch. Admission limits writes.
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get, create, delete]

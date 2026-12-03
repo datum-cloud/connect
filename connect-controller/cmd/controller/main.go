@@ -57,6 +57,10 @@ func main() {
 	flag.BoolVar(&internalServiceDiscovery, "internal-service-discovery", false, "use internal project control-plane service addresses")
 	flag.Parse()
 	ctrl.SetLogger(zap.New(zap.UseDevMode(false)))
+	if err := exclusiveHubWriters(managedEndpoints.Demand, placement.Enabled); err != nil {
+		ctrl.Log.Error(err, "invalid hub writer flags")
+		os.Exit(1)
+	}
 
 	discoveryConfig, err := restConfig(discoveryKubeconfig)
 	if err != nil {
@@ -233,6 +237,17 @@ func restConfig(path string) (*rest.Config, error) {
 		return ctrl.GetConfig()
 	}
 	return clientcmd.BuildConfigFromFlags("", path)
+}
+
+// exclusiveHubWriters refuses gateway demand together with the consumer
+// placement canary. Both write through the one --karmada-kubeconfig identity,
+// and the demand hub admission policy denies the canary's cluster-pinned
+// policies, so running both would fail every canary write.
+func exclusiveHubWriters(demand, consumerPlacement bool) error {
+	if demand && consumerPlacement {
+		return fmt.Errorf("--gateway-demand and --consumer-gateway-placement share the --karmada-kubeconfig identity; enable only one")
+	}
+	return nil
 }
 
 func registerConsumerPlacement(placement controller.ConsumerPlacement, kubeconfig string, register func(controller.ConsumerPlacement) error) error {
