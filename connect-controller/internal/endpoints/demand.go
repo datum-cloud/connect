@@ -2,6 +2,7 @@ package endpoints
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"strings"
@@ -14,6 +15,7 @@ import (
 )
 
 const demandScope = "location-demand-v1"
+const demandNonceAnnotation = "connect.datumapis.com/create-attempt"
 
 var demandGVK = schema.GroupVersionKind{Group: "connect.datumapis.com", Version: "v1alpha1", Kind: "GatewayProvisioningRequest"}
 
@@ -30,8 +32,9 @@ func (driver *KubernetesDriver) verifyDemandChild(ctx context.Context, endpoint 
 	}
 	switch receipt.State {
 	case "Planned":
-		if receipt.UID != "" || endpoint.Annotations[demandUIDAnnotation(current)] != string(current.GetUID()) {
-			return fmt.Errorf("pending hub %s has no matching create UID", current.GetKind())
+		knownUID := endpoint.Annotations[demandUIDAnnotation(current)]
+		if endpoint.Annotations[allocationScopeAnnotation] != demandScope || receipt.UID != "" || (knownUID != "" && knownUID != string(current.GetUID())) || (knownUID == "" && receipt.AttemptNonce == "") || (receipt.AttemptNonce != "" && receipt.AttemptNonce != current.GetAnnotations()[demandNonceAnnotation]) {
+			return fmt.Errorf("pending hub %s has no matching creation evidence", current.GetKind())
 		}
 	case "Created":
 		if receipt.UID != string(current.GetUID()) {
@@ -47,10 +50,20 @@ func (driver *KubernetesDriver) ensureDemandChild(ctx context.Context, endpoint 
 	current := object(desired.GroupVersionKind(), desired.GetNamespace(), desired.GetName())
 	err := driver.Karmada.Get(ctx, client.ObjectKeyFromObject(current), current)
 	if apierrors.IsNotFound(err) {
-		if err := driver.prepareDelivery(ctx, endpoint, desired); err != nil {
+		nonce := rand.Text()
+		if err := driver.prepareDeliveryAttempt(ctx, endpoint, desired, nonce); err != nil {
 			return err
 		}
+		if persisted := deliveryReceipt(endpoint, desired); persisted == nil || persisted.AttemptNonce != nonce {
+			return fmt.Errorf("hub create attempt was not persisted")
+		}
 		created := desired.DeepCopy()
+		annotations := created.GetAnnotations()
+		if annotations == nil {
+			annotations = map[string]string{}
+		}
+		annotations[demandNonceAnnotation] = nonce
+		created.SetAnnotations(annotations)
 		if err := driver.Karmada.Create(ctx, created); err != nil {
 			return err
 		}

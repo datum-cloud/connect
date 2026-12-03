@@ -266,6 +266,8 @@ spec:
                       type: string
                     contentDigest:
                       type: string
+                    attemptNonce:
+                      type: string
                     kind:
                       type: string
                     name:

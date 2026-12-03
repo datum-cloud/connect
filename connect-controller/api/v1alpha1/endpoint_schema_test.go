@@ -105,9 +105,13 @@ func TestEndpointCRDSchema(t *testing.T) {
 	endpoint.Status.Phase, endpoint.Status.Ready = "", false
 	endpoint.Status.DeliveredSecrets = nil
 	endpoint.Status.DeliveryReceipts[0].State = "Created"
+	endpoint.Status.DeliveryReceipts = append(endpoint.Status.DeliveryReceipts, EndpointDeliveryReceipt{State: "Planned", APIVersion: "connect.datumapis.com/v1alpha1", Kind: "GatewayProvisioningRequest", Namespace: "runtime", Name: "request", ContentDigest: "digest", AttemptNonce: "test-attempt"})
 	endpoint.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionFalse, Reason: "MigrationPending", Message: "verification required", LastTransitionTime: metav1.Now(), ObservedGeneration: endpoint.Generation}}
 	if err := project.Status().Update(ctx, endpoint); err != nil {
 		t.Fatal("condition/inventory migration rejected", err)
+	}
+	if err := project.Get(ctx, client.ObjectKeyFromObject(endpoint), endpoint); err != nil || len(endpoint.Status.DeliveryReceipts) != 2 || endpoint.Status.DeliveryReceipts[1].AttemptNonce != "test-attempt" {
+		t.Fatal("schema lost planned attempt nonce", err)
 	}
 	grant := &ConnectGrant{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: "grant"}, Spec: ConnectGrantSpec{NetworkName: "network", NetworkUID: "network-uid", VPC: EndpointVPCReference{Namespace: "vpcs", Name: "network", UID: "vpc-uid"}, EndpointName: endpoint.Name, EndpointUID: string(endpoint.UID), BindingName: "one", BindingUID: "binding-uid", PolicyRevision: "policy", ConnectorID: "connector", Cell: "cell"}}
 	if err := project.Create(ctx, grant); err != nil {
