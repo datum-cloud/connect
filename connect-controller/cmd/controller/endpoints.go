@@ -11,6 +11,7 @@ import (
 	"sort"
 	"time"
 
+	"go.datum.net/connect-controller/internal/controller"
 	"go.datum.net/connect-controller/internal/endpointprobe"
 	"go.datum.net/connect-controller/internal/endpoints"
 	"k8s.io/client-go/rest"
@@ -85,11 +86,12 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		if err != nil {
 			return nil, err
 		}
-		hub, err := client.New(hubConfig, client.Options{Scheme: scheme})
+		hub, err := client.NewWithWatch(hubConfig, client.Options{Scheme: scheme})
 		if err != nil {
 			return nil, err
 		}
 		service := &endpoints.Service{Demand: &endpoints.KubernetesDriver{Project: project, Karmada: hub, RuntimeNamespace: options.RuntimeNamespace}, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
+		service.PresenceNetworks = controller.GatewayPresenceNetworks
 		if err := registerEndpointService(mgr, service); err != nil {
 			return nil, err
 		}

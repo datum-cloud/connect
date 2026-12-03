@@ -99,15 +99,16 @@ type Config struct {
 }
 
 type Service struct {
-	Demand       *KubernetesDriver
-	Reachability []Reachability
-	Reconciler   *Reconciler
-	Root         client.Client
-	Customer     func(context.Context, string) (client.Client, error)
-	Namespace    string
-	Domain       string
-	Capacity     []Capacity
-	Provision    bool
+	PresenceNetworks func(context.Context, client.Client, *connect.ConnectGateway) (map[string]string, error)
+	Demand           *KubernetesDriver
+	Reachability     []Reachability
+	Reconciler       *Reconciler
+	Root             client.Client
+	Customer         func(context.Context, string) (client.Client, error)
+	Namespace        string
+	Domain           string
+	Capacity         []Capacity
+	Provision        bool
 }
 
 func (s *Service) Sync(ctx context.Context, customer client.Client, projectName string, gateway *connect.ConnectGateway, locations map[string]string) error {
@@ -263,8 +264,21 @@ func (s *Service) Sweep(ctx context.Context) error {
 			}
 		}
 		if s.Demand != nil {
+			if s.PresenceNetworks != nil && endpoint.Spec.Lifecycle == "Deleting" {
+				if err := s.removePresence(ctx, endpoint); err != nil {
+					log.FromContext(ctx).Error(err, "withdraw network presence")
+				}
+			}
 			if err := s.Demand.syncDemand(ctx, endpoint); err != nil {
 				log.FromContext(ctx).Error(err, "sync gateway demand", "endpoint", endpoint.Name)
+			}
+			if s.PresenceNetworks != nil && endpoint.Spec.Lifecycle == "Active" {
+				if err := s.syncPresence(ctx, endpoint); err != nil {
+					log.FromContext(ctx).Error(err, "reconcile network presence", "endpoint", endpoint.Name)
+					if statusErr := s.presenceCondition(ctx, endpoint, false, "PresenceUnverified"); statusErr != nil {
+						log.FromContext(ctx).Error(statusErr, "mark network presence unverified")
+					}
+				}
 			}
 			continue
 		}
@@ -319,6 +333,12 @@ func (s *Service) ownerGone(ctx context.Context, endpoint *connect.ConnectEndpoi
 }
 
 func (s *Service) Start(ctx context.Context) error {
+	changed := make(chan struct{}, 1)
+	if s.Demand != nil {
+		if hub, ok := s.Demand.Karmada.(client.WithWatch); ok {
+			go watchPresence(ctx, hub, changed)
+		}
+	}
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -329,6 +349,7 @@ func (s *Service) Start(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
+		case <-changed:
 		}
 	}
 }
