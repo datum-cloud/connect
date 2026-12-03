@@ -291,3 +291,16 @@ spec:
             (!has(object.metadata.finalizers) || object.metadata.finalizers == oldObject.metadata.finalizers) &&
             has(object.metadata.ownerReferences) == has(oldObject.metadata.ownerReferences) &&
             (!has(object.metadata.ownerReferences) || object.metadata.ownerReferences == oldObject.metadata.ownerReferences)))
+
+    # Karmada and other controllers act on annotations, so an update may not add
+    # or change any. It may only drop the controller's create nonce. Only
+    # requests, policies and Secrets reach UPDATE; the rule covers all three.
+    - message: Update may not add or change annotations; it may only remove the create nonce.
+      reason: Forbidden
+      expression: >-
+        request.operation != 'UPDATE' || (
+          (!has(object.metadata.annotations) || object.metadata.annotations.all(k,
+            has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations &&
+            oldObject.metadata.annotations[k] == object.metadata.annotations[k])) &&
+          (!has(oldObject.metadata.annotations) || oldObject.metadata.annotations.all(k,
+            k == variables.nonce || (has(object.metadata.annotations) && k in object.metadata.annotations))))

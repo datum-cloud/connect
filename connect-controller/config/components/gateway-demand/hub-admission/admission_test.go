@@ -291,9 +291,14 @@ func TestDemandHubAdmission(t *testing.T) {
 	must(encode(binding(mapped, "foreign", "Deployment")), "create", "-f", "-")
 	must(encode(request("masque-system", other, requestSpec(hostname), nil)), "create", "-f", "-")
 
-	allow("update request metadata", replace(requests, endpoint, "", request("masque-system", endpoint, requestSpec(hostname), object{"annotations": object{nonce: "second"}})))
+	allow("update request keeping annotations", replace(requests, endpoint, "", request("masque-system", endpoint, requestSpec(hostname), object{"annotations": object{nonce: "first"}})))
+	allow("remove request nonce", replace(requests, endpoint, "", request("masque-system", endpoint, requestSpec(hostname), nil)))
 	allow("add TLS Secret to policy", replace(policies, endpoint, "", policy(policySpec(placement("dfw"), requestSelector(endpoint), secretSelector(secretName)))))
-	allow("update TLS Secret metadata", replace(secrets, secretName, "", secret("masque-system", secretName, "kubernetes.io/tls", revision, "second")))
+	unannotated := policy(policySpec(placement("dfw"), requestSelector(endpoint)))
+	delete(unannotated["metadata"].(object), "annotations")
+	allow("remove policy nonce", replace(policies, endpoint, "", unannotated))
+	allow("update TLS Secret keeping annotations", replace(secrets, secretName, "", secret("masque-system", secretName, "kubernetes.io/tls", revision, "first")))
+	allow("remove TLS Secret nonce", replace(secrets, secretName, "", secret("masque-system", secretName, "kubernetes.io/tls", revision, "")))
 	for _, item := range []struct {
 		r    resource
 		name string
@@ -323,6 +328,18 @@ func TestDemandHubAdmission(t *testing.T) {
 	deny("request with nested hostname", create(requests, request("masque-system", endpoint, requestSpec("gw-"+strings.Repeat("c", 40)+".x."+domain), nil)), "GatewayProvisioningRequest must name")
 	deny("request with wrong name", create(requests, request("masque-system", "demo", requestSpec(hostname), nil)), "GatewayProvisioningRequest must name")
 	deny("request with labels", create(requests, request("masque-system", endpoint, requestSpec(hostname), object{"labels": object{"team": "x"}})), "may not set labels")
+	// Karmada acts on annotations, so updates may only drop the create nonce.
+	const annotations = "may not add or change annotations"
+	karmada := "work.karmada.io/conflict-resolution"
+	deny("request annotation added", replace(requests, endpoint, "", request("masque-system", endpoint, requestSpec(hostname), object{"annotations": object{nonce: "first", karmada: "overwrite"}})), annotations)
+	deny("request nonce changed", replace(requests, endpoint, "", request("masque-system", endpoint, requestSpec(hostname), object{"annotations": object{nonce: "second"}})), annotations)
+	annotatedPolicy := policy(policySpec(placement("dfw"), requestSelector(endpoint)))
+	annotatedPolicy["metadata"].(object)["annotations"].(object)[karmada] = "overwrite"
+	deny("policy annotation added", replace(policies, endpoint, "", annotatedPolicy), annotations)
+	annotatedSecret := secret("masque-system", secretName, "kubernetes.io/tls", revision, "first")
+	annotatedSecret["metadata"].(object)["annotations"].(object)[karmada] = "overwrite"
+	deny("Secret annotation added", replace(secrets, secretName, "", annotatedSecret), annotations)
+	deny("Secret nonce changed", replace(secrets, secretName, "", secret("masque-system", secretName, "kubernetes.io/tls", revision, "second")), annotations)
 	deny("request hostname change with shipped CRD", replace(requests, endpoint, "", request("masque-system", endpoint, requestSpec("gw-"+strings.Repeat("d", 40)+"."+domain), nil)), "immutable")
 
 	// Drop the request CRD's own rules and pruning so admission alone is
