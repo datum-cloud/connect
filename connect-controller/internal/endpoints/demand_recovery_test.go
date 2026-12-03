@@ -16,13 +16,22 @@ import (
 
 func TestDemandReceiptRecovery(t *testing.T) {
 	for _, kind := range []schema.GroupVersionKind{demandGVK, policyGVK, placementGVK} {
-		for _, fault := range []string{"deny-create", "lost-active", "lost-deleting", "replaced", "changed", "forbidden-read"} {
+		for _, fault := range []string{"deny-create", "lost-active", "lost-deleting", "replaced", "changed", "forbidden-read", "timeout-active", "timeout-deleting", "rollback-failed", "wrong-nonce", "missing-nonce", "ambiguous-legacy"} {
 			t.Run(kind.Kind+"/"+fault, func(t *testing.T) {
 				ctx := context.Background()
 				statusFailure := errors.New("receipt write lost")
 				deny := apierrors.NewForbidden(kind.GroupVersion().WithResource("children").GroupResource(), "child", errors.New("denied"))
 				failReceipt, denyRead := true, false
+				lostReply := fault == "timeout-active" || fault == "timeout-deleting" || fault == "wrong-nonce" || fault == "missing-nonce" || fault == "ambiguous-legacy"
+				uidWriteFailure := errors.New("UID write failed")
+				rollbackFailure := errors.New("rollback failed")
 				store := interceptor.NewClient(resourceClient(t).(client.WithWatch), interceptor.Funcs{
+					Update: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						if fault == "rollback-failed" && failReceipt && obj.GetAnnotations()[demandUIDAnnotation(object(kind, "", ""))] != "" {
+							return uidWriteFailure
+						}
+						return target.Update(ctx, obj, opts...)
+					},
 					SubResourceUpdate: func(ctx context.Context, target client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 						for _, receipt := range obj.(*connect.ConnectEndpoint).Status.DeliveryReceipts {
 							if failReceipt && receipt.Kind == kind.Kind && receipt.State == "Created" {
@@ -48,7 +57,13 @@ func TestDemandReceiptRecovery(t *testing.T) {
 						if fault == "deny-create" && deliveryGVK(obj) == kind {
 							return deny
 						}
-						return target.Create(ctx, obj, opts...)
+						if err := target.Create(ctx, obj, opts...); err != nil {
+							return err
+						}
+						if lostReply && failReceipt && deliveryGVK(obj) == kind {
+							return context.DeadlineExceeded
+						}
+						return nil
 					},
 					Get: func(ctx context.Context, target client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 						if denyRead && deliveryGVK(obj) == kind {
@@ -60,6 +75,9 @@ func TestDemandReceiptRecovery(t *testing.T) {
 						pre := (&client.DeleteOptions{}).ApplyOptions(opts).Preconditions
 						if pre == nil || pre.UID == nil || *pre.UID != obj.GetUID() || pre.ResourceVersion == nil || *pre.ResourceVersion != obj.GetResourceVersion() {
 							t.Fatal("unguarded delete")
+						}
+						if fault == "rollback-failed" && failReceipt && deliveryGVK(obj) == kind {
+							return rollbackFailure
 						}
 						return target.Delete(ctx, obj, opts...)
 					},
@@ -73,17 +91,27 @@ func TestDemandReceiptRecovery(t *testing.T) {
 					active = func() error { return driver.ensureDemandChild(ctx, endpoint, child) }
 				}
 				wantErr := statusFailure
+				if lostReply {
+					wantErr = context.DeadlineExceeded
+				}
+				if fault == "rollback-failed" {
+					wantErr = rollbackFailure
+				}
 				if fault == "deny-create" {
 					wantErr = deny
 				}
 				if err := active(); !errors.Is(err, wantErr) {
 					t.Fatalf("injection: %v", err)
 				}
-				if err := store.Get(ctx, client.ObjectKeyFromObject(endpoint), endpoint); err != nil {
+				key := client.ObjectKeyFromObject(endpoint)
+				endpoint = &connect.ConnectEndpoint{}
+				driver = &KubernetesDriver{Project: store, RuntimeNamespace: "runtime", Karmada: driver.Karmada}
+				svc.Demand = driver
+				if err := store.Get(ctx, key, endpoint); err != nil {
 					t.Fatal(err)
 				}
 				receipt := deliveryReceipt(endpoint, child)
-				if receipt == nil || receipt.State != "Planned" || receipt.UID != "" {
+				if receipt == nil || receipt.State != "Planned" || receipt.UID != "" || receipt.AttemptNonce == "" {
 					t.Fatalf("not planned: %+v", receipt)
 				}
 				failReceipt = false
@@ -94,7 +122,23 @@ func TestDemandReceiptRecovery(t *testing.T) {
 					}
 				}
 				switch fault {
-				case "lost-active":
+				case "ambiguous-legacy":
+					receipt.AttemptNonce = ""
+					if err := store.Status().Update(ctx, endpoint); err != nil {
+						t.Fatal(err)
+					}
+				case "wrong-nonce", "missing-nonce":
+					annotations := current.GetAnnotations()
+					if fault == "wrong-nonce" {
+						annotations[demandNonceAnnotation] = "other-attempt"
+					} else {
+						delete(annotations, demandNonceAnnotation)
+					}
+					current.SetAnnotations(annotations)
+					if err := hub.Update(ctx, current); err != nil {
+						t.Fatal(err)
+					}
+				case "lost-active", "timeout-active":
 					if err := active(); err != nil {
 						t.Fatal(err)
 					}
@@ -121,7 +165,7 @@ func TestDemandReceiptRecovery(t *testing.T) {
 				case "forbidden-read":
 					denyRead = true
 				}
-				blocked := fault == "changed" || fault == "replaced" || fault == "forbidden-read"
+				blocked := fault == "changed" || fault == "replaced" || fault == "forbidden-read" || fault == "wrong-nonce" || fault == "missing-nonce" || fault == "ambiguous-legacy"
 				if blocked && active() == nil {
 					t.Fatal("active accepted unverifiable resource")
 				}

@@ -40,6 +40,10 @@ func deliveryDigest(resource client.Object) (string, error) {
 }
 
 func (d *KubernetesDriver) prepareDelivery(ctx context.Context, endpoint *connect.ConnectEndpoint, desired client.Object) error {
+	return d.prepareDeliveryAttempt(ctx, endpoint, desired, "")
+}
+
+func (d *KubernetesDriver) prepareDeliveryAttempt(ctx context.Context, endpoint *connect.ConnectEndpoint, desired client.Object, nonce string) error {
 	digest, err := deliveryDigest(desired)
 	if err != nil {
 		return err
@@ -49,7 +53,7 @@ func (d *KubernetesDriver) prepareDelivery(ctx context.Context, endpoint *connec
 		if receipt.UID != "" || (receipt.ContentDigest != "" && receipt.ContentDigest != digest) {
 			return fmt.Errorf("recorded delivery disappeared or pending content changed")
 		}
-		if receipt.State == "Planned" && receipt.ContentDigest == digest {
+		if nonce == "" && receipt.State == "Planned" && receipt.ContentDigest == digest {
 			return nil
 		}
 		receipt.ContentDigest = digest
@@ -58,6 +62,7 @@ func (d *KubernetesDriver) prepareDelivery(ctx context.Context, endpoint *connec
 		gvk := deliveryGVK(desired)
 		updated.Status.DeliveryReceipts = append(updated.Status.DeliveryReceipts, connect.EndpointDeliveryReceipt{State: "Planned", APIVersion: gvk.GroupVersion().String(), Kind: gvk.Kind, Namespace: desired.GetNamespace(), Name: desired.GetName(), ContentDigest: digest})
 	}
+	deliveryReceipt(updated, desired).AttemptNonce = nonce
 	if err := d.Project.Status().Update(ctx, updated); err != nil {
 		return err
 	}
