@@ -122,6 +122,21 @@ fn validate_ipv6_prefix(value: &str) -> std::result::Result<(), ()> {
     Ok(())
 }
 
+fn checked_legacy_gateway(gateway: Value, network: &str, location: &str) -> Result<Value> {
+    let name = network_gateway_name(network, location);
+    if gateway["metadata"]["name"] != name
+        || gateway["spec"]["networkRef"] != network
+        || gateway["spec"]["contractVersion"] == "managed-network-v1"
+    {
+        return Err(Error::Ownership(name));
+    }
+    let actual = string(&gateway, "/spec/locationRef")?;
+    if actual != location {
+        tracing::warn!(gateway = %name, network, location, gateway_location = %actual, "reusing gateway at its corrected location");
+    }
+    Ok(gateway)
+}
+
 fn network_gateway_name(network: &str, location: &str) -> String {
     let hash = sha2::Sha256::digest(format!("{network}/{location}").as_bytes());
     let suffix = hex::encode(&hash[..5]);
@@ -262,15 +277,6 @@ impl CloudConnector {
         {
             Ok(Some(value)) => Ok(value),
             Err(Error::Api(409)) => self.connect_get(plural, name).await?.ok_or(Error::Api(404)),
-            // Quota admission rejects before storage reports AlreadyExists, so a
-            // deterministic-name create for an existing object returns 403. Treat
-            // an existing object as success instead of failing every reconcile.
-            Err(error @ (Error::QuotaExceeded(_) | Error::Api(403))) => {
-                match self.connect_get(plural, name).await? {
-                    Some(existing) => Ok(existing),
-                    None => Err(error),
-                }
-            }
             Ok(None) => Err(Error::Api(500)),
             Err(error) => Err(error),
         }
@@ -605,21 +611,8 @@ impl CloudConnector {
             } else if let Some(existing) = self
                 .connect_get("connectgateways", &network_gateway_name(network, &location))
                 .await?
-                .filter(|gateway| gateway["spec"]["networkRef"] == network)
             {
-                // Get before create: the deterministic name already exists but its
-                // spec.locationRef no longer equals the edge-reported location (for
-                // example the location was renamed after the gateway was created).
-                // Reuse it rather than POSTing a duplicate on every reconcile.
-                tracing::warn!(
-                    network,
-                    location,
-                    gateway = existing["metadata"]["name"].as_str().unwrap_or("unknown"),
-                    gateway_location = existing["spec"]["locationRef"].as_str().unwrap_or(""),
-                    stage = "gateway_selected",
-                    "reusing existing ConnectGateway whose locationRef differs from the edge location"
-                );
-                existing
+                checked_legacy_gateway(existing, network, &location)?
             } else {
                 self.create_network_gateway(network, &location, &network_object)
                     .await?
@@ -947,7 +940,14 @@ impl CloudConnector {
             stage = "gateway_create",
             "creating ConnectGateway for project network"
         );
-        self.connect_create("connectgateways", &desired).await
+        let gateway = match self.connect_create("connectgateways", &desired).await {
+            Err(error @ Error::QuotaExceeded(_)) => self
+                .connect_get("connectgateways", &name)
+                .await?
+                .ok_or(error)?,
+            result => result?,
+        };
+        checked_legacy_gateway(gateway, network, location)
     }
 
     pub async fn leave_gateway_network(&self, network: &str) -> Result<bool> {
@@ -1074,9 +1074,17 @@ impl CloudConnector {
                 if status == 403 && method == Method::POST {
                     let body = bounded_body(response).await?;
                     let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                    let quota = value["message"]
-                        .as_str()
-                        .is_some_and(|message| message.to_ascii_lowercase().contains("quota"));
+                    let quota = value["message"].as_str().is_some_and(|message| {
+                        message.split(": ").any(|part| {
+                            part == "exceeded quota"
+                                || part.starts_with(
+                                    "You've reached your quota for this resource type.",
+                                )
+                                || part.starts_with(
+                                    "You've reached your quota for this resource type (",
+                                )
+                        })
+                    });
                     return Err(if quota {
                         Error::QuotaExceeded(resource.to_owned())
                     } else {
