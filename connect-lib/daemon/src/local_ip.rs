@@ -316,7 +316,7 @@ impl NetworkAttachment {
     pub fn is_finished(&self) -> bool {
         match self {
             Self::Gateway(a) => a.task.is_finished(),
-            Self::Galactic(a) => a.task.is_finished(),
+            Self::Galactic(a) => a.is_finished(),
             Self::Peer(a) => a.task.is_finished(),
         }
     }

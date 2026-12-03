@@ -115,6 +115,7 @@ type ConnectEndpointStatus struct {
 }
 
 type ServingCertificate struct {
+	Generation          int64       `json:"generation,omitempty"`
 	Revision            int64       `json:"revision"`
 	CertificateRevision string      `json:"certificateRevision"`
 	NotAfter            metav1.Time `json:"notAfter"`

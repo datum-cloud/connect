@@ -6,10 +6,28 @@ bindings; the Rust daemon and `datumctl` plugin consume the binding API.
 
 ## Shared managed endpoints
 
-The controller refuses `--managed-endpoints` at startup until an authoritative
-DNS withdrawal observer is wired. A missing record object or a negative answer
-from a recursive resolver does not establish a continuous absence epoch or
-the maximum previously served TTL. Leave the flag off for this build.
+Leave `--managed-endpoints` off unless the provider evidence path and the serving
+scope have been qualified. The optional staging observer is fenced to project
+`connect-managed-e2e-staging`, host `cp-53a4ae5dfe89c5aea13e6b07088da2306597c4c6.connect.datum-staging.net`,
+and zone/domain `connect.datum-staging.net`. Its fence limits withdrawal evidence,
+not issuance or serving. It cannot qualify other managed hostnames.
+
+For a reviewed, isolated canary only, `--staging-withdrawal-provider-key` pins the
+zone evidence provider's base64 Ed25519 **public** key; `--staging-withdrawal-receipt`
+names a read-only, atomically refreshed file. No signer or key is shipped.
+The envelope is JSON `{ "Payload": "<base64>", "Signature": "<base64>" }`;
+the signature covers the exact decoded payload bytes. The payload is JSON with
+`Contract: "connect/staging-withdrawal/v1"`, `Project`, `Hostname`, `Zone`,
+`Epoch`, `AllAuthoritiesAbsent`, `Serial`, `MaxHistoricalTTL` (seconds), and
+`ObservedAt` (UTC RFC3339). The provider must verify *all* serving replicas,
+including anycast backends, delegation and aliases/wildcards, and attest an
+epoch changed by any intervening publication and the historical TTL upper bound
+from durable provider history. Do not mint receipts from sampled DNS, configured
+record TTLs or Kubernetes object state. A receipt is valid for at most 10s.
+The observer additionally requires matching, non-recursive TCP NXDOMAIN/SOA from
+both address families of both pinned staging authorities. NODATA is deliberately
+unsupported. Address changes require source review. No production provider or
+staging receipt delivery is configured by this change.
 
 Legacy managed bindings without `spec.networkRef` inherit only their gateway's
 nonempty `spec.networkRef`; reconciliation pins that name on the binding. A

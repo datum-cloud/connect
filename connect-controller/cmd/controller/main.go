@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"os"
 
 	milo "go.miloapis.com/milo/pkg/multicluster-runtime/milo"
@@ -43,6 +44,13 @@ func main() {
 	managedEndpoints.register()
 	var discoveryKubeconfig, projectKubeconfig, providerProject string
 	var internalServiceDiscovery bool
+	var placement controller.ConsumerPlacement
+	flag.BoolVar(&placement.Enabled, "consumer-gateway-placement", false, "project selected placements; disabling drains existing projections using --karmada-kubeconfig")
+	flag.StringVar(&placement.Project, "placement-project", "", "exact consumer project enabled for placement delivery")
+	flag.StringVar(&placement.SourceNamespace, "placement-source-namespace", "", "exact consumer namespace enabled for placement delivery")
+	flag.StringVar(&placement.Gateway, "placement-gateway", "", "exact consumer gateway enabled for placement delivery")
+	flag.StringVar(&placement.Location, "placement-location", "", "exact source Location enabled for placement delivery")
+	flag.StringVar(&placement.Member, "placement-member", "", "Karmada member assigned to the enabled Location")
 	flag.StringVar(&discoveryKubeconfig, "discovery-kubeconfig", "", "kubeconfig for Milo project discovery (defaults to in-cluster credentials)")
 	flag.StringVar(&projectKubeconfig, "project-kubeconfig", "", "kubeconfig template for project control planes (defaults to in-cluster credentials)")
 	flag.StringVar(&providerProject, "provider-project", "datum-cloud", "project that owns the Connect ServiceConsumer records")
@@ -161,6 +169,11 @@ func main() {
 		os.Exit(1)
 	}
 
+	placement.Domain = managedEndpoints.Domain
+	if err := registerConsumerPlacement(placement, managedEndpoints.KarmadaConfig, func(configured controller.ConsumerPlacement) error { return configured.Setup(consumerManager) }); err != nil {
+		ctrl.Log.Error(err, "setup consumer gateway placements")
+		os.Exit(1)
+	}
 	ctx := ctrl.SetupSignalHandler()
 	go func() {
 		if err := consumer.WaitProviderProjectReady(ctx, discoveryConfig, providerProject); err != nil {
@@ -220,4 +233,26 @@ func restConfig(path string) (*rest.Config, error) {
 		return ctrl.GetConfig()
 	}
 	return clientcmd.BuildConfigFromFlags("", path)
+}
+
+func registerConsumerPlacement(placement controller.ConsumerPlacement, kubeconfig string, register func(controller.ConsumerPlacement) error) error {
+	if placement.Enabled {
+		if err := placement.Validate(); err != nil {
+			return err
+		}
+		if kubeconfig == "" {
+			return fmt.Errorf("consumer placement requires explicit --karmada-kubeconfig")
+		}
+	}
+	if kubeconfig != "" {
+		config, err := restConfig(kubeconfig)
+		if err != nil {
+			return fmt.Errorf("load placement hub config: %w", err)
+		}
+		placement.Hub, err = client.New(config, client.Options{Scheme: scheme})
+		if err != nil {
+			return fmt.Errorf("create placement hub client: %w", err)
+		}
+	}
+	return register(placement)
 }

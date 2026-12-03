@@ -304,6 +304,9 @@ spec:
                 properties:
                   certificateRevision:
                     type: string
+                  generation:
+                    format: int64
+                    type: integer
                   notAfter:
                     format: date-time
                     type: string

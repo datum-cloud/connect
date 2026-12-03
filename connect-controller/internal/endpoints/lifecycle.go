@@ -31,6 +31,7 @@ type Driver interface {
 	Applied(context.Context, *connect.ConnectEndpoint, bool) error
 	Route(context.Context, *connect.ConnectEndpoint, bool) error
 	Probe(context.Context, *connect.ConnectEndpoint) error
+	ProbePrevious(context.Context, *connect.ConnectEndpoint) error
 	Prune(context.Context, *connect.ConnectEndpoint) error
 	RemoveDelivery(context.Context, *connect.ConnectEndpoint) (bool, error)
 	RemoveCertificate(context.Context, *connect.ConnectEndpoint) (bool, error)
@@ -145,7 +146,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, key types.NamespacedName) er
 	}
 	if certificate.Revision != endpoint.Status.CertificateRevision {
 		if r.currentStillServing(ctx, endpoint) {
-			endpoint.Status.PreviousServing = &connect.ServingCertificate{Revision: endpoint.Status.Revision, CertificateRevision: endpoint.Status.CertificateRevision, NotAfter: *endpoint.Status.NotAfter}
+			endpoint.Status.PreviousServing = &connect.ServingCertificate{Generation: endpoint.Generation, Revision: endpoint.Status.Revision, CertificateRevision: endpoint.Status.CertificateRevision, NotAfter: *endpoint.Status.NotAfter}
 		} else if endpoint.Status.Revision > 0 && !r.priorStillServing(ctx, endpoint) {
 			if err := r.Driver.Route(ctx, endpoint, false); err != nil {
 				return r.blocked(ctx, endpoint, "DNSWithdrawalPending", err)
@@ -193,9 +194,7 @@ func (r *Reconciler) priorStillServing(ctx context.Context, endpoint *connect.Co
 	if prior == nil || prior.Revision <= 0 || prior.CertificateRevision == "" || !prior.NotAfter.After(r.Now().Add(r.ExpiryMargin)) {
 		return false
 	}
-	old := endpoint.DeepCopy()
-	old.Status.Revision, old.Status.CertificateRevision, old.Status.NotAfter = prior.Revision, prior.CertificateRevision, &prior.NotAfter
-	return r.currentStillServing(ctx, old)
+	return r.Driver.ProbePrevious(ctx, endpoint) == nil && prior.NotAfter.After(r.Now().Add(r.ExpiryMargin))
 }
 
 func (r *Reconciler) currentStillServing(ctx context.Context, endpoint *connect.ConnectEndpoint) bool {

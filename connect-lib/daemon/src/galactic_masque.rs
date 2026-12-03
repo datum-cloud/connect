@@ -381,6 +381,9 @@ pub struct ManagedAttachment {
 }
 
 impl ManagedAttachment {
+    pub fn is_finished(&self) -> bool {
+        self.cancel.is_cancelled() || self.task.is_finished()
+    }
     pub async fn status(&self) -> serde_json::Value {
         use std::sync::atomic::Ordering;
         serde_json::json!({
@@ -424,6 +427,7 @@ pub async fn activate<F, R>(
     session: ManagedSession,
     cancel: CancellationToken,
     helper: Option<&std::path::Path>,
+    rejoin: Arc<tokio::sync::Notify>,
     renew: F,
 ) -> Result<ManagedAttachment, crate::error::ApiError>
 where
@@ -508,13 +512,10 @@ where
         loop {
             let remaining = (expires - Utc::now()).to_std().unwrap_or_default();
             let deadline = tokio::time::Instant::now() + remaining;
-            let replacement = async {
-                tokio::time::sleep_until(
-                    deadline - remaining.min(std::time::Duration::from_secs(30)),
-                )
-                .await;
-                renew().await
-            };
+            let replacement = retry_renewal(
+                deadline - (remaining / 2).min(std::time::Duration::from_secs(30)),
+                &renew,
+            );
             let forward = async {
                 loop {
                     tokio::select! {
@@ -554,6 +555,9 @@ where
             let Some(next) =
                 forward_until_replacement(&task_cancel, deadline, forward, replacement).await
             else {
+                if !task_cancel.is_cancelled() && tokio::time::Instant::now() >= deadline {
+                    *task_failure.lock().await = Some("Managed grant expired".into());
+                }
                 break;
             };
             let Ok((fresh, next_session)) = next else {
@@ -580,7 +584,11 @@ where
             task_session = next_session;
         }
         task_session.cancel();
+        let unexpected = !task_cancel.is_cancelled();
         task_cancel.cancel();
+        if unexpected {
+            rejoin.notify_one();
+        }
     });
 
     Ok(ManagedAttachment {
@@ -600,17 +608,47 @@ where
     })
 }
 
+async fn retry_renewal<T, F: std::future::Future<Output = Result<T, crate::error::ApiError>>>(
+    start: tokio::time::Instant,
+    renew: impl Fn() -> F,
+) -> Result<T, crate::error::ApiError> {
+    use tokio::time::{Duration, sleep, sleep_until};
+    sleep_until(start).await;
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match renew().await {
+            Err(error)
+                if matches!(
+                    error.code.as_deref(),
+                    Some(
+                        "managed_broker_unavailable"
+                            | "managed_provider_unavailable"
+                            | "managed_provider_unreachable"
+                    )
+                ) =>
+            {
+                sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(8));
+            }
+            result => return result,
+        }
+    }
+}
+
 async fn forward_until_replacement<T>(
     cancel: &CancellationToken,
     deadline: tokio::time::Instant,
     forward: impl std::future::Future<Output = ()>,
     replacement: impl std::future::Future<Output = T>,
 ) -> Option<T> {
+    if cancel.is_cancelled() || tokio::time::Instant::now() >= deadline {
+        return None;
+    }
     tokio::select! { biased;
         _ = cancel.cancelled() => None,
         _ = tokio::time::sleep_until(deadline) => None,
         _ = forward => None,
-        result = replacement => Some(result),
+        result = replacement => (!cancel.is_cancelled() && tokio::time::Instant::now() < deadline).then_some(result),
     }
 }
 
@@ -1573,6 +1611,56 @@ mod tests {
         let mut changed = fresh.clone();
         changed.transport.vpc_selector.push('x');
         assert!(!check(&changed, now()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_transient_renewals_but_not_denial_or_mismatch() {
+        use crate::error::ApiError;
+        use tokio::time::{Duration, Instant};
+        for final_error in [
+            None,
+            Some("managed_authorization_revoked"),
+            Some("managed_provider_plan_invalid"),
+        ] {
+            let start = Instant::now();
+            let attempts = std::cell::RefCell::new(Vec::new());
+            let result = retry_renewal(start, || {
+                let mut attempts = attempts.borrow_mut();
+                attempts.push(start.elapsed().as_secs());
+                let code = if attempts.len() < 3 {
+                    Some("managed_broker_unavailable")
+                } else {
+                    final_error
+                };
+                std::future::ready(match code {
+                    Some(code) => Err(ApiError::internal("test").with_code(code)),
+                    None => Ok(()),
+                })
+            })
+            .await;
+            assert_eq!(
+                result.err().and_then(|error| error.code).as_deref(),
+                final_error
+            );
+            assert_eq!(*attempts.borrow(), [0, 1, 3]);
+        }
+        let start = Instant::now();
+        let attempts = std::cell::Cell::new(0);
+        let result = forward_until_replacement(
+            &CancellationToken::new(),
+            start + Duration::from_secs(10),
+            std::future::pending(),
+            retry_renewal(start, || {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(Err::<(), _>(
+                    ApiError::internal("test").with_code("managed_provider_unreachable"),
+                ))
+            }),
+        )
+        .await;
+        assert!(result.is_none());
+        assert_eq!(attempts.get(), 4);
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
     }
 
     #[test]
