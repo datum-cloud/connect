@@ -271,6 +271,7 @@ spec:
     # Labels steer other selectors; finalizers and owners change lifecycles.
     # Karmada's mutating webhook stamps a fresh UUID permanent-id on every
     # PropagationPolicy create before this policy runs, so only that shape passes.
+    # The same webhook adds Karmada's own policy finalizer; no other is admitted.
     - message: Gateway demand may not set labels, finalizers or owners on runtime objects.
       reason: Forbidden
       expression: >-
@@ -280,7 +281,9 @@ spec:
             (!has(object.metadata.labels) || (variables.target == 'policy.karmada.io/propagationpolicies' &&
               object.metadata.labels.all(k, k == 'propagationpolicy.karmada.io/permanent-id' &&
                 object.metadata.labels[k].matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')))) &&
-            !has(object.metadata.finalizers) && !has(object.metadata.ownerReferences) &&
+            (!has(object.metadata.finalizers) || (variables.target == 'policy.karmada.io/propagationpolicies' &&
+              object.metadata.finalizers == ['karmada.io/propagation-policy-controller'])) &&
+            !has(object.metadata.ownerReferences) &&
             (variables.target == '/secrets' || !has(object.metadata.annotations) ||
               object.metadata.annotations.all(k, k == variables.nonce))) : (
             has(object.metadata.labels) == has(oldObject.metadata.labels) &&

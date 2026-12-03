@@ -298,7 +298,8 @@ func TestDemandHubAdmission(t *testing.T) {
 	// Karmada's webhook stamps a UUID permanent-id before validating admission runs.
 	stamped := policy(policySpec(placement("dfw"), requestSelector(endpoint)))
 	stamped["metadata"].(object)["labels"] = object{"propagationpolicy.karmada.io/permanent-id": "0b6b3c1e-7a52-4f0e-9d7c-3f1e2a4b5c6d"}
-	allow("create policy with Karmada permanent-id", create(policies, stamped))
+	stamped["metadata"].(object)["finalizers"] = []any{"karmada.io/propagation-policy-controller"}
+	allow("create policy with Karmada permanent-id and finalizer", create(policies, stamped))
 	allow("create policy with TLS Secret", create(policies, policy(policySpec(placement("dfw"), requestSelector(endpoint), secretSelector(secretName)))))
 	goodSecret := secret("masque-system", secretName, "kubernetes.io/tls", revision, "first")
 	allow("create TLS Secret", create(secrets, goodSecret))
@@ -424,6 +425,15 @@ func TestDemandHubAdmission(t *testing.T) {
 	malformed := policy(policySpec(placement("dfw"), requestSelector(endpoint)))
 	malformed["metadata"].(object)["labels"] = object{"propagationpolicy.karmada.io/permanent-id": "chosen-by-caller"}
 	deny("policy with non-UUID permanent-id", create(policies, malformed), "may not set labels")
+	held := policy(policySpec(placement("dfw"), requestSelector(endpoint)))
+	held["metadata"].(object)["finalizers"] = []any{"example.com/hold"}
+	deny("policy with a foreign finalizer", create(policies, held), "may not set labels")
+	both := policy(policySpec(placement("dfw"), requestSelector(endpoint)))
+	both["metadata"].(object)["finalizers"] = []any{"karmada.io/propagation-policy-controller", "example.com/hold"}
+	deny("policy with an extra finalizer", create(policies, both), "may not set labels")
+	finalized := secret("masque-system", secretName, "kubernetes.io/tls", revision, "first")
+	finalized["metadata"].(object)["finalizers"] = []any{"karmada.io/propagation-policy-controller"}
+	deny("Secret with a finalizer", create(secrets, finalized), "may not set labels")
 	deny("policy moved to another Location", replace(policies, endpoint, "", policy(policySpec(placement("ord"), requestSelector(endpoint)))), "Update may not move")
 
 	deny("Secret of another type", create(secrets, secret("masque-system", secretName, "Opaque", revision, "")), "Endpoint Secret must be")
