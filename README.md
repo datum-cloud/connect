@@ -14,9 +14,13 @@ It covers plugin trust, checksum verification, first use, and upgrades.
 
 Managed VPC join uses a shared logical gateway and creates a name-based binding
 for the requested Network. Each Network requires explicit policy permission;
-bindings share a transport connection, never authorization. If no managed
-gateway exists, the legacy path creates a network-specific gateway using the
-nearest Datum location and the project's Ready default `ConnectGatewayClass`.
+bindings share a transport connection, never authorization. For a new join, an administrator designates exactly one managed ConnectGateway
+with the label `policy.connect.datum.net/default-gateway: "true"`, or the user
+names one with `datumctl connect join NETWORK --gateway NAME`. The default
+GatewayClass is not a gateway. A missing or ambiguous default is an error.
+The daemon keeps its own device Connector identity, saves the selected gateway
+for reconnects, and never creates a gateway or chooses a Location. Existing
+bindings keep their gateway; leave the network before selecting another.
 
 ## Quickstart
 
@@ -38,7 +42,7 @@ The interface is flat. There is no `tunnel` noun or compatibility command tree.
 ```text
 datumctl connect
   up | down | status
-  join NETWORK | leave NETWORK | ping CONNECTOR
+  join NETWORK [--gateway NAME] | leave NETWORK | ping CONNECTOR
   serve HOST:PORT [--public] [--hostname H] [--allow CONNECTOR,...]
   unserve HOST:PORT | NAME
   dial CONNECTOR:PORT --bind LOCALPORT

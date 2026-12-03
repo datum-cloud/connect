@@ -243,12 +243,15 @@ func hasSubnetRoutes(network networkDisplay) bool {
 }
 
 func newJoin(opts *options) *cobra.Command {
-	var peer, executable string
+	var peer, gateway, executable string
 	var tcp, udp []string
 	var routes, advertise []string
 	var ping, upgrade, replaceApproval, wait, noWait bool
 	var waitTimeout time.Duration
-	cmd := &cobra.Command{Use: "join NETWORK", Short: "Join a VPC gateway or direct Connector", Long: "Join NETWORK through a gateway in the nearest Datum location. If the project has no gateway there, Connect creates one using the operator's default gateway class. Connect creates or reuses this device's ConnectNetworkBinding. The first managed VPC join asks for one-time Administrator approval of a constrained client networking policy; later compliant VPC joins do not prompt.\n\nIf the project does not manage NETWORK through a VPC gateway, pass --peer and explicit traffic permissions for direct Connector setup. Both peers use the same network name and approve each other. Routed direct attachments wait for the peer by default.\n\nSuccessful managed VPC attachments reconnect when the daemon or project resumes. Plans outside the managed policy fail closed. Direct peer and route-advertising attachments remain ephemeral and require exact approval. Scripts never prompt or elevate.", Example: "  datumctl connect join staging-vpc\n  datumctl connect join friend --peer laptop --allow-tcp 22", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: "join NETWORK", Short: "Join a VPC gateway or direct Connector", Long: "Join NETWORK through the project default managed gateway or specify --gateway NAME. Connect creates or reuses this device's ConnectNetworkBinding. The first managed VPC join asks for one-time Administrator approval of a constrained client networking policy; later compliant VPC joins do not prompt.\n\nIf the project does not manage NETWORK through a VPC gateway, pass --peer and explicit traffic permissions for direct Connector setup. Both peers use the same network name and approve each other. Routed direct attachments wait for the peer by default.\n\nSuccessful managed VPC attachments reconnect when the daemon or project resumes. Plans outside the managed policy fail closed. Direct peer and route-advertising attachments remain ephemeral and require exact approval. Scripts never prompt or elevate.", Example: "  datumctl connect join staging-vpc\n  datumctl connect join friend --peer laptop --allow-tcp 22", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		if cmd.Flags().Changed("gateway") && (peer != "" || gateway == "") {
+			return fmt.Errorf("--gateway requires a name and cannot be combined with --peer")
+		}
 		if wait && noWait {
 			return fmt.Errorf("choose either --wait or --no-wait")
 		}
@@ -321,8 +324,14 @@ func newJoin(opts *options) *cobra.Command {
 				return friendlyError(cmd, opts, project, err)
 			}
 		}
+		body := map[string]string{"network": args[0]}
+		var setupBody any
+		if gateway != "" {
+			body["gateway"] = gateway
+			setupBody = map[string]string{"gateway": gateway}
+		}
 		join := func() (json.RawMessage, error) {
-			return client.Request(cmd.Context(), http.MethodPost, "/v1/networks", project, map[string]string{"network": args[0]})
+			return client.Request(cmd.Context(), http.MethodPost, "/v1/networks", project, body)
 		}
 		var result json.RawMessage
 		if !upgrade {
@@ -334,7 +343,7 @@ func newJoin(opts *options) *cobra.Command {
 			if !guidedSetupEnabled(cmd, opts) {
 				return fmt.Errorf("networking needs local administrator approval. Run this join interactively on the daemon's device; scripts and remote API clients never elevate")
 			}
-			data, planErr := client.Request(cmd.Context(), http.MethodPost, "/v1/networks/"+url.PathEscape(args[0])+"/setup", project, nil)
+			data, planErr := client.Request(cmd.Context(), http.MethodPost, "/v1/networks/"+url.PathEscape(args[0])+"/setup", project, setupBody)
 			if planErr != nil {
 				return friendlyError(cmd, opts, project, planErr)
 			}
@@ -402,6 +411,7 @@ func newJoin(opts *options) *cobra.Command {
 		}
 		return writeJSON(cmd, result)
 	}}
+	cmd.Flags().StringVar(&gateway, "gateway", "", "Project managed ConnectGateway name (defaults to the saved binding or project default)")
 	cmd.Flags().StringVar(&peer, "peer", "", "Connector name or public key for first-time direct IP setup")
 	cmd.Flags().StringSliceVar(&routes, "routes", nil, "Approved IPv6 destinations reached through this peer (client role)")
 	cmd.Flags().StringSliceVar(&advertise, "advertise-routes", nil, "Approved IPv6 destinations forwarded for this peer (router role; forwarding/NAT configured separately)")

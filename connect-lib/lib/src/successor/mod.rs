@@ -9,15 +9,12 @@ use credentials::TokenProvider;
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Digest;
 use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
 
 pub type Result<T> = std::result::Result<T, Error>;
 const CONNECT_GROUP: &str = "connect.datumapis.com/v1alpha1";
 const OWNER: &str = "connect.datum.net/connector";
 const GATEWAYS: &str = "connect.datum.net/gateway-connectors";
-const GATEWAY_CONTROLLER: &str = "connect.datum.net/gateway-controller";
-const EDGE_INFO_URL: &str = "https://edge.datum.net/";
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
@@ -94,7 +91,6 @@ pub struct CloudConnector {
     base: String,
     name: String,
     public_key: String,
-    edge_info_url: String,
     lease_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -110,37 +106,6 @@ pub(crate) fn validate_url(value: &str) -> Result<url::Url> {
         return Err(Error::Invalid("API/token URL must use HTTPS (HTTP allowed only on loopback), without credentials/query/fragment".into()));
     }
     Ok(url)
-}
-
-fn validate_ipv6_prefix(value: &str) -> std::result::Result<(), ()> {
-    let (address, prefix) = value.split_once('/').ok_or(())?;
-    address.parse::<std::net::Ipv6Addr>().map_err(|_| ())?;
-    let prefix = prefix.parse::<u8>().map_err(|_| ())?;
-    if !(2..=128).contains(&prefix) {
-        return Err(());
-    }
-    Ok(())
-}
-
-fn network_gateway_name(network: &str, location: &str) -> String {
-    let hash = sha2::Sha256::digest(format!("{network}/{location}").as_bytes());
-    let suffix = hex::encode(&hash[..5]);
-    let mut stem = network
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>();
-    stem = stem.trim_matches('-').to_owned();
-    if stem.is_empty() {
-        stem = "network".into();
-    }
-    stem.truncate(35);
-    format!("connect-{stem}-{}-{suffix}", location.to_ascii_lowercase())
 }
 
 pub(crate) async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
@@ -193,7 +158,6 @@ impl CloudConnector {
             base: base.to_string(),
             name,
             public_key,
-            edge_info_url: EDGE_INFO_URL.into(),
             lease_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
@@ -232,13 +196,6 @@ impl CloudConnector {
     fn network_resource(&self, name: &str) -> String {
         format!(
             "{}/apis/networking.datumapis.com/v1alpha/namespaces/default/networks/{name}",
-            self.base.trim_end_matches('/')
-        )
-    }
-
-    fn connect_cluster_resource(&self, plural: &str) -> String {
-        format!(
-            "{}/apis/{CONNECT_GROUP}/{plural}",
             self.base.trim_end_matches('/')
         )
     }
@@ -508,16 +465,16 @@ impl CloudConnector {
         self.renew_connect_connector_lease(&connector).await
     }
 
-    /// Create or reuse this Connector's project binding to a gateway in the
-    /// edge-selected location. If no gateway exists there, create one from the
-    /// network's assigned prefix and the operator's default gateway class.
-    /// `None` means the ConnectGateway API is not installed yet.
     pub async fn join_gateway_network(
         &self,
         network: &str,
+        requested: Option<&str>,
         details: &ConnectionDetails,
     ) -> Result<Option<Value>> {
         validate_name(network)?;
+        if let Some(name) = requested {
+            validate_name(name)?;
+        }
         let Some(gateways) = self
             .request(
                 Method::GET,
@@ -526,148 +483,36 @@ impl CloudConnector {
             )
             .await?
         else {
-            // Preserve staged rollout behavior while the ConnectGateway API is
-            // unavailable. Once installed, missing gateways are auto-created.
+            if requested.is_some() {
+                return Err(Error::Unsupported("ConnectGateway API unavailable".into()));
+            }
             return Ok(None);
         };
-        let network_object = self
-            .request(Method::GET, &self.network_resource(network), None)
+        self.request(Method::GET, &self.network_resource(network), None)
             .await?
             .ok_or_else(|| {
                 Error::NotFound(format!(
                     "Network {network:?} was not found in this project."
                 ))
             })?;
+        let binding_name = network_binding_name(network, &self.name);
+        let existing = self
+            .connect_get("connectnetworkbindings", &binding_name)
+            .await?;
         let items = gateways["items"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>();
-        let mut managed = items
-            .iter()
-            .copied()
-            .filter(|gateway| gateway["spec"]["contractVersion"] == "managed-network-v1")
-            .cloned()
-            .collect::<Vec<_>>();
-        if managed.len() > 1
-            && let Some(binding) = self
-                .connect_get(
-                    "connectnetworkbindings",
-                    &network_binding_name(network, &self.name),
-                )
-                .await?
-            && binding["spec"]["connectorRef"] == self.name
-            && binding["spec"]["networkRef"] == network
-        {
-            managed.retain(|gateway| gateway["metadata"]["name"] == binding["spec"]["gatewayRef"]);
-            if managed.is_empty() {
-                return Err(Error::Ownership(
-                    "existing network binding references an unavailable managed gateway".into(),
-                ));
-            }
-        }
-        if managed.len() > 1 {
-            let names = managed
-                .iter()
-                .filter_map(|item| item["metadata"]["name"].as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(Error::Unsupported(format!(
-                "multiple managed ConnectGateways exist for joining network {network:?}: {names}; create a ConnectNetworkBinding with explicit gatewayRef, connectorRef and networkRef to choose one"
-            )));
-        }
-        let (gateway, selected_location) = if let Some(gateway) = managed.into_iter().next() {
-            (gateway, None)
-        } else {
-            let location = self.edge_location().await?;
-            let matches = items
-                .iter()
-                .copied()
-                .filter(|gateway| {
-                    gateway["spec"]["networkRef"] == network
-                        && gateway["spec"]["contractVersion"] != "managed-network-v1"
-                        && gateway["spec"]["locationRef"] == location
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            if matches.len() > 1 {
-                let names = matches
-                    .iter()
-                    .filter_map(|item| item["metadata"]["name"].as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(Error::Unsupported(format!(
-                    "multiple ConnectGateways exist for network {network:?} in location {location}: {names}; remove the duplicate or ask your administrator to resolve it"
-                )));
-            }
-            let gateway = if let Some(gateway) = matches.into_iter().next() {
-                gateway
-            } else if let Some(existing) = self
-                .connect_get("connectgateways", &network_gateway_name(network, &location))
-                .await?
-                .filter(|gateway| gateway["spec"]["networkRef"] == network)
-            {
-                // Get before create: the deterministic name already exists but its
-                // spec.locationRef no longer equals the edge-reported location (for
-                // example the location was renamed after the gateway was created).
-                // Reuse it rather than POSTing a duplicate on every reconcile.
-                tracing::warn!(
-                    network,
-                    location,
-                    gateway = existing["metadata"]["name"].as_str().unwrap_or("unknown"),
-                    gateway_location = existing["spec"]["locationRef"].as_str().unwrap_or(""),
-                    stage = "gateway_selected",
-                    "reusing existing ConnectGateway whose locationRef differs from the edge location"
-                );
-                existing
-            } else {
-                self.create_network_gateway(network, &location, &network_object)
-                    .await?
-            };
-            (gateway, Some(location))
-        };
-        let gateway_name = string(&gateway, "/metadata/name")?;
-        tracing::info!(
-            network,
-            location = selected_location
-                .as_deref()
-                .unwrap_or("controller-selected"),
-            gateway = gateway_name,
-            stage = "gateway_selected",
-            "selected project ConnectGateway"
-        );
-
-        // Register the Connector before creating its binding. An OnDemand
-        // gateway stays dormant until a ready Connector binding exists.
+            .ok_or_else(|| Error::Invalid("Invalid ConnectGateway list".into()))?;
+        let gateway =
+            select_join_gateway(items, existing.as_ref(), requested, &self.name, network)?;
+        let gateway_name = string(gateway, "/metadata/name")?;
         self.ensure_connect_connector(details).await?;
-        let binding_name = network_binding_name(network, &self.name);
-        let binding = match self
-            .connect_get("connectnetworkbindings", &binding_name)
-            .await?
-        {
-            Some(value) => {
-                if value["spec"]["connectorRef"] != self.name
-                    || value["spec"]["gatewayRef"] != gateway_name
-                    || (gateway["spec"]["contractVersion"] == "managed-network-v1" && value["spec"]["networkRef"] != network)
-                {
-                    return Err(Error::Ownership(format!(
-                        "network binding {binding_name} already targets another Connector or gateway; remove it with `datumctl connect leave {network}` first"
-                    )));
-                }
-                value
-            }
-            None => {
-                self.connect_create(
-                    "connectnetworkbindings",
-                    &json!({
-                        "apiVersion": CONNECT_GROUP,
-                        "kind": "ConnectNetworkBinding",
-                        "metadata": {"name": binding_name},
-                        "spec": {"gatewayRef": gateway_name, "connectorRef": self.name, "networkRef": network}
-                    }),
-                )
-                .await?
-            }
+        let binding = match existing {
+            Some(binding) => binding,
+            None => self.connect_create("connectnetworkbindings", &json!({
+                "apiVersion": CONNECT_GROUP, "kind": "ConnectNetworkBinding",
+                "metadata": {"name": binding_name},
+                "spec": {"gatewayRef": gateway_name, "connectorRef": self.name, "networkRef": network}
+            })).await?,
         };
         let contract_version = gateway["spec"]["contractVersion"]
             .as_str()
@@ -681,6 +526,16 @@ impl CloudConnector {
         let mut connector_not_ready_logged = false;
         let mut gateway_workload_wait_logged = false;
         loop {
+            let spec = &binding["spec"];
+            if spec["gatewayRef"] != gateway_name
+                || spec["connectorRef"] != self.name
+                || ((contract_version == "managed-network-v1" || !spec["networkRef"].is_null())
+                    && spec["networkRef"] != network)
+            {
+                return Err(Error::Ownership(format!(
+                    "network binding {binding_name} no longer matches requested attachment"
+                )));
+            }
             let ready = if contract_version == "managed-network-v1" {
                 current_condition(&binding, "Ready")
             } else {
@@ -812,142 +667,6 @@ impl CloudConnector {
             return bounded_body(response).await;
         }
         Err(Error::Authentication(401))
-    }
-
-    async fn edge_location(&self) -> Result<String> {
-        let response = tokio::time::timeout(
-            Duration::from_secs(5),
-            self.client.get(&self.edge_info_url).send(),
-        )
-        .await
-        .map_err(|_| {
-            Error::Unsupported(
-                "could not determine your nearest Connect location because edge.datum.net timed out; check your internet connection and retry".into(),
-            )
-        })?
-        .map_err(|error| {
-            tracing::warn!(error = %error, stage = "edge_location_lookup", "could not reach nearest-location service");
-            Error::Unsupported(
-                "could not reach edge.datum.net to determine your nearest Connect location; check your internet connection and retry".into(),
-            )
-        })?;
-        if !response.status().is_success() {
-            tracing::warn!(
-                status = response.status().as_u16(),
-                stage = "edge_location_lookup",
-                "nearest-location service returned an error"
-            );
-            return Err(Error::Unsupported(format!(
-                "could not determine your nearest Connect location because edge.datum.net returned HTTP {}; retry later or ask your administrator to check edge.datum.net",
-                response.status().as_u16()
-            )));
-        }
-        let mut body = Vec::new();
-        let mut response = response;
-        while let Some(chunk) = response.chunk().await.map_err(|error| {
-            tracing::warn!(error = %error, stage = "edge_location_response", "failed to read nearest-location response");
-            Error::Unsupported(
-                "could not read the response from edge.datum.net; check your internet connection and retry".into(),
-            )
-        })? {
-            if body.len().saturating_add(chunk.len()) > 64 * 1024 {
-                return Err(Error::Unsupported(
-                    "edge.datum.net returned an unexpectedly large location response".into(),
-                ));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        let body = String::from_utf8(body).map_err(|_| {
-            Error::Unsupported("edge.datum.net returned an invalid location response".into())
-        })?;
-        let location = body
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("region="))
-            .map(str::trim)
-            .filter(|location| {
-                !location.is_empty()
-                    && location.len() <= 63
-                    && location.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-                    && !location.starts_with('-')
-                    && !location.ends_with('-')
-            })
-            .ok_or_else(|| Error::Unsupported("edge.datum.net did not return a valid location name; retry later or ask your administrator to check the edge location mapping".into()))?;
-        tracing::info!(
-            location,
-            stage = "edge_location_resolved",
-            "resolved nearest Connect location"
-        );
-        Ok(location.to_owned())
-    }
-
-    async fn create_network_gateway(
-        &self,
-        network: &str,
-        location: &str,
-        network_object: &Value,
-    ) -> Result<Value> {
-        let prefix = network_object
-            .pointer("/status/ipam/ipv6Prefix")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::Unsupported(format!("network {network:?} has no assigned IPv6 prefix yet; wait for the Network to become Ready and retry")))?;
-        validate_ipv6_prefix(prefix).map_err(|_| Error::Unsupported(format!("network {network:?} has an invalid assigned IPv6 prefix; ask your administrator to check its IPAM status")))?;
-
-        let classes = self
-            .request(
-                Method::GET,
-                &self.connect_cluster_resource("connectgatewayclasses"),
-                None,
-            )
-            .await?
-            .ok_or_else(|| Error::Unsupported("the ConnectGatewayClass API is not available; ask your administrator to enable the Connect service".into()))?;
-        let ready = classes["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|class| {
-                class["spec"]["controllerName"] == GATEWAY_CONTROLLER
-                    && current_condition(class, "Ready")
-            })
-            .collect::<Vec<_>>();
-        let defaults = ready
-            .iter()
-            .copied()
-            .filter(|class| class["spec"]["default"] == true)
-            .collect::<Vec<_>>();
-        let class = match (defaults.as_slice(), ready.as_slice()) {
-            ([class], _) => *class,
-            ([], [class]) => *class,
-            ([], []) => return Err(Error::Unsupported("no Ready ConnectGatewayClass is available; ask your administrator to enable the Connect service".into())),
-            ([], _) => return Err(Error::Unsupported("multiple Ready ConnectGatewayClasses exist; ask your administrator to mark exactly one as the default".into())),
-            _ => return Err(Error::Unsupported("multiple Ready ConnectGatewayClasses are marked as the default; ask your administrator to leave only one default".into())),
-        };
-        let class_name = string(class, "/metadata/name")?;
-        let name = network_gateway_name(network, location);
-        let relay_urls = class["spec"]["relayURLs"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let desired = json!({
-            "apiVersion": CONNECT_GROUP,
-            "kind": "ConnectGateway",
-            "metadata": {"name": name},
-            "spec": {
-                "gatewayClassRef": class_name,
-                "networkRef": network,
-                "locationRef": location,
-                "routes": [prefix],
-                "relayURLs": relay_urls
-            }
-        });
-        tracing::info!(
-            network,
-            location,
-            gateway = name,
-            gateway_class = class_name,
-            stage = "gateway_create",
-            "creating ConnectGateway for project network"
-        );
-        self.connect_create("connectgateways", &desired).await
     }
 
     pub async fn leave_gateway_network(&self, network: &str) -> Result<bool> {
@@ -1502,6 +1221,62 @@ fn current_condition(resource: &Value, kind: &str) -> bool {
                     && condition["observedGeneration"].as_u64() == Some(generation)
             })
         })
+}
+
+fn select_join_gateway<'a>(
+    items: &'a [Value],
+    binding: Option<&Value>,
+    requested: Option<&str>,
+    connector: &str,
+    network: &str,
+) -> Result<&'a Value> {
+    let pinned = if let Some(binding) = binding {
+        let spec = &binding["spec"];
+        let name = spec["gatewayRef"]
+            .as_str()
+            .ok_or_else(|| Error::Ownership("binding has no gatewayRef".into()))?;
+        if spec["connectorRef"] != connector
+            || (!spec["networkRef"].is_null() && spec["networkRef"] != network)
+            || requested.is_some_and(|requested| requested != name)
+        {
+            return Err(Error::Ownership(format!(
+                "existing binding conflicts with join; leave {network} before changing gateways"
+            )));
+        }
+        Some(name)
+    } else {
+        requested
+    };
+    let mut matches = items.iter().filter(|item| {
+        let managed = item["spec"]["contractVersion"] == "managed-network-v1";
+        item["metadata"]["deletionTimestamp"].is_null()
+            && (managed || (binding.is_some() && item["spec"]["networkRef"] == network))
+            && match pinned {
+                Some(name) => item["metadata"]["name"] == name,
+                None => {
+                    item["metadata"]["labels"]["policy.connect.datum.net/default-gateway"] == "true"
+                }
+            }
+    });
+    let gateway = matches.next().ok_or_else(|| {
+        Error::NotFound(match pinned {
+            Some(name) => format!("gateway {name:?} unavailable for this binding"),
+            None => "no default managed ConnectGateway; specify --gateway NAME".into(),
+        })
+    })?;
+    if matches.next().is_some() {
+        return Err(Error::Unsupported(
+            "ambiguous project default; specify --gateway NAME".into(),
+        ));
+    }
+    if gateway["spec"]["contractVersion"] == "managed-network-v1"
+        && binding.is_some_and(|binding| binding["spec"]["networkRef"] != network)
+    {
+        return Err(Error::Ownership(
+            "managed binding networkRef mismatch".into(),
+        ));
+    }
+    Ok(gateway)
 }
 
 fn network_binding_name(network: &str, connector: &str) -> String {

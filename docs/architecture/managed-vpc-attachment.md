@@ -29,7 +29,7 @@ flowchart TD
     binding --> gateway
     binding --> grants
     grants --> service
-    daemon -->|select or create| gateway
+    daemon -->|select| gateway
     daemon -->|create, read, delete| binding
     daemon -->|CONNECT-IP| service
 ```
@@ -95,11 +95,7 @@ sequenceDiagram
     User->>CLI: join NETWORK
     CLI->>Daemon: prepare network
     Daemon->>API: read Network and list gateways
-    Daemon->>Daemon: resolve nearest Datum location
-    alt no gateway in that location
-        Daemon->>API: select Ready default gateway class
-        Daemon->>API: create gateway
-    end
+    Daemon->>Daemon: retain existing binding or select explicit/project default gateway
     Daemon->>API: create or reuse binding
     Controller->>API: provision gateway and publish binding status
     Daemon->>Helper: request exact approved adapter plan

@@ -69,6 +69,7 @@ pub trait Control: Send + Sync + 'static {
         &self,
         _project: &str,
         _network: &str,
+        _gateway: Option<&str>,
     ) -> Result<serde_json::Value, ApiError> {
         Err(ApiError::new(
             axum::http::StatusCode::NOT_IMPLEMENTED,
@@ -92,6 +93,7 @@ pub trait Control: Send + Sync + 'static {
         &self,
         _project: &str,
         _network: &str,
+        _gateway: Option<&str>,
     ) -> Result<Option<serde_json::Value>, ApiError> {
         Ok(None)
     }

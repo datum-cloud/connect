@@ -248,10 +248,10 @@ section 8 and docs/headless-preview.md.
 
    A project administrator must install the Connect API/controller, configure
    compatible Connector and ConnectGateway classes, and create the VPC Network.
-   The Connect service supplies a Ready default ConnectGatewayClass. On the
-   first join, Connect selects the nearest Datum location and creates the
-   ConnectGateway automatically. Your account must be allowed to enroll a
-   Connector and create ConnectGateway and ConnectNetworkBinding resources.
+   Have the administrator designate one managed ConnectGateway with the label
+   policy.connect.datum.net/default-gateway=true, or pass --gateway NAME on join.
+   Each device enrolls its own Connector and needs permission to create its
+   ConnectNetworkBinding. Selecting a gateway does not grant VPC access.
    The instance must listen on the target port, and VPC firewall rules must
    allow the connection. This preview does not create the VPC Network for you.
 

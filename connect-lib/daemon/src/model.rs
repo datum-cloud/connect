@@ -61,6 +61,8 @@ pub struct ProjectState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedNetworkState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
     pub network: String,
     pub desired_attached: bool,
     #[serde(default)]
