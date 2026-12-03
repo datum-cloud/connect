@@ -61,7 +61,12 @@ func TestDemandHubAdmission(t *testing.T) {
 	must("", "create", "namespace", "masque-system")
 	must("", "apply", "-f", "testdata/binding-crd.yaml")
 	must("", "wait", "--for=condition=Established", "crd/networkbindings.networking.datumapis.com")
-	must("", "apply", "-k", ".")
+	identity := must("", "kustomize", "../hub-identity")
+	for _, kind := range []string{"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"} {
+		if !strings.Contains(identity, "kind: "+kind+"\n") {
+			t.Fatalf("identity bundle missing %s", kind)
+		}
+	}
 	must("", "apply", "-k", "../hub-identity")
 	const actor = "--as=system:serviceaccount:masque-system:connect-gateway-demand"
 	ns := func(name, cluster string) string {
@@ -101,6 +106,20 @@ func TestDemandHubAdmission(t *testing.T) {
 	}
 	must(binding("owned", "ConnectGatewayPlacement"), "create", "-f", "-")
 	must(binding("foreign", "Deployment"), "create", "-f", "-")
+	await(func() (string, error) { return create(binding("new-binding", "ConnectGatewayPlacement")) }, "Trusted live mapping")
+	for _, resource := range []struct{ group, version, kind, plural, namespace string }{
+		{"connect.datumapis.com", "v1alpha1", "ConnectGatewayPlacement", "connectgatewayplacements", "ns-upstream-uid"},
+		{"connect.datumapis.com", "v1alpha1", "GatewayProvisioningRequest", "gatewayprovisioningrequests", "masque-system"},
+		{"policy.karmada.io", "v1alpha1", "PropagationPolicy", "propagationpolicies", "masque-system"},
+	} {
+		crd := fmt.Sprintf(`{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"%s.%s"},"spec":{"group":%q,"names":{"plural":%q,"kind":%q},"scope":"Namespaced","versions":[{"name":%q,"served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object"}}}]}}`, resource.plural, resource.group, resource.group, resource.plural, resource.kind, resource.version)
+		must(crd, "create", "-f", "-")
+		must("", "wait", "--for=condition=Established", "crd/"+resource.plural+"."+resource.group)
+		manifest := fmt.Sprintf(`{"apiVersion":"%s/%s","kind":%q,"metadata":{"name":"example","namespace":%q}}`, resource.group, resource.version, resource.kind, resource.namespace)
+		await(func() (string, error) { return create(manifest) }, "Trusted live mapping")
+		must(manifest, "create", "-f", "-")
+		await(func() (string, error) { return run(manifest, actor, "delete", "--dry-run=server", "-f", "-") }, "Trusted live mapping")
+	}
 	await(func() (string, error) { return remove("owned", true) }, "Trusted live mapping")
 	// Isolate the structural checks ONLY on this disposable API server.
 	must("", "patch", "validatingadmissionpolicy", "connect-gateway-demand-hub", "--type=json", "-p", `[{"op":"test","path":"/spec/validations/2/expression","value":"false"},{"op":"remove","path":"/spec/validations/2"}]`)

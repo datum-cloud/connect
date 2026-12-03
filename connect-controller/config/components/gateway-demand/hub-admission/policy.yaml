@@ -13,9 +13,19 @@ spec:
         resources: [namespaces]
         scope: Cluster
       - apiGroups: [networking.datumapis.com]
-        apiVersions: [v1alpha]
-        operations: [DELETE]
+        apiVersions: ['*']
+        operations: [CREATE, DELETE]
         resources: [networkbindings]
+        scope: Namespaced
+      - apiGroups: [connect.datumapis.com]
+        apiVersions: ['*']
+        operations: [CREATE, DELETE]
+        resources: [connectgatewayplacements, gatewayprovisioningrequests]
+        scope: Namespaced
+      - apiGroups: [policy.karmada.io]
+        apiVersions: ['*']
+        operations: [CREATE, DELETE]
+        resources: [propagationpolicies]
         scope: Namespaced
   matchConditions:
     - name: dedicated-hub-writer
@@ -23,7 +33,7 @@ spec:
   validations:
     - message: Namespace must have Milo mapped namespace shape and routing labels.
       expression: >-
-        request.operation != 'CREATE' || (
+        request.resource.resource != 'namespaces' || request.operation != 'CREATE' || (
           object.metadata.name.startsWith('ns-') && object.metadata.name.size() > 3 &&
           object.metadata.name != 'masque-system' &&
           object.metadata.labels.all(k, k in ['meta.datumapis.com/upstream-cluster-name',
@@ -32,7 +42,7 @@ spec:
           object.metadata.labels['meta.datumapis.com/upstream-namespace'] != '')
     - message: Delete requires a mapped namespace, gateway placement controller and matching delete preconditions.
       expression: >-
-        request.operation != 'DELETE' || (
+        request.resource.resource != 'networkbindings' || request.operation != 'DELETE' || (
           request.namespace.startsWith('ns-') && request.namespace != 'masque-system' &&
           oldObject != null &&
           request.options.preconditions.uid == oldObject.metadata.uid &&
