@@ -11,6 +11,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -97,6 +99,7 @@ type Config struct {
 }
 
 type Service struct {
+	Demand       *KubernetesDriver
 	Reachability []Reachability
 	Reconciler   *Reconciler
 	Root         client.Client
@@ -108,6 +111,10 @@ type Service struct {
 }
 
 func (s *Service) Sync(ctx context.Context, customer client.Client, projectName string, gateway *connect.ConnectGateway, locations map[string]string) error {
+	scope := locationScope
+	if s.Demand != nil {
+		scope = demandScope
+	}
 	metros, err := locationKeys(locations)
 	if err != nil {
 		return err
@@ -119,7 +126,7 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 	if project.GetUID() == "" || gateway.UID == "" {
 		return fmt.Errorf("project and gateway UIDs are required")
 	}
-	if !gateway.DeletionTimestamp.IsZero() {
+	if !gateway.DeletionTimestamp.IsZero() || !project.GetDeletionTimestamp().IsZero() {
 		metros = nil
 	}
 	var existing connect.ConnectEndpointList
@@ -129,7 +136,7 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 	if gateway.DeletionTimestamp.IsZero() {
 		for index := range existing.Items {
 			endpoint := &existing.Items[index]
-			if endpoint.Spec.CustomerProjectUID != string(project.GetUID()) || endpoint.Spec.GatewayUID != string(gateway.UID) || endpoint.Annotations[allocationScopeAnnotation] == locationScope {
+			if endpoint.Spec.CustomerProjectUID != string(project.GetUID()) || endpoint.Spec.GatewayUID != string(gateway.UID) || endpoint.Annotations[allocationScopeAnnotation] == scope {
 				continue
 			}
 			if endpoint.Spec.Lifecycle != "Retired" || slices.Contains(metros, endpoint.Spec.Metro) {
@@ -139,6 +146,9 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 	}
 	for index := range existing.Items {
 		endpoint := &existing.Items[index]
+		if (endpoint.Annotations[allocationScopeAnnotation] == demandScope) != (s.Demand != nil) {
+			continue
+		}
 		if endpoint.Spec.CustomerProjectUID == string(project.GetUID()) && endpoint.Spec.GatewayUID == string(gateway.UID) && endpoint.Spec.Lifecycle == "Active" && !slices.Contains(metros, endpoint.Spec.Metro) {
 			endpoint.Spec.Lifecycle = "Deleting"
 			if err := s.Reconciler.Project.Update(ctx, endpoint); err != nil {
@@ -152,16 +162,20 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 		endpoint := &connect.ConnectEndpoint{}
 		err := s.Reconciler.Project.Get(ctx, key, endpoint)
 		if apierrors.IsNotFound(err) && s.Provision {
-			endpoint, err = Reserve(ctx, s.Reconciler.Project, s.Namespace, s.Domain, connect.ConnectEndpointSpec{CustomerProjectUID: string(project.GetUID()), GatewayUID: string(gateway.UID), Metro: metro, CustomerProject: projectName, GatewayNamespace: gateway.Namespace, GatewayName: gateway.Name})
+			endpoint, err = reserve(ctx, s.Reconciler.Project, s.Namespace, s.Domain, connect.ConnectEndpointSpec{CustomerProjectUID: string(project.GetUID()), GatewayUID: string(gateway.UID), Metro: metro, CustomerProject: projectName, GatewayNamespace: gateway.Namespace, GatewayName: gateway.Name}, scope)
 		}
 		if err != nil {
 			return err
 		}
-		if endpoint.Annotations[allocationScopeAnnotation] != locationScope || endpoint.Spec.Metro != metro || endpoint.Spec.CustomerProjectUID != string(project.GetUID()) || endpoint.Spec.GatewayUID != string(gateway.UID) {
+		if endpoint.Annotations[allocationScopeAnnotation] != scope || endpoint.Spec.Metro != metro || endpoint.Spec.CustomerProjectUID != string(project.GetUID()) || endpoint.Spec.GatewayUID != string(gateway.UID) || endpoint.Spec.CustomerProject != projectName || endpoint.Spec.GatewayNamespace != gateway.Namespace || endpoint.Spec.GatewayName != gateway.Name {
 			return fmt.Errorf("reservation %s does not match requested Location identity", endpoint.Name)
 		}
 		if endpoint.Spec.Lifecycle == "Retired" && endpoint.Status.CleanupStep == "Retired" && s.Provision {
-			drained, err := s.Reconciler.dnsDrained(ctx, endpoint)
+			drained := true
+			var err error
+			if s.Demand == nil {
+				drained, err = s.Reconciler.dnsDrained(ctx, endpoint)
+			}
 			if err != nil {
 				return err
 			}
@@ -176,7 +190,7 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 		if endpoint.Spec.Lifecycle != "Active" {
 			return fmt.Errorf("endpoint is draining or retired")
 		}
-		if endpoint.Spec.Assignment.Cell == "" {
+		if s.Demand == nil && endpoint.Spec.Assignment.Cell == "" {
 			for _, capacity := range s.Capacity {
 				if capacity.Metro == metro {
 					endpoint.Spec.Assignment = capacity.Assignment
@@ -195,7 +209,7 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 	}
 	for index := range placements.Items {
 		placement := &placements.Items[index]
-		if placement.Spec.GatewayRef != gateway.Name {
+		if !connect.OwnsPlacement(gateway, placement) {
 			continue
 		}
 		endpoint := desired[locations[placement.Spec.LocationRef]]
@@ -205,7 +219,7 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 		placement.Status.Metro = locations[placement.Spec.LocationRef]
 		if endpoint != nil {
 			placement.Status.Hostname = endpoint.Spec.Hostname
-			if Ready(endpoint, s.Reconciler.Now(), s.Reconciler.ExpiryMargin) {
+			if s.Demand == nil && Ready(endpoint, s.Reconciler.Now(), s.Reconciler.ExpiryMargin) {
 				condition.Status = metav1.ConditionTrue
 				condition.Reason = "EndpointReady"
 				condition.Message = "managed endpoint verified"
@@ -228,6 +242,9 @@ func (s *Service) Sweep(ctx context.Context) error {
 	sort.Slice(endpoints.Items, func(left, right int) bool { return endpoints.Items[left].Name < endpoints.Items[right].Name })
 	for index := range endpoints.Items {
 		endpoint := &endpoints.Items[index]
+		if (endpoint.Annotations[allocationScopeAnnotation] == demandScope) != (s.Demand != nil) {
+			continue
+		}
 		if endpoint.Spec.Lifecycle == "Retired" {
 			continue
 		}
@@ -235,12 +252,21 @@ func (s *Service) Sweep(ctx context.Context) error {
 			gone, err := s.ownerGone(ctx, endpoint)
 			if err != nil {
 				log.FromContext(ctx).Error(err, "check endpoint owner", "endpoint", endpoint.Name)
+				if s.Demand != nil {
+					continue
+				}
 			} else if gone {
 				endpoint.Spec.Lifecycle = "Deleting"
 				if err := s.Reconciler.Project.Update(ctx, endpoint); err != nil {
 					continue
 				}
 			}
+		}
+		if s.Demand != nil {
+			if err := s.Demand.syncDemand(ctx, endpoint); err != nil {
+				log.FromContext(ctx).Error(err, "sync gateway demand", "endpoint", endpoint.Name)
+			}
+			continue
 		}
 		if endpoint.Spec.Assignment.Cell == "" && endpoint.Spec.Lifecycle == "Active" {
 			continue
@@ -268,7 +294,28 @@ func (s *Service) ownerGone(ctx context.Context, endpoint *connect.ConnectEndpoi
 	if err := customer.Get(ctx, client.ObjectKey{Namespace: endpoint.Spec.GatewayNamespace, Name: endpoint.Spec.GatewayName}, gateway); err != nil {
 		return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
 	}
-	return string(gateway.UID) != endpoint.Spec.GatewayUID || !gateway.DeletionTimestamp.IsZero(), nil
+	if string(gateway.UID) != endpoint.Spec.GatewayUID || !gateway.DeletionTimestamp.IsZero() {
+		return true, nil
+	}
+	if s.Demand == nil {
+		return false, nil
+	}
+	if gateway.Spec.ContractVersion != "managed-network-v1" || gateway.Spec.Placement == nil {
+		return true, nil
+	}
+	selector, err := metav1.LabelSelectorAsSelector(&gateway.Spec.Placement.LocationSelector)
+	if err != nil || selector.Empty() {
+		return true, nil
+	}
+	location := object(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", endpoint.Spec.Metro)
+	if err := customer.Get(ctx, client.ObjectKeyFromObject(location), location); err != nil {
+		return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
+	}
+	topology, _, err := unstructured.NestedStringMap(location.Object, "spec", "topology")
+	if err != nil {
+		return false, err
+	}
+	return location.GetDeletionTimestamp() != nil || !selector.Matches(labels.Set(topology)), nil
 }
 
 func (s *Service) Start(ctx context.Context) error {

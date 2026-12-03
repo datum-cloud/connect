@@ -197,6 +197,9 @@ func listPlacementLocations(ctx context.Context, c client.Client) ([]placementLo
 	}
 	result := make([]placementLocation, 0, len(list.Items))
 	for _, item := range list.Items {
+		if item.GetDeletionTimestamp() != nil {
+			continue
+		}
 		topology, _, _ := unstructured.NestedStringMap(item.Object, "spec", "topology")
 		ready := false
 		conditions, _, _ := unstructured.NestedSlice(item.Object, "status", "conditions")
@@ -220,7 +223,7 @@ func reconcileManagedGatewayPlacements(ctx context.Context, c client.Client, gat
 	selector, _ := metav1.LabelSelectorAsSelector(&gateway.Spec.Placement.LocationSelector)
 	matched := map[string]placementLocation{}
 	for _, location := range locations {
-		if selector.Matches(labels.Set(location.Topology)) {
+		if gateway.DeletionTimestamp.IsZero() && selector.Matches(labels.Set(location.Topology)) {
 			matched[location.Name] = location
 			placement := &connectv1alpha1.ConnectGatewayPlacement{}
 			key := types.NamespacedName{Namespace: gateway.Namespace, Name: placementName(gateway.Name, location.Name)}
@@ -237,21 +240,23 @@ func reconcileManagedGatewayPlacements(ctx context.Context, c client.Client, gat
 				}
 			} else if err != nil {
 				return err
+			} else if !connectv1alpha1.OwnsPlacement(gateway, placement) || placement.Spec.LocationRef != location.Name {
+				return fmt.Errorf("placement %s has a different owner or Location", key)
 			}
 		}
 	}
 	var placements connectv1alpha1.ConnectGatewayPlacementList
-	if err := c.List(ctx, &placements, client.InNamespace(gateway.Namespace), client.MatchingLabels{"connect.datum.net/gateway": gateway.Name}); err != nil {
+	if err := c.List(ctx, &placements, client.InNamespace(gateway.Namespace)); err != nil {
 		return err
 	}
 	var ready int32
 	for i := range placements.Items {
 		placement := &placements.Items[i]
-		if placement.Spec.GatewayRef != gateway.Name {
+		if !connectv1alpha1.OwnsPlacement(gateway, placement) {
 			continue
 		}
 		if _, ok := matched[placement.Spec.LocationRef]; !ok {
-			if err := c.Delete(ctx, placement); client.IgnoreNotFound(err) != nil {
+			if err := c.Delete(ctx, placement, client.Preconditions{UID: &placement.UID, ResourceVersion: &placement.ResourceVersion}); client.IgnoreNotFound(err) != nil {
 				return err
 			}
 			continue
@@ -288,7 +293,7 @@ func updateManagedEndpointStatus(ctx context.Context, customer client.Client, ga
 	}
 	for _, placement := range placements.Items {
 		metro, selected := locations[placement.Spec.LocationRef]
-		if selected && placement.Spec.GatewayRef == gateway.Name && placement.DeletionTimestamp.IsZero() && placement.Status.Metro == metro && meta.IsStatusConditionTrue(placement.Status.Conditions, "Ready") {
+		if selected && connectv1alpha1.OwnsPlacement(gateway, &placement) && placement.DeletionTimestamp.IsZero() && placement.Status.Metro == metro && meta.IsStatusConditionTrue(placement.Status.Conditions, "Ready") {
 			metros[metro] = true
 		}
 	}
@@ -439,7 +444,7 @@ func reconcileManagedNetworkBinding(ctx context.Context, c client.Client, bindin
 	selected := ""
 	for i := range placements.Items {
 		placement := &placements.Items[i]
-		if placement.Spec.GatewayRef == gateway.Name && meta.IsStatusConditionTrue(placement.Status.Conditions, "Ready") {
+		if connectv1alpha1.OwnsPlacement(gateway, placement) && placement.DeletionTimestamp.IsZero() && meta.IsStatusConditionTrue(placement.Status.Conditions, "Ready") {
 			selected = placement.Name
 			break
 		}

@@ -20,6 +20,7 @@ import (
 )
 
 type endpointFlags struct {
+	Demand                bool
 	CredentialAddress     string
 	CredentialCertificate string
 	CredentialKey         string
@@ -42,6 +43,7 @@ type endpointFlags struct {
 }
 
 func (options *endpointFlags) register() {
+	flag.BoolVar(&options.Demand, "gateway-demand", false, "deliver project-selected gateway provisioning requests through Karmada (no cell credentials)")
 	flag.StringVar(&options.ProbeCA, "endpoint-probe-ca", "", "trusted probe serving CA")
 	flag.StringVar(&options.ProbeCertificate, "endpoint-probe-client-cert", "", "probe mTLS client certificate")
 	flag.StringVar(&options.ProbeKey, "endpoint-probe-client-key", "", "probe mTLS client key")
@@ -64,6 +66,35 @@ func (options *endpointFlags) register() {
 }
 
 func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, projectConfig *rest.Config) (*endpoints.Service, error) {
+	if options.Demand {
+		if options.Enabled || options.ConfigFile != "" || options.CredentialAddress != "" {
+			return nil, fmt.Errorf("gateway-demand cannot use legacy managed endpoints, endpoint-config, or a credential broker")
+		}
+		if options.ProjectConfig == "" || options.Namespace == "" || options.Domain == "" || options.KarmadaConfig == "" || options.RuntimeNamespace == "" {
+			return nil, fmt.Errorf("gateway-demand requires the service Project, namespace, domain, Karmada hub, and runtime namespace")
+		}
+		writerConfig, err := serviceProjectWriterConfig(options.ProjectConfig, options.Namespace)
+		if err != nil {
+			return nil, err
+		}
+		project, err := client.New(writerConfig, client.Options{Scheme: scheme})
+		if err != nil {
+			return nil, err
+		}
+		hubConfig, err := restConfig(options.KarmadaConfig)
+		if err != nil {
+			return nil, err
+		}
+		hub, err := client.New(hubConfig, client.Options{Scheme: scheme})
+		if err != nil {
+			return nil, err
+		}
+		service := &endpoints.Service{Demand: &endpoints.KubernetesDriver{Project: project, Karmada: hub, RuntimeNamespace: options.RuntimeNamespace}, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
+		if err := registerEndpointService(mgr, service); err != nil {
+			return nil, err
+		}
+		return service, nil
+	}
 	if !options.Enabled {
 		return nil, nil
 	}
@@ -149,6 +180,16 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		}
 	}
 	service := &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: project, Driver: driver, Now: time.Now, ExpiryMargin: 5 * time.Minute, DNSDrain: 2 * time.Minute}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Capacity: config.Capacity, Reachability: config.Reachability, Provision: options.Provision}
+	if err := registerEndpointService(mgr, service); err != nil {
+		return nil, err
+	}
+	if err := setupCredentials(mgr, service, config, options, projectConfig); err != nil {
+		return nil, err
+	}
+	return service, nil
+}
+
+func registerEndpointService(mgr mcmanager.Manager, service *endpoints.Service) error {
 	service.Customer = func(ctx context.Context, project string) (client.Client, error) {
 		cluster, err := mgr.GetCluster(ctx, multicluster.ClusterName(project))
 		if err != nil {
@@ -156,11 +197,5 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		}
 		return client.New(cluster.GetConfig(), client.Options{Scheme: scheme})
 	}
-	if err := mgr.GetLocalManager().Add(service); err != nil {
-		return nil, err
-	}
-	if err := setupCredentials(mgr, service, config, options, projectConfig); err != nil {
-		return nil, err
-	}
-	return service, nil
+	return mgr.GetLocalManager().Add(service)
 }

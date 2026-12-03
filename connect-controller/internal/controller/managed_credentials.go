@@ -109,7 +109,7 @@ func (resolver ManagedBindingResolver) Resolve(ctx context.Context, name string)
 	if err := resolver.Customer.Get(ctx, client.ObjectKey{Namespace: resolver.Namespace, Name: binding.Status.SelectedPlacementRef}, placement); err != nil {
 		return credentials.Binding{}, err
 	}
-	if placement.Spec.GatewayRef != gateway.Name {
+	if !connect.OwnsPlacement(gateway, placement) || !placement.DeletionTimestamp.IsZero() {
 		return credentials.Binding{}, credentials.ErrUnavailable
 	}
 	endpoint, err := resolver.Service.EndpointForGateway(ctx, gateway, placement.Status.Metro)
