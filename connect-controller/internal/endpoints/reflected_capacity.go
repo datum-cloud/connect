@@ -14,6 +14,7 @@ type capacityPlacement struct {
 }
 
 type reflectedCapacity struct {
+	ExpiresAt               time.Time                  `json:"-"`
 	Assignment              connect.EndpointAssignment `json:"assignment"`
 	ListenerGeneration      int64                      `json:"listenerGeneration"`
 	ListenerResourceVersion string                     `json:"listenerResourceVersion"`
@@ -51,5 +52,6 @@ func verifyReflectedCapacity(endpoint *connect.ConnectEndpoint, source *unstruct
 	if evidence.Capacity.ListenerGeneration <= 0 || evidence.Capacity.ListenerResourceVersion == "" || ValidateAssignment(evidence.Capacity.Assignment) != nil {
 		return nil
 	}
+	evidence.Capacity.ExpiresAt = evidence.ObservedAt.Add(time.Minute)
 	return evidence.Capacity
 }

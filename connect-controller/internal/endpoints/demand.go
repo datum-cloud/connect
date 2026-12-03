@@ -42,17 +42,7 @@ func (driver *KubernetesDriver) syncDemand(ctx context.Context, endpoint *connec
 	if endpoint.UID == "" || endpoint.Annotations[allocationScopeAnnotation] != demandScope || endpoint.Spec.Assignment.Cell != "" || endpoint.Status.CertificateRef.Name != "" || endpoint.Name != Name(endpoint.Spec.CustomerProjectUID, endpoint.Spec.GatewayUID, endpoint.Spec.Metro) {
 		return fmt.Errorf("not an unassigned gateway demand")
 	}
-	request := object(demandGVK, driver.RuntimeNamespace, endpoint.Name)
-	request.Object["spec"] = map[string]interface{}{"location": endpoint.Spec.Metro, "hostname": endpoint.Spec.Hostname}
-	policy := object(policyGVK, driver.RuntimeNamespace, endpoint.Name)
-	policy.Object["spec"] = map[string]interface{}{
-		"priority": int64(0), "preemption": "Never", "schedulerName": "default-scheduler", "conflictResolution": "Abort",
-		"resourceSelectors": []interface{}{map[string]interface{}{"apiVersion": demandGVK.GroupVersion().String(), "kind": demandGVK.Kind, "namespace": driver.RuntimeNamespace, "name": endpoint.Name}},
-		"placement": map[string]interface{}{
-			"clusterAffinity":   map[string]interface{}{"labelSelector": map[string]interface{}{"matchLabels": map[string]interface{}{"topology.datum.net/location": endpoint.Spec.Metro, "infra.datum.net/gateways": "enabled"}}},
-			"spreadConstraints": []interface{}{map[string]interface{}{"spreadByField": "cluster", "minGroups": int64(1), "maxGroups": int64(1)}},
-		},
-	}
+	request, policy := demandChildren(endpoint, driver.RuntimeNamespace)
 	switch endpoint.Spec.Lifecycle {
 	case "Active":
 		if err := driver.ensureDemandChild(ctx, endpoint, request); err != nil {
@@ -89,4 +79,19 @@ func (driver *KubernetesDriver) syncDemand(ctx context.Context, endpoint *connec
 	default:
 		return fmt.Errorf("unexpected demand lifecycle %q", endpoint.Spec.Lifecycle)
 	}
+}
+
+func demandChildren(endpoint *connect.ConnectEndpoint, namespace string) (*unstructured.Unstructured, *unstructured.Unstructured) {
+	request := object(demandGVK, namespace, endpoint.Name)
+	request.Object["spec"] = map[string]interface{}{"location": endpoint.Spec.Metro, "hostname": endpoint.Spec.Hostname}
+	policy := object(policyGVK, namespace, endpoint.Name)
+	policy.Object["spec"] = map[string]interface{}{
+		"priority": int64(0), "preemption": "Never", "schedulerName": "default-scheduler", "conflictResolution": "Abort",
+		"resourceSelectors": []interface{}{map[string]interface{}{"apiVersion": demandGVK.GroupVersion().String(), "kind": demandGVK.Kind, "namespace": namespace, "name": endpoint.Name}},
+		"placement": map[string]interface{}{
+			"clusterAffinity":   map[string]interface{}{"labelSelector": map[string]interface{}{"matchLabels": map[string]interface{}{"topology.datum.net/location": endpoint.Spec.Metro, "infra.datum.net/gateways": "enabled"}}},
+			"spreadConstraints": []interface{}{map[string]interface{}{"spreadByField": "cluster", "minGroups": int64(1), "maxGroups": int64(1)}},
+		},
+	}
+	return request, policy
 }
