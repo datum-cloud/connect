@@ -14,13 +14,17 @@ It covers plugin trust, checksum verification, first use, and upgrades.
 
 Managed VPC join uses a shared logical gateway and creates a name-based binding
 for the requested Network. Each Network requires explicit policy permission;
-bindings share a transport connection, never authorization. For a new join, an administrator designates exactly one managed ConnectGateway
-with the label `policy.connect.datum.net/default-gateway: "true"`, or the user
-names one with `datumctl connect join NETWORK --gateway NAME`. The default
-GatewayClass is not a gateway. A missing or ambiguous default is an error.
-The daemon keeps its own device Connector identity, saves the selected gateway
-for reconnects, and never creates a gateway or chooses a Location. Existing
-bindings keep their gateway; leave the network before selecting another.
+bindings share a transport connection, never authorization. Existing bindings
+pin their gateway. For a new join, `--gateway NAME` selects a managed gateway
+or a legacy gateway for that Network. Otherwise Connect uses the managed gateway
+labelled `policy.connect.datum.net/default-gateway: "true"`, or the only managed
+gateway if none is labelled. Multiple candidates require an explicit choice.
+
+While a project has a managed gateway, joins never select a Location or create
+a gateway. To keep that guarantee even before provisioning or while replacing
+the last gateway, label the Network `policy.connect.datum.net/gateway-selection: managed`.
+Without either signal, legacy joins still reuse or create a gateway at the nearest
+Location. A saved gateway is a reconnect hint, not permission to move a binding.
 
 ## Quickstart
 

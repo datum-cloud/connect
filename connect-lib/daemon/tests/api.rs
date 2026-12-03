@@ -151,8 +151,12 @@ impl Control for MockControl {
                 error
             });
         }
+        let resolved = match gateway {
+            JoinChoice::Cached("removed") => "replacement",
+            choice => choice.name().unwrap_or("default"),
+        };
         Ok(
-            json!({"project":project,"network":network,"running":true,"gateway_resource":gateway.name().unwrap_or("default"),"managed_gateway":true,"persistent":true,"ephemeral":false}),
+            json!({"project":project,"network":network,"running":true,"gateway_resource":resolved,"managed_gateway":true,"persistent":true,"ephemeral":false}),
         )
     }
     async fn leave_network(&self, _project: &str, network: &str) -> Result<Value, ApiError> {
@@ -460,14 +464,18 @@ async fn managed_network_join_persists_one_intent_and_leave_revokes_it() {
         saved["projects"]["alpha"]["managed_networks"]["vpc"]["gateway"],
         "alternate"
     );
-    let conflict = client
+    let explicit = client
         .post(&url)
         .bearer_auth(&token)
         .json(&json!({"network":"vpc","gateway":"different"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(explicit.status(), StatusCode::OK);
+    assert_eq!(
+        control.last_join_gateway.lock().unwrap().as_deref(),
+        Some("different")
+    );
     assert_eq!(
         saved["projects"]["alpha"]["managed_networks"]["vpc"]["desired_attached"],
         true
@@ -1266,7 +1274,7 @@ async fn restart_reconciles_only_desired_active_intent() {
             project.managed_networks.insert(
                 "vpc".into(),
                 ManagedNetworkState {
-                    gateway: Some("pinned".into()),
+                    gateway: Some("removed".into()),
                     network: "vpc".into(),
                     desired_attached: true,
                     running: true,
@@ -1334,8 +1342,9 @@ async fn restart_reconciles_only_desired_active_intent() {
     let network = &state.projects["alpha"].managed_networks["vpc"];
     assert_eq!(
         control.last_join_gateway.lock().unwrap().as_deref(),
-        Some("pinned")
+        Some("removed")
     );
+    assert_eq!(network.gateway.as_deref(), Some("replacement"));
     assert!(network.running);
     assert_eq!(network.state, "connected");
 }

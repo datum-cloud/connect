@@ -124,7 +124,7 @@ fn network_binding_name_is_deterministic_and_scoped_to_connector_and_network() {
 }
 
 #[tokio::test]
-async fn joining_managed_network_waits_for_transient_connector_not_ready() {
+async fn legacy_binding_reconnects_in_mixed_project_after_transient_connector_not_ready() {
     let peer = iroh::SecretKey::from_bytes(&[7; 32]).public().to_string();
     let connect_connector = json!({
         "metadata":{"name":format!("connect-{}", &peer[..40]),"uid":"connect-uid","generation":1},
@@ -148,7 +148,7 @@ async fn joining_managed_network_waits_for_transient_connector_not_ready() {
     let lease = json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"connect-lease","resourceVersion":"4"},"spec":{"leaseDurationSeconds":30}});
     let (base, task) = server(vec![
         token(),
-        Reply::Json(200, json!({"items":[gateway]})),
+        Reply::Json(200, json!({"items":[gateway,{"metadata":{"name":"shared"},"spec":{"contractVersion":"managed-network-v1"}}]})),
         Reply::Json(200, json!({"metadata":{"name":"staging-vpc"}})),
         Reply::Json(200, created_binding.clone()),
         Reply::Json(200, connect_connector),

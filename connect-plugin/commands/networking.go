@@ -248,7 +248,7 @@ func newJoin(opts *options) *cobra.Command {
 	var routes, advertise []string
 	var ping, upgrade, replaceApproval, wait, noWait bool
 	var waitTimeout time.Duration
-	cmd := &cobra.Command{Use: "join NETWORK", Short: "Join a VPC gateway or direct Connector", Long: "Join NETWORK through the project default managed gateway or specify --gateway NAME. Connect creates or reuses this device's ConnectNetworkBinding. The first managed VPC join asks for one-time Administrator approval of a constrained client networking policy; later compliant VPC joins do not prompt.\n\nIf the project does not manage NETWORK through a VPC gateway, pass --peer and explicit traffic permissions for direct Connector setup. Both peers use the same network name and approve each other. Routed direct attachments wait for the peer by default.\n\nSuccessful managed VPC attachments reconnect when the daemon or project resumes. Plans outside the managed policy fail closed. Direct peer and route-advertising attachments remain ephemeral and require exact approval. Scripts never prompt or elevate.", Example: "  datumctl connect join staging-vpc\n  datumctl connect join friend --peer laptop --allow-tcp 22", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: "join NETWORK", Short: "Join a VPC gateway or direct Connector", Long: "Join NETWORK through the designated default or sole managed gateway, or specify --gateway NAME. Legacy projects retain nearest-location provisioning. Connect creates or reuses this device's ConnectNetworkBinding. The first managed VPC join asks for one-time Administrator approval of a constrained client networking policy; later compliant VPC joins do not prompt.\n\nIf the project does not manage NETWORK through a VPC gateway, pass --peer and explicit traffic permissions for direct Connector setup. Both peers use the same network name and approve each other. Routed direct attachments wait for the peer by default.\n\nSuccessful managed VPC attachments reconnect when the daemon or project resumes. Plans outside the managed policy fail closed. Direct peer and route-advertising attachments remain ephemeral and require exact approval. Scripts never prompt or elevate.", Example: "  datumctl connect join staging-vpc\n  datumctl connect join friend --peer laptop --allow-tcp 22", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if cmd.Flags().Changed("gateway") && (peer != "" || gateway == "") {
 			return fmt.Errorf("--gateway requires a name and cannot be combined with --peer")
 		}
@@ -411,7 +411,7 @@ func newJoin(opts *options) *cobra.Command {
 		}
 		return writeJSON(cmd, result)
 	}}
-	cmd.Flags().StringVar(&gateway, "gateway", "", "Project managed ConnectGateway name (defaults to the saved binding or project default)")
+	cmd.Flags().StringVar(&gateway, "gateway", "", "ConnectGateway name (managed or same-network legacy; an existing binding pins its gateway)")
 	cmd.Flags().StringVar(&peer, "peer", "", "Connector name or public key for first-time direct IP setup")
 	cmd.Flags().StringSliceVar(&routes, "routes", nil, "Approved IPv6 destinations reached through this peer (client role)")
 	cmd.Flags().StringSliceVar(&advertise, "advertise-routes", nil, "Approved IPv6 destinations forwarded for this peer (router role; forwarding/NAT configured separately)")

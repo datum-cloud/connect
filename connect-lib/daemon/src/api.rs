@@ -1123,11 +1123,6 @@ fn join_gateway_choice<'a>(
     let saved = project
         .and_then(|p| p.managed_networks.get(network))
         .and_then(|state| state.gateway.as_deref());
-    if requested.zip(saved).is_some_and(|(a, b)| a != b) {
-        return Err(ApiError::bad_request(
-            "Leave the network before changing its gateway",
-        ));
-    }
     Ok(requested.map_or_else(|| JoinChoice::cached(saved), JoinChoice::Explicit))
 }
 
