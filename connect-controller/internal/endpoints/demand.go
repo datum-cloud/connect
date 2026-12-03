@@ -50,6 +50,15 @@ func (driver *KubernetesDriver) ensureDemandChild(ctx context.Context, endpoint 
 	current := object(desired.GroupVersionKind(), desired.GetNamespace(), desired.GetName())
 	err := driver.Karmada.Get(ctx, client.ObjectKeyFromObject(current), current)
 	if apierrors.IsNotFound(err) {
+		uidKey := demandUIDAnnotation(desired)
+		if previous := deliveryReceipt(endpoint, desired); previous != nil && previous.State == "Removed" && previous.UID != "" && previous.UID == endpoint.Annotations[uidKey] {
+			updated := endpoint.DeepCopy()
+			delete(updated.Annotations, uidKey)
+			if err := driver.Project.Update(ctx, updated); err != nil {
+				return err
+			}
+			*endpoint = *updated
+		}
 		nonce := rand.Text()
 		if err := driver.prepareDeliveryAttempt(ctx, endpoint, desired, nonce); err != nil {
 			return err

@@ -16,7 +16,7 @@ import (
 
 func TestDemandReceiptRecovery(t *testing.T) {
 	for _, kind := range []schema.GroupVersionKind{demandGVK, policyGVK, placementGVK} {
-		for _, fault := range []string{"deny-create", "lost-active", "lost-deleting", "replaced", "changed", "forbidden-read", "timeout-active", "timeout-deleting", "rollback-failed", "wrong-nonce", "missing-nonce", "ambiguous-legacy"} {
+		for _, fault := range []string{"deny-create", "lost-active", "lost-deleting", "replaced", "changed", "forbidden-read", "timeout-active", "timeout-deleting", "rollback-failed", "wrong-nonce", "missing-nonce", "ambiguous-legacy", "timeout-recreate"} {
 			t.Run(kind.Kind+"/"+fault, func(t *testing.T) {
 				ctx := context.Background()
 				statusFailure := errors.New("receipt write lost")
@@ -57,6 +57,9 @@ func TestDemandReceiptRecovery(t *testing.T) {
 						if fault == "deny-create" && deliveryGVK(obj) == kind {
 							return deny
 						}
+						if fault == "timeout-recreate" && lostReply && deliveryGVK(obj) == kind {
+							obj.SetUID("second-incarnation")
+						}
 						if err := target.Create(ctx, obj, opts...); err != nil {
 							return err
 						}
@@ -89,6 +92,26 @@ func TestDemandReceiptRecovery(t *testing.T) {
 					child.SetNamespace(namespace.Name)
 					child.Object["spec"] = map[string]interface{}{"gatewayRef": "gw", "locationRef": "west"}
 					active = func() error { return driver.ensureDemandChild(ctx, endpoint, child) }
+				}
+				if fault == "timeout-recreate" {
+					failReceipt = false
+					if err := active(); err != nil {
+						t.Fatal(err)
+					}
+					old := child.DeepCopy()
+					if err := hub.Get(ctx, client.ObjectKeyFromObject(child), old); err != nil {
+						t.Fatal(err)
+					}
+					if endpoint.Annotations[demandUIDAnnotation(child)] != string(old.GetUID()) {
+						t.Fatal("missing initial UID")
+					}
+					if err := hub.Delete(ctx, old); err != nil {
+						t.Fatal(err)
+					}
+					if err := driver.markRemoved(ctx, endpoint, child); err != nil {
+						t.Fatal(err)
+					}
+					failReceipt, lostReply = true, true
 				}
 				wantErr := statusFailure
 				if lostReply {
@@ -138,7 +161,7 @@ func TestDemandReceiptRecovery(t *testing.T) {
 					if err := hub.Update(ctx, current); err != nil {
 						t.Fatal(err)
 					}
-				case "lost-active", "timeout-active":
+				case "lost-active", "timeout-active", "timeout-recreate":
 					if err := active(); err != nil {
 						t.Fatal(err)
 					}
