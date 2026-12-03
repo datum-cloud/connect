@@ -26,6 +26,16 @@ type rotatingDriver struct {
 	priorProbeFails bool
 }
 
+func (*driverFixture) ProbePrevious(context.Context, *connect.ConnectEndpoint) error {
+	return errors.New("no prior evidence")
+}
+
+func (driver *rotatingDriver) ProbePrevious(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	prior := endpoint.DeepCopy()
+	prior.Status.Revision, prior.Status.CertificateRevision = endpoint.Status.PreviousServing.Revision, endpoint.Status.PreviousServing.CertificateRevision
+	return driver.Probe(ctx, prior)
+}
+
 func (driver *rotatingDriver) Applied(_ context.Context, endpoint *connect.ConnectEndpoint, _ bool) error {
 	if endpoint.Status.CertificateRevision != "old" {
 		return errors.New("new registration pending")

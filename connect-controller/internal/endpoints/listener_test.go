@@ -333,7 +333,7 @@ func TestProbeConsumerRejectsConcurrentListenerMutation(t *testing.T) {
 			endpoint.Status.Revision, endpoint.Status.CertificateRevision = 4, "cert"
 			cell, _ := membershipFixture(t, endpoint, now)
 			driver := &KubernetesDriver{Cells: map[string]client.Client{"cell-a": cell}, RuntimeNamespace: "masque", Now: func() time.Time { return now }}
-			driver.ProbeEndpoint = func(ctx context.Context, endpoint *connect.ConnectEndpoint, before ListenerObservation) error {
+			driver.ProbeEndpoint = func(ctx context.Context, endpoint *connect.ConnectEndpoint, before ListenerObservation, _ bool) error {
 				if before.ResourceVersion == "" || before.UID != endpoint.Spec.Assignment.ListenerRef.UID {
 					t.Fatal("missing listener observation")
 				}
@@ -479,7 +479,7 @@ func TestPublishedListenerFailureWithdrawsOnlyOwnedDNS(t *testing.T) {
 			}
 			project := resourceClient(t, endpoint, route, unrelated, zone)
 			driver := listenerLifecycleDriver{KubernetesDriver: &KubernetesDriver{Project: project, Cells: map[string]client.Client{"cell-a": cell}, RuntimeNamespace: "masque", Zone: zone.GetName(), Domain: "connect.example.test", Now: func() time.Time { return now }}, certificate: Certificate{Revision: "cert", NotAfter: expires.Time}}
-			driver.ProbeEndpoint = func(context.Context, *connect.ConnectEndpoint, ListenerObservation) error {
+			driver.ProbeEndpoint = func(context.Context, *connect.ConnectEndpoint, ListenerObservation, bool) error {
 				return fmt.Errorf("DNS propagation pending")
 			}
 			switch scenario {
