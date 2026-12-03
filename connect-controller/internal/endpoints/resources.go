@@ -347,6 +347,14 @@ func (d *KubernetesDriver) removeSecret(ctx context.Context, endpoint *connect.C
 }
 
 func (d *KubernetesDriver) Probe(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	return d.probe(ctx, endpoint, false)
+}
+
+func (d *KubernetesDriver) ProbePrevious(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	return d.probe(ctx, endpoint, true)
+}
+
+func (d *KubernetesDriver) probe(ctx context.Context, endpoint *connect.ConnectEndpoint, previous bool) error {
 	if d.ProbeEndpoint == nil {
 		return fmt.Errorf("external probe is not configured")
 	}
@@ -354,10 +362,14 @@ func (d *KubernetesDriver) Probe(ctx context.Context, endpoint *connect.ConnectE
 	if err != nil {
 		return err
 	}
-	if err := d.ProbeEndpoint(ctx, endpoint, before); err != nil {
+	view, err := d.ServingView(ctx, endpoint, previous)
+	if err != nil {
 		return err
 	}
-	if err := d.Applied(ctx, endpoint, true); err != nil {
+	if err := d.ProbeEndpoint(ctx, view, before); err != nil {
+		return err
+	}
+	if _, err := d.ServingView(ctx, endpoint, previous); err != nil {
 		return err
 	}
 	after, err := d.ObserveListener(ctx, endpoint)

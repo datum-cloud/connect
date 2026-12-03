@@ -29,6 +29,23 @@ type InstanceAck struct {
 }
 
 func (d *KubernetesDriver) Applied(ctx context.Context, endpoint *connect.ConnectEndpoint, enabled bool) error {
+	return d.applied(ctx, endpoint, endpoint, enabled)
+}
+
+func (d *KubernetesDriver) ServingView(ctx context.Context, desired *connect.ConnectEndpoint, previous bool) (*connect.ConnectEndpoint, error) {
+	view := desired
+	if previous {
+		prior := desired.Status.PreviousServing
+		if prior == nil || prior.Generation == 0 || prior.Generation != desired.Generation || desired.DeletionTimestamp != nil || desired.Spec.Lifecycle != "Active" || prior.Revision <= 0 || prior.Revision >= desired.Status.Revision || prior.CertificateRevision == "" || !prior.NotAfter.After(d.Now()) {
+			return nil, fmt.Errorf("no eligible previous revision")
+		}
+		view = desired.DeepCopy()
+		view.Status.Revision, view.Status.CertificateRevision, view.Status.NotAfter = prior.Revision, prior.CertificateRevision, &prior.NotAfter
+	}
+	return view, d.applied(ctx, desired, view, true)
+}
+
+func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *connect.ConnectEndpoint, enabled bool) error {
 	cell := d.Cells[endpoint.Spec.Assignment.Cell]
 	if cell == nil {
 		return fmt.Errorf("selected cell unavailable")
@@ -38,7 +55,11 @@ func (d *KubernetesDriver) Applied(ctx context.Context, endpoint *connect.Connec
 		return err
 	}
 	revision, _, _ := unstructured.NestedInt64(registration.Object, "spec", "revision")
-	if revision != endpoint.Status.Revision || registration.GetDeletionTimestamp() != nil {
+	delivered := desired
+	if revision == endpoint.Status.Revision {
+		delivered = endpoint
+	}
+	if revision != delivered.Status.Revision || registration.GetDeletionTimestamp() != nil {
 		return fmt.Errorf("registration identity or revision not delivered")
 	}
 	for field, wanted := range map[string]string{"hostname": endpoint.Spec.Hostname, "provider": endpoint.Spec.Assignment.Provider} {
@@ -54,7 +75,7 @@ func (d *KubernetesDriver) Applied(ctx context.Context, endpoint *connect.Connec
 	if enabled {
 		name, _, _ := unstructured.NestedString(registration.Object, "spec", "certificateRef", "name")
 		certificate, _, _ := unstructured.NestedString(registration.Object, "spec", "certificateRef", "revision")
-		if certificate != endpoint.Status.CertificateRevision || name != SecretName(endpoint) {
+		if certificate != delivered.Status.CertificateRevision || name != SecretName(delivered) {
 			return fmt.Errorf("registration certificate differs")
 		}
 	}
@@ -120,7 +141,7 @@ func (d *KubernetesDriver) Applied(ctx context.Context, endpoint *connect.Connec
 			return fmt.Errorf("provider has not acknowledged current registration")
 		}
 		if enabled {
-			if ack.State != "Applied" || ack.AppliedCertificateRevision != endpoint.Status.CertificateRevision {
+			if ack.State != "Applied" || ack.ForwardingStopped || ack.AppliedCertificateRevision != endpoint.Status.CertificateRevision {
 				return fmt.Errorf("provider certificate not applied")
 			}
 		} else if ack.State != "Disabled" || !ack.ForwardingStopped {
@@ -200,7 +221,11 @@ func HTTPProbe(baseURL, runtimeNamespace string, httpClient *http.Client, now fu
 		return nil, fmt.Errorf("probe URL must be trusted HTTPS endpoint")
 	}
 	return func(ctx context.Context, endpoint *connect.ConnectEndpoint, listener ListenerObservation) error {
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/"+url.PathEscape(runtimeNamespace)+"/"+url.PathEscape(endpoint.Name), nil)
+		path := baseURL + "/" + url.PathEscape(runtimeNamespace) + "/" + url.PathEscape(endpoint.Name)
+		if prior := endpoint.Status.PreviousServing; prior != nil && prior.Revision == endpoint.Status.Revision {
+			path += "/previous"
+		}
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
 		if err != nil {
 			return err
 		}

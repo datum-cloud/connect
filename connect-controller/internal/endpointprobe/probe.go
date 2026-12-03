@@ -35,7 +35,7 @@ type Server struct {
 func (server *Server) Handler() http.Handler {
 	semaphore := make(chan struct{}, 8)
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /endpoints/{namespace}/{name}", func(writer http.ResponseWriter, request *http.Request) {
+	handle := func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Cache-Control", "no-store")
 		select {
 		case semaphore <- struct{}{}:
@@ -51,18 +51,20 @@ func (server *Server) Handler() http.Handler {
 			http.Error(writer, "invalid probe request", http.StatusBadRequest)
 			return
 		}
-		report, err := server.observe(ctx, name)
+		report, err := server.observe(ctx, name, request.Pattern == "GET /endpoints/{namespace}/{name}/previous")
 		if err != nil {
 			http.Error(writer, "endpoint verification failed", http.StatusServiceUnavailable)
 			return
 		}
 		writer.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(writer).Encode(report)
-	})
+	}
+	mux.HandleFunc("GET /endpoints/{namespace}/{name}", handle)
+	mux.HandleFunc("GET /endpoints/{namespace}/{name}/previous", handle)
 	return mux
 }
 
-func (server *Server) observe(ctx context.Context, name string) (*endpoints.ProbeReport, error) {
+func (server *Server) observe(ctx context.Context, name string, previous bool) (*endpoints.ProbeReport, error) {
 	endpoint := &connect.ConnectEndpoint{}
 	key := client.ObjectKey{Namespace: server.Namespace, Name: name}
 	if err := server.Project.Get(ctx, key, endpoint); err != nil {
@@ -84,7 +86,8 @@ func (server *Server) observe(ctx context.Context, name string) (*endpoints.Prob
 	if matches != 1 {
 		return nil, fmt.Errorf("untrusted placement")
 	}
-	if err := server.Driver.Applied(ctx, endpoint, true); err != nil {
+	view, err := server.Driver.ServingView(ctx, endpoint, previous)
+	if err != nil {
 		return nil, err
 	}
 	before, err := server.Driver.ObserveListener(ctx, endpoint)
@@ -95,7 +98,7 @@ func (server *Server) observe(ctx context.Context, name string) (*endpoints.Prob
 	if check == nil {
 		check = CheckPublicEndpoint
 	}
-	if err := check(ctx, hostname, endpoint.Spec.Assignment.Frontend, endpoint.Status.CertificateRevision, endpoint.Spec.Assignment.Addresses); err != nil {
+	if err := check(ctx, hostname, endpoint.Spec.Assignment.Frontend, view.Status.CertificateRevision, endpoint.Spec.Assignment.Addresses); err != nil {
 		return nil, err
 	}
 	current := &connect.ConnectEndpoint{}
@@ -105,8 +108,12 @@ func (server *Server) observe(ctx context.Context, name string) (*endpoints.Prob
 	if current.UID != endpoint.UID || current.DeletionTimestamp != nil || !reflect.DeepEqual(current.Spec, endpoint.Spec) || current.Status.Revision != endpoint.Status.Revision || current.Status.CertificateRevision != endpoint.Status.CertificateRevision {
 		return nil, fmt.Errorf("reservation changed during observation")
 	}
-	if err := server.Driver.Applied(ctx, current, true); err != nil {
+	current, err = server.Driver.ServingView(ctx, current, previous)
+	if err != nil {
 		return nil, err
+	}
+	if current.Status.Revision != view.Status.Revision || current.Status.CertificateRevision != view.Status.CertificateRevision {
+		return nil, fmt.Errorf("serving revision changed during observation")
 	}
 	after, err := server.Driver.ObserveListener(ctx, current)
 	if err != nil {

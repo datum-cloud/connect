@@ -252,6 +252,73 @@ func TestExactDNS01AndSeparateKeyCustody(t *testing.T) {
 	}
 }
 
+func TestPreviousServingAfterRegistrationApply(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1800000000, 0).UTC()
+	endpoint := endpointFixture()
+	endpoint.Generation = 1
+	endpoint.Status.Revision, endpoint.Status.CertificateRevision = 1, strings.Repeat("a", 64)
+	cell, registration := membershipFixture(t, endpoint, now)
+	endpoint.Status.CertificateRef.UID = "issuer"
+	prior := &connect.ServingCertificate{Generation: 1, Revision: 1, CertificateRevision: endpoint.Status.CertificateRevision, NotAfter: metav1.NewTime(now.Add(time.Hour))}
+	endpoint.Status.PreviousServing = prior
+	stored, revision := tlsFixture(t, endpoint.Spec.Hostname, now)
+	sum := sha256.Sum256([]byte("issuer"))
+	stored.Namespace, stored.Name = "certificates", "tc-"+hex.EncodeToString(sum[:16])
+	stored.Labels = map[string]string{"certificates.miloapis.com/upstream-uid": "issuer"}
+	endpoint.Status.Revision, endpoint.Status.CertificateRevision = 2, revision
+	driver := &KubernetesDriver{Project: resourceClient(t, endpoint), Karmada: resourceClient(t), Certificates: resourceClient(t, stored), CertificateNamespace: "certificates", RuntimeNamespace: "masque", Cells: map[string]client.Client{"cell-a": cell}, Now: func() time.Time { return now }, ProbeEndpoint: func(_ context.Context, view *connect.ConnectEndpoint, _ ListenerObservation) error {
+		if view.Status.CertificateRevision != prior.CertificateRevision {
+			t.Fatal("did not probe old certificate")
+		}
+		return nil
+	}}
+	if err := driver.Apply(ctx, endpoint, true); err != nil {
+		t.Fatal(err)
+	}
+	delivered := object(registrationGVK, "masque", endpoint.Name)
+	if err := driver.Karmada.Get(ctx, client.ObjectKeyFromObject(delivered), delivered); err != nil {
+		t.Fatal(err)
+	}
+	if err := cell.Get(ctx, client.ObjectKeyFromObject(registration), registration); err != nil {
+		t.Fatal(err)
+	}
+	registration.Object["spec"] = delivered.Object["spec"]
+	if err := cell.Update(ctx, registration); err != nil {
+		t.Fatal(err)
+	}
+	if driver.Applied(ctx, endpoint, true) == nil {
+		t.Fatal("old acknowledgments accepted for new revision")
+	}
+	if err := driver.ProbePrevious(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	endpoint.Generation++
+	if driver.ProbePrevious(ctx, endpoint) == nil {
+		t.Fatal("changed placement generation accepted")
+	}
+	endpoint.Generation--
+	now = now.Add(11 * time.Second)
+	if driver.ProbePrevious(ctx, endpoint) == nil {
+		t.Fatal("stale acknowledgment accepted")
+	}
+	now = now.Add(-11 * time.Second)
+	endpoint.Status.PreviousServing.NotAfter = metav1.NewTime(now)
+	if driver.ProbePrevious(ctx, endpoint) == nil {
+		t.Fatal("expired certificate accepted")
+	}
+	endpoint.Status.PreviousServing.NotAfter = metav1.NewTime(now.Add(time.Hour))
+	if err := unstructured.SetNestedField(registration.Object, false, "spec", "enabled"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cell.Update(ctx, registration); err != nil {
+		t.Fatal(err)
+	}
+	if driver.ProbePrevious(ctx, endpoint) == nil {
+		t.Fatal("withdrawn registration accepted")
+	}
+}
+
 func membershipFixture(t *testing.T, endpoint *connect.ConnectEndpoint, now time.Time) (client.Client, *unstructured.Unstructured) {
 	t.Helper()
 	return membershipFixtureInNamespace(t, endpoint, now, "masque")

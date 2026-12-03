@@ -104,6 +104,11 @@ func setupCredentials(mgr mcmanager.Manager, service *endpoints.Service, config 
 	if options.CredentialCertificate == "" || options.CredentialKey == "" {
 		return fmt.Errorf("credential broker requires TLS")
 	}
+	handler := credentialHandler(service, issuer, projectConfig)
+	return mgr.GetLocalManager().Add(&credentialServer{Server: &http.Server{Addr: options.CredentialAddress, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16384}, Certificate: options.CredentialCertificate, Key: options.CredentialKey})
+}
+
+func credentialHandler(service *endpoints.Service, issuer credentials.Issuer, projectConfig *rest.Config) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /apis/resourcemanager.miloapis.com/v1alpha1/projects/{project}/control-plane/apis/connect.datumapis.com/v1alpha1/namespaces/{namespace}/connectnetworkbindings/{binding}/connection-credentials", func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Cache-Control", "no-store")
@@ -156,5 +161,5 @@ func setupCredentials(mgr mcmanager.Manager, service *endpoints.Service, config 
 		copy.URL.Path = "/connectnetworkbindings/" + bindingName + "/connection-credentials"
 		broker.ServeHTTP(writer, copy)
 	})
-	return mgr.GetLocalManager().Add(&credentialServer{Server: &http.Server{Addr: options.CredentialAddress, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16384}, Certificate: options.CredentialCertificate, Key: options.CredentialKey})
+	return mux
 }

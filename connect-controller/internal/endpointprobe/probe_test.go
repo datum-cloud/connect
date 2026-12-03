@@ -137,6 +137,43 @@ func TestProbeClientRequiresExplicitTrust(t *testing.T) {
 	}
 }
 
+func TestPreviousProbeRoundTrip(t *testing.T) {
+	server, endpoint := fixture(t)
+	ctx := context.Background()
+	if err := server.Project.Get(ctx, client.ObjectKeyFromObject(endpoint), endpoint); err != nil {
+		t.Fatal(err)
+	}
+	endpoint.Generation = 1
+	endpoint.Status.PreviousServing = &connect.ServingCertificate{Generation: 1, Revision: 4, CertificateRevision: "digest", NotAfter: metav1.NewTime(server.Driver.Now().Add(time.Hour))}
+	endpoint.Status.Revision, endpoint.Status.CertificateRevision = 5, "next"
+	if err := server.Project.(client.Client).Update(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	server.Check = func(_ context.Context, _, _, revision string, _ connect.EndpointAddresses) error {
+		if revision != "digest" {
+			t.Fatalf("unexpected certificate %q", revision)
+		}
+		return nil
+	}
+	httpServer := httptest.NewTLSServer(server.Handler())
+	defer httpServer.Close()
+	probe, err := endpoints.HTTPProbe(httpServer.URL+"/endpoints", server.RuntimeNamespace, httpServer.Client(), time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.Driver.ProbeEndpoint = probe
+	if err := server.Driver.ProbePrevious(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	server.Check = func(ctx context.Context, _, _, _ string, _ connect.EndpointAddresses) error {
+		endpoint.Status.PreviousServing = nil
+		return server.Project.(client.Client).Update(ctx, endpoint)
+	}
+	if err := server.Driver.ProbePrevious(ctx, endpoint); err == nil {
+		t.Fatal("withdrawn prior revision accepted")
+	}
+}
+
 func TestProbeMutualTLSRejectsUnauthenticatedClient(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
