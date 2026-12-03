@@ -2,8 +2,9 @@ package endpoints
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"reflect"
+	"strings"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -16,6 +17,32 @@ const demandScope = "location-demand-v1"
 
 var demandGVK = schema.GroupVersionKind{Group: "connect.datumapis.com", Version: "v1alpha1", Kind: "GatewayProvisioningRequest"}
 
+func demandUIDAnnotation(child *unstructured.Unstructured) string {
+	return "connect.datumapis.com/created-" + strings.ToLower(child.GetKind()) + "-uid"
+}
+
+func (driver *KubernetesDriver) verifyDemandChild(ctx context.Context, endpoint *connect.ConnectEndpoint, desired, current *unstructured.Unstructured) error {
+	receipt := deliveryReceipt(endpoint, desired)
+	digest, err := deliveryDigest(current)
+	want, wantErr := deliveryDigest(desired)
+	if err != nil || wantErr != nil || digest != want || receipt == nil || receipt.ContentDigest != digest || desired.GroupVersionKind() != current.GroupVersionKind() || client.ObjectKeyFromObject(current) != client.ObjectKeyFromObject(desired) || current.GetUID() == "" || current.GetResourceVersion() == "" || len(current.GetOwnerReferences()) != 0 {
+		return fmt.Errorf("unverified or changed hub %s %s", desired.GetKind(), desired.GetName())
+	}
+	switch receipt.State {
+	case "Planned":
+		if receipt.UID != "" || endpoint.Annotations[demandUIDAnnotation(current)] != string(current.GetUID()) {
+			return fmt.Errorf("pending hub %s has no matching create UID", current.GetKind())
+		}
+	case "Created":
+		if receipt.UID != string(current.GetUID()) {
+			return fmt.Errorf("hub %s incarnation changed", current.GetKind())
+		}
+	default:
+		return fmt.Errorf("unexpected hub %s receipt state %q", current.GetKind(), receipt.State)
+	}
+	return driver.rememberDelivery(ctx, endpoint, current)
+}
+
 func (driver *KubernetesDriver) ensureDemandChild(ctx context.Context, endpoint *connect.ConnectEndpoint, desired *unstructured.Unstructured) error {
 	current := object(desired.GroupVersionKind(), desired.GetNamespace(), desired.GetName())
 	err := driver.Karmada.Get(ctx, client.ObjectKeyFromObject(current), current)
@@ -23,19 +50,30 @@ func (driver *KubernetesDriver) ensureDemandChild(ctx context.Context, endpoint 
 		if err := driver.prepareDelivery(ctx, endpoint, desired); err != nil {
 			return err
 		}
-		if err := driver.Karmada.Create(ctx, desired); err != nil {
+		created := desired.DeepCopy()
+		if err := driver.Karmada.Create(ctx, created); err != nil {
 			return err
 		}
-		return driver.rememberDelivery(ctx, endpoint, desired)
+		uid, version := created.GetUID(), created.GetResourceVersion()
+		if uid == "" || version == "" {
+			return fmt.Errorf("hub create returned incomplete identity")
+		}
+		updated := endpoint.DeepCopy()
+		if updated.Annotations == nil {
+			updated.Annotations = map[string]string{}
+		}
+		updated.Annotations[demandUIDAnnotation(created)] = string(created.GetUID())
+		if err := driver.Project.Update(ctx, updated); err != nil {
+			rollback := driver.Karmada.Delete(ctx, created, client.Preconditions{UID: &uid, ResourceVersion: &version})
+			return errors.Join(err, client.IgnoreNotFound(rollback))
+		}
+		*endpoint = *updated
+		return driver.verifyDemandChild(ctx, endpoint, desired, created)
 	}
 	if err != nil {
 		return err
 	}
-	receipt := deliveryReceipt(endpoint, current)
-	if receipt == nil || receipt.State != "Created" || receipt.UID == "" || receipt.UID != string(current.GetUID()) || current.GetDeletionTimestamp() != nil || !reflect.DeepEqual(current.Object["spec"], desired.Object["spec"]) {
-		return fmt.Errorf("unverified or changed hub %s %s", current.GetKind(), current.GetName())
-	}
-	return nil
+	return driver.verifyDemandChild(ctx, endpoint, desired, current)
 }
 
 func (driver *KubernetesDriver) syncDemand(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
@@ -61,11 +99,16 @@ func (driver *KubernetesDriver) syncDemand(ctx context.Context, endpoint *connec
 		return driver.ensureDemandChild(ctx, endpoint, policy)
 	case "Deleting":
 		for _, child := range []*unstructured.Unstructured{request, policy} {
-			if receipt := deliveryReceipt(endpoint, child); receipt != nil && receipt.State == "Planned" {
-				return fmt.Errorf("delivery has no confirmed creation UID")
+			current := child.DeepCopy()
+			err := driver.Karmada.Get(ctx, client.ObjectKeyFromObject(child), current)
+			if err == nil {
+				if err := driver.verifyDemandChild(ctx, endpoint, child, current); err != nil {
+					return err
+				}
+				_, err := driver.deleteRecordedDelivery(ctx, deliveryReceipt(endpoint, current), current)
+				return err
 			}
-			gone, err := driver.removeDeliveryResource(ctx, endpoint, child)
-			if err != nil || !gone {
+			if !apierrors.IsNotFound(err) {
 				return err
 			}
 			if err := driver.markRemoved(ctx, endpoint, child); err != nil {
