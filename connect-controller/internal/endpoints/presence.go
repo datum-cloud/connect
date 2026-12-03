@@ -158,10 +158,12 @@ func (s *Service) removePresence(ctx context.Context, endpoint *connect.ConnectE
 		if receipt.Kind != placementGVK.Kind || receipt.APIVersion != placementGVK.GroupVersion().String() || receipt.State == "Removed" {
 			continue
 		}
-		if receipt.Namespace == s.Demand.RuntimeNamespace || receipt.Name != endpoint.Name {
+		if receipt.Namespace == "" || receipt.Namespace == s.Demand.RuntimeNamespace || receipt.Name != endpoint.Name {
 			return fmt.Errorf("invalid hub placement receipt")
 		}
 		owner := object(placementGVK, receipt.Namespace, receipt.Name)
+		desired := owner.DeepCopy()
+		desired.Object["spec"] = map[string]interface{}{"gatewayRef": endpoint.Spec.GatewayName, "locationRef": endpoint.Spec.Metro}
 		if err := s.Demand.Karmada.Get(ctx, client.ObjectKeyFromObject(owner), owner); apierrors.IsNotFound(err) {
 			if err := s.Demand.markRemoved(ctx, endpoint, owner); err != nil {
 				return err
@@ -170,8 +172,8 @@ func (s *Service) removePresence(ctx context.Context, endpoint *connect.ConnectE
 		} else if err != nil {
 			return err
 		}
-		if receipt.UID == "" || receipt.State != "Created" || receipt.UID != string(owner.GetUID()) {
-			return fmt.Errorf("hub owner has no matching recorded UID")
+		if err := s.Demand.verifyDemandChild(ctx, endpoint, desired, owner); err != nil {
+			return err
 		}
 		empty, err := s.reconcileClaims(ctx, owner, "", nil)
 		if err != nil {
@@ -180,7 +182,7 @@ func (s *Service) removePresence(ctx context.Context, endpoint *connect.ConnectE
 		if !empty {
 			return fmt.Errorf("waiting for owned network bindings to terminate")
 		}
-		gone, err := s.Demand.removeDeliveryResource(ctx, endpoint, owner)
+		gone, err := s.Demand.deleteRecordedDelivery(ctx, deliveryReceipt(endpoint, owner), owner)
 		if err != nil {
 			return err
 		}

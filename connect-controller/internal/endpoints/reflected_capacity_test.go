@@ -1,0 +1,112 @@
+package endpoints
+
+import (
+	"encoding/json"
+	"os"
+	"testing"
+	"time"
+
+	lua "github.com/yuin/gopher-lua"
+	connect "go.datum.net/connect-controller/api/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/yaml"
+)
+
+func reflectionValue(value lua.LValue) any {
+	switch typed := value.(type) {
+	case *lua.LTable:
+		result := map[string]any{}
+		typed.ForEach(func(key, item lua.LValue) { result[key.String()] = reflectionValue(item) })
+		return result
+	case lua.LNumber:
+		return float64(typed)
+	default:
+		return typed.String()
+	}
+}
+
+func TestReflectedCapacityLifecycle(t *testing.T) {
+	raw, err := os.ReadFile("../../config/components/capacity-reflection/reflection.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resource struct {
+		Spec struct {
+			Customizations struct{ StatusReflection struct{ LuaScript string } }
+		}
+	}
+	if err := yaml.UnmarshalStrict(raw, &map[string]any{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal(raw, &resource); err != nil {
+		t.Fatal(err)
+	}
+	vm := lua.NewState()
+	defer vm.Close()
+	if err := vm.DoString(resource.Spec.Customizations.StatusReflection.LuaScript); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := endpointFixture()
+	endpoint.Annotations[allocationScopeAnnotation] = demandScope
+	endpoint.Spec.Assignment = connect.EndpointAssignment{}
+	endpoint.Name = Name(endpoint.Spec.CustomerProjectUID, endpoint.Spec.GatewayUID, endpoint.Spec.Metro)
+	source := object(demandGVK, "masque-system", endpoint.Name)
+	source.SetUID("source-a")
+	source.Object["spec"] = map[string]any{"location": endpoint.Spec.Metro, "hostname": endpoint.Spec.Hostname}
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	source.SetCreationTimestamp(metav1.NewTime(now.Add(-3 * time.Minute)))
+	endpoint.Status.DeliveryReceipts = []connect.EndpointDeliveryReceipt{{State: "Created", APIVersion: source.GetAPIVersion(), Kind: source.GetKind(), Namespace: source.GetNamespace(), Name: source.GetName(), UID: "source-a"}}
+	placement := capacityPlacement{Cell: "cell-a", Location: "dfw", BindingID: "binding-a", WorkID: "work-a", CurrentSince: now.Add(-2 * time.Minute)}
+	vm.SetGlobal("name", lua.LString(endpoint.Name))
+	vm.SetGlobal("hostname", lua.LString(endpoint.Spec.Hostname))
+	fixture := `obj={metadata={uid='member-a',generation=3,creationTimestamp='2026-01-01T11:58:00Z',name=name,namespace='masque-system',annotations={['resourcetemplate.karmada.io/uid']='source-a'},labels={['resourcebinding.karmada.io/permanent-id']='binding-a',['work.karmada.io/permanent-id']='work-a'}},spec={location='dfw',hostname=hostname},status={phase='CapacityVerified',observedRequestUID='member-a',observedGeneration=3,observedAt='2026-01-01T12:00:00Z',capacity={listenerGeneration=2,listenerResourceVersion='opaque',assignment={cell='cell-a',provider='shared',providerUID='provider-uid',frontend='a.example.test',addresses={ipv4='192.0.2.10'},listenerRef={namespace='masque',name='public',uid='listener-uid',tcpBackendPort=8443,udpBackendPort=8443,serviceRef={namespace='ingress',name='public',uid='service-uid'}}}}}}`
+	reflect := func(change string) json.RawMessage {
+		t.Helper()
+		if err := vm.DoString(fixture + "\n" + change + "\nresult=ReflectStatus(obj)"); err != nil {
+			t.Fatal(err)
+		}
+		result, err := json.Marshal(reflectionValue(vm.GetGlobal("result")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	good := reflect("")
+	verify := func(raw json.RawMessage, at time.Time) *reflectedCapacity {
+		return verifyReflectedCapacity(endpoint, source, placement, raw, at)
+	}
+	if capacity := verify(good, now.Add(time.Minute-time.Nanosecond)); capacity == nil || capacity.ListenerResourceVersion != "opaque" {
+		t.Fatalf("valid wire observation rejected: %s", good)
+	}
+	if verify(good, now.Add(time.Minute)) != nil || verify(good, now.Add(-time.Nanosecond)) != nil {
+		t.Fatal("freshness boundary accepted")
+	}
+	for reason, change := range map[string]string{"pending": "obj.status.phase='Pending'", "member replaced": "obj.metadata.uid='member-b'", "member generation advanced": "obj.metadata.generation=4", "member deleting": "obj.metadata.deletionTimestamp='now'", "no status": "obj.status=nil"} {
+		t.Run(reason, func(t *testing.T) {
+			raw := reflect(change)
+			if string(raw) != `{"phase":"Pending"}` || verify(raw, now) != nil {
+				t.Fatalf("not withdrawn: %s", raw)
+			}
+		})
+	}
+	for reason, change := range map[string]string{"source annotation": "obj.metadata.annotations={}", "binding replaced": "obj.metadata.labels['resourcebinding.karmada.io/permanent-id']='binding-b'", "work replaced": "obj.metadata.labels['work.karmada.io/permanent-id']='work-b'", "wrong member": "obj.status.capacity.assignment.cell='cell-b'", "wrong Location": "obj.spec.location='other'", "wrong hostname": "obj.spec.hostname='other'", "predates delivery": "obj.metadata.creationTimestamp='2026-01-01T11:56:00Z'", "predates member": "obj.status.observedAt='2026-01-01T11:57:59Z'", "missing service pin": "obj.status.capacity.assignment.listenerRef.serviceRef.uid=nil"} {
+		t.Run(reason, func(t *testing.T) {
+			if verify(reflect(change), now) != nil {
+				t.Fatal("accepted invalid evidence")
+			}
+		})
+	}
+	placement.CurrentSince = now.Add(time.Nanosecond)
+	if verify(good, now.Add(time.Second)) != nil {
+		t.Fatal("accepted evidence from before reselection")
+	}
+	placement.CurrentSince = now
+	source.SetUID("source-b")
+	if verify(good, now) != nil {
+		t.Fatal("accepted removed source")
+	}
+	endpoint.Status.DeliveryReceipts[0].UID = "source-b"
+	if verify(good, now) != nil {
+		t.Fatal("replayed prior source observation with new receipt")
+	}
+}

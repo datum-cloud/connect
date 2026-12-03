@@ -266,6 +266,8 @@ spec:
                       type: string
                     contentDigest:
                       type: string
+                    attemptNonce:
+                      type: string
                     kind:
                       type: string
                     name:
@@ -300,6 +302,24 @@ spec:
                 description: 'Deprecated: read only during migration; lifecycle is
                   authoritative.'
                 type: string
+              previousServing:
+                properties:
+                  certificateRevision:
+                    type: string
+                  generation:
+                    format: int64
+                    type: integer
+                  notAfter:
+                    format: date-time
+                    type: string
+                  revision:
+                    format: int64
+                    type: integer
+                required:
+                - certificateRevision
+                - notAfter
+                - revision
+                type: object
               ready:
                 description: 'Deprecated: ignored; Ready condition and verification
                   freshness are authoritative.'

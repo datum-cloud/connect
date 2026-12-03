@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -226,11 +227,7 @@ func (d *KubernetesDriver) ObserveListener(ctx context.Context, endpoint *connec
 	return ListenerObservation{UID: string(listener.GetUID()), Generation: listener.GetGeneration(), ResourceVersion: listener.GetResourceVersion()}, nil
 }
 
-func (d *KubernetesDriver) listenerBackends(ctx context.Context, endpoint *connect.ConnectEndpoint, instances map[string]unstructured.Unstructured, acks map[string]InstanceAck) error {
-	listener, err := d.listener(ctx, endpoint)
-	if err != nil {
-		return err
-	}
+func (d *KubernetesDriver) listenerBackends(ctx context.Context, endpoint *connect.ConnectEndpoint, listener *unstructured.Unstructured, instances map[string]unstructured.Unstructured, heartbeats map[string]time.Time) error {
 	backends, _, err := unstructured.NestedSlice(listener.Object, "status", "backends")
 	if err != nil || len(backends) == 0 {
 		return fmt.Errorf("listener has no backend evidence")
@@ -293,7 +290,7 @@ func (d *KubernetesDriver) listenerBackends(ctx context.Context, endpoint *conne
 			return fmt.Errorf("invalid private backend address")
 		}
 		created := attachment.GetCreationTimestamp()
-		if created.IsZero() || !acks[instanceName].LastHeartbeatTime.After(created.Time) {
+		if created.IsZero() || !heartbeats[instanceName].After(created.Time) {
 			return fmt.Errorf("backend has not acknowledged attachment incarnation")
 		}
 		isServing, _, err := unstructured.NestedBool(backend, "serving")

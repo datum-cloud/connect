@@ -1,0 +1,7 @@
+apiVersion: connect.datumapis.com/v1alpha1
+kind: ConnectNetworkBinding
+metadata: {name: edge-unattended-echo, namespace: default}
+spec:
+  networkRef: default
+  gatewayRef: edge-unattended-canary
+  connectorRef: edge-unattended-echo

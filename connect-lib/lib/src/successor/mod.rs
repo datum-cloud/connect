@@ -122,6 +122,21 @@ fn validate_ipv6_prefix(value: &str) -> std::result::Result<(), ()> {
     Ok(())
 }
 
+fn checked_legacy_gateway(gateway: Value, network: &str, location: &str) -> Result<Value> {
+    let name = network_gateway_name(network, location);
+    if gateway["metadata"]["name"] != name
+        || gateway["spec"]["networkRef"] != network
+        || gateway["spec"]["contractVersion"] == "managed-network-v1"
+    {
+        return Err(Error::Ownership(name));
+    }
+    let actual = string(&gateway, "/spec/locationRef")?;
+    if actual != location {
+        tracing::warn!(gateway = %name, network, location, gateway_location = %actual, "reusing gateway at its corrected location");
+    }
+    Ok(gateway)
+}
+
 fn network_gateway_name(network: &str, location: &str) -> String {
     let hash = sha2::Sha256::digest(format!("{network}/{location}").as_bytes());
     let suffix = hex::encode(&hash[..5]);
@@ -262,15 +277,6 @@ impl CloudConnector {
         {
             Ok(Some(value)) => Ok(value),
             Err(Error::Api(409)) => self.connect_get(plural, name).await?.ok_or(Error::Api(404)),
-            // Quota admission rejects before storage reports AlreadyExists, so a
-            // deterministic-name create for an existing object returns 403. Treat
-            // an existing object as success instead of failing every reconcile.
-            Err(error @ (Error::QuotaExceeded(_) | Error::Api(403))) => {
-                match self.connect_get(plural, name).await? {
-                    Some(existing) => Ok(existing),
-                    None => Err(error),
-                }
-            }
             Ok(None) => Err(Error::Api(500)),
             Err(error) => Err(error),
         }
@@ -546,24 +552,34 @@ impl CloudConnector {
         let mut managed = items
             .iter()
             .copied()
-            .filter(|gateway| gateway["spec"]["contractVersion"] == "managed-network-v1")
+            .filter(|gateway| {
+                gateway["spec"]["contractVersion"] == "managed-network-v1"
+                    && (gateway["spec"]["networkRef"].is_null()
+                        || gateway["spec"]["networkRef"] == network)
+            })
             .cloned()
             .collect::<Vec<_>>();
-        if managed.len() > 1
+        let mut pinned_legacy = None;
+        if items.len() > 1
+            && !managed.is_empty()
             && let Some(binding) = self
                 .connect_get(
                     "connectnetworkbindings",
                     &network_binding_name(network, &self.name),
                 )
                 .await?
-            && binding["spec"]["connectorRef"] == self.name
-            && binding["spec"]["networkRef"] == network
         {
+            if binding["spec"]["connectorRef"] != self.name
+                || (!binding["spec"]["networkRef"].is_null()
+                    && binding["spec"]["networkRef"] != network)
+            {
+                return Err(Error::Ownership(
+                    "existing binding belongs to another connector or network".into(),
+                ));
+            }
             managed.retain(|gateway| gateway["metadata"]["name"] == binding["spec"]["gatewayRef"]);
             if managed.is_empty() {
-                return Err(Error::Ownership(
-                    "existing network binding references an unavailable managed gateway".into(),
-                ));
+                pinned_legacy = Some(items.iter().copied().find(|gateway| gateway["metadata"]["name"] == binding["spec"]["gatewayRef"] && gateway["spec"]["contractVersion"] != "managed-network-v1" && gateway["spec"]["networkRef"] == network).ok_or_else(|| Error::Ownership("existing binding references an unavailable or incompatible gateway".into()))?.clone());
             }
         }
         if managed.len() > 1 {
@@ -578,6 +594,9 @@ impl CloudConnector {
         }
         let (gateway, selected_location) = if let Some(gateway) = managed.into_iter().next() {
             (gateway, None)
+        } else if let Some(gateway) = pinned_legacy {
+            let location = string(&gateway, "/spec/locationRef")?;
+            (gateway, Some(location))
         } else {
             let location = self.edge_location().await?;
             let matches = items
@@ -605,21 +624,8 @@ impl CloudConnector {
             } else if let Some(existing) = self
                 .connect_get("connectgateways", &network_gateway_name(network, &location))
                 .await?
-                .filter(|gateway| gateway["spec"]["networkRef"] == network)
             {
-                // Get before create: the deterministic name already exists but its
-                // spec.locationRef no longer equals the edge-reported location (for
-                // example the location was renamed after the gateway was created).
-                // Reuse it rather than POSTing a duplicate on every reconcile.
-                tracing::warn!(
-                    network,
-                    location,
-                    gateway = existing["metadata"]["name"].as_str().unwrap_or("unknown"),
-                    gateway_location = existing["spec"]["locationRef"].as_str().unwrap_or(""),
-                    stage = "gateway_selected",
-                    "reusing existing ConnectGateway whose locationRef differs from the edge location"
-                );
-                existing
+                checked_legacy_gateway(existing, network, &location)?
             } else {
                 self.create_network_gateway(network, &location, &network_object)
                     .await?
@@ -648,7 +654,7 @@ impl CloudConnector {
             Some(value) => {
                 if value["spec"]["connectorRef"] != self.name
                     || value["spec"]["gatewayRef"] != gateway_name
-                    || (gateway["spec"]["contractVersion"] == "managed-network-v1" && value["spec"]["networkRef"] != network)
+                    || (value["spec"]["networkRef"] != network && !(value["spec"]["networkRef"].is_null() && gateway["spec"]["networkRef"] == network))
                 {
                     return Err(Error::Ownership(format!(
                         "network binding {binding_name} already targets another Connector or gateway; remove it with `datumctl connect leave {network}` first"
@@ -947,7 +953,14 @@ impl CloudConnector {
             stage = "gateway_create",
             "creating ConnectGateway for project network"
         );
-        self.connect_create("connectgateways", &desired).await
+        let gateway = match self.connect_create("connectgateways", &desired).await {
+            Err(error @ Error::QuotaExceeded(_)) => self
+                .connect_get("connectgateways", &name)
+                .await?
+                .ok_or(error)?,
+            result => result?,
+        };
+        checked_legacy_gateway(gateway, network, location)
     }
 
     pub async fn leave_gateway_network(&self, network: &str) -> Result<bool> {
@@ -1074,9 +1087,17 @@ impl CloudConnector {
                 if status == 403 && method == Method::POST {
                     let body = bounded_body(response).await?;
                     let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-                    let quota = value["message"]
-                        .as_str()
-                        .is_some_and(|message| message.to_ascii_lowercase().contains("quota"));
+                    let quota = value["message"].as_str().is_some_and(|message| {
+                        message.split(": ").any(|part| {
+                            part == "exceeded quota"
+                                || part.starts_with(
+                                    "You've reached your quota for this resource type.",
+                                )
+                                || part.starts_with(
+                                    "You've reached your quota for this resource type (",
+                                )
+                        })
+                    });
                     return Err(if quota {
                         Error::QuotaExceeded(resource.to_owned())
                     } else {

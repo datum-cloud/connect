@@ -247,6 +247,9 @@ async fn run() -> Result<()> {
     let path = std::env::args()
         .nth(1)
         .ok_or("usage: managed-gateway-e2e CONFIG.json")?;
+    if path == "--central-echo" {
+        return central_echo().await;
+    }
     let mut config: Config = serde_json::from_slice(&std::fs::read(&path)?)?;
     if !matches!(
         config.protocol.as_str(),
@@ -432,6 +435,47 @@ async fn run() -> Result<()> {
     }
     reconnect?;
     Err("unqualified: client did not observe a stream-specific C denial or authoritative per-stream stops; retain provider evidence".into())
+}
+
+async fn central_echo() -> Result<()> {
+    let mut args = std::env::args().skip(2);
+    let authority = args.next().ok_or("expected public MASQUE authority")?;
+    let token_file = args.next().ok_or("expected private staging bearer file")?;
+    let protocol = args.next().ok_or("expected h3 or h2")?;
+    if args.next().is_some() || !matches!(protocol.as_str(), "h3" | "h2") {
+        return Err("usage: --central-echo PUBLIC_AUTHORITY PRIVATE_TOKEN_FILE h3|h2".into());
+    }
+    const ENDPOINT: &str = "https://api.staging.env.datum.net/apis/resourcemanager.miloapis.com/v1alpha1/projects/connect-managed-e2e-staging/control-plane/apis/connect.datumapis.com/v1alpha1/namespaces/default/connectnetworkbindings/edge-unattended-echo/connection-credentials";
+    let http = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()?;
+    let token = std::fs::read_to_string(token_file)?;
+    let descriptor = descriptor(&http, ENDPOINT, token.trim()).await?;
+    if descriptor.binding != "edge-unattended-echo"
+        || descriptor.transport.authority != authority
+        || descriptor.transport.vpc_selector
+            != "ns-bee041c3-253b-4203-a305-d72939151d33/default-us-central-1"
+    {
+        return Err("credential scope differs from authorized central fixture".into());
+    }
+    let session = attach(&TransportPool::default(), &descriptor, &protocol).await?;
+    let target = "fd20:0:4c::1:0:0".parse()?;
+    ping(&session, &descriptor, target).await?;
+    let denied = http.post(ENDPOINT).send().await?.status();
+    if !matches!(denied.as_u16(), 401 | 403) {
+        return Err(
+            format!("anonymous broker attempt returned {denied}; no denial established").into(),
+        );
+    }
+    println!(
+        "{}",
+        json!({"event":"anonymous-broker-denied","status":denied.as_u16()})
+    );
+    ping(&session, &descriptor, target).await?;
+    cancel_recorded(&session);
+    Ok(())
 }
 
 #[cfg(test)]

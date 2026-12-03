@@ -164,7 +164,7 @@ func effectivePolicyRevision(policies []connectv1alpha1.ConnectConnectionPolicy,
 			gatewaySelector, _ := metav1.LabelSelectorAsSelector(policy.Spec.GatewaySelector)
 			matches = gatewaySelector.Matches(labels.Set(gateway.Labels))
 		}
-		allowedNetwork := false
+		allowedNetwork := policy.Spec.NetworkRefs == nil && gateway.Spec.NetworkRef != "" && gateway.Spec.NetworkRef == networkName
 		for _, reference := range policy.Spec.NetworkRefs {
 			allowedNetwork = allowedNetwork || reference.Name == networkName
 		}
@@ -416,6 +416,16 @@ func networkPrefix(ctx context.Context, c client.Client, namespace, name string)
 	return parsed.Masked().String(), nil
 }
 
+func managedBindingNetwork(binding *connectv1alpha1.ConnectNetworkBinding, gateway *connectv1alpha1.ConnectGateway) string {
+	if binding.Spec.NetworkRef == "" {
+		return gateway.Spec.NetworkRef
+	}
+	if gateway.Spec.NetworkRef != "" && gateway.Spec.NetworkRef != binding.Spec.NetworkRef {
+		return ""
+	}
+	return binding.Spec.NetworkRef
+}
+
 func reconcileManagedNetworkBinding(ctx context.Context, c client.Client, binding *connectv1alpha1.ConnectNetworkBinding, gateway *connectv1alpha1.ConnectGateway, services ...*endpoints.Service) error {
 	binding.Status.EndpointID = ""
 	binding.Status.AssignedAddress = ""
@@ -426,6 +436,17 @@ func reconcileManagedNetworkBinding(ctx context.Context, c client.Client, bindin
 		binding.Status.ObservedGeneration = binding.Generation
 		meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, Reason: reason, Message: message, ObservedGeneration: binding.Generation})
 		return c.Status().Update(ctx, binding)
+	}
+	networkName := managedBindingNetwork(binding, gateway)
+	if networkName == "" {
+		return setCondition(metav1.ConditionFalse, "NetworkNotReady", "binding must identify a network compatible with its gateway")
+	}
+	if binding.Spec.NetworkRef == "" {
+		base := binding.DeepCopy()
+		binding.Spec.NetworkRef = networkName
+		if err := c.Patch(ctx, binding, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
 	}
 	var connector connectv1alpha1.Connector
 	if err := c.Get(ctx, types.NamespacedName{Namespace: binding.Namespace, Name: binding.Spec.ConnectorRef}, &connector); err != nil {

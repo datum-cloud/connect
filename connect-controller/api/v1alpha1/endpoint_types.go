@@ -98,6 +98,7 @@ type ConnectEndpointStatus struct {
 	Revision            int64                        `json:"revision,omitempty"`
 	ActivationRevision  int64                        `json:"activationRevision,omitempty"`
 	CertificateRevision string                       `json:"certificateRevision,omitempty"`
+	PreviousServing     *ServingCertificate          `json:"previousServing,omitempty"`
 	// Deprecated: migrated losslessly into deliveryReceipts before delivery or cleanup.
 	DeliveredSecrets []string                  `json:"deliveredSecrets,omitempty"`
 	DeliveryReceipts []EndpointDeliveryReceipt `json:"deliveryReceipts,omitempty"`
@@ -113,6 +114,13 @@ type ConnectEndpointStatus struct {
 	VerifiedAt      *metav1.Time `json:"verifiedAt,omitempty"`
 }
 
+type ServingCertificate struct {
+	Generation          int64       `json:"generation,omitempty"`
+	Revision            int64       `json:"revision"`
+	CertificateRevision string      `json:"certificateRevision"`
+	NotAfter            metav1.Time `json:"notAfter"`
+}
+
 type EndpointDeliveryReceipt struct {
 	// +kubebuilder:validation:Enum=Planned;Created;Removed
 	State         string `json:"state,omitempty"`
@@ -122,6 +130,7 @@ type EndpointDeliveryReceipt struct {
 	Name          string `json:"name"`
 	UID           string `json:"uid"`
 	ContentDigest string `json:"contentDigest,omitempty"`
+	AttemptNonce  string `json:"attemptNonce,omitempty"`
 }
 
 // +kubebuilder:object:root=true

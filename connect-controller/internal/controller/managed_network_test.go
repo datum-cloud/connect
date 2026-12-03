@@ -187,6 +187,14 @@ func TestGatewayPlacementBindingResolution(t *testing.T) {
 	network := &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "networking.datumapis.com/v1alpha", "kind": "Network", "metadata": map[string]interface{}{"name": "network", "namespace": "project"}, "status": map[string]interface{}{"ipam": map[string]interface{}{"ipv6Prefix": "fd20:0:27::/48"}}}}
 	network.SetGroupVersionKind(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "Network"})
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(binding).WithObjects(gateway, placement, connector, policy, binding, network).Build()
+	policy.Spec.NetworkRefs = nil
+	if err := c.Update(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	binding.Spec.NetworkRef = ""
+	if err := c.Update(ctx, binding); err != nil {
+		t.Fatal(err)
+	}
 	if err := reconcileManagedNetworkBinding(ctx, c, binding, gateway); err != nil {
 		t.Fatal(err)
 	}
@@ -196,6 +204,20 @@ func TestGatewayPlacementBindingResolution(t *testing.T) {
 	}
 	if got.Status.SelectedPlacementRef != placement.Name || len(got.Status.EffectivePolicyRevision) != 64 {
 		t.Fatalf("binding status = %+v", got.Status)
+	}
+	if got.Spec.NetworkRef != "network" {
+		t.Fatal("legacy binding was not pinned")
+	}
+	revision := got.Status.EffectivePolicyRevision
+	if err := reconcileManagedNetworkBinding(ctx, c, &got, gateway); err != nil || got.Status.EffectivePolicyRevision != revision {
+		t.Fatalf("backfill did not converge: %v", err)
+	}
+	for _, gatewayNetwork := range []string{"network", ""} {
+		gateway.Spec.NetworkRef = gatewayNetwork
+		_, count, err := effectivePolicyRevision([]connectv1alpha1.ConnectConnectionPolicy{*policy}, connector, gateway, "fd20::/48", "other")
+		if err != nil || count != 0 {
+			t.Fatal("legacy policy widened", count, err)
+		}
 	}
 	if got.Status.NetworkPlan == nil || len(got.Status.NetworkPlan.DestinationPrefixes) != 1 || got.Status.NetworkPlan.DestinationPrefixes[0] != "fd20:0:27::/48" || got.Status.NetworkPlan.MTU != 1280 {
 		t.Fatalf("network plan = %+v", got.Status.NetworkPlan)
