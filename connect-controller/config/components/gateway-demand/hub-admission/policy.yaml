@@ -60,7 +60,8 @@ spec:
           (variables.target == '/namespaces' && request.operation == 'CREATE') ||
           (variables.target in ['connect.datumapis.com/connectgatewayplacements', 'networking.datumapis.com/networkbindings'] &&
             request.operation in ['CREATE', 'DELETE']) ||
-          (variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', '/secrets'] &&
+          (variables.target == '/secrets' && request.operation in ['CREATE', 'DELETE']) ||
+          (variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies'] &&
             request.operation in ['CREATE', 'UPDATE', 'DELETE']))
 
     - message: Deletes must be pinned to the observed UID and resourceVersion.
@@ -84,13 +85,15 @@ spec:
     # Milo maps an upstream Namespace to ns-<upstream Namespace UID>. CEL cannot
     # confirm the UID or labels against Milo; the controller refuses a namespace
     # whose routing labels disagree with its own lookup, and the identity cannot
-    # update or delete namespaces.
+    # update or delete namespaces. Finalizers and owners are refused so a
+    # pre-created namespace cannot be stuck in deletion or garbage-collected.
     - message: Namespace must have Milo mapped namespace shape and routing labels.
       reason: Forbidden
       expression: >-
         variables.target != '/namespaces' || (
           object.metadata.name.matches('^ns-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') &&
           !has(object.metadata.annotations) &&
+          !has(object.metadata.finalizers) && !has(object.metadata.ownerReferences) &&
           has(object.metadata.labels) &&
           object.metadata.labels.all(k, k in ['meta.datumapis.com/upstream-cluster-name',
             'meta.datumapis.com/upstream-namespace', 'kubernetes.io/metadata.name']) &&
@@ -265,15 +268,9 @@ spec:
             has(object.data) && object.data.size() == 2 &&
             object.data.all(k, k in ['tls.crt', 'tls.key']))))
 
-    - message: Delivered certificate content and revision are immutable.
-      reason: Forbidden
-      expression: >-
-        variables.target != '/secrets' || request.operation != 'UPDATE' || (
-          object.data == oldObject.data &&
-          has(oldObject.metadata.annotations) && variables.revision in oldObject.metadata.annotations &&
-          object.metadata.annotations[variables.revision] == oldObject.metadata.annotations[variables.revision])
-
     # Labels steer other selectors; finalizers and owners change lifecycles.
+    # Karmada's mutating webhook stamps a fresh UUID permanent-id on every
+    # PropagationPolicy create before this policy runs, so only that shape passes.
     - message: Gateway demand may not set labels, finalizers or owners on runtime objects.
       reason: Forbidden
       expression: >-
@@ -281,7 +278,8 @@ spec:
         request.operation == 'DELETE' || (
           request.operation == 'CREATE' ? (
             (!has(object.metadata.labels) || (variables.target == 'policy.karmada.io/propagationpolicies' &&
-              object.metadata.labels.all(k, k == 'propagationpolicy.karmada.io/permanent-id'))) &&
+              object.metadata.labels.all(k, k == 'propagationpolicy.karmada.io/permanent-id' &&
+                object.metadata.labels[k].matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')))) &&
             !has(object.metadata.finalizers) && !has(object.metadata.ownerReferences) &&
             (variables.target == '/secrets' || !has(object.metadata.annotations) ||
               object.metadata.annotations.all(k, k == variables.nonce))) : (
@@ -294,7 +292,7 @@ spec:
 
     # Karmada and other controllers act on annotations, so an update may not add
     # or change any. It may only drop the controller's create nonce. Only
-    # requests, policies and Secrets reach UPDATE; the rule covers all three.
+    # requests and policies reach UPDATE; Secrets are create-only.
     - message: Update may not add or change annotations; it may only remove the create nonce.
       reason: Forbidden
       expression: >-

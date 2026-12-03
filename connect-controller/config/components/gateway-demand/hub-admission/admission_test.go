@@ -67,7 +67,7 @@ func meta(apiVersion, kind, namespace, name string, extra object) object {
 	}
 	result := object{"apiVersion": apiVersion, "kind": kind, "metadata": metadata}
 	for key, value := range extra {
-		if key == "labels" || key == "annotations" || key == "ownerReferences" {
+		if key == "labels" || key == "annotations" || key == "ownerReferences" || key == "finalizers" {
 			metadata[key] = value
 			continue
 		}
@@ -147,8 +147,12 @@ func binding(namespace, name, ownerKind string) object {
 	})
 }
 
-func namespace(name, cluster string) object {
-	return meta("v1", "Namespace", "", name, object{"labels": object{"meta.datumapis.com/upstream-cluster-name": cluster, "meta.datumapis.com/upstream-namespace": "default"}})
+func namespace(name, cluster string, extra object) object {
+	if extra == nil {
+		extra = object{}
+	}
+	extra["labels"] = object{"meta.datumapis.com/upstream-cluster-name": cluster, "meta.datumapis.com/upstream-namespace": "default"}
+	return meta("v1", "Namespace", "", name, extra)
 }
 
 func TestDemandHubAdmission(t *testing.T) {
@@ -215,11 +219,27 @@ func TestDemandHubAdmission(t *testing.T) {
 			return run(encode(body), actor, "replace", "--raw", r.uri(name, subresource), "-f", "-")
 		}
 	}
-	remove := func(r resource, name string, pinned bool) call {
+	// precondition selects which delete preconditions remove sends.
+	type precondition int
+	const (
+		unpinned precondition = iota
+		uidOnly
+		versionOnly
+		staleVersion
+		matched
+	)
+	remove := func(r resource, name string, mode precondition) call {
 		return func() (string, error) {
 			options := object{"apiVersion": "v1", "kind": "DeleteOptions", "dryRun": []any{"All"}}
-			if pinned {
-				uid, version := live(r, name)
+			uid, version := live(r, name)
+			switch mode {
+			case uidOnly:
+				options["preconditions"] = object{"uid": uid}
+			case versionOnly:
+				options["preconditions"] = object{"resourceVersion": version}
+			case staleVersion:
+				options["preconditions"] = object{"uid": uid, "resourceVersion": "1"}
+			case matched:
 				options["preconditions"] = object{"uid": uid, "resourceVersion": version}
 			}
 			return run(encode(options), actor, "delete", "--raw", r.uri(name, ""), "-f", "-")
@@ -275,11 +295,15 @@ func TestDemandHubAdmission(t *testing.T) {
 	allow("create request", create(requests, goodRequest))
 	goodPolicy := policy(policySpec(placement("dfw"), requestSelector(endpoint)))
 	allow("create policy", create(policies, goodPolicy))
+	// Karmada's webhook stamps a UUID permanent-id before validating admission runs.
+	stamped := policy(policySpec(placement("dfw"), requestSelector(endpoint)))
+	stamped["metadata"].(object)["labels"] = object{"propagationpolicy.karmada.io/permanent-id": "0b6b3c1e-7a52-4f0e-9d7c-3f1e2a4b5c6d"}
+	allow("create policy with Karmada permanent-id", create(policies, stamped))
 	allow("create policy with TLS Secret", create(policies, policy(policySpec(placement("dfw"), requestSelector(endpoint), secretSelector(secretName)))))
 	goodSecret := secret("masque-system", secretName, "kubernetes.io/tls", revision, "first")
 	allow("create TLS Secret", create(secrets, goodSecret))
-	allow("create mapped namespace", create(namespaces, namespace("ns-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "cluster-project")))
-	must(encode(namespace(mapped, "cluster-project")), "create", "-f", "-")
+	allow("create mapped namespace", create(namespaces, namespace("ns-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "cluster-project", nil)))
+	must(encode(namespace(mapped, "cluster-project", nil)), "create", "-f", "-")
 	allow("create placement", create(placements, gatewayPlacement(object{"annotations": object{nonce: "first"}})))
 	allow("create binding", create(bindings, binding(mapped, endpoint, "ConnectGatewayPlacement")))
 
@@ -297,19 +321,18 @@ func TestDemandHubAdmission(t *testing.T) {
 	unannotated := policy(policySpec(placement("dfw"), requestSelector(endpoint)))
 	delete(unannotated["metadata"].(object), "annotations")
 	allow("remove policy nonce", replace(policies, endpoint, "", unannotated))
-	allow("update TLS Secret keeping annotations", replace(secrets, secretName, "", secret("masque-system", secretName, "kubernetes.io/tls", revision, "first")))
-	allow("remove TLS Secret nonce", replace(secrets, secretName, "", secret("masque-system", secretName, "kubernetes.io/tls", revision, "")))
 	for _, item := range []struct {
 		r    resource
 		name string
 	}{{requests, endpoint}, {policies, endpoint}, {secrets, secretName}, {placements, endpoint}, {bindings, "owned"}} {
-		allow("pinned delete "+item.r.plural, remove(item.r, item.name, true))
+		allow("pinned delete "+item.r.plural, remove(item.r, item.name, matched))
 	}
 
 	// Prove the remaining denials come from admission, not from RBAC.
 	must("", "create", "clusterrolebinding", "test-demand-admin", "--clusterrole=cluster-admin", "--serviceaccount=masque-system:connect-gateway-demand")
 	deny("other resource", create(configMaps, meta("v1", "ConfigMap", "masque-system", "x", nil)), "gateway demand may not CREATE /configmaps")
-	deny("namespace delete", remove(namespaces.in(""), mapped, true), "gateway demand may not DELETE /namespaces")
+	deny("namespace delete", remove(namespaces.in(""), mapped, matched), "gateway demand may not DELETE /namespaces")
+	deny("Secret update", replace(secrets, secretName, "", secret("masque-system", secretName, "kubernetes.io/tls", revision, "")), "gateway demand may not UPDATE /secrets")
 	deny("placement update", replace(placements, endpoint, "", gatewayPlacement(nil)), "gateway demand may not UPDATE")
 	deny("request status", replace(requests, endpoint, "status", request("masque-system", endpoint, requestSpec(hostname), object{"status": object{"observedRequestUID": "x", "observedGeneration": 1, "observedAt": "2026-01-01T00:00:00Z", "phase": "Pending"}})), "gatewayprovisioningrequests/status")
 	for _, r := range []resource{requests, policies, secrets, placements, bindings} {
@@ -320,7 +343,12 @@ func TestDemandHubAdmission(t *testing.T) {
 		case "networkbindings":
 			name = "owned"
 		}
-		deny("unpinned delete "+r.plural, remove(r, name, false), "Deletes must be pinned")
+		deny("unpinned delete "+r.plural, remove(r, name, unpinned), "Deletes must be pinned")
+		deny("UID-only delete "+r.plural, remove(r, name, uidOnly), "Deletes must be pinned")
+		deny("resourceVersion-only delete "+r.plural, remove(r, name, versionOnly), "Deletes must be pinned")
+		// The API server checks preconditions before admission and answers a stale version with a conflict.
+		deny("stale resourceVersion delete "+r.plural, remove(r, name, staleVersion), "does not match the ResourceVersion in record")
+		allow("pinned delete under admin "+r.plural, remove(r, name, matched))
 	}
 
 	deny("request outside runtime namespace", create(requests.in(mapped), request(mapped, endpoint, requestSpec(hostname), nil)), "Runtime objects must live")
@@ -336,10 +364,6 @@ func TestDemandHubAdmission(t *testing.T) {
 	annotatedPolicy := policy(policySpec(placement("dfw"), requestSelector(endpoint)))
 	annotatedPolicy["metadata"].(object)["annotations"].(object)[karmada] = "overwrite"
 	deny("policy annotation added", replace(policies, endpoint, "", annotatedPolicy), annotations)
-	annotatedSecret := secret("masque-system", secretName, "kubernetes.io/tls", revision, "first")
-	annotatedSecret["metadata"].(object)["annotations"].(object)[karmada] = "overwrite"
-	deny("Secret annotation added", replace(secrets, secretName, "", annotatedSecret), annotations)
-	deny("Secret nonce changed", replace(secrets, secretName, "", secret("masque-system", secretName, "kubernetes.io/tls", revision, "second")), annotations)
 	deny("request hostname change with shipped CRD", replace(requests, endpoint, "", request("masque-system", endpoint, requestSpec("gw-"+strings.Repeat("d", 40)+"."+domain), nil)), "immutable")
 
 	// Drop the request CRD's own rules and pruning so admission alone is
@@ -397,6 +421,9 @@ func TestDemandHubAdmission(t *testing.T) {
 	deps := policySpec(placement("dfw"), requestSelector(endpoint))
 	deps["propagateDeps"] = true
 	deny("policy propagating dependencies", create(policies, policy(deps)), "PropagationPolicy must place")
+	malformed := policy(policySpec(placement("dfw"), requestSelector(endpoint)))
+	malformed["metadata"].(object)["labels"] = object{"propagationpolicy.karmada.io/permanent-id": "chosen-by-caller"}
+	deny("policy with non-UUID permanent-id", create(policies, malformed), "may not set labels")
 	deny("policy moved to another Location", replace(policies, endpoint, "", policy(policySpec(placement("ord"), requestSelector(endpoint)))), "Update may not move")
 
 	deny("Secret of another type", create(secrets, secret("masque-system", secretName, "Opaque", revision, "")), "Endpoint Secret must be")
@@ -404,16 +431,18 @@ func TestDemandHubAdmission(t *testing.T) {
 	deny("Secret outside runtime namespace", create(secrets.in(mapped), secret(mapped, secretName, "kubernetes.io/tls", revision, "")), "Runtime objects must live")
 	changed := secret("masque-system", secretName, "kubernetes.io/tls", revision, "")
 	changed["data"].(object)["tls.key"] = "b3RoZXI="
-	deny("Secret content change", replace(secrets, secretName, "", changed), "immutable")
+	deny("Secret content change", replace(secrets, secretName, "", changed), "gateway demand may not UPDATE /secrets")
 	unrelated := meta("v1", "Secret", "masque-system", "registry", object{"type": "kubernetes.io/tls", "data": object{"tls.crt": "Y2VydA==", "tls.key": "a2V5"}})
 	must(encode(unrelated), "create", "-f", "-")
-	deny("delete unrelated TLS Secret", remove(secrets, "registry", true), "Endpoint Secret must be")
+	deny("delete unrelated TLS Secret", remove(secrets, "registry", matched), "Endpoint Secret must be")
 
-	deny("namespace outside Milo shape", create(namespaces, namespace("ns-upstream-uid", "cluster-project")), "Namespace must have Milo")
-	deny("namespace without routing", create(namespaces, namespace("ns-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "unrouted")), "Namespace must have Milo")
+	deny("namespace outside Milo shape", create(namespaces, namespace("ns-upstream-uid", "cluster-project", nil)), "Namespace must have Milo")
+	deny("namespace without routing", create(namespaces, namespace("ns-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "unrouted", nil)), "Namespace must have Milo")
+	deny("namespace with finalizer", create(namespaces, namespace("ns-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "cluster-project", object{"finalizers": []any{"example.com/hold"}})), "Namespace must have Milo")
+	deny("namespace with owner", create(namespaces, namespace("ns-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "cluster-project", object{"ownerReferences": []any{object{"apiVersion": "v1", "kind": "ConfigMap", "name": "x", "uid": "y"}}})), "Namespace must have Milo")
 	deny("placement outside mapped namespace", create(placements.in("masque-system"), meta("connect.datumapis.com/v1alpha1", "ConnectGatewayPlacement", "masque-system", endpoint, object{"spec": object{"gatewayRef": "edge", "locationRef": "dfw"}})), "Runtime objects must live")
 	deny("placement with owner", create(placements, gatewayPlacement(object{"ownerReferences": []any{object{"apiVersion": "v1", "kind": "ConfigMap", "name": "x", "uid": "y"}}})), "Gateway placement must be")
 	deny("binding outside mapped namespace", create(bindings.in("masque-system"), binding("masque-system", endpoint, "ConnectGatewayPlacement")), "Runtime objects must live")
 	deny("binding with foreign controller", create(bindings, binding(mapped, endpoint, "Deployment")), "Network binding must be")
-	deny("delete foreign binding", remove(bindings, "foreign", true), "Delete requires a gateway presence")
+	deny("delete foreign binding", remove(bindings, "foreign", matched), "Delete requires a gateway presence")
 }
