@@ -1,0 +1,45 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: connect-gateway-demand-hub
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Equivalent
+    resourceRules:
+      - apiGroups: ['']
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [namespaces]
+        scope: Cluster
+      - apiGroups: [networking.datumapis.com]
+        apiVersions: [v1alpha]
+        operations: [DELETE]
+        resources: [networkbindings]
+        scope: Namespaced
+  matchConditions:
+    - name: dedicated-hub-writer
+      expression: request.userInfo.username == 'system:serviceaccount:masque-system:connect-gateway-demand'
+  validations:
+    - message: Namespace must have Milo mapped namespace shape and routing labels.
+      expression: >-
+        request.operation != 'CREATE' || (
+          object.metadata.name.startsWith('ns-') && object.metadata.name.size() > 3 &&
+          object.metadata.name != 'masque-system' &&
+          object.metadata.labels.all(k, k in ['meta.datumapis.com/upstream-cluster-name',
+            'meta.datumapis.com/upstream-namespace', 'kubernetes.io/metadata.name']) &&
+          object.metadata.labels['meta.datumapis.com/upstream-cluster-name'].matches('^cluster-.+$') &&
+          object.metadata.labels['meta.datumapis.com/upstream-namespace'] != '')
+    - message: Delete requires a mapped namespace, gateway placement controller and matching delete preconditions.
+      expression: >-
+        request.operation != 'DELETE' || (
+          request.namespace.startsWith('ns-') && request.namespace != 'masque-system' &&
+          oldObject != null &&
+          request.options.preconditions.uid == oldObject.metadata.uid &&
+          request.options.preconditions.resourceVersion == oldObject.metadata.resourceVersion &&
+          oldObject.metadata.labels['connect.datumapis.com/presence-manager'] == 'gateway' &&
+          oldObject.metadata.ownerReferences.exists(ref,
+            has(ref.controller) && ref.controller && ref.apiVersion == 'connect.datumapis.com/v1alpha1' &&
+            ref.kind == 'ConnectGatewayPlacement' && ref.uid != '' && ref.name.matches('^ce-[0-9a-f]{40}$')))
+    - message: Trusted live mapping and receipt authority is not installed; gateway demand remains locked.
+      expression: 'false'
