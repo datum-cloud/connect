@@ -9,7 +9,10 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/endpoint-probe ./cmd/endpoint-probe
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/service-account-credential ./cmd/service-account-credential
 
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build -trimpath -ldflags="-s -w" -o /out/cell-capacity ./cmd/cell-capacity
+
 FROM gcr.io/distroless/static:nonroot
+COPY --from=build /out/cell-capacity /cell-capacity
 COPY --from=build /out/manager /manager
 COPY --from=build /out/endpoint-probe /endpoint-probe
 COPY --from=build /out/service-account-credential /service-account-credential
