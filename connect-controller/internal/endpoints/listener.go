@@ -118,10 +118,11 @@ func currentConditions(resource *unstructured.Unstructured, types ...string) boo
 }
 
 // programmedAttachment reports whether the attachment's host link is
-// programmed. Galactic's node agent sets Programmed once per attachment
-// incarnation and leaves observedGeneration unset, so an unset generation is
-// accepted here; a set one must still match. Ready, which the provider
-// stamps with the generation it serves, carries the freshness check.
+// programmed. Galactic's node agent rewrites Programmed on every pass and
+// never sets observedGeneration, so an unset generation is accepted here; a
+// set one must still match. The attachment spec is immutable, so freshness
+// comes from the provider turning Ready False when Programmed or the host
+// link identity changes, and from the heartbeat check on the incarnation.
 func programmedAttachment(attachment *unstructured.Unstructured) bool {
 	entries, _, err := unstructured.NestedSlice(attachment.Object, "status", "conditions")
 	if err != nil || attachment.GetGeneration() <= 0 {
