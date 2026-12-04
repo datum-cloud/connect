@@ -393,6 +393,13 @@ func reconcileConnectionPolicy(ctx context.Context, c client.Client, policy *con
 	return c.Status().Update(ctx, policy)
 }
 
+// networkStateError reports a Network that was read and is not usable. Any
+// other error from networkPrefix is a failed read and says nothing about the
+// Network.
+type networkStateError string
+
+func (e networkStateError) Error() string { return string(e) }
+
 func networkPrefix(ctx context.Context, c client.Client, namespace, name string) (string, error) {
 	network := &unstructured.Unstructured{}
 	network.SetGroupVersionKind(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "Network"})
@@ -400,18 +407,18 @@ func networkPrefix(ctx context.Context, c client.Client, namespace, name string)
 		return "", err
 	}
 	if !network.GetDeletionTimestamp().IsZero() {
-		return "", fmt.Errorf("Network %s is deleting", name)
+		return "", networkStateError(fmt.Sprintf("Network %s is deleting", name))
 	}
 	prefix, found, err := unstructured.NestedString(network.Object, "status", "ipam", "ipv6Prefix")
 	if err != nil {
-		return "", err
+		return "", networkStateError(fmt.Sprintf("Network %s published a malformed IPv6 prefix", name))
 	}
 	if !found || prefix == "" {
-		return "", fmt.Errorf("Network %s has no allocated IPv6 prefix", name)
+		return "", networkStateError(fmt.Sprintf("Network %s has no allocated IPv6 prefix", name))
 	}
 	parsed, err := netip.ParsePrefix(prefix)
 	if err != nil || !parsed.Addr().Is6() {
-		return "", fmt.Errorf("Network %s published invalid IPv6 prefix", name)
+		return "", networkStateError(fmt.Sprintf("Network %s published invalid IPv6 prefix", name))
 	}
 	return parsed.Masked().String(), nil
 }
