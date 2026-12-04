@@ -1,0 +1,511 @@
+package endpoints
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	bindingapi "github.com/karmada-io/api/work/v1alpha2"
+	connect "go.datum.net/connect-controller/api/v1alpha1"
+	"go.miloapis.com/milo/pkg/downstreamclient"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+// authorizedKeyGVK is Galactic's MASQUEAuthorizedKey. Connect writes it on
+// the hub as an unstructured object; it takes no Go dependency on Galactic.
+var authorizedKeyGVK = schema.GroupVersionKind{Group: "galactic.datumapis.com", Version: "v1alpha1", Kind: "MASQUEAuthorizedKey"}
+
+var mappedNamespacePattern = regexp.MustCompile(`^ns-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// Reasons the controller itself reports for an authorized key that is not
+// Ready. Galactic's own reasons (VPCNotFound, KeyConflict, ...) pass through.
+const (
+	ReasonAuthorizationPending = "AuthorizationPending"
+	ReasonPlacementMismatch    = "PlacementMismatch"
+)
+
+// VPCRef names a Galactic VPC on a cell.
+type VPCRef struct {
+	Namespace string
+	Name      string
+}
+
+// Selector is the Galactic-VPC header value a client sends for the VPC.
+func (vpc VPCRef) Selector() string { return vpc.Namespace + "/" + vpc.Name }
+
+// AuthorizedKey is one public key the controller wants authorized on a
+// demand endpoint for a VPC, with the routes the client is offered.
+type AuthorizedKey struct {
+	PublicKey string
+	VPC       VPCRef
+	Routes    []string
+}
+
+// KeyState is the reflected state of an authorized key on its cell.
+type KeyState struct {
+	Ready   bool
+	Prefix  string
+	Reason  string
+	Message string
+}
+
+// AuthorizedKeyName names the hub key and its policy. Galactic allows one
+// resource per key and VPC on a cell, so bindings that share a Connector and
+// Network share one object; the endpoint prefix keeps it with its request.
+func AuthorizedKeyName(endpoint string, key AuthorizedKey) string {
+	sum := sha256.Sum256([]byte(key.PublicKey + "\x00" + key.VPC.Namespace + "\x00" + key.VPC.Name))
+	return endpoint + "-" + hex.EncodeToString(sum[:16])
+}
+
+// DemandVPC derives the cell VPC a customer Network reaches through a demand
+// endpoint without reading the cell: NSO names the VPC after the
+// NetworkContext, "<network>-<location>", in the Milo mapped namespace that
+// also holds the gateway's presence NetworkBindings.
+func (s *Service) DemandVPC(ctx context.Context, endpoint *connect.ConnectEndpoint, network string) (VPCRef, error) {
+	project, err := s.Customer(ctx, endpoint.Spec.CustomerProject)
+	if err != nil {
+		return VPCRef{}, err
+	}
+	mapper := downstreamclient.NewMappedNamespaceResourceStrategy(endpoint.Spec.CustomerProject, project, s.Demand.Karmada)
+	namespace, err := mapper.GetDownstreamNamespaceNameForUpstreamNamespace(ctx, endpoint.Spec.GatewayNamespace)
+	if err != nil {
+		return VPCRef{}, err
+	}
+	if !mappedNamespacePattern.MatchString(namespace) || network == "" || endpoint.Spec.Metro == "" {
+		return VPCRef{}, fmt.Errorf("cannot derive the VPC for network %q", network)
+	}
+	return VPCRef{Namespace: namespace, Name: network + "-" + endpoint.Spec.Metro}, nil
+}
+
+// authorizedKeyChildren returns the hub key and the policy that places it on
+// the same Location and single gateway cluster as the endpoint's request.
+func authorizedKeyChildren(endpoint *connect.ConnectEndpoint, key AuthorizedKey, namespace string) (*unstructured.Unstructured, *unstructured.Unstructured) {
+	name := AuthorizedKeyName(endpoint.Name, key)
+	routes := make([]interface{}, 0, len(key.Routes))
+	for _, route := range key.Routes {
+		routes = append(routes, route)
+	}
+	authorized := object(authorizedKeyGVK, namespace, name)
+	authorized.Object["spec"] = map[string]interface{}{
+		"endpointRef": map[string]interface{}{"name": endpoint.Name},
+		"publicKey":   key.PublicKey,
+		"vpcRef":      map[string]interface{}{"namespace": key.VPC.Namespace, "name": key.VPC.Name},
+		"routes":      routes,
+		"enabled":     true,
+	}
+	_, requestPolicy := demandChildren(endpoint, namespace)
+	policy := object(policyGVK, namespace, name)
+	spec := requestPolicy.Object["spec"].(map[string]interface{})
+	spec["resourceSelectors"] = []interface{}{map[string]interface{}{"apiVersion": authorizedKeyGVK.GroupVersion().String(), "kind": authorizedKeyGVK.Kind, "namespace": namespace, "name": name}}
+	policy.Object["spec"] = spec
+	return authorized, policy
+}
+
+// syncAuthorizedKeys converges the endpoint's hub keys on the set the
+// customer project currently authorizes. A failed read never revokes. A key
+// that Karmada scheduled away from the request's cluster is deleted with its
+// policy and created again after a capped backoff.
+func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	customer, err := s.Customer(ctx, endpoint.Spec.CustomerProject)
+	if err != nil {
+		return err
+	}
+	desired, err := s.AuthorizedKeys(ctx, customer, endpoint)
+	if err != nil {
+		return err
+	}
+	now := s.now()
+	keep := map[string]bool{}
+	var result error
+	var placed []string
+	for _, key := range desired {
+		name := AuthorizedKeyName(endpoint.Name, key)
+		keep[name] = true
+		if s.keyRetries.waiting(name, now) {
+			continue
+		}
+		if err := s.Demand.ensureAuthorizedKey(ctx, endpoint, key); err != nil {
+			result = errors.Join(result, err)
+			continue
+		}
+		placed = append(placed, name)
+	}
+	_, err = s.Demand.removeAuthorizedKeys(ctx, endpoint, keep)
+	s.keyRetries.retain(endpoint.Name, keep)
+	return errors.Join(result, err, s.healKeyPlacement(ctx, endpoint, placed, now))
+}
+
+// healKeyPlacement checks each delivered key's binding against the request's
+// and re-delivers a key scheduled to another cluster.
+func (s *Service) healKeyPlacement(ctx context.Context, endpoint *connect.ConnectEndpoint, names []string, now time.Time) error {
+	if len(names) == 0 {
+		return nil
+	}
+	driver := s.Demand
+	bindings := new(bindingapi.ResourceBindingList)
+	if err := driver.Karmada.List(ctx, bindings, client.InNamespace(driver.RuntimeNamespace)); err != nil {
+		return err
+	}
+	var result error
+	for _, name := range names {
+		receipt := deliveryReceipt(endpoint, object(authorizedKeyGVK, driver.RuntimeNamespace, name))
+		if receipt == nil || receipt.State != "Created" || receipt.UID == "" {
+			continue
+		}
+		placement, _, _ := driver.placedWithRequest(endpoint, bindings.Items, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, name, types.UID(receipt.UID))
+		switch placement {
+		case placementMatched:
+			s.keyRetries.reset(name)
+		case placementMismatched:
+			s.keyRetries.fail(name, now)
+			result = errors.Join(result, driver.removeAuthorizedKey(ctx, endpoint, name))
+		}
+	}
+	return result
+}
+
+// ensureAuthorizedKey places the policy before the key so the key is never
+// unplaced, then creates the key or moves it to the desired routes.
+func (d *KubernetesDriver) ensureAuthorizedKey(ctx context.Context, endpoint *connect.ConnectEndpoint, key AuthorizedKey) error {
+	authorized, policy := authorizedKeyChildren(endpoint, key, d.RuntimeNamespace)
+	if err := d.ensureHubChild(ctx, endpoint, policy, false); err != nil {
+		return err
+	}
+	return d.ensureHubChild(ctx, endpoint, authorized, true)
+}
+
+// ensureHubChild creates desired under a persisted attempt nonce and records
+// its UID, or verifies the recorded incarnation and, when mutable, updates
+// its spec after advancing the receipt digest.
+func (d *KubernetesDriver) ensureHubChild(ctx context.Context, endpoint *connect.ConnectEndpoint, desired *unstructured.Unstructured, mutable bool) error {
+	current := object(desired.GroupVersionKind(), desired.GetNamespace(), desired.GetName())
+	err := d.Karmada.Get(ctx, client.ObjectKeyFromObject(current), current)
+	if apierrors.IsNotFound(err) {
+		// An absent object's receipt (an interrupted attempt or a key removed
+		// behind the controller's back) is forgotten so it can be recreated.
+		if err := d.forgetDelivery(ctx, endpoint, desired); err != nil {
+			return err
+		}
+		nonce := rand.Text()
+		if err := d.prepareDeliveryAttempt(ctx, endpoint, desired, nonce); err != nil {
+			return err
+		}
+		created := desired.DeepCopy()
+		created.SetAnnotations(map[string]string{demandNonceAnnotation: nonce})
+		if err := d.Karmada.Create(ctx, created); err != nil {
+			return err
+		}
+		return d.rememberDelivery(ctx, endpoint, created)
+	}
+	if err != nil {
+		return err
+	}
+	if err := ownedHubChild(endpoint, current); err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(current.Object["spec"], desired.Object["spec"]) {
+		receipt := deliveryReceipt(endpoint, current)
+		if !mutable || receipt.UID == "" {
+			return fmt.Errorf("hub %s %s differs from its immutable spec", current.GetKind(), current.GetName())
+		}
+		digest, err := deliveryDigest(desired)
+		if err != nil {
+			return err
+		}
+		if receipt.ContentDigest != digest {
+			updated := endpoint.DeepCopy()
+			deliveryReceipt(updated, current).ContentDigest = digest
+			if err := d.Project.Status().Update(ctx, updated); err != nil {
+				return err
+			}
+			*endpoint = *updated
+		}
+		current.Object["spec"] = desired.Object["spec"]
+		if err := d.Karmada.Update(ctx, current); err != nil {
+			return err
+		}
+	}
+	return d.rememberDelivery(ctx, endpoint, current)
+}
+
+// ownedHubChild accepts only the live incarnation this endpoint recorded, or
+// the one its persisted attempt nonce created before the UID was recorded.
+func ownedHubChild(endpoint *connect.ConnectEndpoint, current *unstructured.Unstructured) error {
+	receipt := deliveryReceipt(endpoint, current)
+	switch {
+	case current.GetDeletionTimestamp() != nil:
+		return fmt.Errorf("hub %s %s is terminating", current.GetKind(), current.GetName())
+	case receipt == nil || receipt.State == "Removed":
+		return fmt.Errorf("unrecorded hub %s %s", current.GetKind(), current.GetName())
+	case receipt.UID != "" && receipt.UID != string(current.GetUID()):
+		return fmt.Errorf("hub %s %s incarnation changed", current.GetKind(), current.GetName())
+	case receipt.UID == "" && (receipt.AttemptNonce == "" || current.GetAnnotations()[demandNonceAnnotation] != receipt.AttemptNonce):
+		return fmt.Errorf("hub %s %s has no matching creation evidence", current.GetKind(), current.GetName())
+	}
+	return nil
+}
+
+// removeAuthorizedKeys deletes every recorded key of the endpoint that keep
+// does not name, then its policy, and reports whether none remains.
+func (d *KubernetesDriver) removeAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint, keep map[string]bool) (bool, error) {
+	pattern := regexp.MustCompile(`^` + regexp.QuoteMeta(endpoint.Name) + `-[0-9a-f]{32}$`)
+	var names []string
+	for _, receipt := range endpoint.Status.DeliveryReceipts {
+		recorded := (receipt.APIVersion == authorizedKeyGVK.GroupVersion().String() && receipt.Kind == authorizedKeyGVK.Kind) || (receipt.APIVersion == policyGVK.GroupVersion().String() && receipt.Kind == policyGVK.Kind)
+		if recorded && receipt.State != "Removed" && receipt.Namespace == d.RuntimeNamespace && pattern.MatchString(receipt.Name) && !keep[receipt.Name] && !slices.Contains(names, receipt.Name) {
+			names = append(names, receipt.Name)
+		}
+	}
+	slices.Sort(names)
+	done := true
+	var result error
+	for _, name := range names {
+		gone, err := d.removeHubChild(ctx, endpoint, object(authorizedKeyGVK, d.RuntimeNamespace, name))
+		if err == nil && gone {
+			gone, err = d.removeHubChild(ctx, endpoint, object(policyGVK, d.RuntimeNamespace, name))
+		}
+		done = done && gone && err == nil
+		result = errors.Join(result, err)
+	}
+	return done, result
+}
+
+// removeAuthorizedKey deletes one key and then its policy. The key has no
+// finalizer, so the second pass normally confirms its delete in this round.
+func (d *KubernetesDriver) removeAuthorizedKey(ctx context.Context, endpoint *connect.ConnectEndpoint, name string) error {
+	for _, kind := range []schema.GroupVersionKind{authorizedKeyGVK, policyGVK} {
+		gone := false
+		for attempt := 0; attempt < 2 && !gone; attempt++ {
+			var err error
+			if gone, err = d.removeHubChild(ctx, endpoint, object(kind, d.RuntimeNamespace, name)); err != nil {
+				return err
+			}
+		}
+		if !gone {
+			return nil
+		}
+	}
+	return nil
+}
+
+// keyRetries is the process-local backoff for keys re-delivered after
+// Karmada placed them away from their request: 5s, doubling, capped at five
+// minutes, so a cell that keeps attracting the key is retried without a
+// tight loop and without the key staying stuck.
+type keyRetries struct {
+	mu      sync.Mutex
+	entries map[string]*keyRetry
+}
+
+type keyRetry struct {
+	attempts  int
+	notBefore time.Time
+}
+
+const (
+	keyRetryBase = 5 * time.Second
+	keyRetryMax  = 5 * time.Minute
+)
+
+func (retries *keyRetries) waiting(name string, now time.Time) bool {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	entry := retries.entries[name]
+	return entry != nil && now.Before(entry.notBefore)
+}
+
+func (retries *keyRetries) fail(name string, now time.Time) {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	if retries.entries == nil {
+		retries.entries = map[string]*keyRetry{}
+	}
+	entry := retries.entries[name]
+	if entry == nil {
+		entry = &keyRetry{}
+		retries.entries[name] = entry
+	}
+	delay := keyRetryMax
+	if entry.attempts < 6 {
+		delay = min(keyRetryBase<<entry.attempts, keyRetryMax)
+	}
+	entry.attempts++
+	entry.notBefore = now.Add(delay)
+}
+
+func (retries *keyRetries) reset(name string) {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	delete(retries.entries, name)
+}
+
+// attempts reports how many times the key was re-delivered for placement.
+func (retries *keyRetries) attempts(name string) int {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	if entry := retries.entries[name]; entry != nil {
+		return entry.attempts
+	}
+	return 0
+}
+
+// retain forgets backoff for the endpoint's keys that are no longer wanted.
+func (retries *keyRetries) retain(endpoint string, keep map[string]bool) {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	for name := range retries.entries {
+		if strings.HasPrefix(name, endpoint+"-") && !keep[name] {
+			delete(retries.entries, name)
+		}
+	}
+}
+
+// removeHubChild deletes the recorded incarnation with UID and
+// resourceVersion preconditions and forgets its receipt once it is absent.
+func (d *KubernetesDriver) removeHubChild(ctx context.Context, endpoint *connect.ConnectEndpoint, child *unstructured.Unstructured) (bool, error) {
+	current := child.DeepCopy()
+	err := d.Karmada.Get(ctx, client.ObjectKeyFromObject(child), current)
+	if apierrors.IsNotFound(err) {
+		return true, d.forgetDelivery(ctx, endpoint, child)
+	}
+	if err != nil {
+		return false, err
+	}
+	if current.GetDeletionTimestamp() != nil {
+		return false, nil
+	}
+	if err := ownedHubChild(endpoint, current); err != nil {
+		return false, err
+	}
+	uid, version := current.GetUID(), current.GetResourceVersion()
+	if uid == "" || version == "" {
+		return false, fmt.Errorf("hub %s %s has no identity", current.GetKind(), current.GetName())
+	}
+	return false, client.IgnoreNotFound(d.Karmada.Delete(ctx, current, client.Preconditions{UID: &uid, ResourceVersion: &version}))
+}
+
+// forgetDelivery drops the receipts of an object confirmed absent. Keys come
+// and go with bindings, so their receipts are not kept as Removed.
+func (d *KubernetesDriver) forgetDelivery(ctx context.Context, endpoint *connect.ConnectEndpoint, resource client.Object) error {
+	gvk := deliveryGVK(resource)
+	updated := endpoint.DeepCopy()
+	updated.Status.DeliveryReceipts = slices.DeleteFunc(updated.Status.DeliveryReceipts, func(receipt connect.EndpointDeliveryReceipt) bool {
+		return receipt.APIVersion == gvk.GroupVersion().String() && receipt.Kind == gvk.Kind && receipt.Namespace == resource.GetNamespace() && receipt.Name == resource.GetName()
+	})
+	if len(updated.Status.DeliveryReceipts) == len(endpoint.Status.DeliveryReceipts) {
+		return nil
+	}
+	if err := d.Project.Status().Update(ctx, updated); err != nil {
+		return err
+	}
+	*endpoint = *updated
+	return nil
+}
+
+// keyReflection is what the authorized key status hook projects; Karmada
+// aggregates it onto the key's ResourceBinding. It echoes the member spec it
+// describes and, when the status is current for the member generation, the
+// Ready condition and the allocated prefix.
+type keyReflection struct {
+	SourceUID   string            `json:"sourceUID"`
+	Current     bool              `json:"current"`
+	PublicKey   string            `json:"publicKey"`
+	EndpointRef map[string]string `json:"endpointRef"`
+	VPCRef      map[string]string `json:"vpcRef"`
+	Routes      []string          `json:"routes"`
+	Enabled     bool              `json:"enabled"`
+	Prefix      string            `json:"prefix"`
+	Ready       *struct {
+		Status  string `json:"status"`
+		Reason  string `json:"reason"`
+		Message string `json:"message"`
+	} `json:"ready"`
+}
+
+// AuthorizedKeyState reads the key's reflected cell status from its own
+// ResourceBinding's aggregatedStatus on the hub, never from a Work. It is
+// Ready only when the key's binding names exactly the request's cluster, that
+// cluster is the gateway's reported cell, and the reflection describes the
+// current hub spec.
+func (s *Service) AuthorizedKeyState(ctx context.Context, endpoint *connect.ConnectEndpoint, key AuthorizedKey) (KeyState, error) {
+	hub, namespace := s.Demand.Karmada, s.Demand.RuntimeNamespace
+	pending := func(message string) (KeyState, error) {
+		return KeyState{Reason: ReasonAuthorizationPending, Message: message}, nil
+	}
+	desired, _ := authorizedKeyChildren(endpoint, key, namespace)
+	name := desired.GetName()
+	current := desired.DeepCopy()
+	if err := hub.Get(ctx, client.ObjectKeyFromObject(desired), current); apierrors.IsNotFound(err) {
+		if attempts := s.keyRetries.attempts(name); attempts > 0 {
+			return KeyState{Reason: ReasonPlacementMismatch, Message: fmt.Sprintf("the authorized key was placed on another cell; re-delivery %d is pending", attempts)}, nil
+		}
+		return pending("the authorized key is not yet delivered")
+	} else if err != nil {
+		return KeyState{}, err
+	}
+	receipt := deliveryReceipt(endpoint, current)
+	if receipt == nil || receipt.State != "Created" || receipt.UID != string(current.GetUID()) || current.GetDeletionTimestamp() != nil || !reflect.DeepEqual(current.Object["spec"], desired.Object["spec"]) {
+		return pending("the authorized key delivery is not current")
+	}
+	cell := endpoint.Spec.Assignment.Cell
+	if cell == "" {
+		return pending("the gateway has not reported its serving cell")
+	}
+	bindings := new(bindingapi.ResourceBindingList)
+	if err := hub.List(ctx, bindings, client.InNamespace(namespace)); err != nil {
+		return KeyState{}, err
+	}
+	placement, binding, requestCell := s.Demand.placedWithRequest(endpoint, bindings.Items, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, name, current.GetUID())
+	switch {
+	case placement == placementMismatched:
+		return KeyState{Reason: ReasonPlacementMismatch, Message: fmt.Sprintf("the authorized key was placed away from the gateway's cell %s and is being re-delivered", requestCell)}, nil
+	case placement != placementMatched:
+		return pending("the authorized key is not scheduled to a single cell")
+	case requestCell != cell:
+		return pending("the gateway request moved from its reported cell")
+	}
+	// Karmada aggregates each applied Work's reflected status here, naming the
+	// cluster from the Work's execution namespace.
+	if len(binding.Status.AggregatedStatus) != 1 || binding.Status.AggregatedStatus[0].ClusterName != cell || !binding.Status.AggregatedStatus[0].Applied || binding.Status.AggregatedStatus[0].Status == nil {
+		return pending("the cell has not reported the authorized key")
+	}
+	var reflection keyReflection
+	if json.Unmarshal(binding.Status.AggregatedStatus[0].Status.Raw, &reflection) != nil {
+		return pending("the cell has not reported the authorized key")
+	}
+	spec := desired.Object["spec"].(map[string]interface{})
+	if reflection.SourceUID != string(current.GetUID()) || reflection.PublicKey != key.PublicKey || reflection.EndpointRef["name"] != endpoint.Name || reflection.VPCRef["namespace"] != key.VPC.Namespace || reflection.VPCRef["name"] != key.VPC.Name || !slices.Equal(reflection.Routes, key.Routes) || reflection.Enabled != spec["enabled"] {
+		return pending("the cell has not reported the current authorized key")
+	}
+	if !reflection.Current || reflection.Ready == nil {
+		return pending("the cell has not reported the current authorized key generation")
+	}
+	if reflection.Ready.Status != string(metav1.ConditionTrue) {
+		reason := reflection.Ready.Reason
+		if reason == "" {
+			reason = ReasonAuthorizationPending
+		}
+		return KeyState{Reason: reason, Message: reflection.Ready.Message}, nil
+	}
+	prefix, err := netip.ParsePrefix(reflection.Prefix)
+	if err != nil || !prefix.Addr().Is6() || prefix.Bits() != 96 || prefix != prefix.Masked() {
+		return pending("the cell reported no valid /96 for the authorized key")
+	}
+	return KeyState{Ready: true, Prefix: prefix.String(), Reason: "Authorized", Message: reflection.Ready.Message}, nil
+}

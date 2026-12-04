@@ -233,6 +233,10 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			if err := reconcileManagedNetworkBinding(ctx, c, &obj, &gateway, r.Endpoints); err != nil {
 				return ctrl.Result{}, err
 			}
+			if r.Endpoints != nil && r.Endpoints.Demand != nil {
+				// Demand bindings follow the cell's reflected key status.
+				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+			}
 			return ctrl.Result{RequeueAfter: 20 * time.Second}, nil
 		}
 		if gatewayErr != nil && !apierrors.IsNotFound(gatewayErr) {

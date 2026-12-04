@@ -75,6 +75,10 @@ type demandWorld struct {
 	// steers where the simulated scheduler places each Secret (default cell-a).
 	member        *unstructured.Unstructured
 	secretCluster map[string]string
+	// keyUpdates counts authorized key updates; projects holds customer
+	// projects other than "customer".
+	keyUpdates int
+	projects   map[string]client.Client
 }
 
 func newDemandWorld(t *testing.T) *demandWorld {
@@ -98,7 +102,7 @@ func newDemandWorld(t *testing.T) *demandWorld {
 	request := unstructuredObject(demandRequestGVK, "", "")
 	build := func(funcs interceptor.Funcs, objects ...client.Object) client.WithWatch {
 		funcs.Create = stamp
-		return fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&connectv1alpha1.ConnectEndpoint{}, &connectv1alpha1.ConnectGatewayPlacement{}, &connectv1alpha1.ConnectGateway{}, request).WithObjects(objects...).WithInterceptorFuncs(funcs).Build()
+		return fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&connectv1alpha1.ConnectEndpoint{}, &connectv1alpha1.ConnectGatewayPlacement{}, &connectv1alpha1.ConnectGateway{}, &connectv1alpha1.ConnectNetworkBinding{}, &connectv1alpha1.Connector{}, request, unstructuredObject(demandKeyGVK, "", "")).WithObjects(objects...).WithInterceptorFuncs(funcs).Build()
 	}
 	world.certificates = build(interceptor.Funcs{})
 	zone := unstructuredObject(schema.GroupVersionKind{Group: demandRecordGVK.Group, Version: demandRecordGVK.Version, Kind: "DNSZone"}, "service", "shared")
@@ -135,7 +139,12 @@ func newDemandWorld(t *testing.T) *demandWorld {
 	world.customer = build(interceptor.Funcs{}, world.gateway, location, world.placement)
 	now := func() time.Time { return world.clock }
 	driver := &endpoints.KubernetesDriver{Project: world.store, Karmada: world.hub, Certificates: world.certificates, CertificateNamespace: "certificates", RuntimeNamespace: endpoints.CellNamespace, Zone: "shared", Domain: "connect.example.test", Now: now}
-	world.service = &endpoints.Service{Demand: driver, Reconciler: &endpoints.Reconciler{Project: world.store, Now: now, ExpiryMargin: 5 * time.Minute}, Root: build(interceptor.Funcs{}, project), Customer: func(context.Context, string) (client.Client, error) { return world.customer, nil }, Namespace: "service", Domain: "connect.example.test", Provision: true}
+	world.service = &endpoints.Service{Demand: driver, Reconciler: &endpoints.Reconciler{Project: world.store, Now: now, ExpiryMargin: 5 * time.Minute}, Root: build(interceptor.Funcs{}, project), Customer: func(_ context.Context, project string) (client.Client, error) {
+		if other, ok := world.projects[project]; ok {
+			return other, nil
+		}
+		return world.customer, nil
+	}, Namespace: "service", Domain: "connect.example.test", Provision: true}
 	world.name = endpoints.Name("customer-uid", "gw-uid", "dfw")
 	world.assignment = connectv1alpha1.EndpointAssignment{Cell: "cell-a", Provider: "shared", ProviderUID: "provider-uid", Frontend: "a.example.test", ListenerRef: connectv1alpha1.EndpointListenerReference{Namespace: "masque", Name: "public", UID: "listener-uid", ServiceRef: connectv1alpha1.EndpointVPCReference{Namespace: "ingress", Name: "public", UID: "service-uid"}, TCPBackendPort: 8443, UDPBackendPort: 8443}, Addresses: connectv1alpha1.EndpointAddresses{IPv4: "192.0.2.10", IPv6: "2001:db8::10"}}
 	return world
@@ -185,12 +194,26 @@ func (world *demandWorld) admission() interceptor.Funcs {
 				}
 			case demandPolicyGVK:
 				world.checkPolicy(current)
+				if demandKeyName.MatchString(current.GetName()) {
+					t.Errorf("authorized key policy %s updated", current.GetName())
+				}
+			case demandKeyGVK:
+				world.keyUpdates++
+				world.checkKey(current)
+				for _, field := range []string{"publicKey", "endpointRef", "vpcRef"} {
+					if !reflect.DeepEqual(old.Object["spec"].(map[string]any)[field], current.Object["spec"].(map[string]any)[field]) {
+						t.Errorf("authorized key %s changed immutable %s", current.GetName(), field)
+					}
+				}
 			}
 			return target.Update(ctx, obj, opts...)
 		},
 		Create: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			if policy, ok := obj.(*unstructured.Unstructured); ok && policy.GroupVersionKind() == demandPolicyGVK {
 				world.checkPolicy(policy)
+			}
+			if key, ok := obj.(*unstructured.Unstructured); ok && key.GroupVersionKind() == demandKeyGVK {
+				world.checkKey(key)
 			}
 			if secret, ok := obj.(*corev1.Secret); ok && (secret.Type != corev1.SecretTypeTLS || !demandSecretName.MatchString(secret.Name)) {
 				t.Errorf("unexpected Secret %s", secret.Name)
@@ -239,6 +262,12 @@ func (world *demandWorld) checkPolicy(policy *unstructured.Unstructured) {
 	}
 	for index, item := range selectors {
 		selector := item.(map[string]any)
+		if demandKeyName.MatchString(policy.GetName()) {
+			if len(selectors) != 1 || selector["kind"] != demandKeyGVK.Kind || selector["name"] != policy.GetName() {
+				world.t.Errorf("authorized key policy must select only its own key: %v", selectors)
+			}
+			continue
+		}
 		if index == 0 && (selector["kind"] != demandRequestGVK.Kind || selector["name"] != policy.GetName()) {
 			world.t.Errorf("policy must select its own request first: %v", selector)
 		}

@@ -3,6 +3,7 @@ package admission_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,9 @@ var (
 	policies    = resource{"apis/policy.karmada.io/v1alpha1", "propagationpolicies", "masque-system"}
 	placements  = resource{"apis/connect.datumapis.com/v1alpha1", "connectgatewayplacements", mapped}
 	bindings    = resource{"apis/networking.datumapis.com/v1alpha", "networkbindings", mapped}
+	keys        = resource{"apis/galactic.datumapis.com/v1alpha1", "masqueauthorizedkeys", "masque-system"}
+	keyName     = endpoint + "-" + strings.Repeat("f", 32)
+	publicKey   = strings.Repeat("0a", 32)
 	endpoint    = "ce-" + strings.Repeat("a", 40)
 	other       = "ce-" + strings.Repeat("e", 40)
 	revision    = strings.Repeat("b", 64)
@@ -128,6 +132,26 @@ func secret(namespace, name, kind, rev, attempt string) object {
 		annotations[nonce] = attempt
 	}
 	return meta("v1", "Secret", namespace, name, object{"type": kind, "annotations": annotations, "data": object{"tls.crt": "Y2VydA==", "tls.key": "a2V5"}})
+}
+
+func keySpec() object {
+	return object{"endpointRef": object{"name": endpoint}, "publicKey": publicKey, "vpcRef": object{"namespace": mapped, "name": "default-dfw"}, "routes": []any{"fd00:1::/48"}, "enabled": true}
+}
+
+func authorizedKey(name string, spec object, extra object) object {
+	if extra == nil {
+		extra = object{}
+	}
+	extra["spec"] = spec
+	return meta("galactic.datumapis.com/v1alpha1", "MASQUEAuthorizedKey", "masque-system", name, extra)
+}
+
+func keySelector(name string) object {
+	return object{"apiVersion": "galactic.datumapis.com/v1alpha1", "kind": "MASQUEAuthorizedKey", "namespace": "masque-system", "name": name}
+}
+
+func keyPolicy(name string, spec object) object {
+	return meta("policy.karmada.io/v1alpha1", "PropagationPolicy", "masque-system", name, object{"spec": spec, "annotations": object{nonce: "first"}})
 }
 
 func gatewayPlacement(extra object) object {
@@ -280,7 +304,7 @@ func TestDemandHubAdmission(t *testing.T) {
 	must("", "apply", "-f", "testdata/hub-crds.yaml")
 	must("", "apply", "-k", "..")
 	must("", "apply", "-f", "../../../base/crd/bases/connect.datumapis.com_connectgatewayplacements.yaml")
-	for _, crd := range []string{"networkbindings.networking.datumapis.com", "propagationpolicies.policy.karmada.io", "gatewayprovisioningrequests.connect.datumapis.com", "connectgatewayplacements.connect.datumapis.com"} {
+	for _, crd := range []string{"masqueauthorizedkeys.galactic.datumapis.com", "networkbindings.networking.datumapis.com", "propagationpolicies.policy.karmada.io", "gatewayprovisioningrequests.connect.datumapis.com", "connectgatewayplacements.connect.datumapis.com"} {
 		must("", "wait", "--for=condition=Established", "crd/"+crd)
 	}
 	must("", "apply", "-k", "../hub-identity")
@@ -307,6 +331,8 @@ func TestDemandHubAdmission(t *testing.T) {
 	must(encode(namespace(mapped, "cluster-project", nil)), "create", "-f", "-")
 	allow("create placement", create(placements, gatewayPlacement(object{"annotations": object{nonce: "first"}})))
 	allow("create binding", create(bindings, binding(mapped, endpoint, "ConnectGatewayPlacement")))
+	allow("create authorized key policy", create(policies, keyPolicy(keyName, policySpec(placement("dfw"), keySelector(keyName)))))
+	allow("create authorized key", create(keys, authorizedKey(keyName, keySpec(), object{"annotations": object{nonce: "first"}})))
 
 	must(encode(goodRequest), "create", "-f", "-")
 	must(encode(goodPolicy), "create", "-f", "-")
@@ -322,6 +348,36 @@ func TestDemandHubAdmission(t *testing.T) {
 	unannotated := policy(policySpec(placement("dfw"), requestSelector(endpoint)))
 	delete(unannotated["metadata"].(object), "annotations")
 	allow("remove policy nonce", replace(policies, endpoint, "", unannotated))
+	must(encode(keyPolicy(keyName, policySpec(placement("dfw"), keySelector(keyName)))), "create", "-f", "-")
+	must(encode(authorizedKey(keyName, keySpec(), object{"annotations": object{nonce: "first"}})), "create", "-f", "-")
+	rerouted := keySpec()
+	rerouted["routes"] = []any{"fd00:1::/48", "fd00:2::/48"}
+	allow("update authorized key routes", replace(keys, keyName, "", authorizedKey(keyName, rerouted, object{"annotations": object{nonce: "first"}})))
+	disabled := keySpec()
+	disabled["enabled"] = false
+	allow("disable authorized key", replace(keys, keyName, "", authorizedKey(keyName, disabled, object{"annotations": object{nonce: "first"}})))
+	for _, change := range []struct {
+		name  string
+		field string
+		value any
+	}{{"public key", "publicKey", strings.Repeat("0b", 32)}, {"endpoint", "endpointRef", object{"name": other}}, {"VPC", "vpcRef", object{"namespace": mapped, "name": "other-dfw"}}} {
+		changed := keySpec()
+		changed[change.field] = change.value
+		want := "Update may not change an authorized key"
+		if change.field == "endpointRef" {
+			want = "MASQUEAuthorizedKey must authorize"
+		}
+		deny("authorized key "+change.name+" change", replace(keys, keyName, "", authorizedKey(keyName, changed, object{"annotations": object{nonce: "first"}})), want)
+	}
+	deny("authorized key annotation added", replace(keys, keyName, "", authorizedKey(keyName, keySpec(), object{"annotations": object{nonce: "first", "work.karmada.io/conflict-resolution": "overwrite"}})), "may not add or change annotations")
+	deny("authorized key status", replace(keys, keyName, "status", authorizedKey(keyName, keySpec(), object{"annotations": object{nonce: "first"}, "status": object{"prefix": "fd00::/96"}})), "masqueauthorizedkeys/status")
+	deny("authorized key policy update", replace(policies, keyName, "", keyPolicy(keyName, policySpec(placement("dfw"), keySelector(keyName), keySelector(keyName)))), "PropagationPolicy must place")
+	retolerated := policySpec(placement("dfw"), keySelector(keyName))
+	retolerated["placement"].(object)["clusterTolerations"] = []any{object{"key": "cluster.karmada.io/not-ready", "effect": "NoExecute"}}
+	deny("authorized key policy spec change", replace(policies, keyName, "", keyPolicy(keyName, retolerated)), "PropagationPolicy is immutable")
+	deny("unpinned authorized key delete", remove(keys, keyName, unpinned), "Deletes must be pinned")
+	allow("pinned authorized key delete", remove(keys, keyName, matched))
+	allow("pinned authorized key policy delete", remove(policies, keyName, matched))
 	for _, item := range []struct {
 		r    resource
 		name string
@@ -455,4 +511,43 @@ func TestDemandHubAdmission(t *testing.T) {
 	deny("binding outside mapped namespace", create(bindings.in("masque-system"), binding("masque-system", endpoint, "ConnectGatewayPlacement")), "Runtime objects must live")
 	deny("binding with foreign controller", create(bindings, binding(mapped, endpoint, "Deployment")), "Network binding must be")
 	deny("delete foreign binding", remove(bindings, "foreign", matched), "Delete requires a gateway presence")
+
+	const keyContract = "MASQUEAuthorizedKey must authorize"
+	deny("authorized key outside runtime namespace", create(keys.in(mapped), meta("galactic.datumapis.com/v1alpha1", "MASQUEAuthorizedKey", mapped, keyName, object{"spec": keySpec()})), "Runtime objects must live")
+	deny("authorized key with request name", create(keys, authorizedKey(endpoint, keySpec(), nil)), keyContract)
+	foreignEndpoint := keySpec()
+	foreignEndpoint["endpointRef"] = object{"name": other}
+	deny("authorized key on another endpoint", create(keys, authorizedKey(keyName, foreignEndpoint, nil)), keyContract)
+	upperKey := keySpec()
+	upperKey["publicKey"] = strings.ToUpper(publicKey)
+	deny("uppercase public key", create(keys, authorizedKey(keyName, upperKey, nil)), keyContract)
+	shortKey := keySpec()
+	shortKey["publicKey"] = publicKey[:62]
+	deny("short public key", create(keys, authorizedKey(keyName, shortKey, nil)), keyContract)
+	platformVPC := keySpec()
+	platformVPC["vpcRef"] = object{"namespace": "galactic-system", "name": "default-dfw"}
+	deny("VPC outside a mapped namespace", create(keys, authorizedKey(keyName, platformVPC, nil)), keyContract)
+	unknownField := keySpec()
+	unknownField["credential"] = "x"
+	deny("authorized key with unknown field", create(keys, authorizedKey(keyName, unknownField, nil)), keyContract)
+	manyRoutes := keySpec()
+	routes := []any{}
+	for index := range 65 {
+		routes = append(routes, fmt.Sprintf("fd00:%x::/48", index))
+	}
+	manyRoutes["routes"] = routes
+	deny("authorized key with too many routes", create(keys, authorizedKey(keyName, manyRoutes, nil)), keyContract)
+	stringEnabled := keySpec()
+	stringEnabled["enabled"] = "true"
+	deny("authorized key with non-boolean enabled", create(keys, authorizedKey(keyName, stringEnabled, nil)), keyContract)
+	deny("authorized key with labels", create(keys, authorizedKey(keyName, keySpec(), object{"labels": object{"team": "x"}})), "may not set labels")
+	deny("authorized key with finalizer", create(keys, authorizedKey(keyName, keySpec(), object{"finalizers": []any{"example.com/hold"}})), "may not set labels")
+	deny("authorized key with owner", create(keys, authorizedKey(keyName, keySpec(), object{"ownerReferences": []any{object{"apiVersion": "v1", "kind": "ConfigMap", "name": "x", "uid": "y"}}})), "may not set labels")
+	deny("authorized key with foreign annotation", create(keys, authorizedKey(keyName, keySpec(), object{"annotations": object{"work.karmada.io/conflict-resolution": "overwrite"}})), "may not set labels")
+	const place = "PropagationPolicy must place"
+	deny("key policy selecting another key", create(policies, keyPolicy(keyName, policySpec(placement("dfw"), keySelector(endpoint+"-"+strings.Repeat("e", 32))))), place)
+	deny("key policy selecting a request", create(policies, keyPolicy(keyName, policySpec(placement("dfw"), requestSelector(endpoint)))), place)
+	deny("key policy selecting two objects", create(policies, keyPolicy(keyName, policySpec(placement("dfw"), keySelector(keyName), secretSelector(secretName)))), place)
+	deny("request policy selecting a key", create(policies, policy(policySpec(placement("dfw"), requestSelector(endpoint), keySelector(keyName)))), place)
+	deny("key policy spreading to two clusters", create(policies, keyPolicy(keyName, policySpec(wide, keySelector(keyName)))), place)
 }

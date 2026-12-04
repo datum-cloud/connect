@@ -152,6 +152,24 @@ spec:
                 type: array
               selectedPlacementRef:
                 type: string
+              transport:
+                description: |-
+                  Transport tells a client how to reach the gateway once the binding is
+                  Ready. It carries no credential: the client signs its own token with
+                  its Connector key.
+                properties:
+                  authority:
+                    type: string
+                  transports:
+                    items:
+                      type: string
+                    type: array
+                  type:
+                    type: string
+                  vpcSelector:
+                    description: VPCSelector is the exact Galactic-VPC header value.
+                    type: string
+                type: object
             type: object
         type: object
     served: true

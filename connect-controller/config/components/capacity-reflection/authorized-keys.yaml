@@ -1,0 +1,48 @@
+# Projects a member MASQUEAuthorizedKey's status into its Work on the hub,
+# which Karmada aggregates onto the key's ResourceBinding for the controller.
+# The projection echoes the member spec, so the controller accepts it only for
+# the current hub spec, and carries the Ready condition and /96 only when
+# Galactic's status describes the member's current generation.
+apiVersion: config.karmada.io/v1alpha1
+kind: ResourceInterpreterCustomization
+metadata:
+  name: connect-authorized-keys
+spec:
+  target:
+    apiVersion: galactic.datumapis.com/v1alpha1
+    kind: MASQUEAuthorizedKey
+  customizations:
+    statusReflection:
+      luaScript: |
+        function ReflectStatus(obj)
+          local meta, spec, status = obj.metadata, obj.spec, obj.status
+          if not meta or not spec then
+            return { current = false }
+          end
+          local annotations = meta.annotations or {}
+          local result = { current = false, sourceUID = annotations['resourcetemplate.karmada.io/uid'],
+            memberUID = meta.uid, memberGeneration = meta.generation, publicKey = spec.publicKey,
+            endpointRef = spec.endpointRef, vpcRef = spec.vpcRef, routes = spec.routes, enabled = spec.enabled }
+          if meta.deletionTimestamp or not status or not meta.generation or
+             status.observedGeneration ~= meta.generation then
+            return result
+          end
+          local ready = nil
+          for _, condition in ipairs(status.conditions or {}) do
+            if condition.type == 'Ready' then
+              if ready then
+                return result
+              end
+              ready = condition
+            end
+          end
+          if not ready or ready.observedGeneration ~= meta.generation then
+            return result
+          end
+          result.current = true
+          result.ready = { status = ready.status, reason = ready.reason, message = ready.message }
+          if ready.status == 'True' then
+            result.prefix = status.prefix
+          end
+          return result
+        end

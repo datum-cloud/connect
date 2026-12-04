@@ -179,9 +179,13 @@ func (driver *KubernetesDriver) syncDemand(ctx context.Context, endpoint *connec
 		}
 		return driver.ensureDemandChild(ctx, endpoint, policy)
 	case "Deleting":
-		// The request goes first so the member disables and releases its
-		// endpoint; certificate Secrets follow, and the policy that places
-		// them goes last.
+		// Authorized keys and their policies go first, since they name the
+		// endpoint. The request follows so the member disables and releases
+		// its endpoint; certificate Secrets follow, and the policy that
+		// places them goes last.
+		if done, err := driver.removeAuthorizedKeys(ctx, endpoint, nil); err != nil || !done {
+			return err
+		}
 		if done, err := driver.removeDemandChild(ctx, endpoint, request); err != nil || !done {
 			return err
 		}

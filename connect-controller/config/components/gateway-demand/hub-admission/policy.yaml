@@ -46,6 +46,14 @@ spec:
       expression: "'connect.datumapis.com/create-attempt'"
     - name: revision
       expression: "'masque.galactic.datumapis.com/certificate-revision'"
+    - name: authorizedKeys
+      expression: "'galactic.datumapis.com/masqueauthorizedkeys'"
+    # A request policy is named for its endpoint; an authorized key and the
+    # policy that places it are named <endpoint>-<32 hex>.
+    - name: keyName
+      expression: "'^ce-[0-9a-f]{40}-[0-9a-f]{32}$'"
+    - name: mappedNamespace
+      expression: "'^ns-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'"
   validations:
     - message: The managed gateway domain is not configured for gateway demand admission.
       reason: Forbidden
@@ -61,7 +69,7 @@ spec:
           (variables.target in ['connect.datumapis.com/connectgatewayplacements', 'networking.datumapis.com/networkbindings'] &&
             request.operation in ['CREATE', 'DELETE']) ||
           (variables.target == '/secrets' && request.operation in ['CREATE', 'DELETE']) ||
-          (variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies'] &&
+          (variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', variables.authorizedKeys] &&
             request.operation in ['CREATE', 'UPDATE', 'DELETE']))
 
     - message: Deletes must be pinned to the observed UID and resourceVersion.
@@ -77,7 +85,7 @@ spec:
       reason: Forbidden
       expression: >-
         variables.target == '/namespaces' ||
-        (variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', '/secrets'] &&
+        (variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', '/secrets', variables.authorizedKeys] &&
           request.namespace == variables.runtimeNamespace) ||
         (variables.target in ['connect.datumapis.com/connectgatewayplacements', 'networking.datumapis.com/networkbindings'] &&
           request.namespace.matches('^ns-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'))
@@ -190,11 +198,12 @@ spec:
             object.spec.certificateRef.revision.matches('^[0-9a-f]{64}$') &&
             object.spec.certificateRef.name == object.metadata.name + '-' + object.spec.certificateRef.revision)))
 
-    - message: PropagationPolicy must place only its same-named request and that endpoint's TLS Secrets on exactly one gateway cluster in the Location.
+    - message: PropagationPolicy must place only its same-named request and that endpoint's TLS Secrets, or only its same-named authorized key, on exactly one gateway cluster in the Location.
       reason: Forbidden
       expression: >-
         variables.target != 'policy.karmada.io/propagationpolicies' || (
-          variables.obj.metadata.name.matches('^ce-[0-9a-f]{40}$') &&
+          (variables.obj.metadata.name.matches('^ce-[0-9a-f]{40}$') ||
+            variables.obj.metadata.name.matches(variables.keyName)) &&
           has(variables.obj.spec) &&
           variables.obj.spec.all(k, k in ['priority', 'preemption', 'schedulerName', 'conflictResolution',
             'resourceSelectors', 'placement', 'propagateDeps']) &&
@@ -204,16 +213,22 @@ spec:
           (!has(variables.obj.spec.conflictResolution) || variables.obj.spec.conflictResolution == 'Abort') &&
           (!has(variables.obj.spec.propagateDeps) || variables.obj.spec.propagateDeps == false) &&
           has(variables.obj.spec.resourceSelectors) &&
-          variables.obj.spec.resourceSelectors.size() >= 1 && variables.obj.spec.resourceSelectors.size() <= 8 &&
-          variables.obj.spec.resourceSelectors.exists_one(s, s.kind == 'GatewayProvisioningRequest') &&
           variables.obj.spec.resourceSelectors.all(s,
             s.all(k, k in ['apiVersion', 'kind', 'namespace', 'name']) &&
-            has(s.name) && (!has(s.namespace) || s.namespace == variables.runtimeNamespace) && (
+            has(s.name) && (!has(s.namespace) || s.namespace == variables.runtimeNamespace)) &&
+          (variables.obj.metadata.name.matches(variables.keyName) ? (
+            variables.obj.spec.resourceSelectors.size() == 1 &&
+            variables.obj.spec.resourceSelectors.all(s,
+              s.apiVersion == 'galactic.datumapis.com/v1alpha1' && s.kind == 'MASQUEAuthorizedKey' &&
+              s.name == variables.obj.metadata.name)) : (
+            variables.obj.spec.resourceSelectors.size() >= 1 && variables.obj.spec.resourceSelectors.size() <= 8 &&
+            variables.obj.spec.resourceSelectors.exists_one(s, s.kind == 'GatewayProvisioningRequest') &&
+            variables.obj.spec.resourceSelectors.all(s,
               (s.apiVersion == 'connect.datumapis.com/v1alpha1' && s.kind == 'GatewayProvisioningRequest' &&
                 s.name == variables.obj.metadata.name) ||
               (s.apiVersion == 'v1' && s.kind == 'Secret' &&
                 s.name.matches('^ce-[0-9a-f]{40}-[0-9a-f]{64}$') &&
-                s.name.startsWith(variables.obj.metadata.name + '-')))) &&
+                s.name.startsWith(variables.obj.metadata.name + '-'))))) &&
           has(variables.obj.spec.placement) &&
           variables.obj.spec.placement.all(k, k in ['clusterAffinity', 'spreadConstraints', 'clusterTolerations']) &&
           has(variables.obj.spec.placement.clusterAffinity) &&
@@ -241,6 +256,43 @@ spec:
       expression: >-
         variables.target != 'policy.karmada.io/propagationpolicies' || request.operation != 'UPDATE' ||
         object.spec.placement.clusterAffinity == oldObject.spec.placement.clusterAffinity
+
+    - message: An authorized key's PropagationPolicy is immutable.
+      reason: Forbidden
+      expression: >-
+        variables.target != 'policy.karmada.io/propagationpolicies' || request.operation != 'UPDATE' ||
+        !object.metadata.name.matches(variables.keyName) || object.spec == oldObject.spec
+
+    # The key's own name ties it to its endpoint's request and policy; the
+    # VPC must be in a Milo mapped namespace. CEL cannot confirm that the key
+    # belongs to an authorized Connector, that the VPC is the customer's, or
+    # that the name hashes the key and VPC; the controller derives all three.
+    - message: MASQUEAuthorizedKey must authorize one hex Ed25519 key on its own endpoint for a VPC in a Milo mapped namespace.
+      reason: Forbidden
+      expression: >-
+        variables.target != variables.authorizedKeys || (
+          variables.obj.metadata.name.matches(variables.keyName) &&
+          has(variables.obj.spec) &&
+          variables.obj.spec.all(k, k in ['endpointRef', 'publicKey', 'vpcRef', 'routes', 'enabled']) &&
+          has(variables.obj.spec.endpointRef) && variables.obj.spec.endpointRef.size() == 1 &&
+          has(variables.obj.spec.endpointRef.name) &&
+          variables.obj.spec.endpointRef.name.matches('^ce-[0-9a-f]{40}$') &&
+          variables.obj.metadata.name.startsWith(variables.obj.spec.endpointRef.name + '-') &&
+          has(variables.obj.spec.publicKey) && variables.obj.spec.publicKey.matches('^[0-9a-f]{64}$') &&
+          has(variables.obj.spec.vpcRef) && variables.obj.spec.vpcRef.size() == 2 &&
+          has(variables.obj.spec.vpcRef.namespace) && has(variables.obj.spec.vpcRef.name) &&
+          variables.obj.spec.vpcRef.namespace.matches(variables.mappedNamespace) &&
+          variables.obj.spec.vpcRef.name.matches('^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$') &&
+          (!has(variables.obj.spec.routes) || variables.obj.spec.routes.size() <= 64) &&
+          has(variables.obj.spec.enabled) && type(variables.obj.spec.enabled) == bool)
+
+    - message: Update may not change an authorized key's public key, endpoint or VPC.
+      reason: Forbidden
+      expression: >-
+        variables.target != variables.authorizedKeys || request.operation != 'UPDATE' || (
+          object.spec.publicKey == oldObject.spec.publicKey &&
+          object.spec.endpointRef == oldObject.spec.endpointRef &&
+          object.spec.vpcRef == oldObject.spec.vpcRef)
 
     - message: Update may change only a GatewayProvisioningRequest's revision and certificate reference, and only forward.
       reason: Forbidden
@@ -275,7 +327,7 @@ spec:
     - message: Gateway demand may not set labels, finalizers or owners on runtime objects.
       reason: Forbidden
       expression: >-
-        !(variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', '/secrets']) ||
+        !(variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', '/secrets', variables.authorizedKeys]) ||
         request.operation == 'DELETE' || (
           request.operation == 'CREATE' ? (
             (!has(object.metadata.labels) || (variables.target == 'policy.karmada.io/propagationpolicies' &&
@@ -295,7 +347,8 @@ spec:
 
     # Karmada and other controllers act on annotations, so an update may not add
     # or change any. It may only drop the controller's create nonce. Only
-    # requests and policies reach UPDATE; Secrets are create-only.
+    # requests, policies and authorized keys reach UPDATE; Secrets are
+    # create-only.
     - message: Update may not add or change annotations; it may only remove the create nonce.
       reason: Forbidden
       expression: >-
