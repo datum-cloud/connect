@@ -55,8 +55,10 @@ func demandGatewayNetwork(ctx context.Context, c client.Client, gateway *connect
 	}
 	prefix, err := networkPrefix(ctx, c, gateway.Namespace, gateway.Spec.NetworkRef)
 	if err != nil {
-		var status apierrors.APIStatus
-		if errors.As(err, &status) && !apierrors.IsNotFound(err) {
+		// Only a Network that is absent or was read in an unusable state
+		// counts as not ready. A failed read must not revoke keys.
+		var state networkStateError
+		if !apierrors.IsNotFound(err) && !errors.As(err, &state) {
 			return "", "", "", "", err
 		}
 		return "", "", "NetworkNotReady", err.Error(), nil
