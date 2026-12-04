@@ -1,6 +1,7 @@
 package endpoints
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 type agentFixture struct {
@@ -328,11 +330,20 @@ func TestCellAgentDisablesBeforeRemoval(t *testing.T) {
 				t.Fatal("endpoint removed before the provider stopped forwarding")
 			}
 			f.acknowledge(wantRevision, digest, "Disabled", f.now)
+			guarded := false
+			f.cell = interceptor.NewClient(f.cell.(client.WithWatch), interceptor.Funcs{Delete: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				pre := (&client.DeleteOptions{}).ApplyOptions(opts).Preconditions
+				guarded = pre != nil && pre.UID != nil && *pre.UID == obj.GetUID() && pre.ResourceVersion != nil && *pre.ResourceVersion != ""
+				return target.Delete(ctx, obj, opts...)
+			}})
 			if err := f.round(); err != nil {
 				t.Fatal(err)
 			}
 			if f.endpoint() != nil {
 				t.Fatal("disabled endpoint not removed")
+			}
+			if !guarded {
+				t.Fatal("endpoint delete lacks UID and resourceVersion preconditions")
 			}
 		})
 	}
