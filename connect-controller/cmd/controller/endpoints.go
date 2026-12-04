@@ -11,9 +11,7 @@ import (
 	"sort"
 	"time"
 
-	clusterapi "github.com/karmada-io/api/cluster/v1alpha1"
 	policyapi "github.com/karmada-io/api/policy/v1alpha1"
-	workapi "github.com/karmada-io/api/work/v1alpha1"
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/controller"
@@ -241,11 +239,12 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 	return service, nil
 }
 
-// demandHubScheme adds the Karmada placement types the demand sweep resolves
-// (bindings, Works, Clusters) to the controller's types for the hub client.
+// demandHubScheme adds the Karmada types the demand sweep reads (policies and
+// bindings) to the controller's types for the hub client. It has no Work or
+// Cluster types: the demand identity reads neither.
 func demandHubScheme() (*runtime.Scheme, error) {
 	hub := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, connect.AddToScheme, clusterapi.AddToScheme, bindingapi.AddToScheme, workapi.AddToScheme, policyapi.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, connect.AddToScheme, bindingapi.AddToScheme, policyapi.AddToScheme} {
 		if err := add(hub); err != nil {
 			return nil, err
 		}

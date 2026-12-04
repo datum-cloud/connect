@@ -19,9 +19,7 @@ import (
 	"testing"
 	"time"
 
-	clusterapi "github.com/karmada-io/api/cluster/v1alpha1"
 	policyapi "github.com/karmada-io/api/policy/v1alpha1"
-	workapi "github.com/karmada-io/api/work/v1alpha1"
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/endpoints"
@@ -72,13 +70,17 @@ type demandWorld struct {
 	memberCreated            time.Time
 	deletions                []string
 	issued                   map[string][]byte
+	// member is the request as last dispatched to cell-a; secretCluster
+	// steers where the simulated scheduler places each Secret (default cell-a).
+	member        *unstructured.Unstructured
+	secretCluster map[string]string
 }
 
 func newDemandWorld(t *testing.T) *demandWorld {
 	t.Helper()
-	world := &demandWorld{t: t, ctx: context.Background(), clock: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC), issued: map[string][]byte{}}
+	world := &demandWorld{t: t, ctx: context.Background(), clock: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC), issued: map[string][]byte{}, secretCluster: map[string]string{}}
 	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, connectv1alpha1.AddToScheme, clusterapi.AddToScheme, bindingapi.AddToScheme, workapi.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, connectv1alpha1.AddToScheme, bindingapi.AddToScheme} {
 		if err := add(scheme); err != nil {
 			t.Fatal(err)
 		}
@@ -95,7 +97,7 @@ func newDemandWorld(t *testing.T) *demandWorld {
 	request := unstructuredObject(demandRequestGVK, "", "")
 	build := func(funcs interceptor.Funcs, objects ...client.Object) client.WithWatch {
 		funcs.Create = stamp
-		return fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&connectv1alpha1.ConnectEndpoint{}, &connectv1alpha1.ConnectGatewayPlacement{}, &connectv1alpha1.ConnectGateway{}, &connectv1alpha1.ConnectNetworkBinding{}, &connectv1alpha1.Connector{}, &workapi.Work{}, request, unstructuredObject(demandKeyGVK, "", "")).WithObjects(objects...).WithInterceptorFuncs(funcs).Build()
+		return fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&connectv1alpha1.ConnectEndpoint{}, &connectv1alpha1.ConnectGatewayPlacement{}, &connectv1alpha1.ConnectGateway{}, &connectv1alpha1.ConnectNetworkBinding{}, &connectv1alpha1.Connector{}, request, unstructuredObject(demandKeyGVK, "", "")).WithObjects(objects...).WithInterceptorFuncs(funcs).Build()
 	}
 	world.certificates = build(interceptor.Funcs{})
 	zone := unstructuredObject(schema.GroupVersionKind{Group: demandRecordGVK.Group, Version: demandRecordGVK.Version, Kind: "DNSZone"}, "service", "shared")
@@ -141,8 +143,10 @@ func newDemandWorld(t *testing.T) *demandWorld {
 // admission enforces what the hub admission policy allows the demand
 // identity: request updates only to revision/certificateRef, policies that
 // select only their request and content-addressed Secrets spread to one
-// cluster by labels, immutable Secrets, no Secret listing, and deletes with
-// UID and resourceVersion preconditions.
+// cluster by labels (at most eight selectors), immutable Secrets, and deletes
+// with UID and resourceVersion preconditions. Reads follow the hub roles: no
+// Works, Clusters or Secret listing, and bindings only in the runtime
+// namespace.
 func (world *demandWorld) admission() interceptor.Funcs {
 	t := world.t
 	return interceptor.Funcs{
@@ -217,9 +221,23 @@ func (world *demandWorld) admission() interceptor.Funcs {
 			world.deletions = append(world.deletions, "hub/"+kind+"/"+obj.GetName())
 			return target.Delete(ctx, obj, opts...)
 		},
+		Get: func(ctx context.Context, target client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if u, ok := obj.(*unstructured.Unstructured); ok && (u.GroupVersionKind().Group == "work.karmada.io" || u.GroupVersionKind().Group == "cluster.karmada.io") {
+				t.Errorf("the demand identity cannot get %s", u.GetKind())
+				return apierrors.NewForbidden(schema.GroupResource{Group: u.GroupVersionKind().Group}, key.Name, fmt.Errorf("forbidden"))
+			}
+			return target.Get(ctx, key, obj, opts...)
+		},
 		List: func(ctx context.Context, target client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			if _, secrets := list.(*corev1.SecretList); secrets {
+			switch list.(type) {
+			case *corev1.SecretList:
 				t.Error("the demand identity cannot list Secrets")
+			case *bindingapi.ResourceBindingList:
+				if (&client.ListOptions{}).ApplyOptions(opts).Namespace != endpoints.CellNamespace {
+					t.Error("the demand identity lists bindings only in the runtime namespace")
+				}
+			case *unstructured.UnstructuredList:
+				t.Errorf("unexpected hub list %s", list.GetObjectKind().GroupVersionKind())
 			}
 			return target.List(ctx, list, opts...)
 		},
@@ -228,6 +246,9 @@ func (world *demandWorld) admission() interceptor.Funcs {
 
 func (world *demandWorld) checkPolicy(policy *unstructured.Unstructured) {
 	selectors, _, _ := unstructured.NestedSlice(policy.Object, "spec", "resourceSelectors")
+	if len(selectors) > 8 {
+		world.t.Errorf("policy exceeds the eight-selector cap: %d", len(selectors))
+	}
 	for index, item := range selectors {
 		selector := item.(map[string]any)
 		if demandKeyName.MatchString(policy.GetName()) {
@@ -254,9 +275,11 @@ func (world *demandWorld) sweep(rounds int) {
 	world.t.Helper()
 	for range rounds {
 		world.clock = world.clock.Add(time.Second)
+		world.schedule()
 		if err := world.service.Sweep(world.ctx); err != nil {
 			world.t.Fatal(err)
 		}
+		world.schedule()
 	}
 }
 
@@ -330,15 +353,16 @@ func (world *demandWorld) issue() string {
 	return revision
 }
 
-// place simulates Karmada claiming the request and policy, scheduling the
-// request to cell-a and dispatching the current request spec in one Work.
-func (world *demandWorld) place() {
+// schedule simulates Karmada: it claims the request for its policy, binds the
+// request to cell-a, and binds each hub Secret to the cluster secretCluster
+// names (cell-a by default), dropping bindings of deleted Secrets.
+func (world *demandWorld) schedule() {
 	t := world.t
 	t.Helper()
-	source := world.request()
+	source := unstructuredObject(demandRequestGVK, endpoints.CellNamespace, world.name)
 	policy := unstructuredObject(demandPolicyGVK, endpoints.CellNamespace, world.name)
-	if err := world.hubGet(policy); err != nil {
-		t.Fatal(err)
+	if world.hubGet(source) != nil || world.hubGet(policy) != nil {
+		return
 	}
 	if source.GetLabels()[policyapi.PropagationPolicyPermanentIDLabel] == "" {
 		source.SetLabels(map[string]string{policyapi.PropagationPolicyPermanentIDLabel: "pid"})
@@ -351,77 +375,120 @@ func (world *demandWorld) place() {
 			t.Fatal(err)
 		}
 	}
-	binding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: world.name + "-binding"}}
-	if err := world.hubGet(binding); apierrors.IsNotFound(err) {
-		var spec policyapi.PropagationSpec
-		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(policy.Object["spec"].(map[string]any), &spec); err != nil {
-			t.Fatal(err)
-		}
+	var spec policyapi.PropagationSpec
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(policy.Object["spec"].(map[string]any), &spec); err != nil {
+		t.Fatal(err)
+	}
+	bind := func(name, id string, owner client.Object, gvk schema.GroupVersionKind, cluster string) {
+		binding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: name}}
 		binding.Generation = 1
-		binding.Labels = map[string]string{policyapi.PropagationPolicyPermanentIDLabel: "pid", bindingapi.ResourceBindingPermanentIDLabel: "bid"}
+		binding.Labels = map[string]string{policyapi.PropagationPolicyPermanentIDLabel: "pid", bindingapi.ResourceBindingPermanentIDLabel: id}
 		binding.Annotations = map[string]string{policyapi.PropagationPolicyNameAnnotation: policy.GetName(), policyapi.PropagationPolicyNamespaceAnnotation: policy.GetNamespace()}
-		binding.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(source, demandRequestGVK)}
-		binding.Spec.Resource = bindingapi.ObjectReference{APIVersion: source.GetAPIVersion(), Kind: source.GetKind(), Namespace: source.GetNamespace(), Name: source.GetName(), UID: source.GetUID()}
-		binding.Spec.Clusters = []bindingapi.TargetCluster{{Name: "cell-a"}}
+		binding.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(owner, gvk)}
+		binding.Spec.Resource = bindingapi.ObjectReference{APIVersion: gvk.GroupVersion().String(), Kind: gvk.Kind, Namespace: owner.GetNamespace(), Name: owner.GetName(), UID: owner.GetUID()}
+		binding.Spec.Clusters = []bindingapi.TargetCluster{{Name: cluster}}
 		binding.Spec.Placement = &spec.Placement
 		binding.Status.SchedulerObservedGeneration = 1
 		binding.Status.Conditions = []metav1.Condition{{Type: bindingapi.Scheduled, Status: metav1.ConditionTrue}}
-		cluster := &clusterapi.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "cell-a", UID: "cluster-uid", CreationTimestamp: metav1.NewTime(world.clock.Add(-time.Hour)), Labels: map[string]string{"infra.datum.net/gateways": "enabled", "topology.datum.net/location": "dfw"}}}
-		cluster.Status.Conditions = []metav1.Condition{{Type: clusterapi.ClusterConditionReady, Status: metav1.ConditionTrue}}
-		for _, created := range []client.Object{binding, cluster} {
-			if err := world.hubRaw.Create(world.ctx, created); err != nil {
-				t.Fatal(err)
-			}
+		if err := world.hubRaw.Create(world.ctx, binding); err != nil {
+			t.Fatal(err)
 		}
+	}
+	if err := world.hubGet(&bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: world.name + "-binding"}}); apierrors.IsNotFound(err) {
+		bind(world.name+"-binding", "bid", source, demandRequestGVK, "cell-a")
 		world.memberCreated = source.GetCreationTimestamp().Add(time.Second)
 	} else if err != nil {
 		t.Fatal(err)
 	}
-	manifest := source.DeepCopy()
-	manifest.SetAnnotations(map[string]string{bindingapi.ResourceTemplateUIDAnnotation: string(source.GetUID())})
-	manifest.SetLabels(map[string]string{bindingapi.ResourceBindingPermanentIDLabel: "bid"})
-	raw, err := manifest.MarshalJSON()
-	if err != nil {
+	var bindings bindingapi.ResourceBindingList
+	if err := world.hubRaw.List(world.ctx, &bindings); err != nil {
 		t.Fatal(err)
 	}
-	work := &workapi.Work{ObjectMeta: metav1.ObjectMeta{Namespace: "karmada-es-cell-a", Name: world.name + "-work"}}
-	if err := world.hubGet(work); apierrors.IsNotFound(err) {
-		work.Generation = 1
-		work.Labels = map[string]string{bindingapi.WorkPermanentIDLabel: "wid", bindingapi.ResourceBindingPermanentIDLabel: "bid"}
-		work.Annotations = map[string]string{bindingapi.ResourceBindingNameAnnotationKey: binding.Name, bindingapi.ResourceBindingNamespaceAnnotationKey: binding.Namespace}
-		work.Spec.Workload.Manifests = []workapi.Manifest{{RawExtension: runtime.RawExtension{Raw: raw}}}
-		if err := world.hubRaw.Create(world.ctx, work); err != nil {
+	for index := range bindings.Items {
+		binding := &bindings.Items[index]
+		if binding.Spec.Resource.Kind != "Secret" {
+			continue
+		}
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: binding.Spec.Resource.Name}}
+		if err := world.hubGet(secret); apierrors.IsNotFound(err) || (err == nil && secret.UID != binding.Spec.Resource.UID) {
+			if err := world.hubRaw.Delete(world.ctx, binding); err != nil {
+				t.Fatal(err)
+			}
+		} else if err != nil {
 			t.Fatal(err)
 		}
-		work.Status.Conditions = []metav1.Condition{{Type: workapi.WorkApplied, Status: metav1.ConditionTrue}}
-		if err := world.hubRaw.Status().Update(world.ctx, work); err != nil {
-			t.Fatal(err)
-		}
-		return
-	} else if err != nil {
-		t.Fatal(err)
 	}
-	work.Spec.Workload.Manifests = []workapi.Manifest{{RawExtension: runtime.RawExtension{Raw: raw}}}
-	if err := world.hubRaw.Update(world.ctx, work); err != nil {
-		t.Fatal(err)
+	selectors, _, _ := unstructured.NestedSlice(policy.Object, "spec", "resourceSelectors")
+	for _, item := range selectors[1:] {
+		name := item.(map[string]any)["name"].(string)
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: name}}
+		if err := world.hubGet(secret); apierrors.IsNotFound(err) {
+			continue
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if err := world.hubGet(&bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: name + "-secret"}}); apierrors.IsNotFound(err) {
+			cluster := world.secretCluster[name]
+			if cluster == "" {
+				cluster = "cell-a"
+			}
+			bind(name+"-secret", "bid-"+name, secret, corev1.SchemeGroupVersion.WithKind("Secret"), cluster)
+		} else if err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
-// report reflects the member's status, as the Lua hook projects it, for the
-// spec the member currently holds (the dispatched Work manifest).
+// reschedule moves an existing Secret binding to another cluster, as
+// Karmada may after a cluster change.
+func (world *demandWorld) reschedule(secret, cluster string) {
+	t := world.t
+	t.Helper()
+	binding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: secret + "-secret"}}
+	if err := world.hubGet(binding); err != nil {
+		t.Fatal(err)
+	}
+	binding.Spec.Clusters = []bindingapi.TargetCluster{{Name: cluster}}
+	binding.Generation++
+	binding.Status.SchedulerObservedGeneration = binding.Generation
+	if err := world.hubRaw.Update(world.ctx, binding); err != nil {
+		t.Fatal(err)
+	}
+	world.secretCluster[secret] = cluster
+}
+
+// place simulates Karmada dispatching the current request spec to cell-a.
+// Once the Work is applied, the binding aggregates the hook's bare Pending
+// reflection until the member reports.
+func (world *demandWorld) place() {
+	t := world.t
+	t.Helper()
+	world.schedule()
+	world.member = world.request()
+	binding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: world.name + "-binding"}}
+	if err := world.hubGet(binding); err != nil {
+		t.Fatal(err)
+	}
+	if len(binding.Status.AggregatedStatus) == 0 {
+		binding.Status.AggregatedStatus = []bindingapi.AggregatedStatusItem{{ClusterName: "cell-a", Applied: true, Health: bindingapi.ResourceUnknown, Status: &runtime.RawExtension{Raw: []byte(`{"phase":"Pending"}`)}}}
+		if err := world.hubRaw.Update(world.ctx, binding); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// report reflects the member's status, as the Lua hook projects it and
+// Karmada aggregates it onto the request's binding, for the spec the member
+// currently holds (the last dispatched request).
 func (world *demandWorld) report(phase, reason string, change func(map[string]any)) {
 	t := world.t
 	t.Helper()
-	work := &workapi.Work{ObjectMeta: metav1.ObjectMeta{Namespace: "karmada-es-cell-a", Name: world.name + "-work"}}
-	if err := world.hubGet(work); err != nil {
-		t.Fatal(err)
-	}
-	member := &unstructured.Unstructured{}
-	if err := member.UnmarshalJSON(work.Spec.Workload.Manifests[0].Raw); err != nil {
-		t.Fatal(err)
+	member := world.member
+	if member == nil {
+		t.Fatal("request never dispatched")
 	}
 	spec := member.Object["spec"].(map[string]any)
-	evidence := map[string]any{"phase": phase, "memberUID": "member-uid", "memberGeneration": 1, "memberCreated": world.memberCreated, "sourceUID": member.GetAnnotations()[bindingapi.ResourceTemplateUIDAnnotation], "bindingID": "bid", "workID": "wid", "namespace": member.GetNamespace(), "name": member.GetName(), "location": spec["location"], "hostname": spec["hostname"], "revision": spec["revision"], "certificateRef": spec["certificateRef"], "observedAt": world.clock, "capacity": map[string]any{"assignment": world.assignment, "listenerGeneration": 1, "listenerResourceVersion": "42"}}
+	evidence := map[string]any{"phase": phase, "memberUID": "member-uid", "memberGeneration": 1, "memberCreated": world.memberCreated, "sourceUID": string(member.GetUID()), "bindingID": "bid", "workID": "wid", "namespace": member.GetNamespace(), "name": member.GetName(), "location": spec["location"], "hostname": spec["hostname"], "revision": spec["revision"], "certificateRef": spec["certificateRef"], "observedAt": world.clock, "capacity": map[string]any{"assignment": world.assignment, "listenerGeneration": 1, "listenerResourceVersion": "42"}}
 	if reason != "" {
 		evidence["reason"] = reason
 	}
@@ -435,9 +502,12 @@ func (world *demandWorld) report(phase, reason string, change func(map[string]an
 	if err != nil {
 		t.Fatal(err)
 	}
-	work.Status.Conditions = []metav1.Condition{{Type: workapi.WorkApplied, Status: metav1.ConditionTrue}}
-	work.Status.ManifestStatuses = []workapi.ManifestStatus{{Identifier: workapi.ResourceIdentifier{Group: demandRequestGVK.Group, Version: demandRequestGVK.Version, Kind: demandRequestGVK.Kind, Namespace: member.GetNamespace(), Name: member.GetName()}, Status: &runtime.RawExtension{Raw: raw}}}
-	if err := world.hubRaw.Status().Update(world.ctx, work); err != nil {
+	binding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: world.name + "-binding"}}
+	if err := world.hubGet(binding); err != nil {
+		t.Fatal(err)
+	}
+	binding.Status.AggregatedStatus = []bindingapi.AggregatedStatusItem{{ClusterName: "cell-a", Applied: true, Health: bindingapi.ResourceHealthy, Status: &runtime.RawExtension{Raw: raw}}}
+	if err := world.hubRaw.Update(world.ctx, binding); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -540,6 +610,15 @@ func TestDemandGatewayServesOnlyOnReflectedEvidence(t *testing.T) {
 	revision := world.serve()
 	world.requireReady(false, "certificate issued but not delivered")
 	world.sweep(1)
+	// The Secret exists on the hub, but the request does not point at it
+	// until Karmada has scheduled it to the request's cluster.
+	if err := world.hubGet(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: world.name + "-" + revision}}); err != nil {
+		t.Fatal("certificate not delivered to the hub", err)
+	}
+	if spec := world.request().Object["spec"].(map[string]any); spec["revision"] != nil || spec["certificateRef"] != nil {
+		t.Fatalf("request pointed at an unscheduled Secret: %v", spec)
+	}
+	world.sweep(1)
 
 	// Certificate requested and published through the hub, never a cell.
 	endpoint := world.endpoint()
@@ -630,7 +709,7 @@ func TestDemandGatewayServesOnlyOnReflectedEvidence(t *testing.T) {
 func TestDemandGatewayRotationAndCleanup(t *testing.T) {
 	world := newDemandWorld(t)
 	first := world.serve()
-	world.sweep(1)
+	world.sweep(2)
 	world.observe("Serving", "", nil)
 	world.sweep(1)
 	world.requireReady(true, "first certificate")
@@ -638,7 +717,7 @@ func TestDemandGatewayRotationAndCleanup(t *testing.T) {
 	// Rotation: a new Secret and a higher revision; the old Secret stays
 	// placed until the new revision is reflected as Serving.
 	second := world.issue()
-	world.sweep(1)
+	world.sweep(2)
 	oldName, newName := world.name+"-"+first, world.name+"-"+second
 	spec := world.request().Object["spec"].(map[string]any)
 	if spec["revision"] != int64(2) || spec["certificateRef"].(map[string]any)["name"] != newName {
@@ -715,5 +794,148 @@ func TestDemandGatewayRotationAndCleanup(t *testing.T) {
 	}
 	if condition := meta.FindStatusCondition(placement.Status.Conditions, "Ready"); condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "HostnameRetired" {
 		t.Fatalf("placement condition %+v", placement.Status.Conditions)
+	}
+}
+
+// servedWorld is a gateway whose first certificate the member reports
+// Serving, with DNS published.
+func servedWorld(t *testing.T) (*demandWorld, string) {
+	t.Helper()
+	world := newDemandWorld(t)
+	first := world.serve()
+	world.sweep(2)
+	world.observe("Serving", "", nil)
+	world.sweep(1)
+	world.requireReady(true, "first certificate")
+	return world, first
+}
+
+func (world *demandWorld) secretUID(name string) types.UID {
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: name}}
+	if err := world.hubGet(secret); apierrors.IsNotFound(err) {
+		return ""
+	} else if err != nil {
+		world.t.Fatal(err)
+	}
+	return secret.UID
+}
+
+// A rotated Secret that Karmada schedules to another member is re-delivered,
+// and the request is not moved to it, until it lands with the request.
+func TestDemandRotationWaitsForSecretPlacement(t *testing.T) {
+	world, first := servedWorld(t)
+	second := world.issue()
+	newName := world.name + "-" + second
+	world.secretCluster[newName] = "cell-b"
+	seen := map[types.UID]bool{}
+	for range 8 {
+		world.report("Serving", "", nil)
+		world.sweep(1)
+		if uid := world.secretUID(newName); uid != "" {
+			seen[uid] = true
+		}
+		spec := world.request().Object["spec"].(map[string]any)
+		if spec["revision"] != int64(1) || spec["certificateRef"].(map[string]any)["revision"] != first {
+			t.Fatalf("request moved to a misplaced Secret: %v", spec)
+		}
+	}
+	if len(seen) < 2 || !slices.Contains(world.deletions, "hub/Secret/"+newName) {
+		t.Fatalf("misplaced Secret not re-delivered: %d incarnations, deletions %v", len(seen), world.deletions)
+	}
+	if records := world.records(); records["route-a"] != "A 192.0.2.10" {
+		t.Fatalf("misplacement touched DNS: %v", records)
+	}
+	world.requireReady(true, "previous revision still serving")
+
+	delete(world.secretCluster, newName)
+	world.report("Serving", "", nil)
+	world.sweep(3)
+	spec := world.request().Object["spec"].(map[string]any)
+	if spec["revision"] != int64(2) || spec["certificateRef"].(map[string]any)["name"] != newName {
+		t.Fatalf("placed Secret not delivered: %v", spec)
+	}
+	world.observe("Serving", "", nil)
+	world.sweep(3)
+	world.requireReady(true, "rotated after re-delivery")
+}
+
+// A delivered Secret that later moves off the request's member reads as
+// CertificateMissing there. That is re-delivered and never withdraws DNS,
+// however long it lasts.
+func TestDemandMisplacedSecretNeverWithdrawsDNS(t *testing.T) {
+	world, _ := servedWorld(t)
+	second := world.issue()
+	world.sweep(2)
+	newName := world.name + "-" + second
+	if spec := world.request().Object["spec"].(map[string]any); spec["revision"] != int64(2) {
+		t.Fatalf("rotation did not advance: %v", spec)
+	}
+	original := world.secretUID(newName)
+	world.reschedule(newName, "cell-b")
+	world.place()
+	for range 130 {
+		world.clock = world.clock.Add(time.Second)
+		world.report("CapacityVerified", "CertificateMissing", nil)
+		world.sweep(1)
+	}
+	if records := world.records(); records["route-a"] != "A 192.0.2.10" || records["route-aaaa"] != "AAAA 2001:db8::10" {
+		t.Fatalf("misplaced Secret withdrew DNS: %v", records)
+	}
+	if uid := world.secretUID(newName); uid == original || !slices.Contains(world.deletions, "hub/Secret/"+newName) {
+		t.Fatal("misplaced Secret not re-delivered")
+	}
+	if reason := meta.FindStatusCondition(world.endpoint().Status.Conditions, "Ready").Reason; reason != "CertificatePlacementPending" {
+		t.Fatalf("reason %s", reason)
+	}
+
+	// Back on the request's member, the new revision serves.
+	delete(world.secretCluster, newName)
+	world.sweep(3)
+	world.observe("Serving", "", nil)
+	world.sweep(3)
+	world.requireReady(true, "serving after re-delivery")
+
+	// A correctly placed Secret that the member still reports missing is a
+	// real fault and withdraws DNS after the window.
+	world.observe("CapacityVerified", "CertificateMissing", nil)
+	for range 130 {
+		world.clock = world.clock.Add(time.Second)
+		world.report("CapacityVerified", "CertificateMissing", nil)
+		world.sweep(1)
+	}
+	if records := world.records(); records["route-a"] != "" {
+		t.Fatalf("placed but missing certificate kept DNS: %v", records)
+	}
+}
+
+// Rotations the member never serves keep at most the served Secret, the
+// current one and the newest candidate, far below the eight-selector cap.
+func TestDemandUnservedRotationsPruneSecrets(t *testing.T) {
+	world, first := servedWorld(t)
+	servedName := world.name + "-" + first
+	var newest string
+	for round := range 10 {
+		newest = world.name + "-" + world.issue()
+		world.sweep(2)
+		world.report("CapacityVerified", "ProviderPending", nil)
+		world.sweep(1)
+		got := world.hubSecrets()
+		if len(got) > 3 || !slices.Contains(got, servedName) || !slices.Contains(got, newest) {
+			t.Fatalf("round %d: policy Secrets %v", round, got)
+		}
+		spec := world.request().Object["spec"].(map[string]any)
+		if spec["revision"] != int64(round+2) || spec["certificateRef"].(map[string]any)["name"] != newest {
+			t.Fatalf("round %d: request %v", round, spec)
+		}
+	}
+	if world.secretUID(servedName) == "" {
+		t.Fatal("served Secret pruned")
+	}
+	world.place()
+	world.observe("Serving", "", nil)
+	world.sweep(3)
+	world.requireReady(true, "newest serving")
+	if got := world.hubSecrets(); !slices.Equal(got, []string{newest}) {
+		t.Fatalf("policy after serving: %v", got)
 	}
 }

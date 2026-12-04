@@ -7,7 +7,6 @@ import (
 	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -85,7 +84,7 @@ func (s *Service) observeDemand(ctx context.Context, endpoint *connect.ConnectEn
 		return reset(fmt.Errorf("reservation changed during observation"))
 	}
 	now := s.now()
-	if snapshot.epoch != track.epoch {
+	if !track.epoch.continues(snapshot.epoch) {
 		track.epoch, track.since = snapshot.epoch, now
 		return nil
 	}
@@ -108,11 +107,22 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	}
 	now := s.now()
 	certificate, certificateErr := driver.Certificate(ctx, endpoint)
-	if certificateErr == nil && certificate.Revision != endpoint.Status.CertificateRevision {
-		if certificate.NotAfter.After(now.Add(s.Reconciler.ExpiryMargin)) {
-			return s.deliverDemandCertificate(ctx, endpoint, certificate)
-		}
+	if certificateErr == nil && certificate.Revision != endpoint.Status.CertificateRevision && !certificate.NotAfter.After(now.Add(s.Reconciler.ExpiryMargin)) {
 		certificateErr = fmt.Errorf("issued certificate is inside the expiry margin")
+	}
+	if certificateErr == nil {
+		if err := s.pruneDemandSecrets(ctx, endpoint, certificate.Revision); err != nil {
+			return err
+		}
+		if certificate.Revision != endpoint.Status.CertificateRevision {
+			// The request moves to a new Secret only once Karmada placed that
+			// Secret on the request's cluster; until then the current revision
+			// keeps serving and is observed below.
+			if advanced, err := s.deliverDemandCertificate(ctx, endpoint, certificate); err != nil || advanced {
+				return err
+			}
+			certificateErr = fmt.Errorf("issued certificate is not yet placed with the request")
+		}
 	}
 	if endpoint.Status.CertificateRevision == "" {
 		return s.demandNotReady(ctx, endpoint, "CertificatePending", certificateErr)
@@ -130,6 +140,17 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		reason := "ServingEvidencePending"
 		if state != nil && state.Revision == endpoint.Status.Revision {
 			reason = "NotServing"
+			if state.Reason == ReasonCertificateMissing {
+				// A Secret Karmada scheduled to another member reads as missing
+				// on the request's member, which still serves the previous
+				// certificate. That is a delivery fault: re-deliver, and never
+				// count it toward withdrawing DNS.
+				placed, err := s.currentSecretPlaced(ctx, endpoint, certificate, certificateErr)
+				if err != nil || !placed {
+					track.notServingSince = time.Time{}
+					return s.demandNotReady(ctx, endpoint, "CertificatePlacementPending", err)
+				}
+			}
 			if track.notServingSince.IsZero() {
 				track.notServingSince = now
 			}
@@ -154,10 +175,17 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	if err := driver.publishRoutes(ctx, endpoint, true); err != nil {
 		return s.demandNotReady(ctx, endpoint, "DNSPending", err)
 	}
-	pruneErr := s.pruneDemandSecrets(ctx, endpoint)
+	// In demand mode PreviousServing records the last revision the member
+	// reported Serving; its Secret is kept through later rotations until a
+	// newer revision serves.
+	served := endpoint.Status.PreviousServing
+	record := endpoint.Status.NotAfter != nil && (served == nil || served.Revision != endpoint.Status.Revision || served.CertificateRevision != endpoint.Status.CertificateRevision)
+	if record {
+		endpoint.Status.PreviousServing = &connect.ServingCertificate{Generation: endpoint.Generation, Revision: endpoint.Status.Revision, CertificateRevision: endpoint.Status.CertificateRevision, NotAfter: *endpoint.Status.NotAfter}
+	}
 	condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready")
 	fresh := condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == endpoint.Generation && endpoint.Status.VerifiedAt != nil && !endpoint.Status.VerifiedAt.After(now) && now.Sub(endpoint.Status.VerifiedAt.Time) < demandVerifyRefresh
-	if !fresh {
+	if !fresh || record {
 		setReady(endpoint, true, "Serving")
 		verified := metav1.NewTime(now)
 		endpoint.Status.VerifiedAt = &verified
@@ -165,21 +193,29 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 			return err
 		}
 	}
-	return pruneErr
+	return nil
+}
+
+// currentSecretPlaced checks, after the member reported the current Secret
+// missing, that Karmada placed it with the request. A misplaced Secret is
+// re-delivered when the issued certificate is still the current one.
+func (s *Service) currentSecretPlaced(ctx context.Context, endpoint *connect.ConnectEndpoint, certificate Certificate, certificateErr error) (bool, error) {
+	if certificateErr == nil && certificate.Revision == endpoint.Status.CertificateRevision {
+		return s.Demand.deliverPlacedSecret(ctx, endpoint, certificate)
+	}
+	placement, err := s.Demand.secretPlacement(ctx, endpoint, DemandSecretName(endpoint.Name, endpoint.Status.CertificateRevision))
+	return placement == placementMatched, err
 }
 
 // deliverDemandCertificate writes the issued certificate to the hub as an
-// immutable, content-addressed Secret placed by the request's policy, then
-// points the request at it under a higher revision.
-func (s *Service) deliverDemandCertificate(ctx context.Context, endpoint *connect.ConnectEndpoint, certificate Certificate) error {
+// immutable, content-addressed Secret placed by the request's policy. Only
+// once Karmada scheduled that Secret to exactly the request's cluster does it
+// point the request at it under a higher revision, and report true.
+func (s *Service) deliverDemandCertificate(ctx context.Context, endpoint *connect.ConnectEndpoint, certificate Certificate) (bool, error) {
 	driver := s.Demand
-	stored, _, err := driver.storedCertificate(ctx, endpoint, certificate.Revision)
-	if err != nil {
-		return err
-	}
-	secret := &corev1.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: metav1.ObjectMeta{Name: DemandSecretName(endpoint.Name, certificate.Revision), Namespace: driver.RuntimeNamespace, Annotations: map[string]string{certificateRevisionAnnotation: certificate.Revision}}, Type: corev1.SecretTypeTLS, Data: map[string][]byte{corev1.TLSCertKey: stored.Data[corev1.TLSCertKey], corev1.TLSPrivateKeyKey: stored.Data[corev1.TLSPrivateKeyKey]}}
-	if err := driver.ensureDeliverySecret(ctx, endpoint, secret); err != nil {
-		return err
+	placed, err := driver.deliverPlacedSecret(ctx, endpoint, certificate)
+	if err != nil || !placed {
+		return false, err
 	}
 	endpoint.Status.Revision++
 	endpoint.Status.CertificateRevision = certificate.Revision
@@ -188,26 +224,50 @@ func (s *Service) deliverDemandCertificate(ctx context.Context, endpoint *connec
 	endpoint.Status.VerifiedAt = nil
 	setReady(endpoint, false, "ServingPending")
 	if err := s.Reconciler.Project.Status().Update(ctx, endpoint); err != nil {
-		return err
+		return true, err
 	}
-	return driver.syncDemand(ctx, endpoint)
+	return true, driver.syncDemand(ctx, endpoint)
 }
 
-// pruneDemandSecrets removes superseded certificate Secrets from the hub once
-// the current revision is reflected as Serving; the next sweep drops them
-// from the policy.
-func (s *Service) pruneDemandSecrets(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
-	current := DemandSecretName(endpoint.Name, endpoint.Status.CertificateRevision)
-	for _, name := range secretNames(endpoint) {
-		if name == current {
-			continue
-		}
-		secret := &corev1.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: metav1.ObjectMeta{Namespace: s.Demand.RuntimeNamespace, Name: name}}
-		if _, err := s.Demand.removeHubSecret(ctx, endpoint, secret); err != nil {
-			return err
+// pruneDemandSecrets keeps at most three certificate Secrets on the hub: the
+// one the request points at, the newest issued candidate, and the last one
+// reported Serving (or, before any report, the newest other one). Hub
+// admission caps a policy at eight selectors, so repeated rotations that never
+// serve must not accumulate Secrets.
+func (s *Service) pruneDemandSecrets(ctx context.Context, endpoint *connect.ConnectEndpoint, candidate string) error {
+	keep := map[string]bool{DemandSecretName(endpoint.Name, candidate): true}
+	if endpoint.Status.CertificateRevision != "" {
+		keep[DemandSecretName(endpoint.Name, endpoint.Status.CertificateRevision)] = true
+	}
+	served := endpoint.Status.PreviousServing
+	if served != nil && served.CertificateRevision != "" && served.Revision <= endpoint.Status.Revision {
+		keep[DemandSecretName(endpoint.Name, served.CertificateRevision)] = true
+	} else {
+		// secretNames lists the newest receipt first.
+		for _, name := range secretNames(endpoint) {
+			if !keep[name] {
+				keep[name] = true
+				break
+			}
 		}
 	}
-	return nil
+	removed := false
+	for _, name := range secretNames(endpoint) {
+		if keep[name] {
+			continue
+		}
+		done, err := s.Demand.removeHubSecret(ctx, endpoint, hubSecret(s.Demand.RuntimeNamespace, name))
+		if err != nil {
+			return err
+		}
+		removed = removed || done
+	}
+	if !removed {
+		return nil
+	}
+	// Drop the removed Secrets from the policy now, so the policy still
+	// matches its receipt when evidence is read later in this sweep.
+	return s.Demand.syncDemand(ctx, endpoint)
 }
 
 func (s *Service) demandNotReady(ctx context.Context, endpoint *connect.ConnectEndpoint, reason string, cause error) error {
@@ -236,6 +296,7 @@ func (s *Service) drainDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		endpoint.Status.Revision++
 		endpoint.Status.CertificateRevision = ""
 		endpoint.Status.NotAfter = nil
+		endpoint.Status.PreviousServing = nil
 		started := metav1.NewTime(now)
 		endpoint.Status.WithdrawnAt = &started
 		endpoint.Status.VerifiedAt = nil

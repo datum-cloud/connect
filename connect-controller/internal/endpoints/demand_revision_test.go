@@ -69,3 +69,56 @@ func TestDemandRequestRevisionRecovers(t *testing.T) {
 		t.Fatalf("foreign identity change accepted: %v", err)
 	}
 }
+
+// A hub request whose revision is ahead of the reservation was written by
+// someone else; the controller must not move it back.
+func TestDemandRequestRevisionAheadIsNotUpdated(t *testing.T) {
+	ctx := context.Background()
+	store := resourceClient(t)
+	endpoint, err := reserve(ctx, store, "service", "example.test", connect.ConnectEndpointSpec{CustomerProject: "tenant", CustomerProjectUID: "p", GatewayUID: "g", GatewayNamespace: "default", GatewayName: "gw", Metro: "west"}, demandScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := resourceClient(t).(client.WithWatch)
+	var requestUpdates int
+	hub := interceptor.NewClient(base, interceptor.Funcs{Update: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		if obj.GetObjectKind().GroupVersionKind() == demandGVK {
+			requestUpdates++
+		}
+		return target.Update(ctx, obj, opts...)
+	}})
+	driver := &KubernetesDriver{Project: store, Karmada: hub, RuntimeNamespace: CellNamespace}
+	if err := driver.syncDemand(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	endpoint.Status.Revision, endpoint.Status.CertificateRevision = 1, strings.Repeat("c", 64)
+	if err := store.Status().Update(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	if err := driver.syncDemand(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	request := object(demandGVK, CellNamespace, endpoint.Name)
+	if err := base.Get(ctx, client.ObjectKeyFromObject(request), request); err != nil {
+		t.Fatal(err)
+	}
+	if err := unstructured.SetNestedField(request.Object, int64(5), "spec", "revision"); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.Update(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	requestUpdates = 0
+	if err := driver.syncDemand(ctx, endpoint); err == nil || !strings.Contains(err.Error(), "ahead of the reservation") {
+		t.Fatalf("revision-ahead request accepted: %v", err)
+	}
+	if requestUpdates != 0 {
+		t.Fatalf("sent %d request updates for a revision-ahead request", requestUpdates)
+	}
+	if err := base.Get(ctx, client.ObjectKeyFromObject(request), request); err != nil {
+		t.Fatal(err)
+	}
+	if revision, _, _ := unstructured.NestedInt64(request.Object, "spec", "revision"); revision != 5 {
+		t.Fatalf("hub revision moved back to %d", revision)
+	}
+}
