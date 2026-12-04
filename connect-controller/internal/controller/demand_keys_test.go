@@ -160,6 +160,9 @@ type keyWorld struct {
 	*demandWorld
 	hook *keyLua
 	vpc  endpoints.VPCRef
+	// mutateMember alters the cell's copy of a key before its status is
+	// reflected, to model a report about something other than the hub key.
+	mutateMember func(*unstructured.Unstructured)
 }
 
 var (
@@ -313,6 +316,9 @@ func (world *keyWorld) placeKey(key *unstructured.Unstructured, cluster string, 
 	member.SetAnnotations(map[string]string{bindingapi.ResourceTemplateUIDAnnotation: string(key.GetUID())})
 	if status != nil {
 		member.Object["status"] = status
+	}
+	if world.mutateMember != nil {
+		world.mutateMember(member)
 	}
 	binding.Status.AggregatedStatus = []bindingapi.AggregatedStatusItem{{ClusterName: cluster, Applied: true, Status: &runtime.RawExtension{Raw: world.hook.reflect(member)}}}
 	if err := world.hubRaw.Create(world.ctx, binding); err != nil {
@@ -606,4 +612,53 @@ func equalJSON(left, right any) bool {
 	a, errA := json.Marshal(left)
 	b, errB := json.Marshal(right)
 	return errA == nil && errB == nil && string(a) == string(b)
+}
+
+// A cell report that describes a different key than the one on the hub is
+// never trusted: a stale source UID, public key, endpoint, VPC, routes or
+// enabled flag, or a prefix that is not a canonical /96, keeps the binding
+// not Ready.
+func TestDemandKeyRejectsStaleCellReports(t *testing.T) {
+	world := newKeyWorld(t)
+	world.sweep(1)
+	world.bind("laptop-default", "laptop")
+	key := world.keyNamed(laptopKey)
+	spec := func(member *unstructured.Unstructured) map[string]any { return member.Object["spec"].(map[string]any) }
+	withPrefix := func(prefix string) func(*unstructured.Unstructured) {
+		return func(member *unstructured.Unstructured) { member.Object["status"].(map[string]any)["prefix"] = prefix }
+	}
+	for name, mutate := range map[string]func(*unstructured.Unstructured){
+		"source UID": func(member *unstructured.Unstructured) {
+			member.SetAnnotations(map[string]string{bindingapi.ResourceTemplateUIDAnnotation: "an-earlier-key"})
+		},
+		"public key": func(member *unstructured.Unstructured) { spec(member)["publicKey"] = phoneKey },
+		"endpoint": func(member *unstructured.Unstructured) {
+			spec(member)["endpointRef"] = map[string]any{"name": "another-endpoint"}
+		},
+		"VPC namespace": func(member *unstructured.Unstructured) {
+			spec(member)["vpcRef"] = map[string]any{"namespace": "ns-other", "name": world.vpc.Name}
+		},
+		"VPC name": func(member *unstructured.Unstructured) {
+			spec(member)["vpcRef"] = map[string]any{"namespace": world.vpc.Namespace, "name": "other-dfw"}
+		},
+		"routes":         func(member *unstructured.Unstructured) { spec(member)["routes"] = []any{"fd00:dead::/48"} },
+		"enabled":        func(member *unstructured.Unstructured) { spec(member)["enabled"] = false },
+		"no prefix":      withPrefix(""),
+		"IPv4 prefix":    withPrefix("10.0.0.0/8"),
+		"wide prefix":    withPrefix("fd20:0:4c::/64"),
+		"unmasked /96":   withPrefix("fd20:0:4c:0:ff00:1:0:1/96"),
+		"garbage prefix": withPrefix("not-a-prefix"),
+	} {
+		world.mutateMember = mutate
+		world.placeKey(key, "cell-a", galacticStatus(true, "Authorized", 4))
+		binding := world.reconcile("laptop-default")
+		if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != endpoints.ReasonAuthorizationPending || binding.Status.Transport != nil || binding.Status.NetworkPlan != nil {
+			t.Fatalf("stale %s accepted: %+v", name, binding.Status)
+		}
+	}
+	world.mutateMember = nil
+	world.placeKey(key, "cell-a", galacticStatus(true, "Authorized", 4))
+	if condition := readyCondition(world.reconcile("laptop-default")); condition == nil || condition.Status != metav1.ConditionTrue {
+		t.Fatalf("matching report not accepted: %+v", condition)
+	}
 }
