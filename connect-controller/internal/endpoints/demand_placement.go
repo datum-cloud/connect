@@ -3,6 +3,8 @@ package endpoints
 import (
 	"context"
 	"slices"
+	"sync"
+	"time"
 
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
@@ -92,6 +94,7 @@ func (d *KubernetesDriver) secretPlacement(ctx context.Context, endpoint *connec
 // request's cluster. A Secret scheduled elsewhere is re-delivered: Secrets are
 // create-only and immutable, so it is deleted (with UID and resourceVersion
 // preconditions) and created again, and Karmada schedules the new one afresh.
+// Re-delivery of one Secret backs off from 5 seconds to 5 minutes.
 func (d *KubernetesDriver) deliverPlacedSecret(ctx context.Context, endpoint *connect.ConnectEndpoint, certificate Certificate) (bool, error) {
 	name := DemandSecretName(endpoint.Name, certificate.Revision)
 	// A delete confirmed in an earlier round leaves a Created receipt for an
@@ -121,7 +124,14 @@ func (d *KubernetesDriver) deliverPlacedSecret(ctx context.Context, endpoint *co
 		return false, err
 	}
 	if placement == placementMatched {
+		d.secretRetries.reset(name)
 		return true, nil
+	}
+	// Re-delivery resends the private key and Karmada may choose the same
+	// cluster again, so each Secret is re-delivered on a capped backoff. Until
+	// then the misplaced Secret stays where it is, unused.
+	if !d.secretRetries.due(name, d.Now()) {
+		return false, nil
 	}
 	// The Secret has no finalizer, so the second pass normally confirms the
 	// delete and closes the receipt in this round.
@@ -137,4 +147,48 @@ func (d *KubernetesDriver) deliverPlacedSecret(ctx context.Context, endpoint *co
 		}
 	}
 	return false, nil
+}
+
+const (
+	secretRetryBase = 5 * time.Second
+	secretRetryCap  = 5 * time.Minute
+)
+
+// secretRetries is the process-local backoff for re-delivering Secrets that
+// Karmada scheduled away from their request. A restart only makes the next
+// re-delivery immediate. The zero value is ready to use.
+type secretRetries struct {
+	mu    sync.Mutex
+	state map[string]secretRetry
+}
+
+type secretRetry struct {
+	attempts int
+	next     time.Time
+}
+
+// due reports whether the named Secret may be re-delivered now and, if so,
+// schedules the attempt after it.
+func (retries *secretRetries) due(name string, now time.Time) bool {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	retry := retries.state[name]
+	if now.Before(retry.next) {
+		return false
+	}
+	delay := secretRetryCap
+	if retry.attempts < 6 {
+		delay = secretRetryBase << retry.attempts
+	}
+	if retries.state == nil {
+		retries.state = map[string]secretRetry{}
+	}
+	retries.state[name] = secretRetry{attempts: retry.attempts + 1, next: now.Add(delay)}
+	return true
+}
+
+func (retries *secretRetries) reset(name string) {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	delete(retries.state, name)
 }

@@ -70,6 +70,7 @@ type demandWorld struct {
 	memberCreated            time.Time
 	deletions                []string
 	issued                   map[string][]byte
+	issuedKeys               map[string][]byte
 	// member is the request as last dispatched to cell-a; secretCluster
 	// steers where the simulated scheduler places each Secret (default cell-a).
 	member        *unstructured.Unstructured
@@ -78,7 +79,7 @@ type demandWorld struct {
 
 func newDemandWorld(t *testing.T) *demandWorld {
 	t.Helper()
-	world := &demandWorld{t: t, ctx: context.Background(), clock: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC), issued: map[string][]byte{}, secretCluster: map[string]string{}}
+	world := &demandWorld{t: t, ctx: context.Background(), clock: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC), issued: map[string][]byte{}, issuedKeys: map[string][]byte{}, secretCluster: map[string]string{}}
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, connectv1alpha1.AddToScheme, bindingapi.AddToScheme} {
 		if err := add(scheme); err != nil {
@@ -313,6 +314,7 @@ func (world *demandWorld) issue() string {
 	uid := sha256.Sum256([]byte(certificate.GetUID()))
 	stored := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "certificates", Name: "tc-" + hex.EncodeToString(uid[:16]), Labels: map[string]string{"certificates.miloapis.com/upstream-uid": string(certificate.GetUID())}}, Type: corev1.SecretTypeTLS, Data: map[string][]byte{corev1.TLSCertKey: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: private})}}
 	world.issued[revision] = stored.Data[corev1.TLSCertKey]
+	world.issuedKeys[revision] = stored.Data[corev1.TLSPrivateKeyKey]
 	if err := world.certificates.Get(world.ctx, client.ObjectKeyFromObject(stored), &corev1.Secret{}); apierrors.IsNotFound(err) {
 		err = world.certificates.Create(world.ctx, stored)
 		if err != nil {
@@ -608,7 +610,7 @@ func TestDemandGatewayServesOnlyOnReflectedEvidence(t *testing.T) {
 	if err := world.hubGet(secret); err != nil {
 		t.Fatal("certificate not delivered to the hub", err)
 	}
-	if secret.Type != corev1.SecretTypeTLS || secret.Annotations["masque.galactic.datumapis.com/certificate-revision"] != revision || string(secret.Data[corev1.TLSCertKey]) != string(world.issued[revision]) {
+	if secret.Type != corev1.SecretTypeTLS || secret.Annotations["masque.galactic.datumapis.com/certificate-revision"] != revision || string(secret.Data[corev1.TLSCertKey]) != string(world.issued[revision]) || string(secret.Data[corev1.TLSPrivateKeyKey]) != string(world.issuedKeys[revision]) || len(secret.Data) != 2 {
 		t.Fatalf("delivered Secret differs: %+v", secret.ObjectMeta)
 	}
 	if got := world.hubSecrets(); !slices.Equal(got, []string{secretName}) {
@@ -828,7 +830,9 @@ func TestDemandRotationWaitsForSecretPlacement(t *testing.T) {
 	}
 	world.requireReady(true, "previous revision still serving")
 
+	// The next re-delivery, after its backoff, lands with the request.
 	delete(world.secretCluster, newName)
+	world.clock = world.clock.Add(30 * time.Second)
 	world.report("Serving", "", nil)
 	world.sweep(3)
 	spec := world.request().Object["spec"].(map[string]any)
@@ -864,6 +868,11 @@ func TestDemandMisplacedSecretNeverWithdrawsDNS(t *testing.T) {
 	}
 	if uid := world.secretUID(newName); uid == original || !slices.Contains(world.deletions, "hub/Secret/"+newName) {
 		t.Fatal("misplaced Secret not re-delivered")
+	}
+	// Re-delivery backs off (5s, 10s, 20s, 40s, 80s), so 130 seconds resend
+	// the private key at most six times, not on every sweep.
+	if resent := countOf(world.deletions, "hub/Secret/"+newName); resent < 2 || resent > 6 {
+		t.Fatalf("misplaced Secret re-delivered %d times in 130s", resent)
 	}
 	if reason := meta.FindStatusCondition(world.endpoint().Status.Conditions, "Ready").Reason; reason != "CertificatePlacementPending" {
 		t.Fatalf("reason %s", reason)
@@ -919,4 +928,14 @@ func TestDemandUnservedRotationsPruneSecrets(t *testing.T) {
 	if got := world.hubSecrets(); !slices.Equal(got, []string{newest}) {
 		t.Fatalf("policy after serving: %v", got)
 	}
+}
+
+func countOf(values []string, want string) int {
+	count := 0
+	for _, value := range values {
+		if value == want {
+			count++
+		}
+	}
+	return count
 }
