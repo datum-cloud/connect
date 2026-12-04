@@ -286,8 +286,10 @@ func retireDemandEndpoints(ctx context.Context, cell client.Client, wanted map[t
 			}
 		}
 		if endpoint.GetDeletionTimestamp() == nil {
-			uid := endpoint.GetUID()
-			result = errors.Join(result, client.IgnoreNotFound(cell.Delete(ctx, endpoint, client.Preconditions{UID: &uid})))
+			// Pin the delete to the disabled state just acknowledged: a
+			// concurrent re-enable changes the resourceVersion and fails it.
+			uid, version := endpoint.GetUID(), endpoint.GetResourceVersion()
+			result = errors.Join(result, client.IgnoreNotFound(cell.Delete(ctx, endpoint, client.Preconditions{UID: &uid, ResourceVersion: &version})))
 		}
 	}
 	return result

@@ -3,6 +3,8 @@ package hubrbac_test
 import (
 	"os"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	rbac "k8s.io/api/rbac/v1"
@@ -38,7 +40,23 @@ func TestDemandHubRoles(t *testing.T) {
 		rule("connect.datumapis.com", "gatewayprovisioningrequests", "get", "create", "update", "delete"),
 		rule("policy.karmada.io", "propagationpolicies", "get", "create", "update", "delete"),
 		rule("", "secrets", "get", "create", "delete"),
+		rule("work.karmada.io", "resourcebindings", "list"),
 	}) {
 		t.Fatalf("unexpected runtime permissions: %+v", runtime)
+	}
+	// Works embed every propagated manifest, including private keys, so the
+	// demand identity reads member status only from its own bindings.
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifests []string
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".yaml") {
+			manifests = append(manifests, entry.Name())
+		}
+	}
+	if !slices.Equal(manifests, []string{"kustomization.yaml", "presence.yaml", "runtime.yaml"}) {
+		t.Fatalf("unexpected hub roles: %v", manifests)
 	}
 }

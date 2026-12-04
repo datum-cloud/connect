@@ -16,3 +16,6 @@ rules:
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get, create, delete]
+  - apiGroups: [work.karmada.io]
+    resources: [resourcebindings]
+    verbs: [list]

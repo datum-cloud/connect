@@ -11,10 +11,14 @@ import (
 	"sort"
 	"time"
 
+	policyapi "github.com/karmada-io/api/policy/v1alpha1"
+	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/controller"
 	"go.datum.net/connect-controller/internal/endpointprobe"
 	"go.datum.net/connect-controller/internal/endpoints"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
@@ -77,8 +81,17 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		if options.Enabled || options.ConfigFile != "" || options.CredentialAddress != "" {
 			return nil, fmt.Errorf("gateway-demand cannot use legacy managed endpoints, endpoint-config, or a credential broker")
 		}
-		if options.ProjectConfig == "" || options.Namespace == "" || options.Domain == "" || options.KarmadaConfig == "" || options.RuntimeNamespace == "" {
-			return nil, fmt.Errorf("gateway-demand requires the service Project, namespace, domain, Karmada hub, and runtime namespace")
+		if options.ProbeCA != "" || options.ProbeCertificate != "" || options.ProbeKey != "" || options.WithdrawalProviderKey != "" || options.WithdrawalReceipt != "" || options.CertificateWriterUID != "" {
+			return nil, fmt.Errorf("gateway-demand cannot use probe, staging withdrawal, or writer-bound certificate flags")
+		}
+		if !options.OrdinaryDNS01 {
+			return nil, fmt.Errorf("gateway-demand requires endpoint-ordinary-dns01")
+		}
+		if options.RuntimeNamespace != endpoints.CellNamespace {
+			return nil, fmt.Errorf("gateway-demand requires runtime namespace %s, the only namespace the cell agent serves", endpoints.CellNamespace)
+		}
+		if options.ProjectConfig == "" || options.Namespace == "" || options.Domain == "" || options.Zone == "" || options.KarmadaConfig == "" || options.CertificateConfig == "" || options.CertificateNamespace == "" {
+			return nil, fmt.Errorf("gateway-demand requires the service Project, namespace, domain, zone, Karmada hub, and certificate store flags")
 		}
 		writerConfig, err := serviceProjectWriterConfig(options.ProjectConfig, options.Namespace)
 		if err != nil {
@@ -92,11 +105,24 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		if err != nil {
 			return nil, err
 		}
-		hub, err := client.NewWithWatch(hubConfig, client.Options{Scheme: scheme})
+		hubTypes, err := demandHubScheme()
 		if err != nil {
 			return nil, err
 		}
-		service := &endpoints.Service{Demand: &endpoints.KubernetesDriver{Project: project, Karmada: hub, RuntimeNamespace: options.RuntimeNamespace}, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
+		hub, err := client.NewWithWatch(hubConfig, client.Options{Scheme: hubTypes})
+		if err != nil {
+			return nil, err
+		}
+		certificateConfig, err := restConfig(options.CertificateConfig)
+		if err != nil {
+			return nil, err
+		}
+		certificates, err := client.New(certificateConfig, client.Options{Scheme: scheme})
+		if err != nil {
+			return nil, err
+		}
+		driver := &endpoints.KubernetesDriver{Project: project, Karmada: hub, Certificates: certificates, CertificateNamespace: options.CertificateNamespace, RuntimeNamespace: options.RuntimeNamespace, Zone: options.Zone, Domain: options.Domain, Now: time.Now}
+		service := &endpoints.Service{Demand: driver, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now, ExpiryMargin: 5 * time.Minute}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
 		service.PresenceNetworks = controller.GatewayPresenceNetworks
 		if err := registerEndpointService(mgr, service); err != nil {
 			return nil, err
@@ -208,6 +234,19 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		return nil, err
 	}
 	return service, nil
+}
+
+// demandHubScheme adds the Karmada types the demand sweep reads (policies and
+// bindings) to the controller's types for the hub client. It has no Work or
+// Cluster types: the demand identity reads neither.
+func demandHubScheme() (*runtime.Scheme, error) {
+	hub := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, connect.AddToScheme, bindingapi.AddToScheme, policyapi.AddToScheme} {
+		if err := add(hub); err != nil {
+			return nil, err
+		}
+	}
+	return hub, nil
 }
 
 func registerEndpointService(mgr mcmanager.Manager, service *endpoints.Service) error {

@@ -31,7 +31,7 @@ func (readers capacityReaders) monitorCandidates(ctx context.Context, key client
 			return err
 		}
 		now := timerClock.Now()
-		if previous != snapshot.epoch {
+		if !previous.continues(snapshot.epoch) {
 			previous = snapshot.epoch
 			since = now
 		} else {

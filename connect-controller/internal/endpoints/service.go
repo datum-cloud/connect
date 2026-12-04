@@ -109,6 +109,7 @@ type Service struct {
 	Domain           string
 	Capacity         []Capacity
 	Provision        bool
+	tracker          demandTracker
 }
 
 func (s *Service) Sync(ctx context.Context, customer client.Client, projectName string, gateway *connect.ConnectGateway, locations map[string]string) error {
@@ -158,6 +159,7 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 		}
 	}
 	desired := map[string]*connect.ConnectEndpoint{}
+	fenced := map[string]bool{}
 	for _, metro := range metros {
 		key := client.ObjectKey{Namespace: s.Namespace, Name: Name(string(project.GetUID()), string(gateway.UID), metro)}
 		endpoint := &connect.ConnectEndpoint{}
@@ -170,6 +172,12 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 		}
 		if endpoint.Annotations[allocationScopeAnnotation] != scope || endpoint.Spec.Metro != metro || endpoint.Spec.CustomerProjectUID != string(project.GetUID()) || endpoint.Spec.GatewayUID != string(gateway.UID) || endpoint.Spec.CustomerProject != projectName || endpoint.Spec.GatewayNamespace != gateway.Namespace || endpoint.Spec.GatewayName != gateway.Name {
 			return fmt.Errorf("reservation %s does not match requested Location identity", endpoint.Name)
+		}
+		if s.Demand != nil && endpoint.Spec.Lifecycle == "Retired" && endpoint.Status.CertificateRef.Name != "" {
+			// Demand mode has no authoritative DNS withdrawal evidence, so a
+			// hostname that was ever certified or published is never reused.
+			fenced[metro] = true
+			continue
 		}
 		if endpoint.Spec.Lifecycle == "Retired" && endpoint.Status.CleanupStep == "Retired" && s.Provision {
 			drained := true
@@ -218,9 +226,15 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 		placement.Status.AssignmentRef = ""
 		placement.Status.Hostname = ""
 		placement.Status.Metro = locations[placement.Spec.LocationRef]
+		if fenced[placement.Status.Metro] {
+			condition.Reason = "HostnameRetired"
+			condition.Message = "the Location's retired hostname is never reused; recreate the gateway to serve it again"
+		}
 		if endpoint != nil {
 			placement.Status.Hostname = endpoint.Spec.Hostname
-			if s.Demand == nil && Ready(endpoint, s.Reconciler.Now(), s.Reconciler.ExpiryMargin) {
+			// In demand mode the endpoint is Ready only on fresh reflected
+			// Serving evidence for its current revision and certificate.
+			if Ready(endpoint, s.Reconciler.Now(), s.Reconciler.ExpiryMargin) {
 				condition.Status = metav1.ConditionTrue
 				condition.Reason = "EndpointReady"
 				condition.Message = "managed endpoint verified"
@@ -269,7 +283,7 @@ func (s *Service) Sweep(ctx context.Context) error {
 					log.FromContext(ctx).Error(err, "withdraw network presence")
 				}
 			}
-			if err := s.Demand.syncDemand(ctx, endpoint); err != nil {
+			if err := s.syncDemandEndpoint(ctx, endpoint); err != nil {
 				log.FromContext(ctx).Error(err, "sync gateway demand", "endpoint", endpoint.Name)
 			}
 			if s.PresenceNetworks != nil && endpoint.Spec.Lifecycle == "Active" {
@@ -290,6 +304,27 @@ func (s *Service) Sweep(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (s *Service) syncDemandEndpoint(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	switch endpoint.Spec.Lifecycle {
+	case "Active":
+		return s.serveDemand(ctx, endpoint)
+	case "Deleting":
+		drained, err := s.drainDemand(ctx, endpoint)
+		if err != nil || !drained {
+			return err
+		}
+		if err := s.Demand.syncDemand(ctx, endpoint); err != nil {
+			return err
+		}
+		if endpoint.Spec.Lifecycle == "Retired" {
+			s.tracker.forget(endpoint.UID)
+		}
+		return nil
+	default:
+		return s.Demand.syncDemand(ctx, endpoint)
+	}
 }
 
 func (s *Service) ownerGone(ctx context.Context, endpoint *connect.ConnectEndpoint) (bool, error) {

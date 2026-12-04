@@ -237,7 +237,7 @@ func (d *KubernetesDriver) ensureDeliverySecret(ctx context.Context, endpoint *c
 		if err := d.prepareDelivery(ctx, endpoint, desired); err != nil {
 			return err
 		}
-		if err := d.applyPolicy(ctx, endpoint); err != nil {
+		if err := d.deliveryPolicy(ctx, endpoint); err != nil {
 			return err
 		}
 		if err := d.Karmada.Create(ctx, desired); err != nil {
@@ -245,10 +245,22 @@ func (d *KubernetesDriver) ensureDeliverySecret(ctx context.Context, endpoint *c
 		}
 		return d.rememberDelivery(ctx, endpoint, desired)
 	}
-	if current.Type != desired.Type || !reflect.DeepEqual(current.Data, desired.Data) || current.Annotations["masque.galactic.datumapis.com/certificate-revision"] != endpoint.Status.CertificateRevision {
+	revision := desired.Annotations[certificateRevisionAnnotation]
+	if revision == "" || current.Type != desired.Type || !reflect.DeepEqual(current.Data, desired.Data) || current.Annotations[certificateRevisionAnnotation] != revision {
 		return fmt.Errorf("immutable certificate delivery differs")
 	}
 	return d.rememberDelivery(ctx, endpoint, current)
+}
+
+// deliveryPolicy places a planned Secret before it is created: the managed
+// path pins the selected cell, while demand reuses the request's own
+// label-spread policy so the Secret follows the request to one member.
+func (d *KubernetesDriver) deliveryPolicy(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	if endpoint.Annotations[allocationScopeAnnotation] == demandScope {
+		_, policy := demandChildren(endpoint, d.RuntimeNamespace)
+		return d.ensureDemandChild(ctx, endpoint, policy)
+	}
+	return d.applyPolicy(ctx, endpoint)
 }
 
 func (d *KubernetesDriver) removeDeliveryResource(ctx context.Context, endpoint *connect.ConnectEndpoint, resource client.Object) (bool, error) {

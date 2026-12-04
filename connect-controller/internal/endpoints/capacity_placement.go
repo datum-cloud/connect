@@ -6,9 +6,7 @@ import (
 	"fmt"
 	"reflect"
 
-	clusterapi "github.com/karmada-io/api/cluster/v1alpha1"
 	policyapi "github.com/karmada-io/api/policy/v1alpha1"
-	workapi "github.com/karmada-io/api/work/v1alpha1"
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -19,13 +17,49 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-type capacityReaders struct{ reservations, locations, hub client.Reader }
+type capacityReaders struct {
+	reservations, locations, hub client.Reader
+	// deleting also resolves reservations that are draining, so cleanup can
+	// read the member's report on the disabled revision.
+	deleting bool
+}
 
 type placementEpoch struct {
-	reservation, source, policy, binding, cluster, location, work types.UID
-	bindingGeneration, workGeneration                             int64
-	reservationGeneration, sourceGeneration, policyGeneration     int64
-	clusterVersion, locationVersion, policyID, bindingID, workID  string
+	reservation, source, policy, binding, location                               types.UID
+	reservationGeneration, sourceGeneration, policyGeneration, bindingGeneration int64
+	cluster, locationVersion, policyID, bindingID                                string
+	// incarnation is the Work and member object identity. Without Work access
+	// it is known only from the reflected evidence itself, which the bare
+	// Pending reflection does not carry.
+	incarnation string
+}
+
+func incarnation(work, member string) string {
+	if work == "" || member == "" {
+		return ""
+	}
+	return work + "/" + member
+}
+
+// continues reports whether current is the epoch tracked so far. A tracked
+// epoch without a known incarnation adopts the first one reported, and a
+// Pending gap keeps the tracked one; any other change, including a new Work
+// or member object, starts a new epoch.
+func (tracked *placementEpoch) continues(current placementEpoch) bool {
+	known := tracked.incarnation
+	if known == "" {
+		known = current.incarnation
+	}
+	if current.incarnation != "" && current.incarnation != known {
+		return false
+	}
+	left, right := *tracked, current
+	left.incarnation, right.incarnation = "", ""
+	if left != right {
+		return false
+	}
+	tracked.incarnation = known
+	return true
 }
 
 type placementSnapshot struct {
@@ -55,10 +89,11 @@ func (readers capacityReaders) read(ctx context.Context, key client.ObjectKey) (
 	if err := readers.reservations.Get(ctx, key, endpoint); err != nil {
 		return nil, err
 	}
-	if endpoint.UID == "" || endpoint.DeletionTimestamp != nil || endpoint.Spec.Lifecycle != "Active" || endpoint.Annotations[allocationScopeAnnotation] != demandScope || endpoint.Spec.Assignment.Cell != "" || endpoint.Status.CertificateRef.Name != "" || endpoint.Name != Name(endpoint.Spec.CustomerProjectUID, endpoint.Spec.GatewayUID, endpoint.Spec.Metro) {
+	active := endpoint.Spec.Lifecycle == "Active" || (readers.deleting && endpoint.Spec.Lifecycle == "Deleting")
+	if endpoint.UID == "" || endpoint.DeletionTimestamp != nil || !active || endpoint.Annotations[allocationScopeAnnotation] != demandScope || endpoint.Name != Name(endpoint.Spec.CustomerProjectUID, endpoint.Spec.GatewayUID, endpoint.Spec.Metro) {
 		return nil, fmt.Errorf("inactive demand reservation")
 	}
-	source, policy := demandChildren(endpoint, "masque-system")
+	source, policy := demandChildren(endpoint, CellNamespace)
 	for _, child := range []*unstructured.Unstructured{source, policy} {
 		desired := child.DeepCopy()
 		if err := readers.hub.Get(ctx, client.ObjectKeyFromObject(desired), child); err != nil {
@@ -105,13 +140,6 @@ func (readers capacityReaders) read(ctx context.Context, key client.ObjectKey) (
 	if cell == "" || bindingID == "" {
 		return nil, fmt.Errorf("missing binding identity")
 	}
-	cluster := new(clusterapi.Cluster)
-	if err := readers.hub.Get(ctx, client.ObjectKey{Name: cell}, cluster); err != nil {
-		return nil, err
-	}
-	if cluster.UID == "" || cluster.ResourceVersion == "" || cluster.DeletionTimestamp != nil || len(cluster.Spec.Taints) != 0 || !uniqueTrueCondition(cluster.Status.Conditions, clusterapi.ClusterConditionReady) || cluster.Labels["infra.datum.net/gateways"] != "enabled" || cluster.Labels["topology.datum.net/location"] != endpoint.Spec.Metro {
-		return nil, fmt.Errorf("selected Cluster ineligible")
-	}
 	location := object(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", endpoint.Spec.Metro)
 	if err := readers.locations.Get(ctx, client.ObjectKeyFromObject(location), location); err != nil {
 		return nil, err
@@ -119,44 +147,32 @@ func (readers capacityReaders) read(ctx context.Context, key client.ObjectKey) (
 	if location.GetUID() == "" || location.GetResourceVersion() == "" || location.GetDeletionTimestamp() != nil {
 		return nil, fmt.Errorf("inactive Location")
 	}
-	works := new(workapi.WorkList)
-	if err := readers.hub.List(ctx, works, client.MatchingLabels{bindingapi.ResourceBindingPermanentIDLabel: bindingID}); err != nil {
-		return nil, err
+	// Karmada's binding status controller copies each live Work's reflected
+	// manifest status (the interpreter's ReflectStatus output) into
+	// aggregatedStatus, naming the cluster from the Work's execution namespace.
+	// Reading it here keeps the demand identity away from Works, which embed
+	// every propagated manifest, private keys included.
+	if len(binding.Status.AggregatedStatus) != 1 {
+		return nil, fmt.Errorf("expected exactly one reflected cluster status")
 	}
-	if len(works.Items) != 1 {
-		return nil, fmt.Errorf("expected exactly one bound Work")
+	item := binding.Status.AggregatedStatus[0]
+	if item.ClusterName != cell || !item.Applied {
+		return nil, fmt.Errorf("status not applied on the selected cluster")
 	}
-	work := &works.Items[0]
-	if cluster.CreationTimestamp.IsZero() || !work.CreationTimestamp.After(cluster.CreationTimestamp.Time) {
-		return nil, fmt.Errorf("Work predates the selected Cluster incarnation")
-	}
-	workID := work.Labels[bindingapi.WorkPermanentIDLabel]
-	if workID == "" || work.UID == "" || work.Generation <= 0 || work.Namespace != "karmada-es-"+cell || work.Annotations[bindingapi.ResourceBindingNameAnnotationKey] != binding.Name || work.Annotations[bindingapi.ResourceBindingNamespaceAnnotationKey] != binding.Namespace || work.DeletionTimestamp != nil || work.Spec.SuspendDispatching != nil && *work.Spec.SuspendDispatching || len(work.Spec.Workload.Manifests) != 1 || !uniqueTrueCondition(work.Status.Conditions, workapi.WorkApplied) {
-		return nil, fmt.Errorf("inactive or mismatched Work")
-	}
-	manifest := new(unstructured.Unstructured)
-	if err := manifest.UnmarshalJSON(work.Spec.Workload.Manifests[0].Raw); err != nil {
-		return nil, err
-	}
-	if manifest.GroupVersionKind() != demandGVK || client.ObjectKeyFromObject(manifest) != client.ObjectKeyFromObject(source) || manifest.GetAnnotations()[bindingapi.ResourceTemplateUIDAnnotation] != string(source.GetUID()) || manifest.GetLabels()[bindingapi.ResourceBindingPermanentIDLabel] != bindingID || !reflect.DeepEqual(manifest.Object["spec"], source.Object["spec"]) {
-		return nil, fmt.Errorf("Work manifest does not match source")
+	var reflection json.RawMessage
+	var identity struct{ MemberUID, WorkID string }
+	if item.Status != nil && json.Unmarshal(item.Status.Raw, &identity) == nil {
+		reflection = item.Status.Raw
 	}
 	snapshot := &placementSnapshot{
 		epoch: placementEpoch{
-			reservation: endpoint.UID, source: source.GetUID(), policy: policy.GetUID(),
-			binding: binding.UID, cluster: cluster.UID, location: location.GetUID(), work: work.UID,
-			reservationGeneration: endpoint.Generation, sourceGeneration: source.GetGeneration(), policyGeneration: policy.GetGeneration(),
-			bindingGeneration: binding.Generation, workGeneration: work.Generation,
-			clusterVersion: cluster.ResourceVersion, locationVersion: location.GetResourceVersion(),
-			policyID: policyID, bindingID: bindingID, workID: workID,
+			reservation: endpoint.UID, source: source.GetUID(), policy: policy.GetUID(), binding: binding.UID, location: location.GetUID(),
+			reservationGeneration: endpoint.Generation, sourceGeneration: source.GetGeneration(), policyGeneration: policy.GetGeneration(), bindingGeneration: binding.Generation,
+			cluster: cell, locationVersion: location.GetResourceVersion(), policyID: policyID, bindingID: bindingID,
+			incarnation: incarnation(identity.WorkID, identity.MemberUID),
 		},
-		endpoint: endpoint, source: source,
-		selected: capacityPlacement{Cell: cell, Location: location.GetName(), BindingID: bindingID, WorkID: workID},
-	}
-	statuses := work.Status.ManifestStatuses
-	expected := workapi.ResourceIdentifier{Group: demandGVK.Group, Version: demandGVK.Version, Kind: demandGVK.Kind, Namespace: source.GetNamespace(), Name: source.GetName()}
-	if len(statuses) == 1 && statuses[0].Identifier == expected && statuses[0].Status != nil {
-		snapshot.reflection = statuses[0].Status.Raw
+		endpoint: endpoint, source: source, reflection: reflection,
+		selected: capacityPlacement{Cell: cell, Location: location.GetName(), BindingID: bindingID, WorkID: identity.WorkID},
 	}
 	return snapshot, nil
 }
