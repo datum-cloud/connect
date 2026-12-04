@@ -3,6 +3,7 @@ use std::{error::Error, net::Ipv6Addr, path::PathBuf, time::Duration};
 use chrono::Utc;
 use datum_connect_daemon::galactic_masque::{
     AttemptFailure, ConnectionDescriptor, ManagedSession, TransportPool,
+    binding_status::{ConnectionSource, connection_source, descriptor_from_binding_status},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -95,7 +96,12 @@ async fn require_denial(
     descriptor: &ConnectionDescriptor,
     protocol: &str,
 ) -> Result<()> {
-    if descriptor.transport.expires_at <= Utc::now() + chrono::Duration::seconds(30) {
+    if descriptor
+        .transport
+        .auth
+        .expires_at()
+        .is_some_and(|expires| expires <= Utc::now() + chrono::Duration::seconds(30))
+    {
         return Err("inconclusive denial: original credential expired or near expiry".into());
     }
     match attempt(pool, descriptor, protocol).await {
@@ -249,6 +255,9 @@ async fn run() -> Result<()> {
         .ok_or("usage: managed-gateway-e2e CONFIG.json")?;
     if path == "--central-echo" {
         return central_echo().await;
+    }
+    if path == "--key-auth" {
+        return key_auth().await;
     }
     let mut config: Config = serde_json::from_slice(&std::fs::read(&path)?)?;
     if !matches!(
@@ -478,9 +487,190 @@ async fn central_echo() -> Result<()> {
     Ok(())
 }
 
+const KEY_AUTH_USAGE: &str = "usage: --key-auth API_ORIGIN PROJECT BINDING CONNECTOR_KEY_FILE TARGET h3|h2|auto-h3|auto-h2 (project API bearer in DATUM_ACCESS_TOKEN)";
+const READY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// `Ok` when the binding reports `Ready=True` for its current generation;
+/// otherwise what it reports instead, including the Ready reason.
+fn binding_ready(binding: &serde_json::Value) -> std::result::Result<(), String> {
+    let generation = binding["metadata"]["generation"].as_u64();
+    let Some(ready) = binding["status"]["conditions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|condition| condition["type"] == "Ready")
+    else {
+        return Err("no Ready condition reported yet".into());
+    };
+    if ready["status"] == "True"
+        && generation.is_some()
+        && ready["observedGeneration"].as_u64() == generation
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "Ready={}, reason {}: {} (observed generation {}, current {})",
+        ready["status"].as_str().unwrap_or("Unknown"),
+        ready["reason"].as_str().unwrap_or("none given"),
+        ready["message"].as_str().unwrap_or(""),
+        ready["observedGeneration"],
+        binding["metadata"]["generation"],
+    ))
+}
+
+async fn project_get(
+    http: &reqwest::Client,
+    base: &str,
+    token: &str,
+    plural: &str,
+    name: &str,
+) -> Result<serde_json::Value> {
+    let response = http
+        .get(format!("{base}/{plural}/{name}"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(format!("reading {plural}/{name} returned {}", response.status()).into());
+    }
+    Ok(response.json().await?)
+}
+
+/// Round trip with the Connector's device key: read the connection details
+/// the binding publishes in its status, open CONNECT-IP with a signed token,
+/// and exchange ICMPv6 echo. No credential broker and no gateway secret.
+async fn key_auth() -> Result<()> {
+    let args = std::env::args().skip(2).collect::<Vec<_>>();
+    let [origin, project, binding, key_file, target, protocol] = args.as_slice() else {
+        return Err(KEY_AUTH_USAGE.into());
+    };
+    if !matches!(protocol.as_str(), "h2" | "h3" | "auto-h3" | "auto-h2") {
+        return Err(KEY_AUTH_USAGE.into());
+    }
+    let target: Ipv6Addr = target.parse()?;
+    let origin = url::Url::parse(origin)?;
+    if origin.scheme() != "https" || origin.path() != "/" || origin.query().is_some() {
+        return Err("API_ORIGIN must be a plain https origin".into());
+    }
+    let valid_name = |name: &str| {
+        !name.is_empty()
+            && name.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
+            })
+    };
+    if !valid_name(project) || !valid_name(binding) {
+        return Err("PROJECT and BINDING must be resource names".into());
+    }
+    let token = std::env::var("DATUM_ACCESS_TOKEN")
+        .map_err(|_| "set DATUM_ACCESS_TOKEN to a project API bearer for reading the binding")?;
+    // The daemon's own key file: 32 raw bytes, the Ed25519 secret whose
+    // public half the Connector publishes as spec.publicKey.
+    let key: [u8; 32] = std::fs::read(key_file)?
+        .try_into()
+        .map_err(|_| "CONNECTOR_KEY_FILE must hold a 32-byte Connector key")?;
+    let key = iroh::SecretKey::from_bytes(&key);
+    let public_key = key.public().to_string();
+    let base = format!(
+        "{}/apis/resourcemanager.miloapis.com/v1alpha1/projects/{project}/control-plane/apis/connect.datumapis.com/v1alpha1/namespaces/default",
+        origin.as_str().trim_end_matches('/')
+    );
+    let http = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()?;
+
+    let started = tokio::time::Instant::now();
+    let resource = loop {
+        let resource = project_get(
+            &http,
+            &base,
+            token.trim(),
+            "connectnetworkbindings",
+            binding,
+        )
+        .await?;
+        match binding_ready(&resource) {
+            Ok(()) => break resource,
+            Err(state) if started.elapsed() >= READY_TIMEOUT => {
+                return Err(format!(
+                    "ConnectNetworkBinding {binding} was not Ready after {}s: {state}",
+                    READY_TIMEOUT.as_secs()
+                )
+                .into());
+            }
+            Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
+        }
+    };
+    let status = &resource["status"];
+    if connection_source(status) != ConnectionSource::BindingStatus {
+        return Err(format!(
+            "ConnectNetworkBinding {binding} is Ready but publishes no transport in its status; this control plane still needs the credential broker mode"
+        )
+        .into());
+    }
+    let connector = resource["spec"]["connectorRef"]
+        .as_str()
+        .ok_or("binding has no connectorRef")?;
+    let published = project_get(&http, &base, token.trim(), "connectors", connector).await?;
+    if published["spec"]["publicKey"] != public_key {
+        return Err(format!(
+            "CONNECTOR_KEY_FILE holds key {public_key}, but Connector {connector} publishes {}",
+            published["spec"]["publicKey"]
+        )
+        .into());
+    }
+    let descriptor = descriptor_from_binding_status(binding, status, key, Utc::now())?;
+    println!(
+        "{}",
+        json!({"event":"binding-status-read", "binding":binding, "connector":connector, "connectorKey":public_key, "authority":descriptor.transport.authority, "vpcSelector":descriptor.transport.vpc_selector, "expectedPrefix":descriptor.network_plan.expected_prefix, "observedAt":Utc::now()})
+    );
+
+    // Two attachments in turn: each signs its own token, and the second one
+    // shows a reconnect is accepted without anything being renewed.
+    let pool = TransportPool::default();
+    for attempt in ["first-connect", "reconnect"] {
+        let session = match self::attempt(&pool, &descriptor, protocol).await {
+            Ok(session) => session,
+            Err(failure) if authorization_denied(failure) => {
+                return Err(format!(
+                    "gateway does not authorize Connector key {public_key} for this VPC on {attempt}: {failure:?}"
+                )
+                .into());
+            }
+            Err(failure) => {
+                return Err(format!("CONNECT-IP {attempt} failed: {failure:?}").into());
+            }
+        };
+        ping(&session, &descriptor, target).await?;
+        println!(
+            "{}",
+            json!({"event":"key-auth-round-trip", "attempt":attempt, "protocol":session.transport(), "streamId":identity(&session).1, "observedAt":Utc::now()})
+        );
+        cancel_recorded(&session);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_readiness_reports_the_ready_reason() {
+        let ready = json!({"metadata":{"generation":2},"status":{"conditions":[{"type":"Ready","status":"True","reason":"Authorized","observedGeneration":2}]}});
+        assert_eq!(binding_ready(&ready), Ok(()));
+        let stale = json!({"metadata":{"generation":3},"status":{"conditions":[{"type":"Ready","status":"True","reason":"Authorized","observedGeneration":2}]}});
+        assert!(binding_ready(&stale).is_err());
+        let waiting = json!({"metadata":{"generation":2},"status":{"conditions":[{"type":"Ready","status":"False","reason":"GatewayNotAuthorized","message":"key not yet authorized","observedGeneration":2}]}});
+        let state = binding_ready(&waiting).unwrap_err();
+        assert!(state.contains("GatewayNotAuthorized") && state.contains("key not yet authorized"));
+        assert!(
+            binding_ready(&json!({}))
+                .unwrap_err()
+                .contains("no Ready condition")
+        );
+    }
 
     #[test]
     fn unavailable_infrastructure_is_not_authorization_denial() {

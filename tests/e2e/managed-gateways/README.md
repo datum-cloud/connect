@@ -5,6 +5,10 @@ normal public TLS trust, and ICMPv6 echo traffic inside CONNECT-IP. It creates n
 Kubernetes resources, routes, interfaces, certificates, or policy. Infra is the
 sole staging configuration writer. Never use production credentials or endpoints.
 
+There are two modes. The [Connector key round trip](#connector-key-round-trip)
+signs with the daemon's device key and reads the binding status. The original
+qualification uses the credential broker and is described everywhere else.
+
 ## Prerequisites
 
 Use the exact published Connect image/source and record the Galactic, Certificates
@@ -39,6 +43,47 @@ fall inside the descriptors' authorized routes. Run from the repository:
 cd connect-lib
 cargo run -p datum-connect-daemon --example managed-gateway-e2e -- /secure/config.json
 ```
+
+## Connector key round trip
+
+Use this mode against a control plane that authorizes the Connector's device
+key on the gateway and publishes the connection details in the binding status.
+It needs no credential broker URL and no gateway secret. It reads one binding
+and its Connector through the project API, then connects with a token signed
+by the Connector key.
+
+```sh
+cd connect-lib
+DATUM_ACCESS_TOKEN="$(datumctl auth get-token)" \
+  cargo run -p datum-connect-daemon --example managed-gateway-e2e -- \
+  --key-auth https://API_ORIGIN PROJECT BINDING /path/to/connector.key TARGET_IPV6 h3
+```
+
+`DATUM_ACCESS_TOKEN` is a project API bearer allowed to read the binding and
+its Connector; it is never sent to the gateway. The key file is the daemon's
+own 32-byte Connector key, stored as
+`daemon/projects/PROJECT/connector.key` in the daemon's repository. Keep it
+private and never copy it into the source tree. `TARGET_IPV6` is a responder
+inside the binding's published routes. The last argument is `h3`, `h2`,
+`auto-h3` or `auto-h2`, with the meanings described below.
+
+The runner waits up to two minutes for `Ready=True` and reports the Ready
+reason if the binding does not get there. It stops if the status publishes no
+transport, or if the key file does not match the Connector's published public
+key. It then attaches twice in turn, each time with a newly signed token, and
+requires a valid ICMPv6 echo reply both times. The second attachment shows
+that a reconnect is accepted without any renewal. A 401 or 403 from the
+gateway is reported as the key not being authorized for the VPC.
+
+This mode proves the device-key path end to end for one binding. The broker
+qualification below remains available for control planes that still mint
+credentials, and remains the only mode that exercises two VPCs on one
+transport and the revocation checkpoints.
+
+## Credential broker qualification
+
+The remaining sections describe the original mode, which reads descriptors
+from the credential broker using the JSON configuration above.
 
 Run separately with `protocol` set to `h3` and `h2`, restoring the isolated fixtures
 between runs. The runner first proves two distinct stream IDs share one actual

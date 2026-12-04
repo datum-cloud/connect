@@ -768,8 +768,14 @@ impl CloudConnector {
                         self.name
                     )));
                 }
+                let awaited = if contract_version == "managed-network-v1" {
+                    "Ready"
+                } else {
+                    "Accepted"
+                };
                 return Err(Error::Unsupported(format!(
-                    "timed out waiting for ConnectNetworkBinding {binding_name} approval; the VPC gateway may still be starting. Inspect `datumctl get connectnetworkbindings {binding_name}` and retry `datumctl connect join {network}`"
+                    "timed out waiting for ConnectNetworkBinding {binding_name} approval ({}); the VPC gateway may still be starting. Inspect `datumctl get connectnetworkbindings {binding_name}` and retry `datumctl connect join {network}`",
+                    condition_summary(&binding, awaited)
                 )));
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1503,6 +1509,38 @@ fn string(value: &Value, path: &str) -> Result<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| Error::Invalid(format!("control-plane response lacks {path}")))
+}
+
+/// Describe a condition for an error message: its status, reason and
+/// message, or that the controller has not reported it.
+fn condition_summary(resource: &Value, kind: &str) -> String {
+    let Some(condition) = resource
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|condition| condition["type"] == kind)
+    else {
+        return format!("no {kind} condition reported yet");
+    };
+    let status = condition["status"].as_str().unwrap_or("Unknown");
+    let reason = condition["reason"].as_str().unwrap_or("no reason given");
+    let stale = resource
+        .pointer("/metadata/generation")
+        .and_then(Value::as_u64)
+        .is_some_and(|generation| condition["observedGeneration"].as_u64() != Some(generation));
+    let mut summary = format!("{kind}={status}, reason {reason}");
+    if let Some(message) = condition["message"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+    {
+        summary.push_str(": ");
+        summary.push_str(message);
+    }
+    if stale {
+        summary.push_str(" (reported for an earlier generation)");
+    }
+    summary
 }
 
 fn current_condition(resource: &Value, kind: &str) -> bool {

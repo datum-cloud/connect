@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use crate::galactic_masque::binding_status::ConnectionSource;
 use async_trait::async_trait;
 use connect_lib::successor::{
     CloudConnector, ConnectionDetails as CloudConnectionDetails, Credentials, PeerIdentity,
@@ -1182,22 +1183,50 @@ impl Control for RealControl {
                 if let Some(previous) = networks.remove(network) {
                     previous.stop().await;
                 }
-                let mut descriptor = mint_managed_descriptor(&runtime.cloud, &binding_name).await?;
-                let mut session = runtime
-                    .managed_pool
-                    .connect_preferred(&descriptor, runtime.cancel.child_token())
-                    .await;
-                if matches!(
-                    session,
-                    Err(crate::galactic_masque::AttemptFailure::HttpStatus(401))
-                ) {
-                    descriptor = mint_managed_descriptor(&runtime.cloud, &binding_name).await?;
-                    session = runtime
-                        .managed_pool
-                        .connect_preferred(&descriptor, runtime.cancel.child_token())
-                        .await;
-                }
-                let session = session.map_err(managed_connect_error)?;
+                // The binding was just re-read and is Ready. A control plane
+                // that authorizes the Connector key publishes the connection
+                // details in its status; an older one has the daemon ask the
+                // credential broker.
+                let source = crate::galactic_masque::binding_status::connection_source(&status);
+                let (descriptor, session) = match source {
+                    ConnectionSource::BindingStatus => {
+                        // Sign with the Connector key the endpoint already
+                        // holds: its public half is the Connector's
+                        // spec.publicKey. Every attempt signs a fresh token.
+                        let descriptor = published_managed_descriptor(
+                            &binding_name,
+                            &status,
+                            runtime.transport.endpoint().secret_key().clone(),
+                        )?;
+                        let session = runtime
+                            .managed_pool
+                            .connect_preferred(&descriptor, runtime.cancel.child_token())
+                            .await
+                            .map_err(|failure| managed_key_connect_error(&binding_name, failure))?;
+                        (descriptor, session)
+                    }
+                    ConnectionSource::CredentialBroker => {
+                        let mut descriptor =
+                            mint_managed_descriptor(&runtime.cloud, &binding_name).await?;
+                        let mut session = runtime
+                            .managed_pool
+                            .connect_preferred(&descriptor, runtime.cancel.child_token())
+                            .await;
+                        if matches!(
+                            session,
+                            Err(crate::galactic_masque::AttemptFailure::HttpStatus(401))
+                        ) {
+                            descriptor =
+                                mint_managed_descriptor(&runtime.cloud, &binding_name).await?;
+                            session = runtime
+                                .managed_pool
+                                .connect_preferred(&descriptor, runtime.cancel.child_token())
+                                .await;
+                        }
+                        (descriptor, session.map_err(managed_connect_error)?)
+                    }
+                };
+                tracing::info!(project, network, binding = %binding_name, source = ?source, transport = session.transport(), stage = "managed_gateway_connected", "managed gateway session opened");
                 #[cfg(unix)]
                 let helper_socket = Some(crate::networking::helper_socket()?);
                 #[cfg(not(unix))]
@@ -1218,6 +1247,9 @@ impl Control for RealControl {
                         runtime.cancel.child_token(),
                         helper_socket.as_deref(),
                         runtime.managed_rejoin.clone(),
+                        // Replaces a broker credential before it expires. A
+                        // Connector key session is never renewed, so this is
+                        // not called for one.
                         move || {
                             let runtime = renewal_runtime.upgrade();
                             let binding = renewal_binding.clone();
@@ -1583,6 +1615,49 @@ async fn mint_managed_descriptor(
             .with_code("managed_descriptor_invalid")
         },
     )
+}
+
+/// Build the dial plan from the connection details a Ready binding publishes
+/// in its status, to be signed with the Connector's device key.
+fn published_managed_descriptor(
+    binding: &str,
+    status: &serde_json::Value,
+    connector_key: SecretKey,
+) -> Result<crate::galactic_masque::ConnectionDescriptor, ApiError> {
+    crate::galactic_masque::binding_status::descriptor_from_binding_status(
+        binding,
+        status,
+        connector_key,
+        chrono::Utc::now(),
+    )
+    .map_err(|error| {
+        ApiError::new(
+            axum::http::StatusCode::BAD_GATEWAY,
+            format!("ConnectNetworkBinding {binding} {error}; no interface was created"),
+        )
+        .with_code("managed_binding_status_invalid")
+    })
+}
+
+/// A gateway that answers 401 or 403 to a Connector key token has no
+/// authorization record for this device and VPC, or has removed it. That is
+/// an authorization answer, not a transport failure: HTTP/2 is not tried, and
+/// the next join re-reads the binding and backs off.
+fn managed_key_connect_error(
+    binding: &str,
+    failure: crate::galactic_masque::AttemptFailure,
+) -> ApiError {
+    use crate::galactic_masque::AttemptFailure;
+    match failure {
+        AttemptFailure::HttpStatus(status @ (401 | 403)) => ApiError::new(
+            axum::http::StatusCode::FORBIDDEN,
+            format!(
+                "The managed gateway does not authorize this Connector's device key for the network (HTTP {status}). The daemon re-reads ConnectNetworkBinding {binding} and retries with backoff; inspect it with `datumctl get connectnetworkbindings {binding}`"
+            ),
+        )
+        .with_code("managed_gateway_not_authorized"),
+        other => managed_connect_error(other),
+    }
 }
 
 fn managed_mint_error(error: connect_lib::successor::Error) -> ApiError {
@@ -2065,6 +2140,66 @@ mod network_backoff_tests {
         assert_eq!(start.elapsed().as_secs(), 5);
         wait_for_refresh(&mut interval, &wake, &mut next).await;
         assert_eq!(start.elapsed().as_secs(), 30);
+    }
+
+    #[test]
+    fn gateway_denial_of_a_key_token_is_an_authorization_answer() {
+        use crate::galactic_masque::AttemptFailure;
+        for status in [401, 403] {
+            let error = managed_key_connect_error("laptop-vpc", AttemptFailure::HttpStatus(status));
+            assert_eq!(error.status, axum::http::StatusCode::FORBIDDEN);
+            assert_eq!(
+                error.code.as_deref(),
+                Some("managed_gateway_not_authorized")
+            );
+            assert!(error.message.contains("laptop-vpc"));
+            // Neither answer asks for HTTP/2: only an HTTP/3 connectivity
+            // failure does.
+            assert_ne!(
+                crate::galactic_masque::recovery_for("h3", AttemptFailure::HttpStatus(status)),
+                crate::galactic_masque::Recovery::TryHttp2
+            );
+        }
+        // Everything else keeps its existing classification.
+        assert_eq!(
+            managed_key_connect_error("laptop-vpc", AttemptFailure::Connectivity)
+                .code
+                .as_deref(),
+            Some("managed_provider_unreachable")
+        );
+        assert_eq!(
+            managed_key_connect_error("laptop-vpc", AttemptFailure::HttpStatus(503))
+                .code
+                .as_deref(),
+            Some("managed_provider_unavailable")
+        );
+    }
+
+    #[test]
+    fn published_binding_status_becomes_a_key_signed_plan() {
+        let status = serde_json::json!({
+            "bindingName": "laptop-vpc",
+            "contractVersion": "managed-network-v1",
+            "effectivePolicyRevision": "rev-1",
+            "networkPlan": {"expectedPrefix": "fd20:0:27:10:1:1::/96", "destinationPrefixes": ["fd20:0:27::/48"], "mtu": 1280},
+            "transport": {"type": "masque.connect.datum.net/v1", "authority": "gateway.example.com", "vpcSelector": "tenant/vpc", "transports": ["h3", "h2"]}
+        });
+        assert_eq!(
+            crate::galactic_masque::binding_status::connection_source(&status),
+            ConnectionSource::BindingStatus
+        );
+        let descriptor =
+            published_managed_descriptor("laptop-vpc", &status, SecretKey::generate()).unwrap();
+        assert_eq!(descriptor.binding, "laptop-vpc");
+        let mut incomplete = status.clone();
+        incomplete.as_object_mut().unwrap().remove("networkPlan");
+        let error = published_managed_descriptor("laptop-vpc", &incomplete, SecretKey::generate())
+            .unwrap_err();
+        assert_eq!(
+            error.code.as_deref(),
+            Some("managed_binding_status_invalid")
+        );
+        assert!(error.message.contains("networkPlan"));
     }
 
     #[test]
