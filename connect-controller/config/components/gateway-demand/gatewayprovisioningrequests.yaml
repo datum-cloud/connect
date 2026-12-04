@@ -18,27 +18,56 @@ spec:
         openAPIV3Schema:
           type: object
           required: [spec]
+          x-kubernetes-validations:
+            - rule: "!has(self.spec.certificateRef) || self.spec.certificateRef.name == self.metadata.name + '-' + self.spec.certificateRef.revision"
+              message: The certificate Secret must be named after the request and its certificate revision.
           properties:
             spec:
               type: object
               required: [location, hostname]
               x-kubernetes-validations:
-                - rule: self == oldSelf
+                - rule: self.location == oldSelf.location && self.hostname == oldSelf.hostname
                   message: Provisioning request identity is immutable.
+                - rule: "!has(oldSelf.revision) || (has(self.revision) && self.revision >= oldSelf.revision)"
+                  message: Revision cannot decrease or be removed.
+                - rule: "(has(self.certificateRef) == has(oldSelf.certificateRef) && (!has(self.certificateRef) || self.certificateRef == oldSelf.certificateRef)) || (has(self.revision) && (!has(oldSelf.revision) || self.revision > oldSelf.revision))"
+                  message: Changing the certificate reference requires a higher revision.
+                - rule: "!has(self.certificateRef) || has(self.revision)"
+                  message: A certificate reference requires a revision.
               properties:
                 location: {type: string, minLength: 1, maxLength: 63}
                 hostname: {type: string, minLength: 1, maxLength: 253}
+                revision: {type: integer, format: int64, minimum: 1}
+                certificateRef:
+                  type: object
+                  required: [name, revision]
+                  properties:
+                    name: {type: string, minLength: 1, maxLength: 253}
+                    revision: {type: string, pattern: '^[0-9a-f]{64}$'}
             status:
               type: object
               required: [observedRequestUID, observedGeneration, observedAt, phase]
               x-kubernetes-validations:
-                - rule: "(self.phase == 'CapacityVerified') == has(self.capacity)"
-                  message: Only CapacityVerified carries an assignment.
+                - rule: "(self.phase in ['CapacityVerified', 'Serving']) == has(self.capacity)"
+                  message: Only CapacityVerified and Serving carry an assignment.
+                - rule: "(self.phase == 'Serving') == has(self.serving)"
+                  message: Only Serving carries served revisions.
+                - rule: "self.phase != 'Serving' || !has(self.reason)"
+                  message: Serving has no blocking reason.
               properties:
                 observedRequestUID: {type: string, minLength: 1, maxLength: 253}
                 observedGeneration: {type: integer, format: int64, minimum: 1}
                 observedAt: {type: string, format: date-time}
-                phase: {type: string, enum: [Pending, CapacityVerified]}
+                phase: {type: string, enum: [Pending, CapacityVerified, Serving]}
+                reason:
+                  type: string
+                  enum: [CertificateRefInvalid, CertificateMissing, CertificateInvalid, EndpointConflict, EndpointPending, CapacityUnavailable, ProviderPending]
+                serving:
+                  type: object
+                  required: [revision, certificateRevision]
+                  properties:
+                    revision: {type: integer, format: int64, minimum: 1}
+                    certificateRevision: {type: string, pattern: '^[0-9a-f]{64}$'}
                 capacity:
                   type: object
                   required: [assignment, listenerGeneration, listenerResourceVersion]

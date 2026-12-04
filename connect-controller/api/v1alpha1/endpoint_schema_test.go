@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -75,6 +76,7 @@ func TestEndpointCRDSchema(t *testing.T) {
 	if err := project.Status().Update(ctx, request); !apierrors.IsInvalid(err) {
 		t.Fatal("accepted capacity without evidence", err)
 	}
+	verifyServingContract(ctx, t, project, request)
 	gateway := &ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: "shared"}, Spec: ConnectGatewaySpec{ContractVersion: "managed-network-v1", Placement: &ConnectGatewayPlacementPolicy{LocationSelector: metav1.LabelSelector{}}}}
 	if err := project.Create(ctx, gateway); err != nil {
 		t.Fatal("network-independent gateway rejected", err)
@@ -165,4 +167,94 @@ func TestEndpointCRDSchema(t *testing.T) {
 	if err := project.Update(ctx, endpoint); !apierrors.IsInvalid(err) {
 		t.Fatal("resurrection accepted", err)
 	}
+}
+
+func verifyServingContract(ctx context.Context, t *testing.T, project client.Client, request *unstructured.Unstructured) {
+	t.Helper()
+	first, second := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	if err := project.Get(ctx, client.ObjectKeyFromObject(request), request); err != nil {
+		t.Fatal(err)
+	}
+	update := func(mutate func(spec map[string]any)) error {
+		t.Helper()
+		candidate := request.DeepCopy()
+		mutate(candidate.Object["spec"].(map[string]any))
+		return project.Update(ctx, candidate, client.DryRunAll)
+	}
+	reference := func(revision string) map[string]any {
+		return map[string]any{"name": request.GetName() + "-" + revision, "revision": revision}
+	}
+	for name, mutate := range map[string]func(map[string]any){
+		"reference without revision": func(spec map[string]any) { spec["certificateRef"] = reference(first) },
+		"foreign Secret name": func(spec map[string]any) {
+			spec["revision"] = int64(1)
+			spec["certificateRef"] = map[string]any{"name": "shared", "revision": first}
+		},
+		"uppercase digest": func(spec map[string]any) {
+			spec["revision"] = int64(1)
+			spec["certificateRef"] = reference(strings.ToUpper(first))
+		},
+		"hostname changed": func(spec map[string]any) { spec["hostname"] = "other.example.test" },
+	} {
+		if err := update(mutate); !apierrors.IsInvalid(err) {
+			t.Fatalf("%s accepted: %v", name, err)
+		}
+	}
+	if err := update(func(spec map[string]any) { spec["revision"] = int64(1); spec["certificateRef"] = reference(first) }); err != nil {
+		t.Fatal("valid certificate reference rejected", err)
+	}
+	request.Object["spec"].(map[string]any)["revision"] = int64(1)
+	request.Object["spec"].(map[string]any)["certificateRef"] = reference(first)
+	if err := project.Update(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(map[string]any){
+		"rotation without revision":   func(spec map[string]any) { spec["certificateRef"] = reference(second) },
+		"withdrawal without revision": func(spec map[string]any) { delete(spec, "certificateRef") },
+		"revision decreased":          func(spec map[string]any) { delete(spec, "certificateRef"); delete(spec, "revision") },
+	} {
+		if err := update(mutate); !apierrors.IsInvalid(err) {
+			t.Fatalf("%s accepted: %v", name, err)
+		}
+	}
+	if err := update(func(spec map[string]any) { spec["revision"] = int64(2); spec["certificateRef"] = reference(second) }); err != nil {
+		t.Fatal("rotation with a higher revision rejected", err)
+	}
+	if err := update(func(spec map[string]any) { spec["revision"] = int64(2); delete(spec, "certificateRef") }); err != nil {
+		t.Fatal("withdrawal with a higher revision rejected", err)
+	}
+	if err := project.Get(ctx, client.ObjectKeyFromObject(request), request); err != nil {
+		t.Fatal(err)
+	}
+	capacity := map[string]any{"listenerGeneration": int64(1), "listenerResourceVersion": "1", "assignment": map[string]any{"cell": "cell", "provider": "masque", "providerUID": "p", "frontend": "f", "addresses": map[string]any{"ipv4": "192.0.2.1"}, "listenerRef": map[string]any{"namespace": "galactic-system", "name": "l", "uid": "l", "tcpBackendPort": int64(1), "udpBackendPort": int64(1), "serviceRef": map[string]any{"namespace": "galactic-system", "name": "s", "uid": "s"}}}}
+	serving := map[string]any{"revision": int64(1), "certificateRevision": first}
+	base := func(phase string) map[string]any {
+		return map[string]any{"observedGeneration": request.GetGeneration(), "observedRequestUID": string(request.GetUID()), "observedAt": "2026-12-02T12:00:00Z", "phase": phase}
+	}
+	for name, tc := range map[string]struct {
+		status map[string]any
+		valid  bool
+	}{
+		"serving":               {merge(base("Serving"), map[string]any{"capacity": capacity, "serving": serving}), true},
+		"blocked with reason":   {merge(base("CapacityVerified"), map[string]any{"capacity": capacity, "reason": "ProviderPending"}), true},
+		"serving without proof": {merge(base("Serving"), map[string]any{"capacity": capacity}), false},
+		"serving with reason":   {merge(base("Serving"), map[string]any{"capacity": capacity, "serving": serving, "reason": "ProviderPending"}), false},
+		"serving no capacity":   {merge(base("Serving"), map[string]any{"serving": serving}), false},
+		"proof while verifying": {merge(base("CapacityVerified"), map[string]any{"capacity": capacity, "serving": serving}), false},
+		"unknown reason":        {merge(base("Pending"), map[string]any{"reason": "Other"}), false},
+	} {
+		candidate := request.DeepCopy()
+		candidate.Object["status"] = tc.status
+		err := project.Status().Update(ctx, candidate, client.DryRunAll)
+		if tc.valid && err != nil || !tc.valid && !apierrors.IsInvalid(err) {
+			t.Fatalf("%s: valid=%t, got %v", name, tc.valid, err)
+		}
+	}
+}
+
+func merge(base, extra map[string]any) map[string]any {
+	for key, value := range extra {
+		base[key] = value
+	}
+	return base
 }

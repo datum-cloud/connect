@@ -14,18 +14,28 @@ spec:
           local meta, spec, status = obj.metadata, obj.spec, obj.status
           if not meta or meta.deletionTimestamp or not spec or not status or
              not meta.uid or not meta.generation or not meta.creationTimestamp or
-             status.phase ~= 'CapacityVerified' or not status.capacity or
+             (status.phase ~= 'CapacityVerified' and status.phase ~= 'Serving') or not status.capacity or
              status.observedRequestUID ~= meta.uid or status.observedGeneration ~= meta.generation then
             return pending
           end
           local labels, annotations = meta.labels or {}, meta.annotations or {}
           if not annotations['resourcetemplate.karmada.io/uid'] or not labels['work.karmada.io/permanent-id'] or
-             not labels['resourcebinding.karmada.io/permanent-id'] or meta.generation >= 9007199254740992 then
+             not labels['resourcebinding.karmada.io/permanent-id'] or meta.generation >= 9007199254740992 or
+             (spec.revision and spec.revision >= 9007199254740992) then
             return pending
           end
-          return { phase = 'CapacityVerified', memberUID = meta.uid, memberGeneration = meta.generation,
+          local serving = status.serving
+          if status.phase == 'Serving' and (not serving or not spec.certificateRef or not spec.revision or
+             serving.revision ~= spec.revision or serving.certificateRevision ~= spec.certificateRef.revision) then
+            return pending
+          end
+          if status.phase ~= 'Serving' then
+            serving = nil
+          end
+          return { phase = status.phase, memberUID = meta.uid, memberGeneration = meta.generation,
             memberCreated = meta.creationTimestamp, sourceUID = annotations['resourcetemplate.karmada.io/uid'],
             bindingID = labels['resourcebinding.karmada.io/permanent-id'], workID = labels['work.karmada.io/permanent-id'],
             namespace = meta.namespace, name = meta.name, location = spec.location, hostname = spec.hostname,
-            observedAt = status.observedAt, capacity = status.capacity }
+            revision = spec.revision, certificateRef = spec.certificateRef, reason = status.reason,
+            observedAt = status.observedAt, capacity = status.capacity, serving = serving }
         end

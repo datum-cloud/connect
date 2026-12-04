@@ -12,6 +12,14 @@ rules:
   - apiGroups: [connect.datumapis.com]
     resources: [gatewayprovisioningrequests/status]
     verbs: [update]
+  # Certificate Secret names are content-addressed per request, so access
+  # cannot be pinned by resourceNames; get only, never list or watch.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [masqueendpoints]
+    verbs: [get, list, create, update, delete]
   - apiGroups: [galactic.datumapis.com]
     resources: [edgeinstances]
     verbs: [list]
