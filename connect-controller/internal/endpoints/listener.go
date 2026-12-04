@@ -117,6 +117,32 @@ func currentConditions(resource *unstructured.Unstructured, types ...string) boo
 	return true
 }
 
+// programmedAttachment reports whether the attachment's host link is
+// programmed. Galactic's node agent rewrites Programmed on every pass and
+// never sets observedGeneration, so an unset generation is accepted here; a
+// set one must still match. The attachment spec is immutable, so freshness
+// comes from the provider turning Ready False when Programmed or the host
+// link identity changes, and from the heartbeat check on the incarnation.
+func programmedAttachment(attachment *unstructured.Unstructured) bool {
+	entries, _, err := unstructured.NestedSlice(attachment.Object, "status", "conditions")
+	if err != nil || attachment.GetGeneration() <= 0 {
+		return false
+	}
+	matches := 0
+	for _, entry := range entries {
+		condition, ok := entry.(map[string]any)
+		if !ok || condition["type"] != "Programmed" {
+			continue
+		}
+		observed, found, err := unstructured.NestedInt64(condition, "observedGeneration")
+		if condition["status"] != string(metav1.ConditionTrue) || err != nil || (found && observed != 0 && observed != attachment.GetGeneration()) {
+			return false
+		}
+		matches++
+	}
+	return matches == 1
+}
+
 func (d *KubernetesDriver) listener(ctx context.Context, endpoint *connect.ConnectEndpoint) (*unstructured.Unstructured, error) {
 	assignment := endpoint.Spec.Assignment
 	if err := ValidateAssignment(assignment); err != nil {
@@ -298,7 +324,7 @@ func (d *KubernetesDriver) listenerBackends(ctx context.Context, endpoint *conne
 			return fmt.Errorf("unknown backend serving state")
 		}
 		if isServing {
-			if !currentConditions(attachment, "Ready", "Programmed") {
+			if !currentConditions(attachment, "Ready") || !programmedAttachment(attachment) {
 				return fmt.Errorf("serving backend is not currently ready")
 			}
 			serving++
