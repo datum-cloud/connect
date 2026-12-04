@@ -95,7 +95,7 @@ func newDemandWorld(t *testing.T) *demandWorld {
 	request := unstructuredObject(demandRequestGVK, "", "")
 	build := func(funcs interceptor.Funcs, objects ...client.Object) client.WithWatch {
 		funcs.Create = stamp
-		return fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&connectv1alpha1.ConnectEndpoint{}, &connectv1alpha1.ConnectGatewayPlacement{}, &connectv1alpha1.ConnectGateway{}, &workapi.Work{}, request).WithObjects(objects...).WithInterceptorFuncs(funcs).Build()
+		return fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&connectv1alpha1.ConnectEndpoint{}, &connectv1alpha1.ConnectGatewayPlacement{}, &connectv1alpha1.ConnectGateway{}, &connectv1alpha1.ConnectNetworkBinding{}, &connectv1alpha1.Connector{}, &workapi.Work{}, request, unstructuredObject(demandKeyGVK, "", "")).WithObjects(objects...).WithInterceptorFuncs(funcs).Build()
 	}
 	world.certificates = build(interceptor.Funcs{})
 	zone := unstructuredObject(schema.GroupVersionKind{Group: demandRecordGVK.Group, Version: demandRecordGVK.Version, Kind: "DNSZone"}, "service", "shared")
@@ -180,12 +180,25 @@ func (world *demandWorld) admission() interceptor.Funcs {
 				}
 			case demandPolicyGVK:
 				world.checkPolicy(current)
+				if demandKeyName.MatchString(current.GetName()) {
+					t.Errorf("authorized key policy %s updated", current.GetName())
+				}
+			case demandKeyGVK:
+				world.checkKey(current)
+				for _, field := range []string{"publicKey", "endpointRef", "vpcRef"} {
+					if !reflect.DeepEqual(old.Object["spec"].(map[string]any)[field], current.Object["spec"].(map[string]any)[field]) {
+						t.Errorf("authorized key %s changed immutable %s", current.GetName(), field)
+					}
+				}
 			}
 			return target.Update(ctx, obj, opts...)
 		},
 		Create: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			if policy, ok := obj.(*unstructured.Unstructured); ok && policy.GroupVersionKind() == demandPolicyGVK {
 				world.checkPolicy(policy)
+			}
+			if key, ok := obj.(*unstructured.Unstructured); ok && key.GroupVersionKind() == demandKeyGVK {
+				world.checkKey(key)
 			}
 			if secret, ok := obj.(*corev1.Secret); ok && (secret.Type != corev1.SecretTypeTLS || !demandSecretName.MatchString(secret.Name)) {
 				t.Errorf("unexpected Secret %s", secret.Name)
@@ -217,6 +230,12 @@ func (world *demandWorld) checkPolicy(policy *unstructured.Unstructured) {
 	selectors, _, _ := unstructured.NestedSlice(policy.Object, "spec", "resourceSelectors")
 	for index, item := range selectors {
 		selector := item.(map[string]any)
+		if demandKeyName.MatchString(policy.GetName()) {
+			if len(selectors) != 1 || selector["kind"] != demandKeyGVK.Kind || selector["name"] != policy.GetName() {
+				world.t.Errorf("authorized key policy must select only its own key: %v", selectors)
+			}
+			continue
+		}
 		if index == 0 && (selector["kind"] != demandRequestGVK.Kind || selector["name"] != policy.GetName()) {
 			world.t.Errorf("policy must select its own request first: %v", selector)
 		}

@@ -126,6 +126,9 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		driver := &endpoints.KubernetesDriver{Project: project, Karmada: hub, Certificates: certificates, CertificateNamespace: options.CertificateNamespace, RuntimeNamespace: options.RuntimeNamespace, Zone: options.Zone, Domain: options.Domain, Now: time.Now}
 		service := &endpoints.Service{Demand: driver, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now, ExpiryMargin: 5 * time.Minute}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
 		service.PresenceNetworks = controller.GatewayPresenceNetworks
+		service.AuthorizedKeys = func(ctx context.Context, customer client.Client, endpoint *connect.ConnectEndpoint) ([]endpoints.AuthorizedKey, error) {
+			return controller.DemandAuthorizedKeys(ctx, customer, service, endpoint)
+		}
 		if err := registerEndpointService(mgr, service); err != nil {
 			return nil, err
 		}

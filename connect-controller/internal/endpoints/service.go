@@ -110,6 +110,10 @@ type Service struct {
 	Capacity         []Capacity
 	Provision        bool
 	tracker          demandTracker
+
+	// AuthorizedKeys returns the Connector keys the customer project
+	// authorizes on a demand endpoint; nil disables key delivery.
+	AuthorizedKeys func(context.Context, client.Client, *connect.ConnectEndpoint) ([]AuthorizedKey, error)
 }
 
 func (s *Service) Sync(ctx context.Context, customer client.Client, projectName string, gateway *connect.ConnectGateway, locations map[string]string) error {
@@ -278,6 +282,13 @@ func (s *Service) Sweep(ctx context.Context) error {
 			}
 		}
 		if s.Demand != nil {
+			if endpoint.Spec.Lifecycle == "Deleting" {
+				// A withdrawn gateway Location revokes its keys at once,
+				// before the endpoint drains.
+				if _, err := s.Demand.removeAuthorizedKeys(ctx, endpoint, nil); err != nil {
+					log.FromContext(ctx).Error(err, "revoke authorized keys", "endpoint", endpoint.Name)
+				}
+			}
 			if s.PresenceNetworks != nil && endpoint.Spec.Lifecycle == "Deleting" {
 				if err := s.removePresence(ctx, endpoint); err != nil {
 					log.FromContext(ctx).Error(err, "withdraw network presence")
@@ -285,6 +296,11 @@ func (s *Service) Sweep(ctx context.Context) error {
 			}
 			if err := s.syncDemandEndpoint(ctx, endpoint); err != nil {
 				log.FromContext(ctx).Error(err, "sync gateway demand", "endpoint", endpoint.Name)
+			}
+			if s.AuthorizedKeys != nil && endpoint.Spec.Lifecycle == "Active" {
+				if err := s.syncAuthorizedKeys(ctx, endpoint); err != nil {
+					log.FromContext(ctx).Error(err, "reconcile authorized keys", "endpoint", endpoint.Name)
+				}
 			}
 			if s.PresenceNetworks != nil && endpoint.Spec.Lifecycle == "Active" {
 				if err := s.syncPresence(ctx, endpoint); err != nil {

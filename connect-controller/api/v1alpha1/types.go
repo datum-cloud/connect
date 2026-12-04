@@ -295,6 +295,20 @@ type ConnectNetworkBindingStatus struct {
 	SelectedPlacementRef    string                     `json:"selectedPlacementRef,omitempty"`
 	EffectivePolicyRevision string                     `json:"effectivePolicyRevision,omitempty"`
 	NetworkPlan             *ConnectNetworkPlanSummary `json:"networkPlan,omitempty"`
+	// Transport tells a client how to reach the gateway once the binding is
+	// Ready. It carries no credential: the client signs its own token with
+	// its Connector key.
+	Transport *ConnectTransportSummary `json:"transport,omitempty"`
+}
+
+// ConnectTransportSummary mirrors the credential broker descriptor's
+// transport, without the credential and its expiry.
+type ConnectTransportSummary struct {
+	Type      string `json:"type,omitempty"`
+	Authority string `json:"authority,omitempty"`
+	// VPCSelector is the exact Galactic-VPC header value.
+	VPCSelector string   `json:"vpcSelector,omitempty"`
+	Transports  []string `json:"transports,omitempty"`
 }
 
 type ConnectNetworkPlanSummary struct {
