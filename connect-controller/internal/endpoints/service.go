@@ -110,6 +110,7 @@ type Service struct {
 	Capacity         []Capacity
 	Provision        bool
 	tracker          demandTracker
+	keyRetries       keyRetries
 
 	// AuthorizedKeys returns the Connector keys the customer project
 	// authorizes on a demand endpoint; nil disables key delivery.

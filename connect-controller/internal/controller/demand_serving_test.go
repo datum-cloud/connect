@@ -74,6 +74,10 @@ type demandWorld struct {
 	// steers where the simulated scheduler places each Secret (default cell-a).
 	member        *unstructured.Unstructured
 	secretCluster map[string]string
+	// keyUpdates counts authorized key updates; projects holds customer
+	// projects other than "customer".
+	keyUpdates int
+	projects   map[string]client.Client
 }
 
 func newDemandWorld(t *testing.T) *demandWorld {
@@ -134,7 +138,12 @@ func newDemandWorld(t *testing.T) *demandWorld {
 	world.customer = build(interceptor.Funcs{}, world.gateway, location, world.placement)
 	now := func() time.Time { return world.clock }
 	driver := &endpoints.KubernetesDriver{Project: world.store, Karmada: world.hub, Certificates: world.certificates, CertificateNamespace: "certificates", RuntimeNamespace: endpoints.CellNamespace, Zone: "shared", Domain: "connect.example.test", Now: now}
-	world.service = &endpoints.Service{Demand: driver, Reconciler: &endpoints.Reconciler{Project: world.store, Now: now, ExpiryMargin: 5 * time.Minute}, Root: build(interceptor.Funcs{}, project), Customer: func(context.Context, string) (client.Client, error) { return world.customer, nil }, Namespace: "service", Domain: "connect.example.test", Provision: true}
+	world.service = &endpoints.Service{Demand: driver, Reconciler: &endpoints.Reconciler{Project: world.store, Now: now, ExpiryMargin: 5 * time.Minute}, Root: build(interceptor.Funcs{}, project), Customer: func(_ context.Context, project string) (client.Client, error) {
+		if other, ok := world.projects[project]; ok {
+			return other, nil
+		}
+		return world.customer, nil
+	}, Namespace: "service", Domain: "connect.example.test", Provision: true}
 	world.name = endpoints.Name("customer-uid", "gw-uid", "dfw")
 	world.assignment = connectv1alpha1.EndpointAssignment{Cell: "cell-a", Provider: "shared", ProviderUID: "provider-uid", Frontend: "a.example.test", ListenerRef: connectv1alpha1.EndpointListenerReference{Namespace: "masque", Name: "public", UID: "listener-uid", ServiceRef: connectv1alpha1.EndpointVPCReference{Namespace: "ingress", Name: "public", UID: "service-uid"}, TCPBackendPort: 8443, UDPBackendPort: 8443}, Addresses: connectv1alpha1.EndpointAddresses{IPv4: "192.0.2.10", IPv6: "2001:db8::10"}}
 	return world
@@ -188,6 +197,7 @@ func (world *demandWorld) admission() interceptor.Funcs {
 					t.Errorf("authorized key policy %s updated", current.GetName())
 				}
 			case demandKeyGVK:
+				world.keyUpdates++
 				world.checkKey(current)
 				for _, field := range []string{"publicKey", "endpointRef", "vpcRef"} {
 					if !reflect.DeepEqual(old.Object["spec"].(map[string]any)[field], current.Object["spec"].(map[string]any)[field]) {

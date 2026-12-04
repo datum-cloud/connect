@@ -12,8 +12,10 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strings"
+	"sync"
+	"time"
 
-	workapi "github.com/karmada-io/api/work/v1alpha1"
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	"go.miloapis.com/milo/pkg/downstreamclient"
@@ -21,6 +23,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -115,7 +118,9 @@ func authorizedKeyChildren(endpoint *connect.ConnectEndpoint, key AuthorizedKey,
 }
 
 // syncAuthorizedKeys converges the endpoint's hub keys on the set the
-// customer project currently authorizes. A failed read never revokes.
+// customer project currently authorizes. A failed read never revokes. A key
+// that Karmada scheduled away from the request's cluster is deleted with its
+// policy and created again after a capped backoff.
 func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
 	customer, err := s.Customer(ctx, endpoint.Spec.CustomerProject)
 	if err != nil {
@@ -125,14 +130,54 @@ func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.Conn
 	if err != nil {
 		return err
 	}
+	now := s.now()
 	keep := map[string]bool{}
 	var result error
+	var placed []string
 	for _, key := range desired {
-		keep[AuthorizedKeyName(endpoint.Name, key)] = true
-		result = errors.Join(result, s.Demand.ensureAuthorizedKey(ctx, endpoint, key))
+		name := AuthorizedKeyName(endpoint.Name, key)
+		keep[name] = true
+		if s.keyRetries.waiting(name, now) {
+			continue
+		}
+		if err := s.Demand.ensureAuthorizedKey(ctx, endpoint, key); err != nil {
+			result = errors.Join(result, err)
+			continue
+		}
+		placed = append(placed, name)
 	}
 	_, err = s.Demand.removeAuthorizedKeys(ctx, endpoint, keep)
-	return errors.Join(result, err)
+	s.keyRetries.retain(endpoint.Name, keep)
+	return errors.Join(result, err, s.healKeyPlacement(ctx, endpoint, placed, now))
+}
+
+// healKeyPlacement checks each delivered key's binding against the request's
+// and re-delivers a key scheduled to another cluster.
+func (s *Service) healKeyPlacement(ctx context.Context, endpoint *connect.ConnectEndpoint, names []string, now time.Time) error {
+	if len(names) == 0 {
+		return nil
+	}
+	driver := s.Demand
+	bindings := new(bindingapi.ResourceBindingList)
+	if err := driver.Karmada.List(ctx, bindings, client.InNamespace(driver.RuntimeNamespace)); err != nil {
+		return err
+	}
+	var result error
+	for _, name := range names {
+		receipt := deliveryReceipt(endpoint, object(authorizedKeyGVK, driver.RuntimeNamespace, name))
+		if receipt == nil || receipt.State != "Created" || receipt.UID == "" {
+			continue
+		}
+		placement, _, _ := driver.placedWithRequest(endpoint, bindings.Items, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, name, types.UID(receipt.UID))
+		switch placement {
+		case placementMatched:
+			s.keyRetries.reset(name)
+		case placementMismatched:
+			s.keyRetries.fail(name, now)
+			result = errors.Join(result, driver.removeAuthorizedKey(ctx, endpoint, name))
+		}
+	}
+	return result
 }
 
 // ensureAuthorizedKey places the policy before the key so the key is never
@@ -241,6 +286,96 @@ func (d *KubernetesDriver) removeAuthorizedKeys(ctx context.Context, endpoint *c
 	return done, result
 }
 
+// removeAuthorizedKey deletes one key and then its policy. The key has no
+// finalizer, so the second pass normally confirms its delete in this round.
+func (d *KubernetesDriver) removeAuthorizedKey(ctx context.Context, endpoint *connect.ConnectEndpoint, name string) error {
+	for _, kind := range []schema.GroupVersionKind{authorizedKeyGVK, policyGVK} {
+		gone := false
+		for attempt := 0; attempt < 2 && !gone; attempt++ {
+			var err error
+			if gone, err = d.removeHubChild(ctx, endpoint, object(kind, d.RuntimeNamespace, name)); err != nil {
+				return err
+			}
+		}
+		if !gone {
+			return nil
+		}
+	}
+	return nil
+}
+
+// keyRetries is the process-local backoff for keys re-delivered after
+// Karmada placed them away from their request: 5s, doubling, capped at five
+// minutes, so a cell that keeps attracting the key is retried without a
+// tight loop and without the key staying stuck.
+type keyRetries struct {
+	mu      sync.Mutex
+	entries map[string]*keyRetry
+}
+
+type keyRetry struct {
+	attempts  int
+	notBefore time.Time
+}
+
+const (
+	keyRetryBase = 5 * time.Second
+	keyRetryMax  = 5 * time.Minute
+)
+
+func (retries *keyRetries) waiting(name string, now time.Time) bool {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	entry := retries.entries[name]
+	return entry != nil && now.Before(entry.notBefore)
+}
+
+func (retries *keyRetries) fail(name string, now time.Time) {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	if retries.entries == nil {
+		retries.entries = map[string]*keyRetry{}
+	}
+	entry := retries.entries[name]
+	if entry == nil {
+		entry = &keyRetry{}
+		retries.entries[name] = entry
+	}
+	delay := keyRetryMax
+	if entry.attempts < 6 {
+		delay = min(keyRetryBase<<entry.attempts, keyRetryMax)
+	}
+	entry.attempts++
+	entry.notBefore = now.Add(delay)
+}
+
+func (retries *keyRetries) reset(name string) {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	delete(retries.entries, name)
+}
+
+// attempts reports how many times the key was re-delivered for placement.
+func (retries *keyRetries) attempts(name string) int {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	if entry := retries.entries[name]; entry != nil {
+		return entry.attempts
+	}
+	return 0
+}
+
+// retain forgets backoff for the endpoint's keys that are no longer wanted.
+func (retries *keyRetries) retain(endpoint string, keep map[string]bool) {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	for name := range retries.entries {
+		if strings.HasPrefix(name, endpoint+"-") && !keep[name] {
+			delete(retries.entries, name)
+		}
+	}
+}
+
 // removeHubChild deletes the recorded incarnation with UID and
 // resourceVersion preconditions and forgets its receipt once it is absent.
 func (d *KubernetesDriver) removeHubChild(ctx context.Context, endpoint *connect.ConnectEndpoint, child *unstructured.Unstructured) (bool, error) {
@@ -283,9 +418,10 @@ func (d *KubernetesDriver) forgetDelivery(ctx context.Context, endpoint *connect
 	return nil
 }
 
-// keyReflection is what the authorized key status hook projects into the
-// Work: the member spec it describes and, when the status is current for the
-// member generation, the Ready condition and the allocated prefix.
+// keyReflection is what the authorized key status hook projects; Karmada
+// aggregates it onto the key's ResourceBinding. It echoes the member spec it
+// describes and, when the status is current for the member generation, the
+// Ready condition and the allocated prefix.
 type keyReflection struct {
 	SourceUID   string            `json:"sourceUID"`
 	Current     bool              `json:"current"`
@@ -302,17 +438,23 @@ type keyReflection struct {
 	} `json:"ready"`
 }
 
-// AuthorizedKeyState reads the key's reflected cell status from its Work on
-// the hub. It is Ready only when the key was placed on the endpoint's own
-// cell and the reflection describes the current hub spec.
+// AuthorizedKeyState reads the key's reflected cell status from its own
+// ResourceBinding's aggregatedStatus on the hub, never from a Work. It is
+// Ready only when the key's binding names exactly the request's cluster, that
+// cluster is the gateway's reported cell, and the reflection describes the
+// current hub spec.
 func (s *Service) AuthorizedKeyState(ctx context.Context, endpoint *connect.ConnectEndpoint, key AuthorizedKey) (KeyState, error) {
 	hub, namespace := s.Demand.Karmada, s.Demand.RuntimeNamespace
 	pending := func(message string) (KeyState, error) {
 		return KeyState{Reason: ReasonAuthorizationPending, Message: message}, nil
 	}
 	desired, _ := authorizedKeyChildren(endpoint, key, namespace)
+	name := desired.GetName()
 	current := desired.DeepCopy()
 	if err := hub.Get(ctx, client.ObjectKeyFromObject(desired), current); apierrors.IsNotFound(err) {
+		if attempts := s.keyRetries.attempts(name); attempts > 0 {
+			return KeyState{Reason: ReasonPlacementMismatch, Message: fmt.Sprintf("the authorized key was placed on another cell; re-delivery %d is pending", attempts)}, nil
+		}
 		return pending("the authorized key is not yet delivered")
 	} else if err != nil {
 		return KeyState{}, err
@@ -329,39 +471,22 @@ func (s *Service) AuthorizedKeyState(ctx context.Context, endpoint *connect.Conn
 	if err := hub.List(ctx, bindings, client.InNamespace(namespace)); err != nil {
 		return KeyState{}, err
 	}
-	var binding *bindingapi.ResourceBinding
-	for index := range bindings.Items {
-		item := &bindings.Items[index]
-		ref := item.Spec.Resource
-		if ref.APIVersion == current.GetAPIVersion() && ref.Kind == current.GetKind() && ref.Namespace == current.GetNamespace() && ref.Name == current.GetName() && ref.UID == current.GetUID() && metav1.IsControlledBy(item, current) && item.DeletionTimestamp == nil {
-			if binding != nil {
-				return pending("the authorized key has ambiguous placements")
-			}
-			binding = item
-		}
-	}
-	if binding == nil || len(binding.Spec.Clusters) != 1 || binding.Labels[bindingapi.ResourceBindingPermanentIDLabel] == "" {
+	placement, binding, requestCell := s.Demand.placedWithRequest(endpoint, bindings.Items, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, name, current.GetUID())
+	switch {
+	case placement == placementMismatched:
+		return KeyState{Reason: ReasonPlacementMismatch, Message: fmt.Sprintf("the authorized key was placed away from the gateway's cell %s and is being re-delivered", requestCell)}, nil
+	case placement != placementMatched:
 		return pending("the authorized key is not scheduled to a single cell")
+	case requestCell != cell:
+		return pending("the gateway request moved from its reported cell")
 	}
-	if binding.Spec.Clusters[0].Name != cell {
-		return KeyState{Reason: ReasonPlacementMismatch, Message: fmt.Sprintf("the authorized key was placed on %s, not the gateway's cell %s", binding.Spec.Clusters[0].Name, cell)}, nil
-	}
-	works := new(workapi.WorkList)
-	if err := hub.List(ctx, works, client.MatchingLabels{bindingapi.ResourceBindingPermanentIDLabel: binding.Labels[bindingapi.ResourceBindingPermanentIDLabel]}); err != nil {
-		return KeyState{}, err
-	}
-	if len(works.Items) != 1 || works.Items[0].Namespace != "karmada-es-"+cell || works.Items[0].DeletionTimestamp != nil {
-		return pending("the authorized key has no single Work on its cell")
-	}
-	identifier := workapi.ResourceIdentifier{Group: authorizedKeyGVK.Group, Version: authorizedKeyGVK.Version, Kind: authorizedKeyGVK.Kind, Namespace: current.GetNamespace(), Name: current.GetName()}
-	var raw []byte
-	for _, status := range works.Items[0].Status.ManifestStatuses {
-		if status.Identifier == identifier && status.Status != nil {
-			raw = status.Status.Raw
-		}
+	// Karmada aggregates each applied Work's reflected status here, naming the
+	// cluster from the Work's execution namespace.
+	if len(binding.Status.AggregatedStatus) != 1 || binding.Status.AggregatedStatus[0].ClusterName != cell || !binding.Status.AggregatedStatus[0].Applied || binding.Status.AggregatedStatus[0].Status == nil {
+		return pending("the cell has not reported the authorized key")
 	}
 	var reflection keyReflection
-	if raw == nil || json.Unmarshal(raw, &reflection) != nil {
+	if json.Unmarshal(binding.Status.AggregatedStatus[0].Status.Raw, &reflection) != nil {
 		return pending("the cell has not reported the authorized key")
 	}
 	spec := desired.Object["spec"].(map[string]interface{})

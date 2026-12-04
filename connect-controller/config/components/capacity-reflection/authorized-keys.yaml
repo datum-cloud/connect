@@ -1,4 +1,5 @@
-# Projects a member MASQUEAuthorizedKey's status into its Work on the hub.
+# Projects a member MASQUEAuthorizedKey's status into its Work on the hub,
+# which Karmada aggregates onto the key's ResourceBinding for the controller.
 # The projection echoes the member spec, so the controller accepts it only for
 # the current hub spec, and carries the Ready condition and /96 only when
 # Galactic's status describes the member's current generation.

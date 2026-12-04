@@ -2,9 +2,11 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -18,9 +20,9 @@ import (
 	"go.datum.net/connect-controller/internal/endpoints"
 )
 
-// demandGrant is a binding the customer project currently authorizes on one
-// demand endpoint: the key Connect pushes to the cell and what the client is
-// told once the cell reports it Ready.
+// demandGrant is a binding's key on one demand endpoint: the key Connect
+// pushes to the cell and what the client is told once the cell reports it
+// Ready.
 type demandGrant struct {
 	endpoint  *connectv1alpha1.ConnectEndpoint
 	placement string
@@ -28,19 +30,61 @@ type demandGrant struct {
 	key       endpoints.AuthorizedKey
 }
 
-// resolveDemandBinding performs the managed resolver's authorization checks
-// without cell credentials. A nil grant carries the reason the binding is not
-// authorized; an error is a failed read and must never revoke anything.
+// connectorKey returns the Connector's normalized public key when the
+// Connector may hold a key on the project's gateways, or the reason it may
+// not.
+func connectorKey(connector *connectv1alpha1.Connector) (string, string, string) {
+	if !connector.DeletionTimestamp.IsZero() || !meta.IsStatusConditionTrue(connector.Status.Conditions, "Ready") {
+		return "", "ConnectorNotReady", "referenced Connector is not Ready"
+	}
+	publicKey := strings.ToLower(connector.Spec.PublicKey)
+	if raw, err := hex.DecodeString(publicKey); err != nil || len(raw) != 32 {
+		return "", "ConnectorKeyInvalid", "referenced Connector has no 32-byte hex public key"
+	}
+	return publicKey, "", ""
+}
+
+// demandGatewayNetwork returns the gateway's own Network and its prefix, or
+// the reason it has none. Demand keys always target this Network's VPC.
+func demandGatewayNetwork(ctx context.Context, c client.Client, gateway *connectv1alpha1.ConnectGateway) (string, string, string, string, error) {
+	if gateway.UID == "" || !gateway.DeletionTimestamp.IsZero() || effectiveGatewayContract(gateway.Spec) != managedGatewayContract {
+		return "", "", "GatewayUnavailable", "the gateway is not an active managed gateway", nil
+	}
+	if gateway.Spec.NetworkRef == "" {
+		return "", "", "NetworkNotReady", "the gateway names no Network", nil
+	}
+	prefix, err := networkPrefix(ctx, c, gateway.Namespace, gateway.Spec.NetworkRef)
+	if err != nil {
+		var status apierrors.APIStatus
+		if errors.As(err, &status) && !apierrors.IsNotFound(err) {
+			return "", "", "", "", err
+		}
+		return "", "", "NetworkNotReady", err.Error(), nil
+	}
+	return gateway.Spec.NetworkRef, prefix, "", "", nil
+}
+
+// demandAccessRevision stands in for the connection policy revision the
+// client contract requires. It changes whenever the authorized key's VPC or
+// routes change.
+func demandAccessRevision(key endpoints.AuthorizedKey) string {
+	sum := sha256.Sum256([]byte(key.VPC.Selector() + "\x00" + strings.Join(key.Routes, ",")))
+	return "project-connectors-" + hex.EncodeToString(sum[:8])
+}
+
+// resolveDemandBinding finds the key a binding's Connector holds on the
+// gateway's selected placement. A nil grant carries the reason the binding is
+// not Ready; an error is a failed read and must never revoke anything.
 func resolveDemandBinding(ctx context.Context, c client.Client, service *endpoints.Service, binding *connectv1alpha1.ConnectNetworkBinding, gateway *connectv1alpha1.ConnectGateway) (*demandGrant, string, string, error) {
 	if !binding.DeletionTimestamp.IsZero() {
 		return nil, "Deleting", "binding is being deleted", nil
 	}
-	if gateway.UID == "" || !gateway.DeletionTimestamp.IsZero() || effectiveGatewayContract(gateway.Spec) != managedGatewayContract {
-		return nil, "GatewayUnavailable", "the gateway is not an active managed gateway", nil
+	networkName, prefix, reason, message, err := demandGatewayNetwork(ctx, c, gateway)
+	if err != nil || reason != "" {
+		return nil, reason, message, err
 	}
-	networkName := managedBindingNetwork(binding, gateway)
-	if networkName == "" {
-		return nil, "NetworkNotReady", "binding must identify a network compatible with its gateway", nil
+	if managedBindingNetwork(binding, gateway) != networkName {
+		return nil, "NetworkNotReady", "binding must identify the gateway's network", nil
 	}
 	connector := &connectv1alpha1.Connector{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: binding.Namespace, Name: binding.Spec.ConnectorRef}, connector); apierrors.IsNotFound(err) {
@@ -48,32 +92,13 @@ func resolveDemandBinding(ctx context.Context, c client.Client, service *endpoin
 	} else if err != nil {
 		return nil, "", "", err
 	}
-	if !connector.DeletionTimestamp.IsZero() || !meta.IsStatusConditionTrue(connector.Status.Conditions, "Ready") {
-		return nil, "ConnectorNotReady", "referenced Connector is not Ready", nil
+	publicKey, reason, message := connectorKey(connector)
+	if reason != "" {
+		return nil, reason, message, nil
 	}
-	publicKey := strings.ToLower(connector.Spec.PublicKey)
-	if raw, err := hex.DecodeString(publicKey); err != nil || len(raw) != 32 {
-		return nil, "ConnectorKeyInvalid", "referenced Connector has no 32-byte hex public key", nil
-	}
-	prefix, err := networkPrefix(ctx, c, binding.Namespace, networkName)
-	if err != nil {
-		var status apierrors.APIStatus
-		if errors.As(err, &status) && !apierrors.IsNotFound(err) {
-			return nil, "", "", err
-		}
-		return nil, "NetworkNotReady", err.Error(), nil
-	}
-	var policies connectv1alpha1.ConnectConnectionPolicyList
-	if err := c.List(ctx, &policies, client.InNamespace(binding.Namespace)); err != nil {
-		return nil, "", "", err
-	}
-	revision, count, err := effectivePolicyRevision(policies.Items, connector, gateway, prefix, networkName)
-	if err != nil {
-		return nil, "PolicyInvalid", err.Error(), nil
-	}
-	if count == 0 {
-		return nil, "PolicyDenied", "no applicable connection policy grants access", nil
-	}
+	// Demand mode authorizes every Ready Connector in the project on all of
+	// its gateways. Selective access through ConnectConnectionPolicy returns
+	// in a follow-up; the managed path still enforces it.
 	placement, err := selectDemandPlacement(ctx, c, binding, gateway)
 	if err != nil {
 		return nil, "", "", err
@@ -88,11 +113,17 @@ func resolveDemandBinding(ctx context.Context, c client.Client, service *endpoin
 	if endpoint == nil {
 		return nil, "NoReadyPlacement", "the placement has no active gateway endpoint", nil
 	}
+	if owner, err := demandKeyOwner(ctx, c, service, endpoint); err != nil {
+		return nil, "", "", err
+	} else if owner != nil {
+		return nil, "KeyConflict", fmt.Sprintf("gateway %s/%s already authorizes this project's Connectors on Network %s in the same cell", owner.Spec.GatewayNamespace, owner.Spec.GatewayName, networkName), nil
+	}
 	vpc, err := service.DemandVPC(ctx, endpoint, networkName)
 	if err != nil {
 		return nil, "", "", err
 	}
-	return &demandGrant{endpoint: endpoint, placement: placement.Name, revision: revision, key: endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}}}, "", "", nil
+	key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}}
+	return &demandGrant{endpoint: endpoint, placement: placement.Name, revision: demandAccessRevision(key), key: key}, "", "", nil
 }
 
 // selectDemandPlacement keeps a binding on its previously selected placement
@@ -153,9 +184,50 @@ func demandEndpoint(ctx context.Context, service *endpoints.Service, gateway *co
 	return selected, nil
 }
 
-// DemandAuthorizedKeys lists the keys the customer project authorizes on a
-// demand endpoint: one per Connector key and VPC, so bindings that share a
-// Connector and Network share one hub object.
+// demandKeyOwner returns another active demand endpoint of the same project
+// that targets the same VPC on the same cell and was reserved first. Galactic
+// allows one key per public key and VPC on a cell, so only that endpoint
+// pushes keys; this one reports KeyConflict. Nothing is shared across
+// endpoints.
+func demandKeyOwner(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint) (*connectv1alpha1.ConnectEndpoint, error) {
+	if endpoint.Spec.Assignment.Cell == "" {
+		return nil, nil
+	}
+	gateway := &connectv1alpha1.ConnectGateway{}
+	if err := customer.Get(ctx, client.ObjectKey{Namespace: endpoint.Spec.GatewayNamespace, Name: endpoint.Spec.GatewayName}, gateway); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	var reservations connectv1alpha1.ConnectEndpointList
+	if err := service.Reconciler.Project.List(ctx, &reservations, client.InNamespace(service.Namespace)); err != nil {
+		return nil, err
+	}
+	var owner *connectv1alpha1.ConnectEndpoint
+	for index := range reservations.Items {
+		other := &reservations.Items[index]
+		if other.UID == endpoint.UID || other.Spec.CustomerProjectUID != endpoint.Spec.CustomerProjectUID || other.Spec.GatewayUID == endpoint.Spec.GatewayUID || other.Spec.Lifecycle != "Active" || !other.DeletionTimestamp.IsZero() || other.Spec.Metro != endpoint.Spec.Metro || other.Spec.Assignment.Cell != endpoint.Spec.Assignment.Cell || other.Spec.GatewayNamespace != endpoint.Spec.GatewayNamespace {
+			continue
+		}
+		earlier := other.CreationTimestamp.Before(&endpoint.CreationTimestamp) || (other.CreationTimestamp.Equal(&endpoint.CreationTimestamp) && other.Name < endpoint.Name)
+		if !earlier {
+			continue
+		}
+		peer := &connectv1alpha1.ConnectGateway{}
+		if err := customer.Get(ctx, client.ObjectKey{Namespace: other.Spec.GatewayNamespace, Name: other.Spec.GatewayName}, peer); apierrors.IsNotFound(err) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		if string(peer.UID) == other.Spec.GatewayUID && peer.DeletionTimestamp.IsZero() && peer.Spec.NetworkRef == gateway.Spec.NetworkRef && (owner == nil || other.CreationTimestamp.Before(&owner.CreationTimestamp)) {
+			owner = other
+		}
+	}
+	return owner, nil
+}
+
+// DemandAuthorizedKeys lists the keys pushed for a demand endpoint: one for
+// each Ready Connector with a valid public key anywhere in the gateway's
+// project, on the gateway's own Network at the endpoint's Location. No
+// binding or connection policy is involved.
 func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint) ([]endpoints.AuthorizedKey, error) {
 	gateway := &connectv1alpha1.ConnectGateway{}
 	if err := customer.Get(ctx, client.ObjectKey{Namespace: endpoint.Spec.GatewayNamespace, Name: endpoint.Spec.GatewayName}, gateway); apierrors.IsNotFound(err) {
@@ -166,28 +238,29 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 	if string(gateway.UID) != endpoint.Spec.GatewayUID {
 		return nil, nil
 	}
-	var bindings connectv1alpha1.ConnectNetworkBindingList
-	if err := customer.List(ctx, &bindings, client.InNamespace(gateway.Namespace)); err != nil {
+	networkName, prefix, reason, _, err := demandGatewayNetwork(ctx, customer, gateway)
+	if err != nil || reason != "" {
+		return nil, err
+	}
+	if owner, err := demandKeyOwner(ctx, customer, service, endpoint); err != nil || owner != nil {
+		return nil, err
+	}
+	vpc, err := service.DemandVPC(ctx, endpoint, networkName)
+	if err != nil {
+		return nil, err
+	}
+	var connectors connectv1alpha1.ConnectorList
+	if err := customer.List(ctx, &connectors); err != nil {
 		return nil, err
 	}
 	keys := map[string]endpoints.AuthorizedKey{}
-	for index := range bindings.Items {
-		binding := &bindings.Items[index]
-		if binding.Spec.GatewayRef != gateway.Name {
+	for index := range connectors.Items {
+		publicKey, reason, _ := connectorKey(&connectors.Items[index])
+		if reason != "" {
 			continue
 		}
-		grant, _, _, err := resolveDemandBinding(ctx, customer, service, binding, gateway)
-		if err != nil {
-			return nil, err
-		}
-		if grant == nil || grant.endpoint.UID != endpoint.UID {
-			continue
-		}
-		name := endpoints.AuthorizedKeyName(endpoint.Name, grant.key)
-		if existing, ok := keys[name]; ok {
-			grant.key.Routes = mergeRoutes(existing.Routes, grant.key.Routes)
-		}
-		keys[name] = grant.key
+		key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}}
+		keys[endpoints.AuthorizedKeyName(endpoint.Name, key)] = key
 	}
 	names := make([]string, 0, len(keys))
 	for name := range keys {
@@ -201,26 +274,17 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 	return result, nil
 }
 
-func mergeRoutes(left, right []string) []string {
-	seen := map[string]bool{}
-	var merged []string
-	for _, route := range append(append([]string{}, left...), right...) {
-		if !seen[route] {
-			seen[route] = true
-			merged = append(merged, route)
-		}
-	}
-	sort.Strings(merged)
-	return merged
-}
-
 // reconcileDemandNetworkBinding publishes, once the cell reports the binding's
 // key Ready for its current generation, everything a client needs to connect
 // except a credential: the client signs its own token with its Connector key.
 func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding *connectv1alpha1.ConnectNetworkBinding, gateway *connectv1alpha1.ConnectGateway, service *endpoints.Service) error {
+	before := binding.Status.DeepCopy()
 	setCondition := func(status metav1.ConditionStatus, reason, message string) error {
 		binding.Status.ObservedGeneration = binding.Generation
 		meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, Reason: reason, Message: message, ObservedGeneration: binding.Generation})
+		if reflect.DeepEqual(before, &binding.Status) {
+			return nil
+		}
 		return c.Status().Update(ctx, binding)
 	}
 	binding.Status.NetworkPlan = nil

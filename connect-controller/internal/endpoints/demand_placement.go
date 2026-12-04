@@ -30,10 +30,10 @@ func hubSecret(namespace, name string) *corev1.Secret {
 	return &corev1.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name}}
 }
 
-// scheduledClusters returns the clusters scheduled for the object's own
-// ResourceBinding, and false while that binding is absent, ambiguous, owned by
-// another incarnation, deleting, or not yet scheduled at its generation.
-func scheduledClusters(bindings []bindingapi.ResourceBinding, apiVersion, kind, namespace, name string, uid types.UID) ([]string, bool) {
+// scheduledClusters returns the object's own ResourceBinding and the clusters
+// scheduled for it, and false while that binding is absent, ambiguous, owned
+// by another incarnation, deleting, or not yet scheduled at its generation.
+func scheduledClusters(bindings []bindingapi.ResourceBinding, apiVersion, kind, namespace, name string, uid types.UID) (*bindingapi.ResourceBinding, []string, bool) {
 	var found *bindingapi.ResourceBinding
 	for index := range bindings {
 		item := &bindings[index]
@@ -42,49 +42,60 @@ func scheduledClusters(bindings []bindingapi.ResourceBinding, apiVersion, kind, 
 			continue
 		}
 		if found != nil {
-			return nil, false
+			return nil, nil, false
 		}
 		found = item
 	}
 	if found == nil || uid == "" || found.Spec.Resource.UID != uid || found.DeletionTimestamp != nil || found.Generation <= 0 || found.Status.SchedulerObservedGeneration != found.Generation || !uniqueTrueCondition(found.Status.Conditions, bindingapi.Scheduled) {
-		return nil, false
+		return nil, nil, false
 	}
 	if owner := metav1.GetControllerOf(found); owner == nil || owner.UID != uid {
-		return nil, false
+		return nil, nil, false
 	}
 	clusters := make([]string, 0, len(found.Spec.Clusters))
 	for _, cluster := range found.Spec.Clusters {
 		clusters = append(clusters, cluster.Name)
 	}
 	slices.Sort(clusters)
-	return clusters, true
+	return found, clusters, true
 }
 
 // secretPlacement compares the Secret's binding with the request's. Matched
 // means the Secret binding names exactly the request's single cluster.
 func (d *KubernetesDriver) secretPlacement(ctx context.Context, endpoint *connect.ConnectEndpoint, name string) (secretPlacement, error) {
-	request, _ := demandChildren(endpoint, d.RuntimeNamespace)
-	requestReceipt := deliveryReceipt(endpoint, request)
-	secretReceipt := deliveryReceipt(endpoint, hubSecret(d.RuntimeNamespace, name))
-	if requestReceipt == nil || requestReceipt.State != "Created" || secretReceipt == nil || secretReceipt.State != "Created" {
+	receipt := deliveryReceipt(endpoint, hubSecret(d.RuntimeNamespace, name))
+	if receipt == nil || receipt.State != "Created" {
 		return placementPending, nil
 	}
 	bindings := new(bindingapi.ResourceBindingList)
 	if err := d.Karmada.List(ctx, bindings, client.InNamespace(d.RuntimeNamespace)); err != nil {
 		return placementPending, err
 	}
-	requestClusters, ok := scheduledClusters(bindings.Items, demandGVK.GroupVersion().String(), demandGVK.Kind, d.RuntimeNamespace, request.GetName(), types.UID(requestReceipt.UID))
+	placement, _, _ := d.placedWithRequest(endpoint, bindings.Items, "v1", "Secret", name, types.UID(receipt.UID))
+	return placement, nil
+}
+
+// placedWithRequest compares the binding of a hub object the endpoint
+// delivered with its request's binding. It returns the object's binding and
+// the request's single cluster when both are scheduled.
+func (d *KubernetesDriver) placedWithRequest(endpoint *connect.ConnectEndpoint, bindings []bindingapi.ResourceBinding, apiVersion, kind, name string, uid types.UID) (secretPlacement, *bindingapi.ResourceBinding, string) {
+	request, _ := demandChildren(endpoint, d.RuntimeNamespace)
+	receipt := deliveryReceipt(endpoint, request)
+	if receipt == nil || receipt.State != "Created" {
+		return placementPending, nil, ""
+	}
+	_, requestClusters, ok := scheduledClusters(bindings, demandGVK.GroupVersion().String(), demandGVK.Kind, d.RuntimeNamespace, request.GetName(), types.UID(receipt.UID))
 	if !ok || len(requestClusters) != 1 || requestClusters[0] == "" {
-		return placementPending, nil
+		return placementPending, nil, ""
 	}
-	secretClusters, ok := scheduledClusters(bindings.Items, "v1", "Secret", d.RuntimeNamespace, name, types.UID(secretReceipt.UID))
+	binding, clusters, ok := scheduledClusters(bindings, apiVersion, kind, d.RuntimeNamespace, name, uid)
 	if !ok {
-		return placementPending, nil
+		return placementPending, nil, requestClusters[0]
 	}
-	if !slices.Equal(secretClusters, requestClusters) {
-		return placementMismatched, nil
+	if !slices.Equal(clusters, requestClusters) {
+		return placementMismatched, binding, requestClusters[0]
 	}
-	return placementMatched, nil
+	return placementMatched, binding, requestClusters[0]
 }
 
 // deliverPlacedSecret makes sure the certificate's content-addressed Secret

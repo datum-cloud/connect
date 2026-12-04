@@ -3,13 +3,14 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
-	workapi "github.com/karmada-io/api/work/v1alpha1"
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	lua "github.com/yuin/gopher-lua"
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
@@ -21,7 +22,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/yaml"
 )
 
@@ -150,20 +153,35 @@ func (hook *keyLua) reflect(member *unstructured.Unstructured) []byte {
 	return raw
 }
 
-// keyWorld adds a customer Network, Connector, policy and bindings to a
-// serving demand gateway, and simulates Karmada and Galactic for keys.
+// keyWorld adds a customer Network and Connectors to a serving demand
+// gateway on that Network, and simulates Karmada and Galactic for keys. It
+// creates no ConnectNetworkBinding and no ConnectConnectionPolicy.
 type keyWorld struct {
 	*demandWorld
 	hook *keyLua
+	vpc  endpoints.VPCRef
 }
 
+var (
+	laptopKey = strings.Repeat("ab", 32)
+	phoneKey  = strings.Repeat("ef", 32)
+)
+
 func newKeyWorld(t *testing.T) *keyWorld {
-	world := &keyWorld{demandWorld: newDemandWorld(t), hook: newKeyLua(t)}
+	world := &keyWorld{demandWorld: newDemandWorld(t), hook: newKeyLua(t), vpc: endpoints.VPCRef{Namespace: "ns-" + mappedNamespaceUID, Name: "default-dfw"}}
 	world.service.AuthorizedKeys = func(ctx context.Context, customer client.Client, endpoint *connectv1alpha1.ConnectEndpoint) ([]endpoints.AuthorizedKey, error) {
 		return DemandAuthorizedKeys(ctx, customer, world.service, endpoint)
 	}
+	gateway := &connectv1alpha1.ConnectGateway{}
+	if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(world.gateway), gateway); err != nil {
+		t.Fatal(err)
+	}
+	gateway.Spec.NetworkRef = "default"
+	if err := world.customer.Update(world.ctx, gateway); err != nil {
+		t.Fatal(err)
+	}
 	world.serve()
-	world.sweep(1)
+	world.sweep(2)
 	world.observe("Serving", "", nil)
 	world.sweep(1)
 	world.requireReady(true, "gateway serving")
@@ -171,29 +189,29 @@ func newKeyWorld(t *testing.T) *keyWorld {
 	network := unstructuredObject(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "Network"}, "default", "default")
 	network.SetUID("network-uid")
 	network.Object["status"] = map[string]any{"ipam": map[string]any{"ipv6Prefix": networkPrefixValue}}
-	for _, obj := range []client.Object{
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: mappedNamespaceUID}},
-		network,
-		&connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "laptop", Labels: map[string]string{"policy.connect.datum.net/team": "eng"}}, Spec: connectv1alpha1.ConnectorSpec{ClassRef: "masque", PublicKey: strings.Repeat("AB", 32)}},
-		world.connectionPolicy(),
-	} {
+	for _, obj := range []client.Object{&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: mappedNamespaceUID}}, network} {
 		if err := world.customer.Create(world.ctx, obj); err != nil {
 			t.Fatal(err)
 		}
 	}
-	world.setConnectorReady(true)
-	world.bind("laptop-default")
+	world.addConnector("laptop", strings.ToUpper(laptopKey), true)
+	world.addConnector("phone", phoneKey, true)
 	return world
 }
 
-func (world *keyWorld) connectionPolicy() *connectv1alpha1.ConnectConnectionPolicy {
-	return &connectv1alpha1.ConnectConnectionPolicy{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "eng"}, Spec: connectv1alpha1.ConnectConnectionPolicySpec{GatewayRef: &connectv1alpha1.LocalObjectReference{Name: "gw"}, NetworkRefs: []connectv1alpha1.LocalObjectReference{{Name: "default"}}, ConnectorSelector: metav1.LabelSelector{MatchLabels: map[string]string{"policy.connect.datum.net/team": "eng"}}, Access: connectv1alpha1.ConnectPolicyAccess{Permission: "Network"}}}
+func (world *keyWorld) addConnector(name, publicKey string, ready bool) {
+	world.t.Helper()
+	connector := &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name}, Spec: connectv1alpha1.ConnectorSpec{ClassRef: "masque", PublicKey: publicKey}}
+	if err := world.customer.Create(world.ctx, connector); err != nil {
+		world.t.Fatal(err)
+	}
+	world.setConnectorReady(name, ready)
 }
 
-func (world *keyWorld) setConnectorReady(ready bool) {
+func (world *keyWorld) setConnectorReady(name string, ready bool) {
 	world.t.Helper()
 	connector := &connectv1alpha1.Connector{}
-	if err := world.customer.Get(world.ctx, client.ObjectKey{Namespace: "default", Name: "laptop"}, connector); err != nil {
+	if err := world.customer.Get(world.ctx, client.ObjectKey{Namespace: "default", Name: name}, connector); err != nil {
 		world.t.Fatal(err)
 	}
 	status := metav1.ConditionFalse
@@ -206,9 +224,9 @@ func (world *keyWorld) setConnectorReady(ready bool) {
 	}
 }
 
-func (world *keyWorld) bind(name string) {
+func (world *keyWorld) bind(name, connector string) {
 	world.t.Helper()
-	binding := &connectv1alpha1.ConnectNetworkBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name}, Spec: connectv1alpha1.ConnectNetworkBindingSpec{GatewayRef: "gw", ConnectorRef: "laptop", NetworkRef: "default"}}
+	binding := &connectv1alpha1.ConnectNetworkBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name}, Spec: connectv1alpha1.ConnectNetworkBindingSpec{GatewayRef: "gw", ConnectorRef: connector, NetworkRef: "default"}}
 	if err := world.customer.Create(world.ctx, binding); err != nil {
 		world.t.Fatal(err)
 	}
@@ -248,8 +266,32 @@ func (world *keyWorld) hubKeys() []*unstructured.Unstructured {
 	return keys
 }
 
-// place simulates Karmada scheduling the key to cluster and Galactic
-// reporting status on the member copy, reflected into the key's Work.
+// keyNamed returns the hub key for a Connector public key, or nil.
+func (world *keyWorld) keyNamed(publicKey string) *unstructured.Unstructured {
+	world.t.Helper()
+	key := unstructuredObject(demandKeyGVK, endpoints.CellNamespace, endpoints.AuthorizedKeyName(world.name, endpoints.AuthorizedKey{PublicKey: publicKey, VPC: world.vpc}))
+	if err := world.hubGet(key); apierrors.IsNotFound(err) {
+		return nil
+	} else if err != nil {
+		world.t.Fatal(err)
+	}
+	return key
+}
+
+func (world *keyWorld) publicKeys() []string {
+	world.t.Helper()
+	var result []string
+	for _, key := range world.hubKeys() {
+		publicKey, _, _ := unstructured.NestedString(key.Object, "spec", "publicKey")
+		result = append(result, publicKey)
+	}
+	slices.Sort(result)
+	return result
+}
+
+// placeKey simulates Karmada scheduling the key to cluster and Galactic
+// reporting status on the member copy, reflected by the shipped hook and
+// aggregated onto the key's binding.
 func (world *keyWorld) placeKey(key *unstructured.Unstructured, cluster string, status map[string]any) {
 	t := world.t
 	t.Helper()
@@ -260,12 +302,11 @@ func (world *keyWorld) placeKey(key *unstructured.Unstructured, cluster string, 
 			t.Fatal(err)
 		}
 	}
-	binding = &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: bindingName, Labels: map[string]string{bindingapi.ResourceBindingPermanentIDLabel: "kb-" + key.GetName()[len(key.GetName())-8:]}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(key, demandKeyGVK)}}}
+	binding = &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: bindingName, Generation: 1, Labels: map[string]string{bindingapi.ResourceBindingPermanentIDLabel: "kb-" + key.GetName()[len(key.GetName())-8:]}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(key, demandKeyGVK)}}}
 	binding.Spec.Resource = bindingapi.ObjectReference{APIVersion: key.GetAPIVersion(), Kind: key.GetKind(), Namespace: key.GetNamespace(), Name: key.GetName(), UID: key.GetUID()}
 	binding.Spec.Clusters = []bindingapi.TargetCluster{{Name: cluster}}
-	if err := world.hubRaw.Create(world.ctx, binding); err != nil {
-		t.Fatal(err)
-	}
+	binding.Status.SchedulerObservedGeneration = 1
+	binding.Status.Conditions = []metav1.Condition{{Type: bindingapi.Scheduled, Status: metav1.ConditionTrue}}
 	member := key.DeepCopy()
 	member.SetUID("member-" + key.GetUID())
 	member.SetGeneration(4)
@@ -273,24 +314,8 @@ func (world *keyWorld) placeKey(key *unstructured.Unstructured, cluster string, 
 	if status != nil {
 		member.Object["status"] = status
 	}
-	work := &workapi.Work{ObjectMeta: metav1.ObjectMeta{Namespace: "karmada-es-" + cluster, Name: key.GetName()}}
-	if err := world.hubGet(work); err == nil {
-		if err := world.hubRaw.Delete(world.ctx, work); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, other := range []string{"cell-a", "cell-b"} {
-		stale := &workapi.Work{ObjectMeta: metav1.ObjectMeta{Namespace: "karmada-es-" + other, Name: key.GetName()}}
-		if err := world.hubRaw.Delete(world.ctx, stale); err != nil && !apierrors.IsNotFound(err) {
-			t.Fatal(err)
-		}
-	}
-	work = &workapi.Work{ObjectMeta: metav1.ObjectMeta{Namespace: "karmada-es-" + cluster, Name: key.GetName(), Labels: map[string]string{bindingapi.ResourceBindingPermanentIDLabel: binding.Labels[bindingapi.ResourceBindingPermanentIDLabel]}}}
-	if err := world.hubRaw.Create(world.ctx, work); err != nil {
-		t.Fatal(err)
-	}
-	work.Status.ManifestStatuses = []workapi.ManifestStatus{{Identifier: workapi.ResourceIdentifier{Group: demandKeyGVK.Group, Version: demandKeyGVK.Version, Kind: demandKeyGVK.Kind, Namespace: key.GetNamespace(), Name: key.GetName()}, Status: &runtime.RawExtension{Raw: world.hook.reflect(member)}}}
-	if err := world.hubRaw.Status().Update(world.ctx, work); err != nil {
+	binding.Status.AggregatedStatus = []bindingapi.AggregatedStatusItem{{ClusterName: cluster, Applied: true, Status: &runtime.RawExtension{Raw: world.hook.reflect(member)}}}
+	if err := world.hubRaw.Create(world.ctx, binding); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -311,28 +336,37 @@ func readyCondition(binding *connectv1alpha1.ConnectNetworkBinding) *metav1.Cond
 	return meta.FindStatusCondition(binding.Status.Conditions, "Ready")
 }
 
-func TestDemandAuthorizedKeyLifecycle(t *testing.T) {
+// Every Ready Connector with a valid key in the gateway's project gets a key
+// on the gateway, with no binding and no connection policy present.
+func TestDemandKeysAuthorizeEveryProjectConnector(t *testing.T) {
 	world := newKeyWorld(t)
+	world.addConnector("tablet", strings.Repeat("12", 32), false)
+	world.addConnector("broken", "not-a-key", true)
+	stranger := &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "stranger"}, Spec: connectv1alpha1.ConnectorSpec{ClassRef: "masque", PublicKey: strings.Repeat("99", 32)}}
+	meta.SetStatusCondition(&stranger.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Test"})
+	world.projects = map[string]client.Client{"other": fake.NewClientBuilder().WithScheme(world.hubRaw.Scheme()).WithObjects(stranger).WithStatusSubresource(stranger).Build()}
 
-	// No hub key yet: the binding waits and publishes nothing.
-	binding := world.reconcile("laptop-default")
-	if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != endpoints.ReasonAuthorizationPending || binding.Status.Transport != nil || binding.Status.NetworkPlan != nil {
-		t.Fatalf("binding before delivery: %+v", binding.Status)
-	}
-
-	// The sweep pushes one key, with its own single-cluster policy.
 	world.sweep(1)
-	keys := world.hubKeys()
-	if len(keys) != 1 {
-		t.Fatalf("hub keys: %d", len(keys))
+	if got := world.publicKeys(); !slices.Equal(got, []string{laptopKey, phoneKey}) {
+		t.Fatalf("hub keys: %v", got)
 	}
-	key := keys[0]
-	vpc := "ns-" + mappedNamespaceUID
-	wantSpec := map[string]any{"endpointRef": map[string]any{"name": world.name}, "publicKey": strings.Repeat("ab", 32), "vpcRef": map[string]any{"namespace": vpc, "name": "default-dfw"}, "routes": []any{networkPrefixValue}, "enabled": true}
-	if !equalJSON(key.Object["spec"], wantSpec) || key.GetName() != endpoints.AuthorizedKeyName(world.name, endpoints.AuthorizedKey{PublicKey: strings.Repeat("ab", 32), VPC: endpoints.VPCRef{Namespace: vpc, Name: "default-dfw"}}) {
-		t.Fatalf("hub key %s: %v", key.GetName(), key.Object["spec"])
+	var bindings connectv1alpha1.ConnectNetworkBindingList
+	var policies connectv1alpha1.ConnectConnectionPolicyList
+	if err := world.customer.List(world.ctx, &bindings); err != nil {
+		t.Fatal(err)
 	}
-	policy := unstructuredObject(demandPolicyGVK, endpoints.CellNamespace, key.GetName())
+	if err := world.customer.List(world.ctx, &policies); err != nil {
+		t.Fatal(err)
+	}
+	if len(bindings.Items) != 0 || len(policies.Items) != 0 {
+		t.Fatalf("keys depend on %d bindings and %d policies", len(bindings.Items), len(policies.Items))
+	}
+	laptop := world.keyNamed(laptopKey)
+	wantSpec := map[string]any{"endpointRef": map[string]any{"name": world.name}, "publicKey": laptopKey, "vpcRef": map[string]any{"namespace": world.vpc.Namespace, "name": world.vpc.Name}, "routes": []any{networkPrefixValue}, "enabled": true}
+	if laptop == nil || !equalJSON(laptop.Object["spec"], wantSpec) {
+		t.Fatalf("laptop key: %v", laptop)
+	}
+	policy := unstructuredObject(demandPolicyGVK, endpoints.CellNamespace, laptop.GetName())
 	if err := world.hubGet(policy); err != nil {
 		t.Fatal("key policy missing", err)
 	}
@@ -344,6 +378,90 @@ func TestDemandAuthorizedKeyLifecycle(t *testing.T) {
 		t.Fatalf("key placement differs from its request's: %v", policy.Object["spec"])
 	}
 	world.requireReady(true, "keys do not disturb the request's placement epoch")
+
+	// Unchanged inputs write nothing.
+	uids := map[string]types.UID{}
+	for _, key := range world.hubKeys() {
+		uids[key.GetName()] = key.GetUID()
+	}
+	world.keyUpdates = 0
+	receipts := len(world.endpoint().Status.DeliveryReceipts)
+	world.sweep(3)
+	for _, key := range world.hubKeys() {
+		if uids[key.GetName()] != key.GetUID() {
+			t.Fatalf("key %s recreated without a change", key.GetName())
+		}
+	}
+	if world.keyUpdates != 0 || len(world.endpoint().Status.DeliveryReceipts) != receipts {
+		t.Fatalf("steady sweeps rewrote keys: %d updates", world.keyUpdates)
+	}
+
+	// A new Connector appears on the existing gateway.
+	desktopKey := strings.Repeat("cd", 32)
+	world.addConnector("desktop", desktopKey, true)
+	world.sweep(1)
+	if got := world.publicKeys(); !slices.Equal(got, []string{laptopKey, desktopKey, phoneKey}) {
+		t.Fatalf("hub keys after a new Connector: %v", got)
+	}
+
+	// A Connector that stops being Ready, or is deleted, loses only its key.
+	phone := world.keyNamed(phoneKey)
+	world.setConnectorReady("phone", false)
+	world.deletions = nil
+	world.sweep(3)
+	world.requireRevoked(phone, "connector not Ready")
+	desktop := world.keyNamed(desktopKey)
+	if err := world.customer.Delete(world.ctx, &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "desktop"}}); err != nil {
+		t.Fatal(err)
+	}
+	world.deletions = nil
+	world.sweep(3)
+	world.requireRevoked(desktop, "connector deleted")
+	if key := world.keyNamed(laptopKey); key == nil || key.GetUID() != laptop.GetUID() {
+		t.Fatal("another Connector's key was touched")
+	}
+
+	// A rotated Connector key is a delete and a create.
+	connector := &connectv1alpha1.Connector{}
+	if err := world.customer.Get(world.ctx, client.ObjectKey{Namespace: "default", Name: "laptop"}, connector); err != nil {
+		t.Fatal(err)
+	}
+	rotatedKey := strings.Repeat("0f", 32)
+	connector.Spec.PublicKey = rotatedKey
+	if err := world.customer.Update(world.ctx, connector); err != nil {
+		t.Fatal(err)
+	}
+	world.deletions = nil
+	world.sweep(3)
+	world.requireRevoked(laptop, "key rotated")
+	if got := world.publicKeys(); !slices.Equal(got, []string{rotatedKey}) {
+		t.Fatalf("hub keys after rotation: %v", got)
+	}
+
+	// Deleting the gateway revokes its keys before the endpoint drains.
+	rotated := world.keyNamed(rotatedKey)
+	if err := world.customer.Delete(world.ctx, world.gateway); err != nil {
+		t.Fatal(err)
+	}
+	world.deletions = nil
+	world.sweep(3)
+	world.requireRevoked(rotated, "gateway deleted")
+	if request := world.request(); request.GetDeletionTimestamp() != nil {
+		t.Fatal("request removed before keys")
+	}
+}
+
+// A binding is only where its Connector's connection details are published:
+// it becomes Ready once that key is reflected Ready, with no policy.
+func TestDemandBindingPublishesWithoutPolicy(t *testing.T) {
+	world := newKeyWorld(t)
+	world.sweep(1)
+	world.bind("laptop-default", "laptop")
+	key := world.keyNamed(laptopKey)
+	binding := world.reconcile("laptop-default")
+	if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != endpoints.ReasonAuthorizationPending || binding.Status.Transport != nil || binding.Status.NetworkPlan != nil {
+		t.Fatalf("binding before placement: %+v", binding.Status)
+	}
 
 	// Placed but not yet reported, reported for an old generation, placed on
 	// another cell, or refused by Galactic: never Ready.
@@ -365,127 +483,99 @@ func TestDemandAuthorizedKeyLifecycle(t *testing.T) {
 		}
 	}
 
-	// Reflected Ready for the current generation publishes the descriptor.
 	world.placeKey(key, "cell-a", galacticStatus(true, "Authorized", 4))
 	binding = world.reconcile("laptop-default")
 	if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionTrue || condition.ObservedGeneration != binding.Generation {
 		t.Fatalf("binding not Ready: %+v", binding.Status)
 	}
-	published, err := json.Marshal(struct {
-		Policy      string                                     `json:"effectivePolicyRevision"`
-		NetworkPlan *connectv1alpha1.ConnectNetworkPlanSummary `json:"networkPlan"`
-		Transport   *connectv1alpha1.ConnectTransportSummary   `json:"transport"`
-	}{binding.Status.EffectivePolicyRevision, binding.Status.NetworkPlan, binding.Status.Transport})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("published status: %s", published)
-	want := &connectv1alpha1.ConnectTransportSummary{Type: "masque.connect.datum.net/v1", Authority: world.hostname, VPCSelector: vpc + "/default-dfw", Transports: []string{"h3", "h2"}}
+	want := &connectv1alpha1.ConnectTransportSummary{Type: "masque.connect.datum.net/v1", Authority: world.hostname, VPCSelector: world.vpc.Selector(), Transports: []string{"h3", "h2"}}
 	if !equalJSON(binding.Status.Transport, want) || binding.Status.NetworkPlan.ExpectedPrefix != keyPrefix || !slices.Equal(binding.Status.NetworkPlan.DestinationPrefixes, []string{networkPrefixValue}) || binding.Status.NetworkPlan.MTU != 1280 || binding.Status.EffectivePolicyRevision == "" || binding.Status.SelectedPlacementRef != world.placement.Name {
-		t.Fatalf("published status: %s", published)
+		t.Fatalf("published status: %+v", binding.Status)
+	}
+	if again := world.reconcile("laptop-default"); again.ResourceVersion != binding.ResourceVersion {
+		t.Fatal("unchanged binding status rewritten")
 	}
 
-	// A second binding for the same Connector and Network shares the key.
-	world.bind("laptop-default-2")
-	world.sweep(2)
-	if keys := world.hubKeys(); len(keys) != 1 || keys[0].GetUID() != key.GetUID() {
-		t.Fatalf("second binding created a conflicting key: %d", len(keys))
-	}
-	if condition := readyCondition(world.reconcile("laptop-default-2")); condition == nil || condition.Status != metav1.ConditionTrue {
-		t.Fatalf("second binding not Ready: %+v", condition)
-	}
-
-	// Deleting one of two bindings keeps the key; deleting both revokes it.
-	world.deleteBinding("laptop-default-2")
-	world.sweep(2)
-	if len(world.hubKeys()) != 1 {
-		t.Fatal("key revoked while a binding still needs it")
-	}
-	world.deleteBinding("laptop-default")
-	world.deletions = nil
-	world.sweep(3)
-	world.requireRevoked(key, "binding deleted")
-
-	// A rotated Connector key is a delete and a create.
-	world.bind("laptop-default")
-	world.sweep(2)
-	key = world.onlyKey()
-	connector := &connectv1alpha1.Connector{}
-	if err := world.customer.Get(world.ctx, client.ObjectKey{Namespace: "default", Name: "laptop"}, connector); err != nil {
-		t.Fatal(err)
-	}
-	connector.Spec.PublicKey = strings.Repeat("cd", 32)
-	if err := world.customer.Update(world.ctx, connector); err != nil {
-		t.Fatal(err)
-	}
-	world.deletions = nil
-	world.sweep(3)
-	world.requireRevoked(key, "key rotated")
-	rotated := world.onlyKey()
-	if publicKey, _, _ := unstructured.NestedString(rotated.Object, "spec", "publicKey"); publicKey != strings.Repeat("cd", 32) || rotated.GetName() == key.GetName() {
-		t.Fatalf("rotated key not pushed: %v", rotated.Object["spec"])
-	}
-
-	// A Connector that is no longer Ready loses its key.
-	world.setConnectorReady(false)
-	world.deletions = nil
-	world.sweep(3)
-	world.requireRevoked(rotated, "connector not Ready")
-	if condition := readyCondition(world.reconcile("laptop-default")); condition == nil || condition.Reason != "ConnectorNotReady" {
-		t.Fatalf("binding condition: %+v", condition)
-	}
-	world.setConnectorReady(true)
-
-	// Removing the policy revokes the key and clears the binding.
-	world.sweep(2)
-	key = world.onlyKey()
-	world.placeKey(key, "cell-a", galacticStatus(true, "Authorized", 4))
-	if condition := readyCondition(world.reconcile("laptop-default")); condition == nil || condition.Status != metav1.ConditionTrue {
-		t.Fatalf("binding not Ready again: %+v", condition)
-	}
-	if err := world.customer.Delete(world.ctx, world.connectionPolicy()); err != nil {
-		t.Fatal(err)
-	}
-	world.deletions = nil
-	world.sweep(3)
-	world.requireRevoked(key, "policy removed")
+	// The binding follows its Connector, not a policy.
+	world.setConnectorReady("laptop", false)
 	binding = world.reconcile("laptop-default")
-	if condition := readyCondition(binding); condition == nil || condition.Reason != "PolicyDenied" || binding.Status.Transport != nil || binding.Status.NetworkPlan != nil || binding.Status.EffectivePolicyRevision != "" {
-		t.Fatalf("binding after policy removal: %+v", binding.Status)
+	if condition := readyCondition(binding); condition == nil || condition.Reason != "ConnectorNotReady" || binding.Status.Transport != nil || binding.Status.NetworkPlan != nil {
+		t.Fatalf("binding after Connector not Ready: %+v", binding.Status)
 	}
+}
 
-	// Deleting the gateway revokes its keys before the endpoint drains.
-	if err := world.customer.Create(world.ctx, world.connectionPolicy()); err != nil {
+// A key Karmada schedules away from its request is deleted with its policy
+// and created again after a capped backoff, rather than staying stuck.
+func TestDemandKeyPlacementSelfHeals(t *testing.T) {
+	world := newKeyWorld(t)
+	world.sweep(1)
+	world.bind("laptop-default", "laptop")
+	for attempt, backoff := range []int{5, 10} {
+		key := world.keyNamed(laptopKey)
+		world.placeKey(key, "cell-b", galacticStatus(true, "Authorized", 4))
+		world.deletions = nil
+		world.sweep(1)
+		world.requireRevoked(key, "misplaced key")
+		condition := readyCondition(world.reconcile("laptop-default"))
+		if condition == nil || condition.Reason != endpoints.ReasonPlacementMismatch || !strings.Contains(condition.Message, fmt.Sprintf("re-delivery %d", attempt+1)) {
+			t.Fatalf("attempt %d: binding %+v", attempt, condition)
+		}
+		world.sweep(backoff - 1)
+		if world.keyNamed(laptopKey) != nil {
+			t.Fatalf("attempt %d: key re-delivered before its %ds backoff", attempt, backoff)
+		}
+		world.sweep(1)
+		if recreated := world.keyNamed(laptopKey); recreated == nil || recreated.GetUID() == key.GetUID() {
+			t.Fatalf("attempt %d: key not re-delivered", attempt)
+		}
+	}
+	key := world.keyNamed(laptopKey)
+	world.placeKey(key, "cell-a", galacticStatus(true, "Authorized", 4))
+	world.sweep(2)
+	if current := world.keyNamed(laptopKey); current == nil || current.GetUID() != key.GetUID() {
+		t.Fatal("correctly placed key re-delivered")
+	}
+	if condition := readyCondition(world.reconcile("laptop-default")); condition == nil || condition.Status != metav1.ConditionTrue {
+		t.Fatalf("binding after self-heal: %+v", condition)
+	}
+}
+
+// Two gateways of a project on the same Network and cell would need the same
+// key twice in one VPC. The gateway reserved first keeps its keys; the other
+// pushes none and reports KeyConflict.
+func TestDemandKeyConflictAcrossGateways(t *testing.T) {
+	world := newKeyWorld(t)
+	world.sweep(1)
+	world.bind("laptop-default", "laptop")
+	laptop := world.keyNamed(laptopKey)
+	first := &connectv1alpha1.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gw0", UID: "gw0-uid"}, Spec: connectv1alpha1.ConnectGatewaySpec{ContractVersion: "managed-network-v1", NetworkRef: "default", Placement: world.gateway.Spec.Placement}}
+	if err := world.customer.Create(world.ctx, first); err != nil {
 		t.Fatal(err)
 	}
-	world.sweep(2)
-	key = world.onlyKey()
-	if err := world.customer.Delete(world.ctx, world.gateway); err != nil {
+	ours := world.endpoint()
+	earlier := &connectv1alpha1.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: endpoints.Name("customer-uid", "gw0-uid", "dfw"), CreationTimestamp: metav1.NewTime(ours.CreationTimestamp.Add(-time.Hour))}, Spec: ours.Spec}
+	earlier.Spec.GatewayUID, earlier.Spec.GatewayName, earlier.Spec.Hostname = "gw0-uid", "gw0", "gw0.connect.example.test"
+	if err := world.store.Create(world.ctx, earlier); err != nil {
 		t.Fatal(err)
 	}
 	world.deletions = nil
 	world.sweep(3)
-	world.requireRevoked(key, "gateway deleted")
-	if request := world.request(); request.GetDeletionTimestamp() != nil {
-		t.Fatal("request removed before keys")
+	world.requireRevoked(laptop, "conflicting gateway")
+	if len(world.hubKeys()) != 0 {
+		t.Fatal("the later gateway kept keys")
 	}
-}
+	condition := readyCondition(world.reconcile("laptop-default"))
+	if condition == nil || condition.Reason != "KeyConflict" || !strings.Contains(condition.Message, "default/gw0") {
+		t.Fatalf("binding on the later gateway: %+v", condition)
+	}
 
-func (world *keyWorld) deleteBinding(name string) {
-	world.t.Helper()
-	binding := &connectv1alpha1.ConnectNetworkBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name}}
-	if err := world.customer.Delete(world.ctx, binding); err != nil {
-		world.t.Fatal(err)
+	if err := world.store.Delete(world.ctx, earlier); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func (world *keyWorld) onlyKey() *unstructured.Unstructured {
-	world.t.Helper()
-	keys := world.hubKeys()
-	if len(keys) != 1 {
-		world.t.Fatalf("expected one hub key, found %d", len(keys))
+	world.sweep(1)
+	if got := world.publicKeys(); !slices.Equal(got, []string{laptopKey, phoneKey}) {
+		t.Fatalf("keys after the conflict cleared: %v", got)
 	}
-	return keys[0]
 }
 
 // requireRevoked checks the key and then its policy were deleted with
@@ -493,12 +583,12 @@ func (world *keyWorld) onlyKey() *unstructured.Unstructured {
 // that the endpoint no longer records them.
 func (world *keyWorld) requireRevoked(key *unstructured.Unstructured, context string) {
 	world.t.Helper()
-	gone := unstructuredObject(demandKeyGVK, endpoints.CellNamespace, key.GetName())
-	if err := world.hubGet(gone); !apierrors.IsNotFound(err) {
-		world.t.Fatalf("%s: key %s still on the hub (%v)", context, key.GetName(), err)
+	if key == nil {
+		world.t.Fatalf("%s: no key to revoke", context)
 	}
-	if err := world.hubGet(unstructuredObject(demandPolicyGVK, endpoints.CellNamespace, key.GetName())); !apierrors.IsNotFound(err) {
-		world.t.Fatalf("%s: key policy still on the hub (%v)", context, err)
+	gone := unstructuredObject(demandKeyGVK, endpoints.CellNamespace, key.GetName())
+	if err := world.hubGet(gone); !apierrors.IsNotFound(err) && gone.GetUID() == key.GetUID() {
+		world.t.Fatalf("%s: key %s still on the hub (%v)", context, key.GetName(), err)
 	}
 	keyIndex := slices.Index(world.deletions, "hub/MASQUEAuthorizedKey/"+key.GetName())
 	policyIndex := slices.Index(world.deletions, "hub/PropagationPolicy/"+key.GetName())
@@ -506,7 +596,7 @@ func (world *keyWorld) requireRevoked(key *unstructured.Unstructured, context st
 		world.t.Fatalf("%s: deletions %v", context, world.deletions)
 	}
 	for _, receipt := range world.endpoint().Status.DeliveryReceipts {
-		if receipt.Name == key.GetName() {
+		if receipt.Name == key.GetName() && receipt.UID == string(key.GetUID()) {
 			world.t.Fatalf("%s: receipt kept for %s", context, receipt.Kind)
 		}
 	}
