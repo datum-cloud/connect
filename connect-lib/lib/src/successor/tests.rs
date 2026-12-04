@@ -115,6 +115,32 @@ fn project_connect_resources_use_the_connect_api_group() {
 }
 
 #[test]
+fn join_timeout_names_the_binding_condition_reason() {
+    let binding = json!({
+        "metadata": {"generation": 2},
+        "status": {"conditions": [
+            {"type": "Accepted", "status": "True", "reason": "Accepted", "observedGeneration": 2},
+            {"type": "Ready", "status": "False", "reason": "GatewayNotAuthorized", "message": "the gateway has not authorized the Connector key", "observedGeneration": 2}
+        ]}
+    });
+    assert_eq!(
+        condition_summary(&binding, "Ready"),
+        "Ready=False, reason GatewayNotAuthorized: the gateway has not authorized the Connector key"
+    );
+    assert_eq!(
+        condition_summary(
+            &json!({"metadata": {"generation": 3}, "status": binding["status"]}),
+            "Accepted"
+        ),
+        "Accepted=True, reason Accepted (reported for an earlier generation)"
+    );
+    assert_eq!(
+        condition_summary(&json!({"metadata": {"generation": 1}}), "Ready"),
+        "no Ready condition reported yet"
+    );
+}
+
+#[test]
 fn network_binding_name_is_deterministic_and_scoped_to_connector_and_network() {
     let first = network_binding_name("staging-vpc", "macbook");
     assert_eq!(first, network_binding_name("staging-vpc", "macbook"));

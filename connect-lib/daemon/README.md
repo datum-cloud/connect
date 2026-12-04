@@ -33,6 +33,41 @@ managed VPC access, run `datumctl connect join NETWORK` against a deployed
 The static `--local-ip-config` example below does not create a
 `ConnectNetworkBinding`.
 
+### How a managed join authenticates to the gateway
+
+A managed gateway authenticates the device by its Connector key, the same
+Ed25519 key whose public half the Connector publishes as `spec.publicKey`.
+The daemon holds no gateway secret and renews nothing.
+
+1. `join` creates or reuses the `ConnectNetworkBinding` and waits for
+   `Ready=True`. If the wait times out, the error names the binding's Ready
+   reason.
+2. The daemon reads the connection details from the binding's status:
+   `effectivePolicyRevision` (or `policyRevision`), `networkPlan`
+   (`expectedPrefix`, `destinationPrefixes`, `mtu`) and `transport` (`type`,
+   `authority`, `vpcSelector`, `transports`).
+3. For every connection attempt it signs a fresh token with the Connector key
+   and sends it as `Authorization: Bearer dck1.<payload>.<signature>` next to
+   the `Galactic-VPC` header. The token names the key, the VPC selector and
+   the gateway hostname, carries a random nonce, and is valid for two minutes.
+4. The gateway's assigned prefix and routes must equal the published plan
+   before any interface is created. HTTP/3 is tried first, with HTTP/2 as the
+   fallback when HTTP/3 cannot connect.
+
+The token only opens the session. The session then lasts as long as the
+gateway keeps its authorization record for the device. When the gateway ends
+the session, the daemon re-reads the binding and reconnects with a new token.
+A gateway answer of 401 or 403 means the device is not authorized there. The
+daemon reports `managed_gateway_not_authorized`, does not try HTTP/2, and
+retries with backoff after re-reading the binding.
+
+A control plane that does not yet publish `transport` in the binding status
+still works: the daemon then requests a short-lived credential from the
+credential broker and renews it before it expires, as before. The choice
+depends only on whether the Ready binding publishes `transport`. A status
+that publishes it must be complete; the daemon never substitutes a broker
+credential for missing details.
+
 You can attach an enrolled Connector to an explicitly approved IPv4 or IPv6 network
 using native Linux, macOS, or Windows adapters. This does not create a production NetworkBinding
 or enable VPC attachment against an unmodified deployed gateway.

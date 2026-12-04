@@ -28,6 +28,8 @@ pub const TRANSPORT_TYPE: &str = "masque.connect.datum.net/v1";
 pub const CONNECT_IP_PATH: &str = "/.well-known/masque/ip/*/*/";
 pub const EFFECTIVE_MTU: u16 = 1280;
 
+pub mod binding_status;
+pub mod key_token;
 #[cfg(test)]
 mod pool_tests;
 
@@ -71,15 +73,95 @@ pub struct NetworkPlan {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(from = "BrokerTransport")]
 pub struct TransportDescriptor {
-    #[serde(rename = "type")]
     pub kind: String,
     pub authority: String,
     pub vpc_selector: String,
-    pub credential: SensitiveCredential,
-    pub expires_at: DateTime<Utc>,
     pub transports: Vec<String>,
+    pub auth: GatewayAuth,
+}
+
+/// How the daemon proves to the gateway that it may open a session.
+#[derive(Clone)]
+pub enum GatewayAuth {
+    /// The gateway authorizes the Connector's device key. The daemon signs a
+    /// fresh token for every connection attempt; the session then lives as
+    /// long as the gateway's authorization record, so nothing is renewed.
+    ConnectorKey(iroh::SecretKey),
+    /// Older control planes: a secret minted by the credential broker. The
+    /// session ends when it expires and is replaced before then.
+    BrokerCredential {
+        credential: SensitiveCredential,
+        expires_at: DateTime<Utc>,
+    },
+}
+
+impl GatewayAuth {
+    /// When the session must be replaced, if ever.
+    pub fn expires_at(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::ConnectorKey(_) => None,
+            Self::BrokerCredential { expires_at, .. } => Some(*expires_at),
+        }
+    }
+
+    /// The bearer for one CONNECT-IP request. Key tokens are signed here, per
+    /// request, so no attempt ever reuses one.
+    fn bearer(&self, vpc_selector: &str, authority: &str) -> Result<String, AttemptFailure> {
+        match self {
+            Self::ConnectorKey(key) => key_token::sign(key, vpc_selector, authority)
+                .map_err(|_| AttemptFailure::PlanMismatch),
+            Self::BrokerCredential { credential, .. } => Ok(credential.expose().to_owned()),
+        }
+    }
+
+    /// How long a session opened now may live before it must be replaced.
+    fn session_lifetime(&self) -> Option<std::time::Duration> {
+        self.expires_at()
+            .map(|expires| (expires - Utc::now()).to_std().unwrap_or_default())
+    }
+}
+
+impl fmt::Debug for GatewayAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConnectorKey(_) => f.write_str("ConnectorKey([REDACTED])"),
+            Self::BrokerCredential { expires_at, .. } => f
+                .debug_struct("BrokerCredential")
+                .field("credential", &"[REDACTED]")
+                .field("expires_at", expires_at)
+                .finish(),
+        }
+    }
+}
+
+/// The transport member of a credential broker descriptor.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BrokerTransport {
+    #[serde(rename = "type")]
+    kind: String,
+    authority: String,
+    vpc_selector: String,
+    credential: SensitiveCredential,
+    expires_at: DateTime<Utc>,
+    transports: Vec<String>,
+}
+
+impl From<BrokerTransport> for TransportDescriptor {
+    fn from(value: BrokerTransport) -> Self {
+        Self {
+            kind: value.kind,
+            authority: value.authority,
+            vpc_selector: value.vpc_selector,
+            transports: value.transports,
+            auth: GatewayAuth::BrokerCredential {
+                credential: value.credential,
+                expires_at: value.expires_at,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -98,6 +180,8 @@ pub enum DescriptorError {
     InvalidAuthority,
     #[error("invalid or expired credential descriptor")]
     InvalidCredential,
+    #[error("gateway authority or VPC selector cannot be named in a Connector key token")]
+    InvalidKeyTokenScope,
     #[error("managed CONNECT-IP requires an IPv6 /96 and MTU 1280")]
     InvalidNetworkPlan,
     #[error("assigned prefix differs from the authorized network plan")]
@@ -107,6 +191,7 @@ pub enum DescriptorError {
 }
 
 impl ConnectionDescriptor {
+    /// Parse a credential broker descriptor.
     pub fn parse(input: &[u8], now: DateTime<Utc>) -> Result<Self, DescriptorError> {
         let descriptor: Self =
             serde_json::from_slice(input).map_err(|_| DescriptorError::UnsupportedTransport)?;
@@ -114,7 +199,7 @@ impl ConnectionDescriptor {
         Ok(descriptor)
     }
 
-    fn validate(&self, now: DateTime<Utc>) -> Result<(), DescriptorError> {
+    pub(crate) fn validate(&self, now: DateTime<Utc>) -> Result<(), DescriptorError> {
         if self.binding.is_empty()
             || self.policy_revision.is_empty()
             || self.transport.kind != TRANSPORT_TYPE
@@ -140,8 +225,21 @@ impl ConnectionDescriptor {
         {
             return Err(DescriptorError::InvalidAuthority);
         }
-        if self.transport.credential.0.is_empty() || self.transport.expires_at <= now {
-            return Err(DescriptorError::InvalidCredential);
+        match &self.transport.auth {
+            GatewayAuth::BrokerCredential {
+                credential,
+                expires_at,
+            } => {
+                if credential.0.is_empty() || *expires_at <= now {
+                    return Err(DescriptorError::InvalidCredential);
+                }
+            }
+            // Refuse here what signing would refuse, so a dial never fails
+            // on a token that cannot be built.
+            GatewayAuth::ConnectorKey(key) => {
+                key_token::sign(key, &self.transport.vpc_selector, &self.transport.authority)
+                    .map_err(|_| DescriptorError::InvalidKeyTokenScope)?;
+            }
         }
         if self.network_plan.expected_prefix.prefix_len() != 96
             || self.network_plan.mtu != EFFECTIVE_MTU
@@ -496,7 +594,7 @@ where
     let transport = Arc::new(Mutex::new(session.transport()));
     let current_transport = transport.clone();
     let mut task_session = session;
-    let mut expires = descriptor.transport.expires_at;
+    let mut expires = descriptor.transport.auth.expires_at();
     let binding_scope = binding.to_owned();
     let authority = descriptor.transport.authority.clone();
     let selector = descriptor.transport.vpc_selector.clone();
@@ -510,12 +608,6 @@ where
     let task = tokio::spawn(async move {
         let mut buffer = vec![0u8; usize::from(EFFECTIVE_MTU)];
         loop {
-            let remaining = (expires - Utc::now()).to_std().unwrap_or_default();
-            let deadline = tokio::time::Instant::now() + remaining;
-            let replacement = retry_renewal(
-                deadline - (remaining / 2).min(std::time::Duration::from_secs(30)),
-                &renew,
-            );
             let forward = async {
                 loop {
                     tokio::select! {
@@ -552,6 +644,19 @@ where
                     }
                 }
             };
+            // A Connector key session has no expiry: it lives until the
+            // gateway ends it or the attachment is cancelled, and is never
+            // renewed. Only a broker credential is replaced before it expires.
+            let Some(expires_at) = expires else {
+                forward.await;
+                break;
+            };
+            let remaining = (expires_at - Utc::now()).to_std().unwrap_or_default();
+            let deadline = tokio::time::Instant::now() + remaining;
+            let replacement = retry_renewal(
+                deadline - (remaining / 2).min(std::time::Duration::from_secs(30)),
+                &renew,
+            );
             let Some(next) =
                 forward_until_replacement(&task_cancel, deadline, forward, replacement).await
             else {
@@ -571,14 +676,14 @@ where
                 &selector,
                 &approved,
                 next_session.observed(),
-                expires,
+                expires_at,
                 Utc::now(),
             ) {
                 *task_failure.lock().await =
                     Some("Managed grant replacement differs from approved attachment".into());
                 break;
             }
-            expires = fresh.transport.expires_at;
+            expires = fresh.transport.auth.expires_at();
             task_session.cancel();
             *current_transport.lock().await = next_session.transport();
             task_session = next_session;
@@ -664,7 +769,11 @@ fn replacement_eligible(
     now: DateTime<Utc>,
 ) -> bool {
     expires > now
-        && fresh.transport.expires_at > expires
+        && fresh
+            .transport
+            .auth
+            .expires_at()
+            .is_some_and(|fresh| fresh > expires)
         && fresh.binding == binding
         && fresh.transport.authority == authority
         && fresh.transport.vpc_selector == selector
@@ -1001,7 +1110,13 @@ async fn open_h3(
         .header("capsule-protocol", "?1")
         .header(
             http::header::AUTHORIZATION,
-            format!("Bearer {}", descriptor.transport.credential.expose()),
+            format!(
+                "Bearer {}",
+                descriptor.transport.auth.bearer(
+                    &descriptor.transport.vpc_selector,
+                    &descriptor.transport.authority
+                )?
+            ),
         )
         .header("Galactic-VPC", &descriptor.transport.vpc_selector)
         .body(())
@@ -1043,9 +1158,7 @@ async fn open_h3(
     }
     let advertised = decode_route_advertisement(&routes)?;
 
-    let refresh_after = (descriptor.transport.expires_at - Utc::now())
-        .to_std()
-        .unwrap_or_default();
+    let session_lifetime = descriptor.transport.auth.session_lifetime();
     let local = cancel.child_token();
     let task_cancel = local.clone();
     let task_connection = transport.connection.clone();
@@ -1056,7 +1169,7 @@ async fn open_h3(
     let (outgoing, mut packets_to_provider) = mpsc::channel::<Bytes>(64);
     let (packets_from_provider, incoming) = mpsc::channel::<Bytes>(64);
     tokio::spawn(async move {
-        let refresh = tokio::time::sleep(refresh_after);
+        let refresh = session_expiry(session_lifetime);
         tokio::pin!(refresh);
         loop {
             tokio::select! {
@@ -1189,7 +1302,13 @@ async fn open_h2(
         .header("capsule-protocol", "?1")
         .header(
             http::header::AUTHORIZATION,
-            format!("Bearer {}", descriptor.transport.credential.expose()),
+            format!(
+                "Bearer {}",
+                descriptor.transport.auth.bearer(
+                    &descriptor.transport.vpc_selector,
+                    &descriptor.transport.authority
+                )?
+            ),
         )
         .header("Galactic-VPC", &descriptor.transport.vpc_selector)
         .body(())
@@ -1226,9 +1345,7 @@ async fn open_h2(
     }
     let advertised = decode_route_advertisement(&routes)?;
 
-    let refresh_after = (descriptor.transport.expires_at - Utc::now())
-        .to_std()
-        .unwrap_or_default();
+    let session_lifetime = descriptor.transport.auth.session_lifetime();
     let local = cancel.child_token();
     let task_cancel = local.clone();
     let task_advertised = advertised.clone();
@@ -1236,7 +1353,7 @@ async fn open_h2(
     let (packets_from_provider, incoming) = mpsc::channel::<Bytes>(64);
     let transport_closed = transport.closed.clone();
     tokio::spawn(async move {
-        let refresh = tokio::time::sleep(refresh_after);
+        let refresh = session_expiry(session_lifetime);
         tokio::pin!(refresh);
         loop {
             tokio::select! {
@@ -1282,6 +1399,15 @@ async fn open_h2(
         incoming: Mutex::new(incoming),
         cancel: local,
     })
+}
+
+/// Resolves when a session opened with a broker credential must end. A
+/// Connector key session has no lifetime of its own and never resolves.
+async fn session_expiry(lifetime: Option<std::time::Duration>) {
+    match lifetime {
+        Some(lifetime) => tokio::time::sleep(lifetime).await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn next_h2_capsule(
@@ -1542,7 +1668,10 @@ mod tests {
     #[test]
     fn parses_and_redacts_descriptor() {
         let descriptor = descriptor();
-        assert_eq!(descriptor.transport.credential.expose(), "opaque-secret");
+        let GatewayAuth::BrokerCredential { credential, .. } = &descriptor.transport.auth else {
+            panic!("a broker descriptor carries a broker credential");
+        };
+        assert_eq!(credential.expose(), "opaque-secret");
         let rendered = format!("{descriptor:?}");
         assert!(!rendered.contains("opaque-secret"));
         assert!(rendered.contains("REDACTED"));
@@ -1587,7 +1716,7 @@ mod tests {
         let approved = fresh
             .verify_provider_plan(observed.assigned, &observed.advertised)
             .unwrap();
-        let expires = fresh.transport.expires_at - chrono::Duration::seconds(5);
+        let expires = fresh.transport.auth.expires_at().unwrap() - chrono::Duration::seconds(5);
         let check = |candidate: &ConnectionDescriptor, now| {
             replacement_eligible(
                 candidate,

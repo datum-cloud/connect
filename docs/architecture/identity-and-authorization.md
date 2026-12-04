@@ -10,7 +10,7 @@ one boundary can authorize.
 | Identity | Stored where | Used for |
 | --- | --- | --- |
 | Datum user or service account | Host session reference or protected credential file | Project API authorization |
-| Connector keypair | Private daemon repository; public key in `Connector` | Peer authentication and stable device identity |
+| Connector keypair | Private daemon repository; public key in `Connector` | Peer authentication, managed gateway sessions, and stable device identity |
 | Daemon bearer token | Secret presented locally; salted hash in daemon state | Loopback API roles and scopes |
 | Gateway endpoint identity | Protected platform gateway state | Gateway endpoint authentication |
 | Networking-helper peer credentials | Protected local helper configuration and IPC | Authorize one user daemon and bounded adapter plans |
@@ -18,6 +18,32 @@ one boundary can authorize.
 No Connector private key is stored in the project API. Gateway status exposes
 only the public endpoint ID. The networking helper has no cloud credentials or
 Connector key.
+
+## Managed Gateway Sessions
+
+A managed gateway authenticates a device by its Connector key. The control
+plane authorizes the Connector's published public key on the gateway and
+publishes the non-secret connection details in the `ConnectNetworkBinding`
+status: the policy revision, the network plan, and the transport with its
+gateway hostname and VPC selector. The binding is usable when its `Ready`
+condition is true.
+
+To open a session the daemon signs a short-lived token with the Connector's
+private key. The token names the public key, the VPC selector, and the gateway
+hostname, and it carries an issue time, an expiry at most five minutes later,
+and a random nonce. A token signed for one gateway or VPC is refused by any
+other. The private key never leaves the daemon, and no secret passes through
+the project API.
+
+The token only opens the session. The session lasts while the gateway keeps
+its authorization record for the device, so there is nothing to renew.
+Removing the record ends the session, and a later attempt is refused with 401
+or 403. The daemon treats that answer as a loss of authorization, not as a
+transport failure: it re-reads the binding and retries with backoff.
+
+Control planes that do not publish the transport in the binding status use
+the earlier flow, in which the daemon requests a short-lived secret credential
+for the binding from the credential broker and renews it before it expires.
 
 ## Cloud Credentials
 
@@ -60,7 +86,7 @@ authorization bodies are never written to diagnostic logs.
 | Reach a private service | Serving Connector policy resolves caller key as approved |
 | Create public ingress | Explicit `--public` plus permission to create the owned HTTPProxy |
 | Join a managed VPC | Permission to create or reuse the project `ConnectNetworkBinding` |
-| Enter a managed gateway | Authenticated Connector key present in the applied grant |
+| Enter a managed gateway | Token signed by the Connector key the gateway has authorized for the VPC |
 | Install address and routes | Exact peer approval or administrator-approved managed-client policy |
 | Route direct-peer packets | Explicit protocol and direction rules on both operators' configuration |
 

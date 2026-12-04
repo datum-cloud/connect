@@ -22,6 +22,13 @@ fn tls() -> (rustls::ServerConfig, rustls::RootCertStore) {
     (server, roots)
 }
 
+fn broker(credential: &str, lifetime: chrono::Duration) -> GatewayAuth {
+    GatewayAuth::BrokerCredential {
+        credential: SensitiveCredential(credential.into()),
+        expires_at: Utc::now() + lifetime,
+    }
+}
+
 fn descriptor(authority: &str, network: u16) -> ConnectionDescriptor {
     ConnectionDescriptor {
         binding: format!("binding-{network}"),
@@ -35,14 +42,73 @@ fn descriptor(authority: &str, network: u16) -> ConnectionDescriptor {
             kind: TRANSPORT_TYPE.into(),
             authority: authority.into(),
             vpc_selector: format!("internal/vpc-{network}"),
-            credential: SensitiveCredential(format!("credential-{network}")),
-            expires_at: Utc::now() + chrono::Duration::minutes(5),
+            auth: broker(
+                &format!("credential-{network}"),
+                chrono::Duration::minutes(5),
+            ),
             transports: vec!["h3".into(), "h2".into()],
         },
     }
 }
 
+/// The device the fixture gateway authorizes for VPC 2.
+fn connector_key() -> iroh::SecretKey {
+    iroh::SecretKey::from_bytes(&[7; 32])
+}
+
+fn key_descriptor(authority: &str, key: iroh::SecretKey) -> ConnectionDescriptor {
+    let mut descriptor = descriptor(authority, 2);
+    descriptor.transport.auth = GatewayAuth::ConnectorKey(key);
+    descriptor.validate(Utc::now()).unwrap();
+    descriptor
+}
+
+/// Check a Connector key token the way the gateway does: the signature of
+/// the authorized key over `dck1.<payload>`, the VPC of this request, the
+/// dialed host, a live validity window, and a nonce never seen before.
+fn key_authorized(vpc: &str, bearer: &str) -> Option<u16> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let (signed, signature) = bearer.rsplit_once('.')?;
+    let payload = URL_SAFE_NO_PAD
+        .decode(signed.strip_prefix(key_token::PREFIX)?)
+        .ok()?;
+    let signature: [u8; 64] = URL_SAFE_NO_PAD.decode(signature).ok()?.try_into().ok()?;
+    let key = connector_key().public();
+    key.verify(signed.as_bytes(), &iroh::Signature::from_bytes(&signature))
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+    let now = Utc::now().timestamp();
+    let (issued, expires) = (claims["iat"].as_i64()?, claims["exp"].as_i64()?);
+    let nonce = claims["nonce"].as_str()?.to_owned();
+    let mut seen = SEEN.lock().unwrap();
+    if claims["key"] != key.to_string()
+        || claims["vpc"] != vpc
+        || vpc != "internal/vpc-2"
+        || claims["aud"] != "127.0.0.1"
+        || issued > now + 60
+        || now >= expires + 60
+        || !(1..=300).contains(&(expires - issued))
+        || seen.contains(&nonce)
+    {
+        return None;
+    }
+    seen.push(nonce);
+    Some(2)
+}
+
 fn authorized(request: &Request<impl Sized>) -> Option<u16> {
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+    };
+    if let Some(bearer) = header("authorization").and_then(|value| value.strip_prefix("Bearer "))
+        && bearer.starts_with(key_token::PREFIX)
+    {
+        return key_authorized(header("Galactic-VPC")?, bearer);
+    }
     (1..=2).find(|network| {
         request
             .headers()
@@ -189,7 +255,7 @@ async fn verify_pool(
     exchange(&first, 1).await;
     exchange(&second, 2).await;
     let mut expiring = descriptor(&authority, 2);
-    expiring.transport.expires_at = Utc::now() + chrono::Duration::seconds(1);
+    expiring.transport.auth = broker("credential-2", chrono::Duration::seconds(1));
     let expired = open(&pool, protocol, &expiring).await.unwrap();
     exchange(&expired, 2).await;
     assert!(
@@ -204,7 +270,7 @@ async fn verify_pool(
         Err(AttemptFailure::HttpStatus(403))
     ));
     let mut replay = descriptor(&authority, 2);
-    replay.transport.credential = SensitiveCredential("credential-1".into());
+    replay.transport.auth = broker("credential-1", chrono::Duration::minutes(5));
     assert!(matches!(
         open(&pool, protocol, &replay).await,
         Err(AttemptFailure::HttpStatus(403))
@@ -226,6 +292,45 @@ async fn verify_pool(
     second.cancel();
     drop(second);
     exchange(&refreshed, 2).await;
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    // A Connector key opens a session with a token signed for that attempt.
+    // The fixture refuses a repeated nonce, so two sessions prove two tokens.
+    let keyed = key_descriptor(&authority, connector_key());
+    let key_first = open(&pool, protocol, &keyed).await.unwrap();
+    let key_second = open(&pool, protocol, &keyed).await.unwrap();
+    assert_eq!(identity(&key_first), identity(&refreshed));
+    exchange(&key_first, 2).await;
+    exchange(&key_second, 2).await;
+    // The plan the gateway assigns is verified exactly as for a credential.
+    let observed = key_first.observed();
+    assert!(
+        keyed
+            .verify_provider_plan(observed.assigned, &observed.advertised)
+            .is_ok()
+    );
+    // A key the gateway has no record for is denied. The preferred-transport
+    // selector reports that denial instead of treating it as a transport
+    // failure; the transport it was denied on stays in use.
+    let stranger = key_descriptor(&authority, iroh::SecretKey::from_bytes(&[8; 32]));
+    assert!(matches!(
+        open(&pool, protocol, &stranger).await,
+        Err(AttemptFailure::HttpStatus(403))
+    ));
+    assert!(matches!(
+        pool.connect_preferred(&stranger, CancellationToken::new())
+            .await,
+        Err(AttemptFailure::HttpStatus(403))
+    ));
+    // A key signed for another VPC is denied too.
+    let mut wrong_vpc = key_descriptor(&authority, connector_key());
+    wrong_vpc.transport.vpc_selector = "internal/vpc-1".into();
+    assert!(matches!(
+        open(&pool, protocol, &wrong_vpc).await,
+        Err(AttemptFailure::HttpStatus(403))
+    ));
+    exchange(&key_first, 2).await;
+    key_first.cancel();
+    key_second.cancel();
     assert_eq!(accepts.load(Ordering::SeqCst), 2);
     let separate_context = TransportPool {
         roots: pool.roots.clone(),
