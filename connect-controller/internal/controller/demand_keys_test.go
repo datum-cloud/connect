@@ -546,10 +546,10 @@ func TestDemandKeyPlacementSelfHeals(t *testing.T) {
 	}
 }
 
-// Two gateways of a project on the same Network and cell would need the same
-// key twice in one VPC. The gateway reserved first keeps its keys; the other
-// pushes none and reports KeyConflict.
-func TestDemandKeyConflictAcrossGateways(t *testing.T) {
+// Two gateways of a project on the same Network and cell each get every
+// Connector's key: Galactic keeps one grant per key and endpoint, so a second
+// gateway neither revokes the first one's keys nor is refused.
+func TestDemandKeysOnEveryGateway(t *testing.T) {
 	world := newKeyWorld(t)
 	world.sweep(1)
 	world.bind("laptop-default", "laptop")
@@ -566,21 +566,28 @@ func TestDemandKeyConflictAcrossGateways(t *testing.T) {
 	}
 	world.deletions = nil
 	world.sweep(3)
-	world.requireRevoked(laptop, "conflicting gateway")
-	if len(world.hubKeys()) != 0 {
-		t.Fatal("the later gateway kept keys")
+	if current := world.keyNamed(laptopKey); current == nil || current.GetUID() != laptop.GetUID() {
+		t.Fatal("a second gateway on the Network revoked the first one's key")
 	}
-	condition := readyCondition(world.reconcile("laptop-default"))
-	if condition == nil || condition.Reason != "KeyConflict" || !strings.Contains(condition.Message, "default/gw0") {
-		t.Fatalf("binding on the later gateway: %+v", condition)
+	if len(world.deletions) != 0 {
+		t.Fatalf("a second gateway caused deletions: %v", world.deletions)
 	}
-
-	if err := world.store.Delete(world.ctx, earlier); err != nil {
-		t.Fatal(err)
+	if condition := readyCondition(world.reconcile("laptop-default")); condition != nil && condition.Reason == "KeyConflict" {
+		t.Fatalf("binding with a second gateway on the Network: %+v", condition)
 	}
-	world.sweep(1)
-	if got := world.publicKeys(); !slices.Equal(got, []string{laptopKey, phoneKey}) {
-		t.Fatalf("keys after the conflict cleared: %v", got)
+	for _, endpoint := range []*connectv1alpha1.ConnectEndpoint{ours, earlier} {
+		keys, err := DemandAuthorizedKeys(world.ctx, world.customer, world.service, endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, key := range keys {
+			got = append(got, key.PublicKey)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, []string{laptopKey, phoneKey}) {
+			t.Fatalf("keys for gateway %s: %v", endpoint.Spec.GatewayName, got)
+		}
 	}
 }
 

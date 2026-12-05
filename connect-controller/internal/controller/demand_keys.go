@@ -115,11 +115,6 @@ func resolveDemandBinding(ctx context.Context, c client.Client, service *endpoin
 	if endpoint == nil {
 		return nil, "NoReadyPlacement", "the placement has no active gateway endpoint", nil
 	}
-	if owner, err := demandKeyOwner(ctx, c, service, endpoint); err != nil {
-		return nil, "", "", err
-	} else if owner != nil {
-		return nil, "KeyConflict", fmt.Sprintf("gateway %s/%s already authorizes this project's Connectors on Network %s in the same cell", owner.Spec.GatewayNamespace, owner.Spec.GatewayName, networkName), nil
-	}
 	vpc, err := service.DemandVPC(ctx, endpoint, networkName)
 	if err != nil {
 		return nil, "", "", err
@@ -186,46 +181,6 @@ func demandEndpoint(ctx context.Context, service *endpoints.Service, gateway *co
 	return selected, nil
 }
 
-// demandKeyOwner returns another active demand endpoint of the same project
-// that targets the same VPC on the same cell and was reserved first. Galactic
-// allows one key per public key and VPC on a cell, so only that endpoint
-// pushes keys; this one reports KeyConflict. Nothing is shared across
-// endpoints.
-func demandKeyOwner(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint) (*connectv1alpha1.ConnectEndpoint, error) {
-	if endpoint.Spec.Assignment.Cell == "" {
-		return nil, nil
-	}
-	gateway := &connectv1alpha1.ConnectGateway{}
-	if err := customer.Get(ctx, client.ObjectKey{Namespace: endpoint.Spec.GatewayNamespace, Name: endpoint.Spec.GatewayName}, gateway); err != nil {
-		return nil, client.IgnoreNotFound(err)
-	}
-	var reservations connectv1alpha1.ConnectEndpointList
-	if err := service.Reconciler.Project.List(ctx, &reservations, client.InNamespace(service.Namespace)); err != nil {
-		return nil, err
-	}
-	var owner *connectv1alpha1.ConnectEndpoint
-	for index := range reservations.Items {
-		other := &reservations.Items[index]
-		if other.UID == endpoint.UID || other.Spec.CustomerProjectUID != endpoint.Spec.CustomerProjectUID || other.Spec.GatewayUID == endpoint.Spec.GatewayUID || other.Spec.Lifecycle != "Active" || !other.DeletionTimestamp.IsZero() || other.Spec.Metro != endpoint.Spec.Metro || other.Spec.Assignment.Cell != endpoint.Spec.Assignment.Cell || other.Spec.GatewayNamespace != endpoint.Spec.GatewayNamespace {
-			continue
-		}
-		earlier := other.CreationTimestamp.Before(&endpoint.CreationTimestamp) || (other.CreationTimestamp.Equal(&endpoint.CreationTimestamp) && other.Name < endpoint.Name)
-		if !earlier {
-			continue
-		}
-		peer := &connectv1alpha1.ConnectGateway{}
-		if err := customer.Get(ctx, client.ObjectKey{Namespace: other.Spec.GatewayNamespace, Name: other.Spec.GatewayName}, peer); apierrors.IsNotFound(err) {
-			continue
-		} else if err != nil {
-			return nil, err
-		}
-		if string(peer.UID) == other.Spec.GatewayUID && peer.DeletionTimestamp.IsZero() && peer.Spec.NetworkRef == gateway.Spec.NetworkRef && (owner == nil || other.CreationTimestamp.Before(&owner.CreationTimestamp)) {
-			owner = other
-		}
-	}
-	return owner, nil
-}
-
 // DemandAuthorizedKeys lists the keys pushed for a demand endpoint: one for
 // each Ready Connector with a valid public key anywhere in the gateway's
 // project, on the gateway's own Network at the endpoint's Location. No
@@ -242,9 +197,6 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 	}
 	networkName, prefix, reason, _, err := demandGatewayNetwork(ctx, customer, gateway)
 	if err != nil || reason != "" {
-		return nil, err
-	}
-	if owner, err := demandKeyOwner(ctx, customer, service, endpoint); err != nil || owner != nil {
 		return nil, err
 	}
 	vpc, err := service.DemandVPC(ctx, endpoint, networkName)
