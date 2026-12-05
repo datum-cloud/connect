@@ -55,6 +55,11 @@ type AuthorizedKey struct {
 	PublicKey string
 	VPC       VPCRef
 	Routes    []string
+	// Prefix is the /96 the key has on the endpoint and ClientPool the range
+	// the gateway's side of its tunnel uses, both assigned by the IPAM
+	// service. Galactic uses them in place of its own ledger.
+	Prefix     string
+	ClientPool string
 }
 
 // KeyState is the reflected state of an authorized key on its cell.
@@ -108,6 +113,10 @@ func authorizedKeyChildren(endpoint *connect.ConnectEndpoint, key AuthorizedKey,
 		"vpcRef":      map[string]interface{}{"namespace": key.VPC.Namespace, "name": key.VPC.Name},
 		"routes":      routes,
 		"enabled":     true,
+	}
+	if key.Prefix != "" {
+		spec := authorized.Object["spec"].(map[string]interface{})
+		spec["prefix"], spec["clientPool"] = key.Prefix, key.ClientPool
 	}
 	_, requestPolicy := demandChildren(endpoint, namespace)
 	policy := object(policyGVK, namespace, name)

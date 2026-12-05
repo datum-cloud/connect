@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/credentials"
@@ -37,11 +38,15 @@ func connectorKey(connector *connectv1alpha1.Connector) (string, string, string)
 	if !connector.DeletionTimestamp.IsZero() || !meta.IsStatusConditionTrue(connector.Status.Conditions, "Ready") {
 		return "", "ConnectorNotReady", "referenced Connector is not Ready"
 	}
-	publicKey := strings.ToLower(connector.Spec.PublicKey)
+	publicKey := normalizedPublicKey(connector)
 	if raw, err := hex.DecodeString(publicKey); err != nil || len(raw) != 32 {
 		return "", "ConnectorKeyInvalid", "referenced Connector has no 32-byte hex public key"
 	}
 	return publicKey, "", ""
+}
+
+func normalizedPublicKey(connector *connectv1alpha1.Connector) string {
+	return strings.ToLower(connector.Spec.PublicKey)
 }
 
 // demandGatewayNetwork returns the gateway's own Network and its prefix, or
@@ -119,7 +124,11 @@ func resolveDemandBinding(ctx context.Context, c client.Client, service *endpoin
 	if err != nil {
 		return nil, "", "", err
 	}
-	key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}}
+	assigned, pool, reason, message, err := demandAddresses(ctx, c, gateway, publicKey, networkName, endpoint.Spec.Metro)
+	if err != nil || reason != "" {
+		return nil, reason, message, err
+	}
+	key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}, Prefix: assigned, ClientPool: pool}
 	return &demandGrant{endpoint: endpoint, placement: placement.Name, revision: demandAccessRevision(key), key: key}, "", "", nil
 }
 
@@ -181,6 +190,23 @@ func demandEndpoint(ctx context.Context, service *endpoints.Service, gateway *co
 	return selected, nil
 }
 
+// demandLocations returns the Locations the gateway has an active demand
+// endpoint at.
+func demandLocations(ctx context.Context, service *endpoints.Service, gateway *connectv1alpha1.ConnectGateway) (map[string]bool, error) {
+	var reservations connectv1alpha1.ConnectEndpointList
+	if err := service.Reconciler.Project.List(ctx, &reservations, client.InNamespace(service.Namespace)); err != nil {
+		return nil, err
+	}
+	locations := map[string]bool{}
+	for index := range reservations.Items {
+		endpoint := &reservations.Items[index]
+		if endpoint.Spec.GatewayUID == string(gateway.UID) && endpoint.Spec.Lifecycle == "Active" && endpoint.DeletionTimestamp.IsZero() {
+			locations[endpoint.Spec.Metro] = true
+		}
+	}
+	return locations, nil
+}
+
 // DemandAuthorizedKeys lists the keys pushed for a demand endpoint: one for
 // each Ready Connector with a valid public key anywhere in the gateway's
 // project, on the gateway's own Network at the endpoint's Location. No
@@ -203,6 +229,12 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 	if err != nil {
 		return nil, err
 	}
+	// Claims are listed before Connectors, so pruning never sees a claim
+	// made for a Connector that the Connector list is too old to hold.
+	claims, err := listDemandAddresses(ctx, customer, gateway)
+	if err != nil {
+		return nil, err
+	}
 	var connectors connectv1alpha1.ConnectorList
 	if err := customer.List(ctx, &connectors); err != nil {
 		return nil, err
@@ -213,8 +245,24 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		if reason != "" {
 			continue
 		}
-		key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}}
+		// A failed claim read or write fails the sweep, which revokes
+		// nothing: leaving the key out would revoke one already delivered.
+		assigned, pool, reason, _, err := demandAddresses(ctx, customer, gateway, publicKey, networkName, endpoint.Spec.Metro)
+		if err != nil {
+			return nil, err
+		}
+		if reason != "" {
+			// The key is delivered once the IPAM service binds its ranges.
+			continue
+		}
+		key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}, Prefix: assigned, ClientPool: pool}
 		keys[endpoints.AuthorizedKeyName(endpoint.Name, key)] = key
+	}
+	// Releasing unneeded addresses is best effort and never blocks keys.
+	if locations, err := demandLocations(ctx, service, gateway); err != nil {
+		log.FromContext(ctx).Error(err, "skipped releasing Connector addresses", "gateway", gateway.Name)
+	} else if err := pruneDemandAddresses(ctx, customer, claims, connectors.Items, networkName, locations); err != nil {
+		log.FromContext(ctx).Error(err, "could not release Connector addresses", "gateway", gateway.Name)
 	}
 	names := make([]string, 0, len(keys))
 	for name := range keys {
@@ -260,6 +308,11 @@ func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding
 	}
 	if !state.Ready {
 		return setCondition(metav1.ConditionFalse, state.Reason, state.Message)
+	}
+	if state.Prefix != grant.key.Prefix {
+		// The cell allocated on its own: its key API predates assigned
+		// ranges and dropped them.
+		return setCondition(metav1.ConditionFalse, "AddressMismatch", fmt.Sprintf("the gateway reports %s for this Connector, not the %s the IPAM service assigned", state.Prefix, grant.key.Prefix))
 	}
 	binding.Status.NetworkPlan = &connectv1alpha1.ConnectNetworkPlanSummary{ExpectedPrefix: state.Prefix, DestinationPrefixes: grant.key.Routes, MTU: 1280}
 	binding.Status.Transport = &connectv1alpha1.ConnectTransportSummary{Type: credentials.TransportType, Authority: grant.endpoint.Spec.Hostname, VPCSelector: grant.key.VPC.Selector(), Transports: []string{"h3", "h2"}}

@@ -79,6 +79,16 @@ rules:
   - update
   - watch
 - apiGroups:
+  - ipam.miloapis.com
+  resources:
+  - ipclaims
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - watch
+- apiGroups:
   - locations.miloapis.com
   resources:
   - locations

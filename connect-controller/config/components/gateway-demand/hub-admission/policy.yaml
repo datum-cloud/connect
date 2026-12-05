@@ -273,7 +273,14 @@ spec:
         variables.target != variables.authorizedKeys || (
           variables.obj.metadata.name.matches(variables.keyName) &&
           has(variables.obj.spec) &&
-          variables.obj.spec.all(k, k in ['endpointRef', 'publicKey', 'vpcRef', 'routes', 'enabled']) &&
+          variables.obj.spec.all(k, k in ['endpointRef', 'publicKey', 'vpcRef', 'routes', 'enabled', 'prefix', 'clientPool']) &&
+          has(variables.obj.spec.prefix) == has(variables.obj.spec.clientPool) &&
+          (!has(variables.obj.spec.prefix) || (
+            isCIDR(variables.obj.spec.prefix) && cidr(variables.obj.spec.prefix).prefixLength() == 96 &&
+            cidr(variables.obj.spec.prefix) == cidr(variables.obj.spec.prefix).masked() &&
+            isCIDR(variables.obj.spec.clientPool) && cidr(variables.obj.spec.clientPool).prefixLength() == 96 &&
+            cidr(variables.obj.spec.clientPool) == cidr(variables.obj.spec.clientPool).masked() &&
+            variables.obj.spec.prefix != variables.obj.spec.clientPool)) &&
           has(variables.obj.spec.endpointRef) && variables.obj.spec.endpointRef.size() == 1 &&
           has(variables.obj.spec.endpointRef.name) &&
           variables.obj.spec.endpointRef.name.matches('^ce-[0-9a-f]{40}$') &&
