@@ -29,7 +29,7 @@ flowchart TD
     binding --> gateway
     binding --> grants
     grants --> service
-    daemon -->|select or create| gateway
+    daemon -->|select| gateway
     daemon -->|create, read, delete| binding
     daemon -->|CONNECT-IP| service
 ```
@@ -95,11 +95,7 @@ sequenceDiagram
     User->>CLI: join NETWORK
     CLI->>Daemon: prepare network
     Daemon->>API: read Network and list gateways
-    Daemon->>Daemon: resolve nearest Datum location
-    alt no gateway in that location
-        Daemon->>API: select Ready default gateway class
-        Daemon->>API: create gateway
-    end
+    Daemon->>Daemon: retain existing binding or select explicit/project default gateway
     Daemon->>API: create or reuse binding
     Controller->>API: provision gateway and publish binding status
     Daemon->>Helper: request exact approved adapter plan
@@ -109,8 +105,14 @@ sequenceDiagram
     Daemon-->>CLI: assigned address, routes, interface
 ```
 
-The daemon persists managed attachment intent. On restart it recreates the
-binding and session after project enrollment resumes. The privileged helper is
+The daemon persists managed attachment intent. On restart, a live binding wins
+over the saved gateway name, even in mixed legacy/managed projects. If there is
+no binding and the saved gateway is absent from a complete gateway list, the
+daemon selects again and saves the result. A missing bound or explicitly named
+gateway, authorization failure, or transient API error does not trigger a switch.
+Projects without any managed gateway retain nearest-location legacy provisioning
+unless the Network has `policy.connect.datum.net/gateway-selection: managed`.
+The privileged helper is
 still authoritative: if the controller returns a new address or route set, the
 join fails with `approval_required` until an administrator approves the
 replacement.

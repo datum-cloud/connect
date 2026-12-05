@@ -1,3 +1,4 @@
+use connect_lib::successor::GatewayChoice as JoinChoice;
 use std::{
     path::Path,
     sync::{
@@ -28,6 +29,7 @@ struct MockControl {
     fail_network: AtomicBool,
     approval_required: AtomicBool,
     network_calls: AtomicUsize,
+    last_join_gateway: std::sync::Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -126,7 +128,13 @@ impl Control for MockControl {
         })
     }
     async fn shutdown(&self) {}
-    async fn join_network(&self, project: &str, network: &str) -> Result<Value, ApiError> {
+    async fn join_network(
+        &self,
+        project: &str,
+        network: &str,
+        gateway: JoinChoice<'_>,
+    ) -> Result<Value, ApiError> {
+        *self.last_join_gateway.lock().unwrap() = gateway.name().map(str::to_owned);
         self.network_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_network.load(Ordering::SeqCst) {
             let error = ApiError::new(
@@ -143,8 +151,12 @@ impl Control for MockControl {
                 error
             });
         }
+        let resolved = match gateway {
+            JoinChoice::Cached("removed") => "replacement",
+            choice => choice.name().unwrap_or("default"),
+        };
         Ok(
-            json!({"project":project,"network":network,"running":true,"managed_gateway":true,"persistent":true,"ephemeral":false}),
+            json!({"project":project,"network":network,"running":true,"gateway_resource":resolved,"managed_gateway":true,"persistent":true,"ephemeral":false}),
         )
     }
     async fn leave_network(&self, _project: &str, network: &str) -> Result<Value, ApiError> {
@@ -429,11 +441,14 @@ async fn managed_network_join_persists_one_intent_and_leave_revokes_it() {
     let token = enroll_test_project(&base, &client, repo.path()).await;
     let url = format!("{base}/v1/networks?project=alpha");
 
-    for _ in 0..2 {
+    for body in [
+        json!({"network":"vpc", "gateway":"alternate"}),
+        json!({"network":"vpc"}),
+    ] {
         let response = client
             .post(&url)
             .bearer_auth(&token)
-            .json(&json!({"network":"vpc"}))
+            .json(&body)
             .send()
             .await
             .unwrap();
@@ -445,6 +460,22 @@ async fn managed_network_join_persists_one_intent_and_leave_revokes_it() {
             .unwrap(),
     )
     .unwrap();
+    assert_eq!(
+        saved["projects"]["alpha"]["managed_networks"]["vpc"]["gateway"],
+        "alternate"
+    );
+    let explicit = client
+        .post(&url)
+        .bearer_auth(&token)
+        .json(&json!({"network":"vpc","gateway":"different"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(explicit.status(), StatusCode::OK);
+    assert_eq!(
+        control.last_join_gateway.lock().unwrap().as_deref(),
+        Some("different")
+    );
     assert_eq!(
         saved["projects"]["alpha"]["managed_networks"]["vpc"]["desired_attached"],
         true
@@ -1243,6 +1274,7 @@ async fn restart_reconciles_only_desired_active_intent() {
             project.managed_networks.insert(
                 "vpc".into(),
                 ManagedNetworkState {
+                    gateway: Some("removed".into()),
                     network: "vpc".into(),
                     desired_attached: true,
                     running: true,
@@ -1308,6 +1340,11 @@ async fn restart_reconciles_only_desired_active_intent() {
     assert_eq!(control.network_calls.load(Ordering::SeqCst), 1);
     let state = restarted.store.snapshot().await;
     let network = &state.projects["alpha"].managed_networks["vpc"];
+    assert_eq!(
+        control.last_join_gateway.lock().unwrap().as_deref(),
+        Some("removed")
+    );
+    assert_eq!(network.gateway.as_deref(), Some("replacement"));
     assert!(network.running);
     assert_eq!(network.state, "connected");
 }
@@ -1330,6 +1367,7 @@ async fn startup_supervisor_retries_failed_project_resume_and_restores_network_i
             project.managed_networks.insert(
                 "vpc".into(),
                 ManagedNetworkState {
+                    gateway: None,
                     network: "vpc".into(),
                     desired_attached: true,
                     running: true,
@@ -1437,6 +1475,7 @@ async fn restart_keeps_managed_intent_fail_closed_when_approval_is_stale() {
             project.managed_networks.insert(
                 "vpc".into(),
                 ManagedNetworkState {
+                    gateway: None,
                     network: "vpc".into(),
                     desired_attached: true,
                     running: true,

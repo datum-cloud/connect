@@ -72,6 +72,34 @@ func TestJoinRequestTimeoutCoversFreshBindingReconciliation(t *testing.T) {
 	}
 }
 
+func TestManagedJoinPassesGatewayToDaemon(t *testing.T) {
+	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
+	var joined bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/health":
+			io.WriteString(w, `{"status":"ok"}`)
+		case "/v1/networks":
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["gateway"] != "shared" || body["network"] != "vpc" {
+				t.Errorf("unexpected join body: %v (%v)", body, err)
+			}
+			joined = true
+			io.WriteString(w, `{"network":"vpc","running":true}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	cmd := newJoin(&options{baseURL: server.URL, timeout: time.Second})
+	cmd.Flags().String("project", "demo", "")
+	cmd.Flags().String("output", "json", "")
+	cmd.SetArgs([]string{"vpc", "--gateway", "shared"})
+	if err := cmd.Execute(); err != nil || !joined {
+		t.Fatalf("join: %v (sent=%t)", err, joined)
+	}
+}
+
 func TestRoutedJoinWaitsByDefaultBeforeReturning(t *testing.T) {
 	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
 	statusRequests := 0

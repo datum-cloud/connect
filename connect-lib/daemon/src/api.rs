@@ -1,3 +1,4 @@
+use connect_lib::successor::GatewayChoice as JoinChoice;
 use std::sync::Arc;
 
 use axum::{
@@ -1104,18 +1105,48 @@ async fn prepare_network(
     Ok(Json(plan))
 }
 
+#[derive(Deserialize)]
+struct GatewayChoice {
+    gateway: Option<String>,
+}
+
+fn join_gateway_choice<'a>(
+    project: Option<&'a crate::model::ProjectState>,
+    network: &str,
+    requested: Option<&'a str>,
+) -> Result<JoinChoice<'a>, ApiError> {
+    if requested.is_some() && project.is_some_and(|p| p.peer_networks.contains_key(network)) {
+        return Err(ApiError::bad_request(
+            "Cannot select a gateway for a direct peer attachment",
+        ));
+    }
+    let saved = project
+        .and_then(|p| p.managed_networks.get(network))
+        .and_then(|state| state.gateway.as_deref());
+    Ok(requested.map_or_else(|| JoinChoice::cached(saved), JoinChoice::Explicit))
+}
+
 async fn network_setup(
     State(state): State<AppState>,
     Query(query): Query<ProjectQuery>,
     Path(network): Path<String>,
     headers: HeaderMap,
+    request: Option<Json<GatewayChoice>>,
 ) -> Result<Json<Value>, ApiError> {
     authorized(&state, &headers, &query.project)
         .await?
         .require_setup()?;
+    let snapshot = state.store.snapshot().await;
+    let gateway = join_gateway_choice(
+        snapshot.projects.get(&query.project),
+        &network,
+        request
+            .as_ref()
+            .and_then(|choice| choice.gateway.as_deref()),
+    )?;
     let plan = if let Some(plan) = state
         .control
-        .managed_network_setup(&query.project, &network)
+        .managed_network_setup(&query.project, &network, gateway)
         .await?
     {
         plan
@@ -1300,6 +1331,7 @@ async fn networking_status(state: &DaemonState, project: &str) -> Value {
 
 #[derive(Deserialize)]
 struct NetworkRequest {
+    gateway: Option<String>,
     network: String,
 }
 
@@ -1319,6 +1351,7 @@ async fn join_network(
         ApiError::not_found("Connect is not set up for this project")
             .with_code("project_not_configured")
     })?;
+    let gateway = join_gateway_choice(Some(project), &request.network, request.gateway.as_deref())?;
     if !project.running || !project.enrolled {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -1357,7 +1390,7 @@ async fn join_network(
         }
     } else if let Some(plan) = state
         .control
-        .managed_network_setup(&query.project, &request.network)
+        .managed_network_setup(&query.project, &request.network, gateway)
         .await?
     {
         let expected: connect_ip_adapter::helper::Config =
@@ -1391,7 +1424,7 @@ async fn join_network(
     }
     let result = state
         .control
-        .join_network(&query.project, &request.network)
+        .join_network(&query.project, &request.network, gateway)
         .await?;
     let managed = result
         .get("managed_gateway")
@@ -1406,6 +1439,7 @@ async fn join_network(
                     .insert(
                         request.network.clone(),
                         ManagedNetworkState {
+                            gateway: result["gateway_resource"].as_str().map(str::to_owned),
                             network: request.network.clone(),
                             desired_attached: true,
                             running: true,
@@ -1830,8 +1864,16 @@ async fn reconcile_project(state: &AppState, project: &str) {
         .values()
         .filter(|network| network.desired_attached)
     {
-        match state.control.join_network(project, &network.network).await {
-            Ok(_) => {
+        match state
+            .control
+            .join_network(
+                project,
+                &network.network,
+                JoinChoice::cached(network.gateway.as_deref()),
+            )
+            .await
+        {
+            Ok(status) => {
                 let _ = state
                     .store
                     .transact(|root| {
@@ -1839,6 +1881,9 @@ async fn reconcile_project(state: &AppState, project: &str) {
                             .managed_networks
                             .get_mut(&network.network)
                         {
+                            if let Some(name) = status["gateway_resource"].as_str() {
+                                current.gateway = Some(name.to_owned());
+                            }
                             current.running = true;
                             current.state = "connected".into();
                             current.last_error = None;

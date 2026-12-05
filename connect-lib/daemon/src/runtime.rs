@@ -1,3 +1,4 @@
+use connect_lib::successor::GatewayChoice as JoinChoice;
 use std::{
     collections::{HashMap, HashSet},
     net::Ipv4Addr,
@@ -171,6 +172,35 @@ impl crate::peer_ip::PeerResolver for CloudPeerResolver {
 }
 
 impl RealControl {
+    async fn gateway_binding(
+        &self,
+        runtime: &ProjectRuntime,
+        project: &str,
+        network: &str,
+        gateway: JoinChoice<'_>,
+    ) -> Result<Option<serde_json::Value>, ApiError> {
+        if self
+            .store
+            .snapshot()
+            .await
+            .projects
+            .get(project)
+            .is_some_and(|state| state.peer_networks.contains_key(network))
+        {
+            if gateway.name().is_some() {
+                return Err(ApiError::bad_request(
+                    "Cannot select a gateway for a direct peer attachment",
+                ));
+            }
+            return Ok(None);
+        }
+        runtime
+            .cloud
+            .join_gateway_network(network, gateway, &cloud_details(&runtime.transport))
+            .await
+            .map_err(cloud_error)
+    }
+
     fn discovered_peer_binding<'a>(
         config: &'a crate::local_ip::LocalIpConfig,
         project: &str,
@@ -441,13 +471,13 @@ impl RealControl {
                             // without another CLI command.
                             let desired_networks: Vec<_> = control.store.snapshot().await.projects
                                 .get(&project).into_iter().flat_map(|state| state.managed_networks.values())
-                                .filter(|network| network.desired_attached).map(|network| network.network.clone()).collect();
-                            network_backoff.retain_desired(&desired_networks);
-                            for network in desired_networks {
+                                .filter(|network| network.desired_attached).map(|network| (network.network.clone(),network.gateway.clone())).collect();
+                            network_backoff.retain_desired(&desired_networks.iter().map(|(name,_)| name.clone()).collect::<Vec<_>>());
+                            for (network,gateway) in desired_networks {
                                 if !network_backoff.due(&network, tokio::time::Instant::now()) {
                                     continue;
                                 }
-                                let observed = control.join_network(&project, &network).await;
+                                let observed = control.join_network(&project, &network, JoinChoice::cached(gateway.as_deref())).await;
                                 let error = observed.as_ref().err();
                                 if let (Some(error), Some(delay)) = (error, network_backoff.record(&network, tokio::time::Instant::now(), error)) {
                                     tracing::warn!(project = %project, network = %network, retry_in_s = delay.as_secs(), error = %error.message, stage = "network_reconcile_backoff", "managed network re-join failed; backing off");
@@ -455,7 +485,8 @@ impl RealControl {
                                 let _ = control.store.transact(|root| {
                                     if let Some(current) = root.projects.get_mut(&project).and_then(|state| state.managed_networks.get_mut(&network)) {
                                         match &observed {
-                                            Ok(_) => {
+                                            Ok(status) => {
+                                                if let Some(name) = status["gateway_resource"].as_str() { current.gateway = Some(name.to_owned()); }
                                                 current.running = true;
                                                 current.state = "connected".into();
                                                 current.last_error = None;
@@ -703,15 +734,14 @@ impl Control for RealControl {
         &self,
         project: &str,
         network: &str,
+        gateway: JoinChoice<'_>,
     ) -> Result<Option<serde_json::Value>, ApiError> {
         #[cfg(unix)]
         {
             let runtime = self.project(project).await?;
-            let Some(status) = runtime
-                .cloud
-                .join_gateway_network(network, &cloud_details(&runtime.transport))
-                .await
-                .map_err(cloud_error)?
+            let Some(status) = self
+                .gateway_binding(&runtime, project, network, gateway)
+                .await?
             else {
                 return Ok(None);
             };
@@ -898,7 +928,7 @@ impl Control for RealControl {
         }
         #[cfg(not(unix))]
         {
-            let _ = (project, network);
+            let _ = (project, network, gateway);
             Ok(None)
         }
     }
@@ -1146,16 +1176,15 @@ impl Control for RealControl {
         &self,
         project: &str,
         network: &str,
+        gateway: JoinChoice<'_>,
     ) -> Result<serde_json::Value, ApiError> {
         let runtime = self.project(project).await?;
         // Prefer the project-scoped Connect API. The resource controller owns
         // gateway selection and address assignment; the daemon only applies
         // the returned, approved configuration to the local CONNECT-IP stack.
-        if let Some(status) = runtime
-            .cloud
-            .join_gateway_network(network, &cloud_details(&runtime.transport))
-            .await
-            .map_err(cloud_error)?
+        if let Some(status) = self
+            .gateway_binding(&runtime, project, network, gateway)
+            .await?
         {
             if status["contractVersion"] == "managed-network-v1" {
                 let binding_name = json_string(&status, "bindingName")?;
