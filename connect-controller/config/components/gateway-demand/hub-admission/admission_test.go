@@ -537,6 +537,18 @@ func TestDemandHubAdmission(t *testing.T) {
 	}
 	manyRoutes["routes"] = routes
 	deny("authorized key with too many routes", create(keys, authorizedKey(keyName, manyRoutes, nil)), keyContract)
+	addressed := keySpec()
+	addressed["prefix"], addressed["clientPool"] = "fd20:0:4c::1:0:0/96", "fd20:0:4c::2:0:0/96"
+	allow("authorized key with assigned addresses", create(keys, authorizedKey(keyName, addressed, object{"annotations": object{nonce: "addressed"}})))
+	prefixOnly := keySpec()
+	prefixOnly["prefix"] = "fd20:0:4c::1:0:0/96"
+	deny("authorized key with a prefix and no pool", create(keys, authorizedKey(keyName, prefixOnly, nil)), keyContract)
+	widePool := keySpec()
+	widePool["prefix"], widePool["clientPool"] = "fd20:0:4c::1:0:0/96", "fd20:0:4c::/64"
+	deny("authorized key with a pool that is not a /96", create(keys, authorizedKey(keyName, widePool, nil)), keyContract)
+	samePool := keySpec()
+	samePool["prefix"], samePool["clientPool"] = "fd20:0:4c::1:0:0/96", "fd20:0:4c::1:0:0/96"
+	deny("authorized key whose pool is its prefix", create(keys, authorizedKey(keyName, samePool, nil)), keyContract)
 	stringEnabled := keySpec()
 	stringEnabled["enabled"] = "true"
 	deny("authorized key with non-boolean enabled", create(keys, authorizedKey(keyName, stringEnabled, nil)), keyContract)

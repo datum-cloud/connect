@@ -37,11 +37,15 @@ func connectorKey(connector *connectv1alpha1.Connector) (string, string, string)
 	if !connector.DeletionTimestamp.IsZero() || !meta.IsStatusConditionTrue(connector.Status.Conditions, "Ready") {
 		return "", "ConnectorNotReady", "referenced Connector is not Ready"
 	}
-	publicKey := strings.ToLower(connector.Spec.PublicKey)
+	publicKey := normalizedPublicKey(connector)
 	if raw, err := hex.DecodeString(publicKey); err != nil || len(raw) != 32 {
 		return "", "ConnectorKeyInvalid", "referenced Connector has no 32-byte hex public key"
 	}
 	return publicKey, "", ""
+}
+
+func normalizedPublicKey(connector *connectv1alpha1.Connector) string {
+	return strings.ToLower(connector.Spec.PublicKey)
 }
 
 // demandGatewayNetwork returns the gateway's own Network and its prefix, or
@@ -119,7 +123,14 @@ func resolveDemandBinding(ctx context.Context, c client.Client, service *endpoin
 	if err != nil {
 		return nil, "", "", err
 	}
-	key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}}
+	assigned, pool, ok, err := demandAddresses(ctx, c, gateway, publicKey, networkName, endpoint.Spec.Metro)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if !ok {
+		return nil, "AddressPending", "the Connector's addresses on the gateway are not yet allocated", nil
+	}
+	key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}, Prefix: assigned, ClientPool: pool}
 	return &demandGrant{endpoint: endpoint, placement: placement.Name, revision: demandAccessRevision(key), key: key}, "", "", nil
 }
 
@@ -213,8 +224,19 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		if reason != "" {
 			continue
 		}
-		key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}}
+		assigned, pool, ok, err := demandAddresses(ctx, customer, gateway, publicKey, networkName, endpoint.Spec.Metro)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			// The key is delivered once the IPAM service binds its ranges.
+			continue
+		}
+		key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}, Prefix: assigned, ClientPool: pool}
 		keys[endpoints.AuthorizedKeyName(endpoint.Name, key)] = key
+	}
+	if err := pruneDemandAddresses(ctx, customer, gateway, connectors.Items); err != nil {
+		return nil, err
 	}
 	names := make([]string, 0, len(keys))
 	for name := range keys {
@@ -260,6 +282,11 @@ func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding
 	}
 	if !state.Ready {
 		return setCondition(metav1.ConditionFalse, state.Reason, state.Message)
+	}
+	if state.Prefix != grant.key.Prefix {
+		// The cell allocated on its own: its key API predates assigned
+		// ranges and dropped them.
+		return setCondition(metav1.ConditionFalse, "AddressMismatch", fmt.Sprintf("the gateway reports %s for this Connector, not the %s the IPAM service assigned", state.Prefix, grant.key.Prefix))
 	}
 	binding.Status.NetworkPlan = &connectv1alpha1.ConnectNetworkPlanSummary{ExpectedPrefix: state.Prefix, DestinationPrefixes: grant.key.Routes, MTU: 1280}
 	binding.Status.Transport = &connectv1alpha1.ConnectTransportSummary{Type: credentials.TransportType, Authority: grant.endpoint.Spec.Hostname, VPCSelector: grant.key.VPC.Selector(), Transports: []string{"h3", "h2"}}

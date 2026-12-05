@@ -62,15 +62,19 @@ type demandWorld struct {
 	clock                    time.Time
 	store, certificates, hub client.Client
 	hubRaw, customer         client.Client
-	service                  *endpoints.Service
-	gateway                  *connectv1alpha1.ConnectGateway
-	placement                *connectv1alpha1.ConnectGatewayPlacement
-	name, hostname           string
-	assignment               connectv1alpha1.EndpointAssignment
-	memberCreated            time.Time
-	deletions                []string
-	issued                   map[string][]byte
-	issuedKeys               map[string][]byte
+	// ipamBlocks counts the /96s the simulated IPAM service has bound;
+	// ipamStalled leaves new claims unbound.
+	ipamBlocks     int
+	ipamStalled    bool
+	service        *endpoints.Service
+	gateway        *connectv1alpha1.ConnectGateway
+	placement      *connectv1alpha1.ConnectGatewayPlacement
+	name, hostname string
+	assignment     connectv1alpha1.EndpointAssignment
+	memberCreated  time.Time
+	deletions      []string
+	issued         map[string][]byte
+	issuedKeys     map[string][]byte
 	// member is the request as last dispatched to cell-a; secretCluster
 	// steers where the simulated scheduler places each Secret (default cell-a).
 	member        *unstructured.Unstructured
@@ -96,6 +100,11 @@ func newDemandWorld(t *testing.T) *demandWorld {
 		}
 		if created := obj.GetCreationTimestamp(); created.IsZero() {
 			obj.SetCreationTimestamp(metav1.NewTime(world.clock))
+		}
+		// The IPAM service binds a claim to the next free /96 of the subnet.
+		if claim, ok := obj.(*unstructured.Unstructured); ok && claim.GroupVersionKind() == ipClaimGVK && !world.ipamStalled {
+			world.ipamBlocks++
+			claim.Object["status"] = map[string]any{"phase": "Bound", "allocatedCIDR": fmt.Sprintf("fd20:0:4c:0:0:%x::/96", world.ipamBlocks)}
 		}
 		return target.Create(ctx, obj, opts...)
 	}
