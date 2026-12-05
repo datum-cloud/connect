@@ -539,7 +539,10 @@ func TestDemandHubAdmission(t *testing.T) {
 	deny("authorized key with too many routes", create(keys, authorizedKey(keyName, manyRoutes, nil)), keyContract)
 	addressed := keySpec()
 	addressed["prefix"], addressed["clientPool"] = "fd20:0:4c::1:0:0/96", "fd20:0:4c::2:0:0/96"
-	allow("authorized key with assigned addresses", create(keys, authorizedKey(keyName, addressed, object{"annotations": object{nonce: "addressed"}})))
+	allow("authorized key gaining assigned addresses", replace(keys, keyName, "", authorizedKey(keyName, addressed, object{"annotations": object{nonce: "first"}})))
+	unmasked := keySpec()
+	unmasked["prefix"], unmasked["clientPool"] = "fd20:0:4c::1:0:1/96", "fd20:0:4c::2:0:0/96"
+	deny("authorized key with an unmasked prefix", create(keys, authorizedKey(keyName, unmasked, nil)), keyContract)
 	prefixOnly := keySpec()
 	prefixOnly["prefix"] = "fd20:0:4c::1:0:0/96"
 	deny("authorized key with a prefix and no pool", create(keys, authorizedKey(keyName, prefixOnly, nil)), keyContract)

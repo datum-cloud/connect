@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/credentials"
@@ -123,12 +124,9 @@ func resolveDemandBinding(ctx context.Context, c client.Client, service *endpoin
 	if err != nil {
 		return nil, "", "", err
 	}
-	assigned, pool, ok, err := demandAddresses(ctx, c, gateway, publicKey, networkName, endpoint.Spec.Metro)
-	if err != nil {
-		return nil, "", "", err
-	}
-	if !ok {
-		return nil, "AddressPending", "the Connector's addresses on the gateway are not yet allocated", nil
+	assigned, pool, reason, message, err := demandAddresses(ctx, c, gateway, publicKey, networkName, endpoint.Spec.Metro)
+	if err != nil || reason != "" {
+		return nil, reason, message, err
 	}
 	key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}, Prefix: assigned, ClientPool: pool}
 	return &demandGrant{endpoint: endpoint, placement: placement.Name, revision: demandAccessRevision(key), key: key}, "", "", nil
@@ -192,6 +190,23 @@ func demandEndpoint(ctx context.Context, service *endpoints.Service, gateway *co
 	return selected, nil
 }
 
+// demandLocations returns the Locations the gateway has an active demand
+// endpoint at.
+func demandLocations(ctx context.Context, service *endpoints.Service, gateway *connectv1alpha1.ConnectGateway) (map[string]bool, error) {
+	var reservations connectv1alpha1.ConnectEndpointList
+	if err := service.Reconciler.Project.List(ctx, &reservations, client.InNamespace(service.Namespace)); err != nil {
+		return nil, err
+	}
+	locations := map[string]bool{}
+	for index := range reservations.Items {
+		endpoint := &reservations.Items[index]
+		if endpoint.Spec.GatewayUID == string(gateway.UID) && endpoint.Spec.Lifecycle == "Active" && endpoint.DeletionTimestamp.IsZero() {
+			locations[endpoint.Spec.Metro] = true
+		}
+	}
+	return locations, nil
+}
+
 // DemandAuthorizedKeys lists the keys pushed for a demand endpoint: one for
 // each Ready Connector with a valid public key anywhere in the gateway's
 // project, on the gateway's own Network at the endpoint's Location. No
@@ -214,6 +229,12 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 	if err != nil {
 		return nil, err
 	}
+	// Claims are listed before Connectors, so pruning never sees a claim
+	// made for a Connector that the Connector list is too old to hold.
+	claims, err := listDemandAddresses(ctx, customer, gateway)
+	if err != nil {
+		return nil, err
+	}
 	var connectors connectv1alpha1.ConnectorList
 	if err := customer.List(ctx, &connectors); err != nil {
 		return nil, err
@@ -224,19 +245,24 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		if reason != "" {
 			continue
 		}
-		assigned, pool, ok, err := demandAddresses(ctx, customer, gateway, publicKey, networkName, endpoint.Spec.Metro)
+		// A failed claim read or write fails the sweep, which revokes
+		// nothing: leaving the key out would revoke one already delivered.
+		assigned, pool, reason, _, err := demandAddresses(ctx, customer, gateway, publicKey, networkName, endpoint.Spec.Metro)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
+		if reason != "" {
 			// The key is delivered once the IPAM service binds its ranges.
 			continue
 		}
 		key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}, Prefix: assigned, ClientPool: pool}
 		keys[endpoints.AuthorizedKeyName(endpoint.Name, key)] = key
 	}
-	if err := pruneDemandAddresses(ctx, customer, gateway, connectors.Items); err != nil {
-		return nil, err
+	// Releasing unneeded addresses is best effort and never blocks keys.
+	if locations, err := demandLocations(ctx, service, gateway); err != nil {
+		log.FromContext(ctx).Error(err, "skipped releasing Connector addresses", "gateway", gateway.Name)
+	} else if err := pruneDemandAddresses(ctx, customer, claims, connectors.Items, networkName, locations); err != nil {
+		log.FromContext(ctx).Error(err, "could not release Connector addresses", "gateway", gateway.Name)
 	}
 	names := make([]string, 0, len(keys))
 	for name := range keys {

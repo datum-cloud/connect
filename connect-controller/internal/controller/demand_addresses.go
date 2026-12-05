@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/netip"
 
@@ -26,8 +27,10 @@ const (
 	demandAddressClass = "datum-endpoint-ipv6"
 
 	// Labels of the claims Connect holds for a gateway's Connector keys.
-	demandAddressGatewayLabel = "connect.datum.net/address-gateway-uid"
-	demandAddressKeyLabel     = "connect.datum.net/address-key"
+	demandAddressGatewayLabel  = "connect.datum.net/address-gateway-uid"
+	demandAddressKeyLabel      = "connect.datum.net/address-key"
+	demandAddressNetworkLabel  = "connect.datum.net/address-network"
+	demandAddressLocationLabel = "connect.datum.net/address-location"
 
 	demandAddressClient = "client"
 	demandAddressPool   = "gateway"
@@ -50,11 +53,20 @@ func demandAddressClaimName(gateway *connectv1alpha1.ConnectGateway, publicKey, 
 // demandAddresses returns the /96 a Connector key has on a gateway and the
 // range the gateway's side of its tunnel uses, both claimed from the IPAM
 // service out of the Network's subnet at the Location. It creates the claims
-// when they are absent. Claims that are not yet bound return ok false. The
-// gateway owns the claims, so they go when it does; pruneDemandAddresses
-// removes those of keys no Connector holds any more.
-func demandAddresses(ctx context.Context, customer client.Client, gateway *connectv1alpha1.ConnectGateway, publicKey, network, location string) (prefix, pool string, ok bool, err error) {
+// when they are absent. When the ranges are not usable it returns the reason
+// and a message in their place: AddressPending while a claim is not bound,
+// AddressInvalid when the IPAM service bound something other than two
+// distinct /96s, and AddressConflict when a claim of that name belongs to
+// something else. The gateway owns the claims, so they go when it does;
+// pruneDemandAddresses removes the others that are no longer needed.
+func demandAddresses(ctx context.Context, customer client.Client, gateway *connectv1alpha1.ConnectGateway, publicKey, network, location string) (prefix, pool, reason, message string, err error) {
 	ranges := make([]string, 0, 2)
+	// Both claims are made before either is judged, so they bind together.
+	refuse := func(why, detail string) {
+		if reason == "" {
+			reason, message = why, detail
+		}
+	}
 	for _, role := range []string{demandAddressClient, demandAddressPool} {
 		claim := &unstructured.Unstructured{}
 		claim.SetGroupVersionKind(ipClaimGVK)
@@ -62,7 +74,7 @@ func demandAddresses(ctx context.Context, customer client.Client, gateway *conne
 		claim.SetName(demandAddressClaimName(gateway, publicKey, network, location, role))
 		err := customer.Get(ctx, client.ObjectKeyFromObject(claim), claim)
 		if apierrors.IsNotFound(err) {
-			claim.SetLabels(map[string]string{demandAddressGatewayLabel: string(gateway.UID), demandAddressKeyLabel: demandAddressKey(publicKey)})
+			claim.SetLabels(map[string]string{demandAddressGatewayLabel: string(gateway.UID), demandAddressKeyLabel: demandAddressKey(publicKey), demandAddressNetworkLabel: network, demandAddressLocationLabel: location})
 			claim.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(gateway, connectv1alpha1.GroupVersion.WithKind("ConnectGateway"))})
 			claim.Object["spec"] = map[string]interface{}{
 				"className":     demandAddressClass,
@@ -75,52 +87,71 @@ func demandAddresses(ctx context.Context, customer client.Client, gateway *conne
 				},
 			}
 			if err := customer.Create(ctx, claim); err != nil && !apierrors.IsAlreadyExists(err) {
-				return "", "", false, fmt.Errorf("claim the %s range: %w", role, err)
+				return "", "", "", "", fmt.Errorf("claim the %s range: %w", role, err)
 			}
 		} else if err != nil {
-			return "", "", false, err
+			return "", "", "", "", err
 		}
-		if claim.GetLabels()[demandAddressGatewayLabel] != string(gateway.UID) || claim.GetDeletionTimestamp() != nil {
+		if claim.GetLabels()[demandAddressGatewayLabel] != string(gateway.UID) {
+			refuse("AddressConflict", fmt.Sprintf("IPClaim %s is not this gateway's", claim.GetName()))
 			continue
 		}
 		phase, _, _ := unstructured.NestedString(claim.Object, "status", "phase")
+		if phase != "Bound" || claim.GetDeletionTimestamp() != nil {
+			refuse("AddressPending", fmt.Sprintf("the IPAM service has not bound IPClaim %s", claim.GetName()))
+			continue
+		}
 		allocated, _, _ := unstructured.NestedString(claim.Object, "status", "allocatedCIDR")
 		block, err := netip.ParsePrefix(allocated)
-		if phase != "Bound" || err != nil || !block.Addr().Is6() || block.Addr().Is4In6() || block.Bits() != 96 || block != block.Masked() {
+		if err != nil || !block.Addr().Is6() || block.Addr().Is4In6() || block.Bits() != 96 || block != block.Masked() {
+			refuse("AddressInvalid", fmt.Sprintf("IPClaim %s is bound to %q, not an IPv6 /96", claim.GetName(), allocated))
 			continue
 		}
 		ranges = append(ranges, block.String())
 	}
-	if len(ranges) != 2 || ranges[0] == ranges[1] {
-		return "", "", false, nil
+	if reason != "" {
+		return "", "", reason, message, nil
 	}
-	return ranges[0], ranges[1], true, nil
+	if ranges[0] == ranges[1] {
+		return "", "", "AddressInvalid", "the IPAM service bound the client and gateway ranges to the same /96 " + ranges[0], nil
+	}
+	return ranges[0], ranges[1], "", "", nil
 }
 
-// pruneDemandAddresses deletes the gateway's claims for public keys that no
-// Connector in the project holds. A Connector that is merely not Ready keeps
-// its ranges, so it returns to the same addresses.
-func pruneDemandAddresses(ctx context.Context, customer client.Client, gateway *connectv1alpha1.ConnectGateway, connectors []connectv1alpha1.Connector) error {
+// listDemandAddresses lists the gateway's claims.
+func listDemandAddresses(ctx context.Context, customer client.Client, gateway *connectv1alpha1.ConnectGateway) ([]unstructured.Unstructured, error) {
+	claims := &unstructured.UnstructuredList{}
+	claims.SetGroupVersionKind(ipClaimGVK.GroupVersion().WithKind("IPClaimList"))
+	if err := customer.List(ctx, claims, client.InNamespace(gateway.Namespace), client.MatchingLabels{demandAddressGatewayLabel: string(gateway.UID)}); err != nil {
+		return nil, err
+	}
+	return claims.Items, nil
+}
+
+// pruneDemandAddresses deletes those of claims the gateway no longer needs:
+// for a public key no Connector in the project holds, for a Network other
+// than the gateway's, or for a Location the gateway has no active endpoint
+// at. A Connector that is merely not Ready keeps its ranges, so it returns
+// to the same addresses. claims must have been listed before connectors, so
+// a claim made for a Connector that appeared in between is not in it.
+func pruneDemandAddresses(ctx context.Context, customer client.Client, claims []unstructured.Unstructured, connectors []connectv1alpha1.Connector, network string, locations map[string]bool) error {
 	held := map[string]bool{}
 	for index := range connectors {
 		if connectors[index].DeletionTimestamp.IsZero() {
 			held[demandAddressKey(normalizedPublicKey(&connectors[index]))] = true
 		}
 	}
-	claims := &unstructured.UnstructuredList{}
-	claims.SetGroupVersionKind(ipClaimGVK.GroupVersion().WithKind("IPClaimList"))
-	if err := customer.List(ctx, claims, client.InNamespace(gateway.Namespace), client.MatchingLabels{demandAddressGatewayLabel: string(gateway.UID)}); err != nil {
-		return err
-	}
-	for index := range claims.Items {
-		claim := &claims.Items[index]
-		if held[claim.GetLabels()[demandAddressKeyLabel]] || claim.GetDeletionTimestamp() != nil {
+	var result error
+	for index := range claims {
+		claim := &claims[index]
+		labels := claim.GetLabels()
+		if claim.GetDeletionTimestamp() != nil || (held[labels[demandAddressKeyLabel]] && labels[demandAddressNetworkLabel] == network && locations[labels[demandAddressLocationLabel]]) {
 			continue
 		}
 		uid, version := claim.GetUID(), claim.GetResourceVersion()
-		if err := customer.Delete(ctx, claim, client.Preconditions{UID: &uid, ResourceVersion: &version}); err != nil && !apierrors.IsNotFound(err) {
-			return err
+		if err := customer.Delete(ctx, claim, client.Preconditions{UID: &uid, ResourceVersion: &version}); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+			result = errors.Join(result, err)
 		}
 	}
-	return nil
+	return result
 }

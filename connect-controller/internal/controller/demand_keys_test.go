@@ -817,3 +817,87 @@ func TestDemandAddressesComeFromIPAM(t *testing.T) {
 		}
 	}
 }
+
+// Claims the gateway no longer needs are released: those of a Network it no
+// longer uses, of a Location it has no active endpoint at, and of a
+// Connector that is being deleted. A claim the IPAM service bound to
+// something unusable, or that belongs to something else, is reported.
+func TestDemandAddressesReleasedAndRefused(t *testing.T) {
+	world := newKeyWorld(t)
+	world.sweep(2)
+	stray := func(name, key, network, location string) *unstructured.Unstructured {
+		claim := unstructuredObject(ipClaimGVK, "default", name)
+		claim.SetLabels(map[string]string{demandAddressGatewayLabel: string(world.gateway.UID), demandAddressKeyLabel: demandAddressKey(key), demandAddressNetworkLabel: network, demandAddressLocationLabel: location})
+		if err := world.customer.Create(world.ctx, claim); err != nil {
+			t.Fatal(err)
+		}
+		return claim
+	}
+	stray("old-network", laptopKey, "other", "dfw")
+	stray("old-location", laptopKey, "default", "ord")
+	stray("no-connector", strings.Repeat("0a", 32), "default", "dfw")
+	world.sweep(1)
+	claims := world.claims(world.gateway)
+	if len(claims) != 4 {
+		names := []string{}
+		for index := range claims {
+			names = append(names, claims[index].GetName())
+		}
+		t.Fatalf("claims after releasing strays: %v", names)
+	}
+	world.claimed(world.gateway, laptopKey)
+	world.claimed(world.gateway, phoneKey)
+
+	// A Connector held by a finalizer while it is deleted holds no claim.
+	connector := &connectv1alpha1.Connector{}
+	if err := world.customer.Get(world.ctx, client.ObjectKey{Namespace: "default", Name: "phone"}, connector); err != nil {
+		t.Fatal(err)
+	}
+	connector.Finalizers = []string{"example.com/hold"}
+	if err := world.customer.Update(world.ctx, connector); err != nil {
+		t.Fatal(err)
+	}
+	if err := world.customer.Delete(world.ctx, connector); err != nil {
+		t.Fatal(err)
+	}
+	world.sweep(2)
+	for _, claim := range world.claims(world.gateway) {
+		if claim.GetLabels()[demandAddressKeyLabel] != demandAddressKey(laptopKey) {
+			t.Fatalf("claim %s outlived its deleting Connector", claim.GetName())
+		}
+	}
+
+	world.bind("laptop-default", "laptop")
+	rebind := func(role string, status map[string]any, labels map[string]string) {
+		t.Helper()
+		claim := unstructuredObject(ipClaimGVK, "default", demandAddressClaimName(world.gateway, laptopKey, "default", "dfw", role))
+		if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(claim), claim); err != nil {
+			t.Fatal(err)
+		}
+		if status != nil {
+			claim.Object["status"] = status
+		}
+		if labels != nil {
+			claim.SetLabels(labels)
+		}
+		if err := world.customer.Update(world.ctx, claim); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prefix, pool := world.claimed(world.gateway, laptopKey)
+	wantReason := func(context, reason string) {
+		t.Helper()
+		if condition := readyCondition(world.reconcile("laptop-default")); condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != reason {
+			t.Fatalf("%s: binding %+v, want %s", context, condition, reason)
+		}
+	}
+	bound := func(cidr string) map[string]any { return map[string]any{"phase": "Bound", "allocatedCIDR": cidr} }
+	rebind(demandAddressPool, bound("fd20:0:4c::/64"), nil)
+	wantReason("a pool that is not a /96", "AddressInvalid")
+	rebind(demandAddressPool, bound(prefix), nil)
+	wantReason("a pool equal to the prefix", "AddressInvalid")
+	rebind(demandAddressPool, map[string]any{"phase": "Pending"}, nil)
+	wantReason("an unbound pool", "AddressPending")
+	rebind(demandAddressPool, bound(pool), map[string]string{demandAddressGatewayLabel: "another-gateway"})
+	wantReason("a claim of another gateway", "AddressConflict")
+}
