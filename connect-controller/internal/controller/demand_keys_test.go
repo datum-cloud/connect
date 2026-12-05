@@ -559,14 +559,29 @@ func TestDemandKeysOnEveryGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	ours := world.endpoint()
-	earlier := &connectv1alpha1.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: endpoints.Name("customer-uid", "gw0-uid", "dfw"), CreationTimestamp: metav1.NewTime(ours.CreationTimestamp.Add(-time.Hour))}, Spec: ours.Spec}
+	earlier := &connectv1alpha1.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: endpoints.Name("customer-uid", "gw0-uid", "dfw"), Annotations: ours.Annotations, CreationTimestamp: metav1.NewTime(ours.CreationTimestamp.Add(-time.Hour))}, Spec: ours.Spec}
 	earlier.Spec.GatewayUID, earlier.Spec.GatewayName, earlier.Spec.Hostname = "gw0-uid", "gw0", "gw0.connect.example.test"
 	if err := world.store.Create(world.ctx, earlier); err != nil {
 		t.Fatal(err)
 	}
 	world.deletions = nil
 	world.sweep(3)
-	if current := world.keyNamed(laptopKey); current == nil || current.GetUID() != laptop.GetUID() {
+	onHub := map[string]types.UID{}
+	for _, key := range world.hubKeys() {
+		onHub[key.GetName()] = key.GetUID()
+	}
+	if len(onHub) != 4 {
+		t.Fatalf("hub keys with two gateways: %v, want both Connector keys for each", onHub)
+	}
+	for _, endpoint := range []*connectv1alpha1.ConnectEndpoint{ours, earlier} {
+		for _, publicKey := range []string{laptopKey, phoneKey} {
+			name := endpoints.AuthorizedKeyName(endpoint.Name, endpoints.AuthorizedKey{PublicKey: publicKey, VPC: world.vpc})
+			if _, ok := onHub[name]; !ok {
+				t.Fatalf("gateway %s has no hub key %s", endpoint.Spec.GatewayName, name)
+			}
+		}
+	}
+	if onHub[laptop.GetName()] != laptop.GetUID() {
 		t.Fatal("a second gateway on the Network revoked the first one's key")
 	}
 	if len(world.deletions) != 0 {
@@ -575,19 +590,14 @@ func TestDemandKeysOnEveryGateway(t *testing.T) {
 	if condition := readyCondition(world.reconcile("laptop-default")); condition != nil && condition.Reason == "KeyConflict" {
 		t.Fatalf("binding with a second gateway on the Network: %+v", condition)
 	}
-	for _, endpoint := range []*connectv1alpha1.ConnectEndpoint{ours, earlier} {
-		keys, err := DemandAuthorizedKeys(world.ctx, world.customer, world.service, endpoint)
-		if err != nil {
-			t.Fatal(err)
+	world.sweep(2)
+	for _, key := range world.hubKeys() {
+		if onHub[key.GetName()] != key.GetUID() {
+			t.Fatalf("hub key %s was re-delivered on a later sweep", key.GetName())
 		}
-		var got []string
-		for _, key := range keys {
-			got = append(got, key.PublicKey)
-		}
-		slices.Sort(got)
-		if !slices.Equal(got, []string{laptopKey, phoneKey}) {
-			t.Fatalf("keys for gateway %s: %v", endpoint.Spec.GatewayName, got)
-		}
+	}
+	if len(world.hubKeys()) != 4 || len(world.deletions) != 0 {
+		t.Fatalf("after later sweeps: %d hub keys, deletions %v", len(world.hubKeys()), world.deletions)
 	}
 }
 
