@@ -65,9 +65,9 @@ type KeyState struct {
 	Message string
 }
 
-// AuthorizedKeyName names the hub key and its policy. Galactic allows one
-// resource per key and VPC on a cell, so bindings that share a Connector and
-// Network share one object; the endpoint prefix keeps it with its request.
+// AuthorizedKeyName names the hub key and its policy. Bindings that share a
+// Connector and Network on one gateway share one object; the endpoint prefix
+// gives each gateway its own and keeps it with its request.
 func AuthorizedKeyName(endpoint string, key AuthorizedKey) string {
 	sum := sha256.Sum256([]byte(key.PublicKey + "\x00" + key.VPC.Namespace + "\x00" + key.VPC.Name))
 	return endpoint + "-" + hex.EncodeToString(sum[:16])

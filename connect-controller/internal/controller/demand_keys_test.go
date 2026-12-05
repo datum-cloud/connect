@@ -546,10 +546,10 @@ func TestDemandKeyPlacementSelfHeals(t *testing.T) {
 	}
 }
 
-// Two gateways of a project on the same Network and cell would need the same
-// key twice in one VPC. The gateway reserved first keeps its keys; the other
-// pushes none and reports KeyConflict.
-func TestDemandKeyConflictAcrossGateways(t *testing.T) {
+// Two gateways of a project on the same Network and cell each get every
+// Connector's key: Galactic keeps one grant per key and endpoint, so a second
+// gateway neither revokes the first one's keys nor is refused.
+func TestDemandKeysOnEveryGateway(t *testing.T) {
 	world := newKeyWorld(t)
 	world.sweep(1)
 	world.bind("laptop-default", "laptop")
@@ -559,28 +559,45 @@ func TestDemandKeyConflictAcrossGateways(t *testing.T) {
 		t.Fatal(err)
 	}
 	ours := world.endpoint()
-	earlier := &connectv1alpha1.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: endpoints.Name("customer-uid", "gw0-uid", "dfw"), CreationTimestamp: metav1.NewTime(ours.CreationTimestamp.Add(-time.Hour))}, Spec: ours.Spec}
+	earlier := &connectv1alpha1.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: endpoints.Name("customer-uid", "gw0-uid", "dfw"), Annotations: ours.Annotations, CreationTimestamp: metav1.NewTime(ours.CreationTimestamp.Add(-time.Hour))}, Spec: ours.Spec}
 	earlier.Spec.GatewayUID, earlier.Spec.GatewayName, earlier.Spec.Hostname = "gw0-uid", "gw0", "gw0.connect.example.test"
 	if err := world.store.Create(world.ctx, earlier); err != nil {
 		t.Fatal(err)
 	}
 	world.deletions = nil
 	world.sweep(3)
-	world.requireRevoked(laptop, "conflicting gateway")
-	if len(world.hubKeys()) != 0 {
-		t.Fatal("the later gateway kept keys")
+	onHub := map[string]types.UID{}
+	for _, key := range world.hubKeys() {
+		onHub[key.GetName()] = key.GetUID()
 	}
-	condition := readyCondition(world.reconcile("laptop-default"))
-	if condition == nil || condition.Reason != "KeyConflict" || !strings.Contains(condition.Message, "default/gw0") {
-		t.Fatalf("binding on the later gateway: %+v", condition)
+	if len(onHub) != 4 {
+		t.Fatalf("hub keys with two gateways: %v, want both Connector keys for each", onHub)
 	}
-
-	if err := world.store.Delete(world.ctx, earlier); err != nil {
-		t.Fatal(err)
+	for _, endpoint := range []*connectv1alpha1.ConnectEndpoint{ours, earlier} {
+		for _, publicKey := range []string{laptopKey, phoneKey} {
+			name := endpoints.AuthorizedKeyName(endpoint.Name, endpoints.AuthorizedKey{PublicKey: publicKey, VPC: world.vpc})
+			if _, ok := onHub[name]; !ok {
+				t.Fatalf("gateway %s has no hub key %s", endpoint.Spec.GatewayName, name)
+			}
+		}
 	}
-	world.sweep(1)
-	if got := world.publicKeys(); !slices.Equal(got, []string{laptopKey, phoneKey}) {
-		t.Fatalf("keys after the conflict cleared: %v", got)
+	if onHub[laptop.GetName()] != laptop.GetUID() {
+		t.Fatal("a second gateway on the Network revoked the first one's key")
+	}
+	if len(world.deletions) != 0 {
+		t.Fatalf("a second gateway caused deletions: %v", world.deletions)
+	}
+	if condition := readyCondition(world.reconcile("laptop-default")); condition != nil && condition.Reason == "KeyConflict" {
+		t.Fatalf("binding with a second gateway on the Network: %+v", condition)
+	}
+	world.sweep(2)
+	for _, key := range world.hubKeys() {
+		if onHub[key.GetName()] != key.GetUID() {
+			t.Fatalf("hub key %s was re-delivered on a later sweep", key.GetName())
+		}
+	}
+	if len(world.hubKeys()) != 4 || len(world.deletions) != 0 {
+		t.Fatalf("after later sweeps: %d hub keys, deletions %v", len(world.hubKeys()), world.deletions)
 	}
 }
 
