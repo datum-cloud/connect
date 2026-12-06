@@ -77,6 +77,25 @@ func TestReflectedCapacityLifecycle(t *testing.T) {
 	verify := func(raw json.RawMessage, at time.Time) *reflectedCapacity {
 		return verifyReflectedCapacity(endpoint, source, placement, raw, at)
 	}
+	t.Run("creation boundary", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, change string
+			accept       bool
+		}{
+			{"same second, current identity", "", true},
+			{"one second earlier, current identity", "obj.metadata.creationTimestamp='2026-01-01T11:56:59Z'", false},
+			{"same second, wrong source", "obj.metadata.annotations['resourcetemplate.karmada.io/uid']='source-b'", false},
+			{"same second, wrong binding", "obj.metadata.labels['resourcebinding.karmada.io/permanent-id']='binding-b'", false},
+			{"same second, wrong work", "obj.metadata.labels['work.karmada.io/permanent-id']='work-b'", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := reflect("obj.metadata.creationTimestamp='2026-01-01T11:57:00Z'\n" + tc.change)
+				if accepted := verify(raw, now) != nil; accepted != tc.accept {
+					t.Fatalf("accepted = %t, want %t: %s", accepted, tc.accept, raw)
+				}
+			})
+		}
+	})
 	if capacity := verify(good, now.Add(time.Minute-time.Nanosecond)); capacity == nil || capacity.ListenerResourceVersion != "opaque" {
 		t.Fatalf("valid wire observation rejected: %s", good)
 	}
