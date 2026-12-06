@@ -551,10 +551,11 @@ impl CloudConnector {
     }
 
     /// The routes the project's other Connectors were given for the networks
-    /// behind them: each IPv4 network and the IPv6 range it maps to. Only
+    /// behind them: the Connector, each IPv4 network and the IPv6 range it
+    /// maps to. Only
     /// advertisements the controller accepted at their current generation
     /// count. The caller decides which routes it sends to.
-    pub async fn advertised_routes(&self) -> Result<Vec<(String, String)>> {
+    pub async fn advertised_routes(&self) -> Result<Vec<(String, String, String)>> {
         let Some(advertisements) = self
             .request(
                 Method::GET,
@@ -581,9 +582,17 @@ impl CloudConnector {
                             condition["type"] == "Accepted" && condition["status"] == "True"
                         })
             })
-            .flat_map(|item| item["status"]["routes"].as_array().into_iter().flatten())
-            .filter_map(|route| {
+            .flat_map(|item| {
+                let connector = item["spec"]["connectorRef"].as_str().unwrap_or_default();
+                item["status"]["routes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(move |route| (connector, route))
+            })
+            .filter_map(|(connector, route)| {
                 Some((
+                    connector.to_owned(),
                     route["network"].as_str()?.to_owned(),
                     route["prefix"].as_str()?.to_owned(),
                 ))

@@ -1296,9 +1296,9 @@ impl Control for RealControl {
                     match runtime.cloud.advertised_routes().await {
                         Ok(advertised) => {
                             let (taken, refused) = crate::site_router::Remotes::select(
-                                advertised
-                                    .iter()
-                                    .map(|(network, range)| (network.as_str(), range.as_str())),
+                                advertised.iter().map(|(connector, network, range)| {
+                                    (connector.as_str(), network.as_str(), range.as_str())
+                                }),
                                 &self.site_networks,
                                 &self.forward_networks,
                                 &vpc,
@@ -1765,9 +1765,9 @@ async fn follow_advertised_routes(
             Ok(advertised) => {
                 failures = 0;
                 let (taken, refused) = crate::site_router::Remotes::select(
-                    advertised
-                        .iter()
-                        .map(|(network, range)| (network.as_str(), range.as_str())),
+                    advertised.iter().map(|(connector, network, range)| {
+                        (connector.as_str(), network.as_str(), range.as_str())
+                    }),
                     &permitted,
                     &local,
                     &vpc,

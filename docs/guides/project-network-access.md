@@ -141,16 +141,20 @@ Do the same in the other direction for hosts of the second site to open
 connections to the first.
 
 `datumctl connect status` reports `site_networks`, the sites the attachment
-routes to now, and `site_error` when the interface could not be opened. A site
-is routed to within 30 seconds of its advertisement being accepted.
+routes to now, and `site_error` when the interface could not be opened or has
+failed since. The rest of the attachment keeps working without it; leave and
+join the network again to restore site routing. A site is routed to within 30
+seconds of its advertisement being accepted.
 
 The limits of this preview:
 
 - TCP and UDP only. `ping` between sites does not work.
 - A host sees a connection from another site arrive from its own Connector's
   address, not from the host that opened it.
-- Two Connectors cannot advertise overlapping networks. The newer
-  advertisement is refused with the reason `NetworkOverlap`.
+- Two Connectors cannot advertise overlapping networks. An advertisement
+  that asks for a network another Connector's advertisement already holds is
+  refused with the reason `NetworkOverlap`, and stays refused until the
+  holder gives the network up.
 - Packets are at most 1260 bytes. Hosts learn this from the Connector machine
   when it forwards, which needs ICMP to pass between it and the hosts.
 - One attachment on a machine can route between sites at a time.

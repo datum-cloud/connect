@@ -131,45 +131,73 @@ func TestAdvertisementWithdrawsRoutesWhenItStopsBeingAccepted(t *testing.T) {
 	}
 }
 
-func TestAdvertisementYieldsAnOverlappingNetworkToAnOlderOneForAnotherConnector(t *testing.T) {
+func TestAdvertisementCannotTakeANetworkAnotherConnectorHolds(t *testing.T) {
 	ctx := context.Background()
 	advertisement, objects := advertisementFixture("192.168.1.0/24", "10.0.5.0/24")
 	created := metav1.NewTime(time.Now().Truncate(time.Second))
 	earlier := metav1.NewTime(created.Add(-time.Hour))
+	later := metav1.NewTime(created.Add(time.Hour))
 	advertisement.CreationTimestamp = created
-	other := func(name, connector string, at metav1.Time, networks ...string) *connectv1alpha1.ConnectorAdvertisement {
+	held := func() []metav1.Condition {
+		return []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Accepted"}}
+	}
+	refused := func(reason string) []metav1.Condition {
+		return []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionFalse, Reason: reason}}
+	}
+	other := func(name, connector string, at metav1.Time, conditions []metav1.Condition, held []string, networks ...string) *connectv1alpha1.ConnectorAdvertisement {
 		return &connectv1alpha1.ConnectorAdvertisement{
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Generation: 1, CreationTimestamp: at},
 			Spec:       connectv1alpha1.ConnectorAdvertisementSpec{ConnectorRef: connector, Networks: networks},
+			Status:     connectv1alpha1.ConnectorAdvertisementStatus{Conditions: conditions, Networks: held},
 		}
 	}
-	accepted := func(others ...client.Object) *metav1.Condition {
+	reconcile := func(holding bool, others ...client.Object) *connectv1alpha1.ConnectorAdvertisement {
 		t.Helper()
 		subject := advertisement.DeepCopy()
+		if holding {
+			subject.Status.Conditions = held()
+			subject.Status.Networks = subject.Spec.Networks
+		}
 		c := testClient(t).WithObjects(append(append([]client.Object{}, objects[1:]...), subject)...).WithObjects(others...).Build()
 		if err := reconcileAdvertisement(ctx, c, subject); err != nil {
 			t.Fatal(err)
 		}
-		if condition := meta.FindStatusCondition(subject.Status.Conditions, "Accepted"); condition != nil && condition.Status != metav1.ConditionTrue && len(subject.Status.Routes) != 0 {
-			t.Errorf("a refused advertisement published routes %+v", subject.Status.Routes)
-		}
-		return meta.FindStatusCondition(subject.Status.Conditions, "Accepted")
+		return subject
 	}
 	for name, test := range map[string]struct {
-		other  *connectv1alpha1.ConnectorAdvertisement
-		reason string
+		holding bool
+		other   *connectv1alpha1.ConnectorAdvertisement
+		reason  string
 	}{
-		"an older one holds the network":              {other("office", "office", earlier, "10.0.0.0/8"), "NetworkOverlap"},
-		"an older one holds part of the network":      {other("office", "office", earlier, "192.168.1.128/25"), "NetworkOverlap"},
-		"as old, and first by name":                   {other("a", "office", created, "10.0.5.0/24"), "NetworkOverlap"},
-		"as old, and later by name":                   {other("office", "office", created, "10.0.5.0/24"), "Accepted"},
-		"a newer one":                                 {other("office", "office", metav1.NewTime(created.Add(time.Hour)), "10.0.5.0/24"), "Accepted"},
-		"an older one for the same Connector":         {other("office", "home", earlier, "10.0.5.0/24"), "Accepted"},
-		"an older one for other networks":             {other("office", "office", earlier, "10.0.6.0/24"), "Accepted"},
-		"an older one whose network is not a network": {other("office", "office", earlier, "10.0.5.1/24"), "Accepted"},
+		// A held network cannot be taken, whatever the ages.
+		"a newer one holds the network":                       {false, other("office", "office", later, held(), []string{"10.0.0.0/8"}, "10.0.0.0/8"), "NetworkOverlap"},
+		"a newer one holds part of the network":               {false, other("office", "office", later, held(), []string{"192.168.1.128/25"}, "192.168.1.128/25"), "NetworkOverlap"},
+		"an older one adds a network this one holds":          {true, other("office", "office", earlier, held(), []string{"10.9.0.0/16"}, "10.9.0.0/16", "10.0.5.0/24"), "Accepted"},
+		"an older, refused one adds a network this one holds": {true, other("office", "office", earlier, refused("ConnectorNotFound"), nil, "10.0.5.0/24"), "Accepted"},
+		"one that gave the network up":                        {false, other("office", "office", earlier, held(), []string{"10.0.5.0/24"}, "10.0.6.0/24"), "Accepted"},
+		"one that held it before being refused":               {false, other("office", "office", earlier, refused("ConnectorNotReady"), []string{"10.0.5.0/24"}, "10.0.5.0/24"), "Accepted"},
+		// Age decides between two that ask at once, or that both hold.
+		"both ask, the other is older":              {false, other("office", "office", earlier, nil, nil, "10.0.5.0/24"), "NetworkOverlap"},
+		"both ask, the other is newer":              {false, other("office", "office", later, nil, nil, "10.0.5.0/24"), "Accepted"},
+		"both ask, as old, the other first by name": {false, other("a", "office", created, nil, nil, "10.0.5.0/24"), "NetworkOverlap"},
+		"both ask, as old, the other later by name": {false, other("office", "office", created, nil, nil, "10.0.5.0/24"), "Accepted"},
+		"both hold, the other is older":             {true, other("office", "office", earlier, held(), []string{"10.0.5.0/24"}, "10.0.5.0/24"), "NetworkOverlap"},
+		"both hold, the other is newer":             {true, other("office", "office", later, held(), []string{"10.0.5.0/24"}, "10.0.5.0/24"), "Accepted"},
+		"an older one waiting on an overlap asks":   {false, other("office", "office", earlier, refused("NetworkOverlap"), nil, "10.0.5.0/24"), "NetworkOverlap"},
+		// An advertisement refused for another reason asks for nothing.
+		"an older one without a Connector":         {false, other("office", "office", earlier, refused("ConnectorNotFound"), nil, "10.0.5.0/24"), "Accepted"},
+		"an older one with an invalid network":     {false, other("office", "office", earlier, nil, nil, "10.0.5.1/24"), "Accepted"},
+		"an older one for the same Connector":      {false, other("office", "home", earlier, held(), []string{"10.0.5.0/24"}, "10.0.5.0/24"), "Accepted"},
+		"an older one holding other networks only": {false, other("office", "office", earlier, held(), []string{"10.0.6.0/24"}, "10.0.6.0/24"), "Accepted"},
 	} {
-		if condition := accepted(test.other); condition == nil || condition.Reason != test.reason {
+		subject := reconcile(test.holding, test.other)
+		condition := meta.FindStatusCondition(subject.Status.Conditions, "Accepted")
+		if condition == nil || condition.Reason != test.reason {
 			t.Errorf("%s: condition = %+v, want reason %s", name, condition, test.reason)
+			continue
+		}
+		if holds := len(subject.Status.Networks) != 0; holds != (test.reason == "Accepted") || (!holds && len(subject.Status.Routes) != 0) {
+			t.Errorf("%s: status networks = %v, routes = %+v", name, subject.Status.Networks, subject.Status.Routes)
 		}
 	}
 }

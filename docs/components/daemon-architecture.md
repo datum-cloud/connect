@@ -160,20 +160,28 @@ was given. The other Connector's LAN forwarder delivers it.
 Answers return to an address in this Connector's /96, which is also where
 peers send to reach hosts here. The router keeps a table of the flows its own
 hosts opened. A packet that answers one is rewritten back to IPv4. Anything
-else goes to the LAN forwarder. So a peer can put an IPv4 packet on this LAN
-only as the answer to a flow a host here opened.
+else goes to the LAN forwarder. So through the site router a peer can put an
+IPv4 packet on this LAN only as the answer to a flow a host here opened, and
+only from the Connector the flow was sent to. The LAN forwarder still lets
+peers open connections to the hosts this Connector advertises.
 
 - Destinations come from the other Connectors' accepted advertisements, read
   every 30 seconds under the same failure rules as the LAN forwarder's list.
   A route is used only when the operator permitted its network, it overlaps
-  none of this site's networks, and its range lies in the attached VPC.
-- At most 4096 flows at once, of which one host may hold 1024. A TCP flow
-  ends after 15 minutes of silence and a UDP flow after 60 seconds.
+  none of this site's networks, and its range lies in the attached VPC. A
+  network that two Connectors claim is routed to neither.
+- At most 4096 flows at once, of which one host may hold 1024. The share is
+  counted by source address, so it does not hold against a LAN host that
+  forges the addresses of others.
+- A UDP flow ends after 60 seconds of silence. A TCP flow ends after 4
+  minutes if the other site never answers, after 2 hours 4 minutes of
+  silence once it has, and 10 seconds after a reset or both sides' FIN.
 - TCP and UDP without IPv4 options or fragments. The interface MTU is 1260,
   which is the VPC's 1280 less the larger IPv6 header.
 - The interface goes through the networking helper under an exact
   administrator approval that names both sets of networks. If it cannot be
-  opened, the attachment runs without site routing and reports `site_error`.
+  opened, or fails later, the attachment runs on without site routing and
+  reports `site_error`.
 
 ### Transport Policy
 

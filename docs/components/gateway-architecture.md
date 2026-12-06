@@ -117,7 +117,8 @@ sessions without entering the VPC or its NAT path.
 
 Peer routing remains bounded by the 32-route limit and each client's assigned
 source address. It does not turn the gateway into an arbitrary site-to-site
-router.
+router. Connectors of a managed VPC route between their sites themselves, as
+the [daemon architecture](daemon-architecture.md#site-router) describes.
 
 ## Reconfiguration
 

@@ -137,6 +137,9 @@ approved destination ports. Guided setup currently uses IPv6. The router
 operator configures forwarding, firewall, and source NAT or return routes
 separately; Connect never enables them globally. The client still has one
 approved source address, so this is not arbitrary site-to-site transit.
+Routing between the IPv4 sites behind two Connectors of a managed VPC is a
+separate path; see the
+[project network guide](docs/guides/project-network-access.md#connect-two-sites).
 Run `scripts/connect-peer-ip-local.py --help`
 for the isolated two-daemon test harness.
 The `connect-controller` module defines project `ConnectGateway` and

@@ -496,7 +496,7 @@ struct SiteStatus {
     interface_name: Option<String>,
     remotes: crate::site_router::Remotes,
     dropped: Arc<std::sync::atomic::AtomicU64>,
-    error: Option<String>,
+    error: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl ManagedAttachment {
@@ -532,7 +532,7 @@ impl ManagedAttachment {
             "site_interface_name": self.site.as_ref().and_then(|site| site.interface_name.clone()),
             "site_networks": self.site.as_ref().map(|site| site.remotes.list()).unwrap_or_default(),
             "site_packets_dropped": self.site.as_ref().map_or(0, |site| site.dropped.load(Ordering::Relaxed)),
-            "site_error": self.site.as_ref().and_then(|site| site.error.clone()),
+            "site_error": self.site.as_ref().and_then(|site| site.error.lock().expect("site error lock").clone()),
         })
     }
 
@@ -647,13 +647,17 @@ where
     // Without it the attachment still works in every other way, so a
     // failure to open it is reported and not fatal.
     let site_dropped = Arc::new(AtomicU64::new(0));
-    let (mut site_router, site_tun, site_status) = match site {
+    let site_error = Arc::new(std::sync::Mutex::new(None));
+    let (mut site_router, mut site_tun, site_status) = match site {
         Some(site) => {
-            let status = |interface_name, error| SiteStatus {
-                interface_name,
-                remotes: site.remotes.clone(),
-                dropped: site_dropped.clone(),
-                error,
+            let status = |interface_name, error| {
+                *site_error.lock().expect("site error lock") = error;
+                SiteStatus {
+                    interface_name,
+                    remotes: site.remotes.clone(),
+                    dropped: site_dropped.clone(),
+                    error: site_error.clone(),
+                }
             };
             match site_device(interface_name, &site, helper).await {
                 Ok(device) => {
@@ -696,6 +700,7 @@ where
     let failure = Arc::new(Mutex::new(None));
     let task_failure = failure.clone();
     let task_site_dropped = site_dropped;
+    let task_site_error = site_error;
     let task = tokio::spawn(async move {
         let mut buffer = vec![0u8; usize::from(EFFECTIVE_MTU)];
         let mut site_buffer = vec![0u8; usize::from(EFFECTIVE_MTU)];
@@ -716,11 +721,18 @@ where
                                 if let (Some(router), Some(device)) = (site_router.as_mut(), site_tun.as_ref())
                                     && let Some(answer) = router.inbound(&packet)
                                 {
-                                    if let Err(error) = device.write_packet(&answer).await {
-                                        *task_failure.lock().await = Some(format!("write to site interface: {error}"));
-                                        break;
+                                    // Losing the site interface ends site
+                                    // routing and nothing else.
+                                    match device.write_packet(&answer).await {
+                                        Ok(()) => {
+                                            task_received.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        Err(error) => {
+                                            tracing::warn!(%error, "site interface failed; site routing stopped");
+                                            *task_site_error.lock().expect("site error lock") = Some(format!("write to site interface: {error}"));
+                                            (site_router, site_tun) = (None, None);
+                                        }
                                     }
-                                    task_received.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
                                 if let Some(router) = lan.as_ref().filter(|router| router.wants(&packet)) {
@@ -749,13 +761,15 @@ where
                         packet = read_site(site_tun.as_ref(), &mut site_buffer) => {
                             let length = match packet {
                                 Ok(length) if length > 0 => length,
-                                Ok(_) => {
-                                    *task_failure.lock().await = Some("site interface closed".into());
-                                    break;
-                                }
-                                Err(error) => {
-                                    *task_failure.lock().await = Some(format!("read from site interface: {error}"));
-                                    break;
+                                closed => {
+                                    let error = match closed {
+                                        Err(error) => format!("read from site interface: {error}"),
+                                        Ok(_) => "site interface closed".into(),
+                                    };
+                                    tracing::warn!(%error, "site interface failed; site routing stopped");
+                                    *task_site_error.lock().expect("site error lock") = Some(error);
+                                    (site_router, site_tun) = (None, None);
+                                    continue;
                                 }
                             };
                             let Some(router) = site_router.as_mut() else { continue };

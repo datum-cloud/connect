@@ -50,7 +50,9 @@ Direct-peer bindings add explicit inbound and outbound TCP ports, UDP ports, or
 ICMP echo rules. Membership alone grants no traffic. Subnet routing requires a
 client route, matching router advertisement, and approved destination ports.
 The client retains one approved source address, preventing arbitrary site-to-
-site source spoofing.
+site source spoofing. This describes direct peer attachments. A Connector of a
+managed VPC sends from its whole assigned /96 when it forwards for hosts
+behind it.
 
 ## MTU and Datagrams
 

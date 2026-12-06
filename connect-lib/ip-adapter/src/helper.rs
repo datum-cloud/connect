@@ -262,8 +262,16 @@ impl Config {
         for approval in &self.approvals {
             // A site router has prefixes on both sides: its own LAN's and
             // the other sites'. The overlap check below keeps them apart.
-            if approval.routes.len() + approval.advertise_routes.len() > 32 {
-                return Err(invalid("approve at most 32 prefixes for an attachment"));
+            // Only an IPv4 attachment may, so every other approval still
+            // names one side and sends from its assigned address alone.
+            if (!approval.routes.is_empty()
+                && !approval.advertise_routes.is_empty()
+                && !approval.assigned_address.addr().is_ipv4())
+                || approval.routes.len() + approval.advertise_routes.len() > 32
+            {
+                return Err(invalid(
+                    "approve at most 32 prefixes, on only one side unless the attachment is an IPv4 site router",
+                ));
             }
             let subnet_routes: Vec<_> = approval
                 .routes
@@ -1033,6 +1041,16 @@ mod tests {
         let mut small = site.clone();
         small.mtu = 575;
         assert!(config(&small).validate().is_err());
+        // Both sides in one approval stay an IPv4 site router's alone.
+        let both = Approval {
+            interface_name: "dc0123456789".into(),
+            assigned_address: "fd60::10/128".parse().unwrap(),
+            peer_address: "fd60::1/128".parse().unwrap(),
+            mtu: 1280,
+            routes: vec!["fd20:27::/48".parse().unwrap()],
+            advertise_routes: vec!["fd20:28::/48".parse().unwrap()],
+        };
+        assert!(config(&both).validate().is_err());
 
         let mut packet = vec![0; 40];
         packet[0] = 0x45;

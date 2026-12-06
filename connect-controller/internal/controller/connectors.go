@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -448,7 +449,7 @@ func reconcileAdvertisement(ctx context.Context, c client.Client, obj *connectv1
 			return err
 		}
 		if holder != "" {
-			status, reason, message = metav1.ConditionFalse, "NetworkOverlap", fmt.Sprintf("network %q overlaps a network ConnectorAdvertisement %q already advertises for another Connector", network, holder)
+			status, reason, message = metav1.ConditionFalse, "NetworkOverlap", fmt.Sprintf("network %q overlaps a network ConnectorAdvertisement %q advertises for another Connector", network, holder)
 		}
 	}
 	var routes []connectv1alpha1.AdvertisedRoute
@@ -458,6 +459,10 @@ func reconcileAdvertisement(ctx context.Context, c client.Client, obj *connectv1
 		}
 	}
 	obj.Status.Routes = routes
+	obj.Status.Networks = nil
+	if status == metav1.ConditionTrue {
+		obj.Status.Networks = append([]string(nil), obj.Spec.Networks...)
+	}
 	meta.SetStatusCondition(&obj.Status.Conditions, metav1.Condition{Type: "Accepted", Status: status, Reason: reason, Message: message, ObservedGeneration: obj.Generation})
 	obj.Status.ObservedGeneration = obj.Generation
 	if reflect.DeepEqual(before, &obj.Status) {
@@ -466,17 +471,32 @@ func reconcileAdvertisement(ctx context.Context, c client.Client, obj *connectv1
 	return c.Status().Update(ctx, obj)
 }
 
-// overlappingAdvertisement names an older advertisement in the project that
-// advertises a network overlapping one of networks for another Connector,
-// and the network of obj that overlaps. An IPv4 address must lead to one
-// Connector for a host at another site to reach it, so the older
-// advertisement keeps the network. Age is the creation time, then the name.
+// overlappingAdvertisement names an advertisement for another Connector
+// that keeps obj from a network, and the network of obj it overlaps. An IPv4
+// address must lead to one Connector for a host at another site to reach it.
+//
+// An advertisement holds the networks it was last accepted with, for as long
+// as its spec lists them. A network that is held cannot be taken: whoever
+// asks for it later is refused, whatever the age of either object, so
+// editing an old advertisement gains nothing. Age decides only between two
+// advertisements that ask for a free network at once, or that both came to
+// hold it in the same moment: the older keeps it, by creation time and then
+// name. An advertisement refused for another reason asks for nothing.
 func overlappingAdvertisement(ctx context.Context, c client.Client, obj *connectv1alpha1.ConnectorAdvertisement, networks []netip.Prefix) (string, netip.Prefix, error) {
 	var advertisements connectv1alpha1.ConnectorAdvertisementList
 	if err := c.List(ctx, &advertisements, client.InNamespace(obj.Namespace)); err != nil {
 		return "", netip.Prefix{}, err
 	}
 	sort.Slice(advertisements.Items, func(i, j int) bool { return advertisements.Items[i].Name < advertisements.Items[j].Name })
+	own := heldNetworks(obj)
+	holds := func(held []netip.Prefix, network netip.Prefix) bool {
+		for _, candidate := range held {
+			if candidate.Overlaps(network) {
+				return true
+			}
+		}
+		return false
+	}
 	for i := range advertisements.Items {
 		other := &advertisements.Items[i]
 		if other.Name == obj.Name || other.Spec.ConnectorRef == obj.Spec.ConnectorRef {
@@ -484,22 +504,47 @@ func overlappingAdvertisement(ctx context.Context, c client.Client, obj *connect
 		}
 		older := other.CreationTimestamp.Before(&obj.CreationTimestamp) ||
 			(other.CreationTimestamp.Equal(&obj.CreationTimestamp) && other.Name < obj.Name)
-		if !older {
-			continue
-		}
+		theirs := heldNetworks(other)
+		condition := meta.FindStatusCondition(other.Status.Conditions, "Accepted")
+		asks := condition == nil || condition.Status == metav1.ConditionTrue || condition.Reason == "NetworkOverlap"
 		for _, value := range other.Spec.Networks {
-			held, err := advertisedNetwork(value)
+			wanted, err := advertisedNetwork(value)
 			if err != nil {
-				continue
+				break
 			}
 			for _, network := range networks {
-				if held.Overlaps(network) {
+				if !wanted.Overlaps(network) {
+					continue
+				}
+				switch theirHold, ourHold := holds(theirs, network), holds(own, network); {
+				case theirHold && !ourHold:
+					return other.Name, network, nil
+				case ourHold && !theirHold:
+				case theirHold == ourHold && older && (theirHold || asks):
 					return other.Name, network, nil
 				}
 			}
 		}
 	}
 	return "", netip.Prefix{}, nil
+}
+
+// heldNetworks are the networks an advertisement was last accepted with and
+// still lists.
+func heldNetworks(obj *connectv1alpha1.ConnectorAdvertisement) []netip.Prefix {
+	if !meta.IsStatusConditionTrue(obj.Status.Conditions, "Accepted") {
+		return nil
+	}
+	var held []netip.Prefix
+	for _, value := range obj.Status.Networks {
+		if !slices.Contains(obj.Spec.Networks, value) {
+			continue
+		}
+		if network, err := advertisedNetwork(value); err == nil {
+			held = append(held, network)
+		}
+	}
+	return held
 }
 
 // unroutedNetworks are the IPv4 ranges a Connector never forwards to: its
