@@ -98,6 +98,20 @@ func (s *Service) DemandVPC(ctx context.Context, endpoint *connect.ConnectEndpoi
 	return VPCRef{Namespace: namespace, Name: network + "-" + endpoint.Spec.Metro}, nil
 }
 
+// demandKeyTrafficPolicy is the traffic policy every authorized key carries:
+// the Connector and the Network's private addresses may reach each other, in
+// both directions. Every Connector of a project is authorized on each of its
+// gateways, so this is the access every Connector has to the gateway's
+// Network. Without rules Galactic denies the key's sessions all traffic.
+func demandKeyTrafficPolicy() map[string]interface{} {
+	direction := func() map[string]interface{} {
+		return map[string]interface{}{"rules": []interface{}{map[string]interface{}{
+			"name": "allow-private", "action": "Allow", "match": map[string]interface{}{"path": "Private"},
+		}}}
+	}
+	return map[string]interface{}{"ingress": direction(), "egress": direction()}
+}
+
 // authorizedKeyChildren returns the hub key and the policy that places it on
 // the same Location and single gateway cluster as the endpoint's request.
 func authorizedKeyChildren(endpoint *connect.ConnectEndpoint, key AuthorizedKey, namespace string) (*unstructured.Unstructured, *unstructured.Unstructured) {
@@ -118,6 +132,7 @@ func authorizedKeyChildren(endpoint *connect.ConnectEndpoint, key AuthorizedKey,
 		spec := authorized.Object["spec"].(map[string]interface{})
 		spec["prefix"], spec["clientPool"] = key.Prefix, key.ClientPool
 	}
+	authorized.Object["spec"].(map[string]interface{})["trafficPolicy"] = demandKeyTrafficPolicy()
 	_, requestPolicy := demandChildren(endpoint, namespace)
 	policy := object(policyGVK, namespace, name)
 	spec := requestPolicy.Object["spec"].(map[string]interface{})
