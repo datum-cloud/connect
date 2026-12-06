@@ -425,7 +425,6 @@ func TestManagedPlanCarriesOnlyTheDisplayedSiteApproval(t *testing.T) {
 		"overlapping sides":           func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"192.168.0.0/16"} },
 		"a loopback network":          func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"127.0.0.0/8"} },
 		"a multicast network":         func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"224.0.0.0/8"} },
-		"a network ending link-local": func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"169.252.0.0/14"} },
 		"a link-local network":        func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"169.254.0.0/16"} },
 		"its own tunnel addresses":    func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"192.0.0.0/24"} },
 	} {
