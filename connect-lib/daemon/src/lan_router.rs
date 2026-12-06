@@ -230,6 +230,12 @@ impl Plan {
             TCP | UDP => return Err("malformed TCP or UDP header"),
             _ => return Err("neither TCP nor UDP"),
         }
+        // The stack drops a segment whose checksum is wrong. The forwarder
+        // follows connections by the segments it lets through, so it must
+        // not count one the stack will not.
+        if folded_sum(&source, &destination, packet[6], &packet[IPV6_HEADER..]) != 0xffff {
+            return Err("wrong TCP or UDP checksum");
+        }
         if self.prefix.contains(&source) || !self.routes.iter().any(|route| route.contains(&source))
         {
             return Err("source outside the VPC routes");
@@ -292,6 +298,26 @@ fn segment(packet: &[u8]) -> Option<Segment> {
     })
 }
 
+/// The ones' complement sum TCP and UDP checksums are built on, over the IPv6
+/// pseudo header and `body`. It is `0xffff` for a body whose checksum is right.
+fn folded_sum(source: &Ipv6Addr, destination: &Ipv6Addr, protocol: u8, body: &[u8]) -> u16 {
+    let mut sum = 0_u32;
+    let mut add = |bytes: &[u8]| {
+        for pair in bytes.chunks(2) {
+            sum += u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+        }
+    };
+    add(&source.octets());
+    add(&destination.octets());
+    add(&(body.len() as u32).to_be_bytes());
+    add(&[0, 0, 0, protocol]);
+    add(body);
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum as u16
+}
+
 /// A reset from the client's side of `tuple`, for the stack only, at the
 /// sequence number the stack expects next.
 fn reset((client, client_port, target, target_port): Tuple, sequence: u32) -> Vec<u8> {
@@ -300,20 +326,8 @@ fn reset((client, client_port, target, target_port): Tuple, sequence: u32) -> Ve
     tcp.extend_from_slice(&target_port.to_be_bytes());
     tcp.extend_from_slice(&sequence.to_be_bytes());
     tcp.extend_from_slice(&[0, 0, 0, 0, 0x50, RST, 0, 0, 0, 0, 0, 0]);
-    let mut sum = 0_u32;
-    let mut add = |bytes: &[u8]| {
-        for pair in bytes.chunks(2) {
-            sum += u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
-        }
-    };
-    add(&client.octets());
-    add(&target.octets());
-    add(&[0, 0, 0, 20, 0, 0, 0, TCP]);
-    add(&tcp);
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    tcp[16..18].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+    let sum = !folded_sum(&client, &target, TCP, &tcp);
+    tcp[16..18].copy_from_slice(&sum.to_be_bytes());
     let mut packet = vec![0x60, 0, 0, 0, 0, 20, TCP, 64];
     packet.extend_from_slice(&client.octets());
     packet.extend_from_slice(&target.octets());
@@ -327,6 +341,8 @@ struct Connection {
     opened: Instant,
     /// The client has acknowledged the stack's SYN-ACK.
     established: bool,
+    /// Cancelled once the handshake is over: the task may contact the host.
+    ready: CancellationToken,
     /// Since when the forwarder is done with the connection.
     closing: Option<Instant>,
     /// The stack's own first sequence number, from its SYN-ACK.
@@ -386,6 +402,7 @@ impl Connections {
                     return Err("not the end of the TCP handshake");
                 }
                 connection.established = true;
+                connection.ready.cancel();
             }
             return Ok(());
         }
@@ -409,6 +426,7 @@ impl Connections {
                 stop: parent.child_token(),
                 opened: Instant::now(),
                 established: false,
+                ready: CancellationToken::new(),
                 closing: None,
                 initial: None,
                 expected: None,
@@ -418,12 +436,14 @@ impl Connections {
         Ok(())
     }
 
-    fn stop_token(&self, tuple: &Tuple) -> Option<CancellationToken> {
+    /// The tokens that stop the task carrying a connection and that tell it
+    /// the handshake is over.
+    fn tokens(&self, tuple: &Tuple) -> Option<(CancellationToken, CancellationToken)> {
         self.0
             .lock()
             .expect("connections lock")
             .get(tuple)
-            .map(|connection| connection.stop.clone())
+            .map(|connection| (connection.stop.clone(), connection.ready.clone()))
     }
 
     /// The forwarder is done with the connection.
@@ -646,8 +666,8 @@ impl LanRouter {
                 let tuple = (*client.ip(), client.port(), *mapped.ip(), mapped.port());
                 // The stack has already answered the SYN. Dropping the stream
                 // closes the connection the client believes it opened.
-                let (Some(stop), Some(target)) = (
-                    tcp_connections.stop_token(&tuple),
+                let (Some((stop, ready)), Some(target)) = (
+                    tcp_connections.tokens(&tuple),
                     target_of(&tcp_plan, &tcp_networks, mapped_target),
                 ) else {
                     tcp_connections.close(&tuple);
@@ -658,6 +678,12 @@ impl LanRouter {
                     tokio::select! {
                         () = stop.cancelled() => {}
                         () = async {
+                            // The host is contacted only once the client has
+                            // finished the handshake. A host that speaks
+                            // first would otherwise fill the send buffer of
+                            // a socket that cannot send yet, and the stack
+                            // does not close such a socket when it is dropped.
+                            ready.cancelled().await;
                             if refuse_local && local(target).await {
                                 return;
                             }
@@ -1322,6 +1348,15 @@ mod tests {
         offset[52] = 0xf0;
         assert_eq!(refused(Bytes::from(offset)), malformed);
         assert!(refused(tcp((client(), 4000), (host, 80), 1, 0, SYN, b"")).is_ok());
+
+        // The stack would drop these, so the forwarder must not count them.
+        let wrong = Err("wrong TCP or UDP checksum");
+        let mut segment = tcp((client(), 4000), (host, 80), 1, 0, SYN, b"").to_vec();
+        segment[56] ^= 0xff;
+        assert_eq!(refused(Bytes::from(segment)), wrong);
+        let mut datagram = udp((client(), 4000), (host, 53), b"abcd").to_vec();
+        datagram[46..48].copy_from_slice(&[0, 0]);
+        assert_eq!(refused(Bytes::from(datagram)), wrong);
     }
 
     #[tokio::test]
@@ -1361,7 +1396,9 @@ mod tests {
         for _ in 0..3 {
             router.offer(tcp(us, them, 1000, 0, SYN, b""));
         }
-        next(&mut router).await;
+        let accepted = next(&mut router).await;
+        let theirs = u32::from_be_bytes(accepted[44..48].try_into().unwrap()).wrapping_add(1);
+        router.offer(tcp(us, them, 1001, theirs, ACK, b""));
         let _first = tokio::time::timeout(Duration::from_secs(5), listener.accept())
             .await
             .expect("no connection reached the host")
@@ -1375,14 +1412,25 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_the_forwarder_is_done_with_is_closed_in_the_stack() {
-        // Nothing listens on the port, and the client never completes the
-        // handshake: the stack is left holding a half-open connection.
-        let port = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        // The host speaks first, as an SSH or SMTP server does, and the
+        // client never completes the handshake: the stack is left holding a
+        // half-open connection. Had the host been contacted, its greeting
+        // would sit in a socket that cannot send, which the stack never
+        // closes.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let greeted = Arc::new(AtomicU64::new(0));
+        let greetings = greeted.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                greetings.fetch_add(1, Ordering::Relaxed);
+                tokio::spawn(async move {
+                    let _ = stream.write_all(b"greeting").await;
+                    let _ = stream.read(&mut [0_u8; 1]).await;
+                });
+            }
+        });
         let (mut router, cancel) = loopback_router(&["127.0.0.0/8"]);
         let (us, them) = (
             (client(), 4000),
@@ -1394,7 +1442,7 @@ mod tests {
         // The table lets go only once the stack has. After that the stack
         // must stay silent instead of sending its SYN-ACK or a FIN again.
         let connections = router.connections.clone();
-        let emptied = tokio::time::timeout(Duration::from_secs(8), async {
+        let emptied = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 tokio::select! {
                     _ = router.next() => {}
@@ -1406,17 +1454,39 @@ mod tests {
         })
         .await;
         assert!(emptied.is_ok(), "the connection was never released");
+        assert_eq!(
+            greeted.load(Ordering::Relaxed),
+            0,
+            "the host was contacted before the handshake was over"
+        );
         let later = tokio::time::timeout(Duration::from_secs(4), router.next()).await;
         assert!(
             later.is_err(),
             "the stack still holds the connection: {later:?}"
         );
 
-        // The same client port can be used again.
+        // The same client port can be used again, and the connection it
+        // opens starts with the host's greeting rather than anything older.
         router.offer(tcp(us, them, 5000, 0, SYN, b""));
         let again = next(&mut router).await;
         assert_eq!(again[53] & 0x12, 0x12);
         assert_eq!(u32::from_be_bytes(again[48..52].try_into().unwrap()), 5001);
+        let theirs = u32::from_be_bytes(again[44..48].try_into().unwrap()).wrapping_add(1);
+        router.offer(tcp(us, them, 5001, theirs, ACK, b""));
+        let mut received = Vec::new();
+        while received.len() < 8 {
+            let segment = next(&mut router).await;
+            let header = usize::from(segment[52] >> 4) * 4;
+            if segment.len() > 40 + header {
+                assert_eq!(
+                    u32::from_be_bytes(segment[44..48].try_into().unwrap()),
+                    theirs.wrapping_add(received.len() as u32)
+                );
+                received.extend_from_slice(&segment[40 + header..]);
+            }
+        }
+        assert_eq!(received, b"greeting");
+        assert_eq!(greeted.load(Ordering::Relaxed), 1);
         cancel.cancel();
     }
 
@@ -1486,13 +1556,13 @@ mod tests {
 
         // One client resets, and the stack resets another. Neither entry
         // leaves before the stack's socket has been closed.
-        let reset_by_client = connections.stop_token(&(client(), 2, host, 80)).unwrap();
+        let reset_by_client = connections.tokens(&(client(), 2, host, 80)).unwrap().0;
         assert_eq!(
             admit(from_client(client(), 2, RST, (77, 0))),
             Err("reset by the client")
         );
         assert!(reset_by_client.is_cancelled());
-        let reset_by_stack = connections.stop_token(&(client(), 3, host, 80)).unwrap();
+        let reset_by_stack = connections.tokens(&(client(), 3, host, 80)).unwrap().0;
         connections.sent(&from_stack(3, RST, 0));
         assert!(reset_by_stack.is_cancelled());
         assert_eq!(connections.len(), TCP_FLOWS_PER_SOURCE + 1);
@@ -1518,7 +1588,7 @@ mod tests {
 
         // Every handshake still open stalls, and waits out the grace period
         // so that its task has let go of the stream before the reset.
-        let stalled = connections.stop_token(&(client(), 1, host, 80)).unwrap();
+        let stalled = connections.tokens(&(client(), 1, host, 80)).unwrap().0;
         tokio::time::advance(TCP_HANDSHAKE_TIMEOUT).await;
         assert!(connections.sweep(|_| true).is_empty());
         assert!(stalled.is_cancelled());
