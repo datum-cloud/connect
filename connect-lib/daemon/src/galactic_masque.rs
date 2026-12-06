@@ -306,8 +306,74 @@ pub fn helper_peer_address(plan: &VerifiedPlan) -> Result<Ipv6Addr, DescriptorEr
 pub enum AttemptFailure {
     Connectivity,
     HttpStatus(u16),
+    UnavailableWithDelay(u8),
     TlsIdentity,
     PlanMismatch,
+}
+
+fn http_refusal<T>(response: &http::Response<T>) -> AttemptFailure {
+    let status = response.status().as_u16();
+    let mut values = response.headers().get_all(http::header::RETRY_AFTER).iter();
+    if status == 503
+        && let Some(value) = values.next()
+        && values.next().is_none()
+        && let Ok(text) = value.to_str()
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(seconds @ 1..=30) = text.parse::<u8>()
+    {
+        return AttemptFailure::UnavailableWithDelay(seconds);
+    }
+    AttemptFailure::HttpStatus(status)
+}
+
+const HANDOFF_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+const MAX_HANDOFF_ATTEMPTS: usize = 13;
+
+async fn retry_delayed_unavailable<T, F: Future<Output = Result<T, AttemptFailure>>>(
+    key_auth: bool,
+    cancel: &CancellationToken,
+    mut attempt: impl FnMut() -> F,
+) -> Result<T, AttemptFailure> {
+    use tokio::time::{Duration, Instant, sleep_until};
+    let start = Instant::now();
+    let deadline = start + HANDOFF_BUDGET;
+    let mut last_hint = None;
+    let mut number = 1;
+    loop {
+        let redial = async {
+            if number > 1 {
+                tracing::info!(target: "connect_handoff", attempt = number,
+                    elapsed_ms = start.elapsed().as_millis() as u64, "retrying attachment");
+            }
+            attempt().await
+        };
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AttemptFailure::Connectivity),
+            _ = sleep_until(deadline), if last_hint.is_some() => return Err(last_hint.unwrap()),
+            result = redial => result,
+        };
+        match result {
+            Err(hint @ AttemptFailure::UnavailableWithDelay(seconds)) if key_auth => {
+                let retry_at = Instant::now() + Duration::from_secs(seconds.into());
+                let retry = number < MAX_HANDOFF_ATTEMPTS && retry_at < deadline;
+                tracing::info!(target: "connect_handoff", status = 503, attempt = number,
+                    retry_after_secs = seconds, elapsed_ms = start.elapsed().as_millis() as u64,
+                    retry, "gateway refused attachment");
+                if !retry {
+                    return Err(hint);
+                }
+                last_hint = Some(hint);
+                number += 1;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AttemptFailure::Connectivity),
+                    _ = sleep_until(retry_at) => (),
+                }
+            }
+            other => return other,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -326,7 +392,9 @@ pub fn recovery_for(transport: &str, failure: AttemptFailure) -> Recovery {
         AttemptFailure::Connectivity if transport == "h3" => Recovery::TryHttp2,
         AttemptFailure::HttpStatus(401) => Recovery::RemintOnce,
         AttemptFailure::HttpStatus(403) => Recovery::StopUntilBindingChanges,
-        AttemptFailure::HttpStatus(503) => Recovery::RetryWithBackoff,
+        AttemptFailure::HttpStatus(503) | AttemptFailure::UnavailableWithDelay(_) => {
+            Recovery::RetryWithBackoff
+        }
         AttemptFailure::TlsIdentity => Recovery::TerminalSecurityFailure,
         AttemptFailure::PlanMismatch => Recovery::FailClosed,
         _ => Recovery::TerminalProtocolFailure,
@@ -1179,6 +1247,19 @@ impl TransportPool {
         descriptor: &ConnectionDescriptor,
         cancel: CancellationToken,
     ) -> Result<ManagedSession, AttemptFailure> {
+        retry_delayed_unavailable(
+            matches!(descriptor.transport.auth, GatewayAuth::ConnectorKey(_)),
+            &cancel,
+            || self.connect_preferred_once(descriptor, cancel.child_token()),
+        )
+        .await
+    }
+
+    async fn connect_preferred_once(
+        &self,
+        descriptor: &ConnectionDescriptor,
+        cancel: CancellationToken,
+    ) -> Result<ManagedSession, AttemptFailure> {
         let _selection = self.selection.lock().await;
         let http2_active = self
             .h2
@@ -1195,11 +1276,11 @@ impl TransportPool {
                 .any(|value| value == "h2")
         {
             return self
-                .connect_h2(descriptor, cancel)
+                .connect_h2_once(descriptor, cancel)
                 .await
                 .map(ManagedSession::H2);
         }
-        match self.connect_h3(descriptor, cancel.child_token()).await {
+        match self.connect_h3_once(descriptor, cancel.child_token()).await {
             Ok(session) => Ok(ManagedSession::H3(session)),
             Err(AttemptFailure::Connectivity)
                 if descriptor
@@ -1208,7 +1289,7 @@ impl TransportPool {
                     .iter()
                     .any(|value| value == "h2") =>
             {
-                self.connect_h2(descriptor, cancel)
+                self.connect_h2_once(descriptor, cancel)
                     .await
                     .map(ManagedSession::H2)
             }
@@ -1217,6 +1298,19 @@ impl TransportPool {
     }
 
     pub async fn connect_h3(
+        &self,
+        descriptor: &ConnectionDescriptor,
+        cancel: CancellationToken,
+    ) -> Result<H3Session, AttemptFailure> {
+        retry_delayed_unavailable(
+            matches!(descriptor.transport.auth, GatewayAuth::ConnectorKey(_)),
+            &cancel,
+            || self.connect_h3_once(descriptor, cancel.child_token()),
+        )
+        .await
+    }
+
+    async fn connect_h3_once(
         &self,
         descriptor: &ConnectionDescriptor,
         cancel: CancellationToken,
@@ -1249,6 +1343,19 @@ impl TransportPool {
     }
 
     pub async fn connect_h2(
+        &self,
+        descriptor: &ConnectionDescriptor,
+        cancel: CancellationToken,
+    ) -> Result<H2Session, AttemptFailure> {
+        retry_delayed_unavailable(
+            matches!(descriptor.transport.auth, GatewayAuth::ConnectorKey(_)),
+            &cancel,
+            || self.connect_h2_once(descriptor, cancel.child_token()),
+        )
+        .await
+    }
+
+    async fn connect_h2_once(
         &self,
         descriptor: &ConnectionDescriptor,
         cancel: CancellationToken,
@@ -1401,7 +1508,7 @@ async fn open_h3(
         .await
         .map_err(|_| AttemptFailure::Connectivity)?;
     if !response.status().is_success() {
-        return Err(AttemptFailure::HttpStatus(response.status().as_u16()));
+        return Err(http_refusal(&response));
     }
     if response
         .headers()
@@ -1588,7 +1695,7 @@ async fn open_h2(
     let stream_id = send_stream.stream_id().as_u32();
     let response = response.await.map_err(|_| AttemptFailure::Connectivity)?;
     if !response.status().is_success() {
-        return Err(AttemptFailure::HttpStatus(response.status().as_u16()));
+        return Err(http_refusal(&response));
     }
     if response
         .headers()
@@ -1916,6 +2023,140 @@ fn decode_varint(bytes: &[u8]) -> Option<(u64, usize)> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn delayed_retry_is_sequential_bounded_and_key_only() {
+        use super::AttemptFailure::*;
+        let delay = UnavailableWithDelay(5);
+        for (key_auth, first, second, count, expected) in [
+            (true, delay, Ok(()), 2, Ok(())),
+            (true, delay, Err(HttpStatus(403)), 2, Err(HttpStatus(403))),
+            (false, delay, Ok(()), 1, Err(delay)),
+            (true, HttpStatus(503), Ok(()), 1, Err(HttpStatus(503))),
+            (true, HttpStatus(401), Ok(()), 1, Err(HttpStatus(401))),
+            (true, HttpStatus(403), Ok(()), 1, Err(HttpStatus(403))),
+            (true, PlanMismatch, Ok(()), 1, Err(PlanMismatch)),
+            (true, delay, Err(TlsIdentity), 2, Err(TlsIdentity)),
+        ] {
+            let mut times = Vec::new();
+            let result =
+                super::retry_delayed_unavailable(key_auth, &CancellationToken::new(), || {
+                    times.push(tokio::time::Instant::now());
+                    std::future::ready(if times.len() == 1 { Err(first) } else { second })
+                })
+                .await;
+            assert_eq!(result, expected);
+            assert_eq!(times.len(), count);
+            if count == 2 {
+                assert_eq!(times[1] - times[0], std::time::Duration::from_secs(5));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_hints_wait_in_full_or_stop() {
+        use super::AttemptFailure::UnavailableWithDelay as Hint;
+        use tokio::time::Instant;
+        for (hints, starts, expected) in [
+            (vec![5, 7], vec![0, 5, 12], Ok(())),
+            (vec![30, 29, 5], vec![0, 30, 59], Err(Hint(5))),
+            (
+                vec![1; MAX_HANDOFF_ATTEMPTS],
+                (0..MAX_HANDOFF_ATTEMPTS as u64).collect(),
+                Err(Hint(1)),
+            ),
+        ] {
+            let start = Instant::now();
+            let mut times = Vec::new();
+            let mut hints = hints.into_iter();
+            let result = retry_delayed_unavailable(true, &CancellationToken::new(), || {
+                times.push(start.elapsed().as_secs());
+                std::future::ready(hints.next().map_or(Ok(()), |seconds| Err(Hint(seconds))))
+            })
+            .await;
+            assert_eq!(times, starts);
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_or_cancellation_interrupts_redial() {
+        use tokio::time::{Duration, Instant, sleep};
+        for cancelled in [false, true] {
+            let cancel = CancellationToken::new();
+            let start = Instant::now();
+            let mut calls = 0;
+            let hint = AttemptFailure::UnavailableWithDelay(5);
+            let work = retry_delayed_unavailable(true, &cancel, || {
+                calls += 1;
+                let hung = calls > 1;
+                async move {
+                    if hung {
+                        std::future::pending::<()>().await;
+                    }
+                    Err::<(), _>(hint)
+                }
+            });
+            let (result, ()) = tokio::join!(work, async {
+                if cancelled {
+                    sleep(Duration::from_secs(6)).await;
+                    cancel.cancel();
+                }
+            });
+            assert_eq!(calls, 2);
+            assert_eq!(
+                (result, start.elapsed()),
+                if cancelled {
+                    (Err(AttemptFailure::Connectivity), Duration::from_secs(6))
+                } else {
+                    (Err(hint), HANDOFF_BUDGET)
+                }
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_during_delay_prevents_redial() {
+        let cancel = CancellationToken::new();
+        let mut calls = 0;
+        let result = super::retry_delayed_unavailable(true, &cancel, || {
+            calls += 1;
+            std::future::ready(Err::<(), _>(super::AttemptFailure::UnavailableWithDelay(5)))
+        });
+        let (result, ()) = tokio::join!(result, async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            cancel.cancel();
+        });
+        assert_eq!(result, Err(super::AttemptFailure::Connectivity));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn preserves_only_bounded_unambiguous_503_delay() {
+        for (status, values, delay) in [
+            (503, vec!["5"], Some(5)),
+            (503, vec!["30"], Some(30)),
+            (503, vec![], None),
+            (503, vec!["0"], None),
+            (503, vec!["31"], None),
+            (503, vec!["+5"], None),
+            (503, vec!["1, 2"], None),
+            (503, vec!["1", "2"], None),
+            (401, vec!["1"], None),
+            (403, vec!["1"], None),
+        ] {
+            let mut response = http::Response::builder().status(status);
+            for value in values {
+                response = response.header(http::header::RETRY_AFTER, value);
+            }
+            assert_eq!(
+                super::http_refusal(&response.body(()).unwrap()),
+                delay.map_or(
+                    super::AttemptFailure::HttpStatus(status),
+                    super::AttemptFailure::UnavailableWithDelay
+                ),
+            );
+        }
+    }
     use super::*;
     use chrono::TimeZone;
     use std::sync::Mutex;

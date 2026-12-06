@@ -123,6 +123,26 @@ fn authorized(request: &Request<impl Sized>) -> Option<u16> {
     })
 }
 
+fn keyed_refusal(request: &Request<impl Sized>, attempts: &AtomicUsize) -> Option<Response<()>> {
+    if !request
+        .headers()
+        .get("authorization")?
+        .to_str()
+        .ok()?
+        .starts_with("Bearer dck1.")
+        || attempts.fetch_add(1, Ordering::SeqCst) >= 2
+    {
+        return None;
+    }
+    Some(
+        Response::builder()
+            .status(503)
+            .header("retry-after", "1")
+            .body(())
+            .unwrap(),
+    )
+}
+
 fn plans(network: u16) -> Bytes {
     let prefix: Ipv6Net = format!("fd00:{network}::/96").parse().unwrap();
     let route: Ipv6Net = format!("fd00:{network}::/48").parse().unwrap();
@@ -356,11 +376,13 @@ async fn h2_two_vpcs_share_transport_not_authorization() {
     let count = accepts.clone();
     let revoke = CancellationToken::new();
     let revoked = revoke.clone();
+    let pending = Arc::new(AtomicUsize::new(0));
     let server = tokio::spawn(async move {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
             count.fetch_add(1, Ordering::SeqCst);
             let tls = tls.clone();
+            let pending = pending.clone();
             let revoked = revoked.clone();
             tokio::spawn(async move {
                 let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
@@ -377,6 +399,10 @@ async fn h2_two_vpcs_share_transport_not_authorization() {
                             .unwrap();
                         continue;
                     };
+                    if let Some(response) = keyed_refusal(&request, &pending) {
+                        respond.send_response(response, true).unwrap();
+                        continue;
+                    }
                     let mut outgoing = respond
                         .send_response(
                             Response::builder()
@@ -426,8 +452,10 @@ async fn h3_two_vpcs_share_transport_not_authorization() {
     let revoke = CancellationToken::new();
     let revoked = revoke.clone();
     let server_endpoint = endpoint.clone();
+    let pending = Arc::new(AtomicUsize::new(0));
     let server = tokio::spawn(async move {
         while let Some(incoming) = server_endpoint.accept().await {
+            let pending = pending.clone();
             count.fetch_add(1, Ordering::SeqCst);
             let revoked = revoked.clone();
             tokio::spawn(async move {
@@ -460,6 +488,11 @@ async fn h3_two_vpcs_share_transport_not_authorization() {
                         stream.finish().await.unwrap();
                         continue;
                     };
+                    if let Some(response) = keyed_refusal(&request, &pending) {
+                        stream.send_response(response).await.unwrap();
+                        stream.finish().await.unwrap();
+                        continue;
+                    }
                     stream
                         .send_response(
                             Response::builder()
