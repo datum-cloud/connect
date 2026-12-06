@@ -850,6 +850,13 @@ mod tests {
         tokio::time::advance(TCP_ESTABLISHED - Duration::from_secs(1)).await;
         assert!(back(&mut router, &sent, ACK));
 
+        // A new SYN on the same ports is a new connection, unanswered again.
+        let sent = out(&mut router, SYN);
+        tokio::time::advance(TCP_OPENING).await;
+        assert!(!back(&mut router, &sent, SYN | ACK));
+        let sent = out(&mut router, SYN);
+        assert!(back(&mut router, &sent, SYN | ACK));
+
         // One side's FIN leaves the other free to send. Both end it.
         out(&mut router, FIN | ACK);
         tokio::time::advance(TCP_CLOSED).await;

@@ -170,12 +170,14 @@ func TestAdvertisementCannotTakeANetworkAnotherConnectorHolds(t *testing.T) {
 		reason  string
 	}{
 		// A held network cannot be taken, whatever the ages.
-		"a newer one holds the network":                       {false, other("office", "office", later, held(), []string{"10.0.0.0/8"}, "10.0.0.0/8"), "NetworkOverlap"},
-		"a newer one holds part of the network":               {false, other("office", "office", later, held(), []string{"192.168.1.128/25"}, "192.168.1.128/25"), "NetworkOverlap"},
-		"an older one adds a network this one holds":          {true, other("office", "office", earlier, held(), []string{"10.9.0.0/16"}, "10.9.0.0/16", "10.0.5.0/24"), "Accepted"},
-		"an older, refused one adds a network this one holds": {true, other("office", "office", earlier, refused("ConnectorNotFound"), nil, "10.0.5.0/24"), "Accepted"},
-		"one that gave the network up":                        {false, other("office", "office", earlier, held(), []string{"10.0.5.0/24"}, "10.0.6.0/24"), "Accepted"},
-		"one that held it before being refused":               {false, other("office", "office", earlier, refused("ConnectorNotReady"), []string{"10.0.5.0/24"}, "10.0.5.0/24"), "Accepted"},
+		"a newer one holds the network":                         {false, other("office", "office", later, held(), []string{"10.0.0.0/8"}, "10.0.0.0/8"), "NetworkOverlap"},
+		"a newer one holds part of the network":                 {false, other("office", "office", later, held(), []string{"192.168.1.128/25"}, "192.168.1.128/25"), "NetworkOverlap"},
+		"an older one adds a network this one holds":            {true, other("office", "office", earlier, held(), []string{"10.9.0.0/16"}, "10.9.0.0/16", "10.0.5.0/24"), "Accepted"},
+		"an older, refused one adds a network this one holds":   {true, other("office", "office", earlier, refused("ConnectorNotFound"), nil, "10.0.5.0/24"), "Accepted"},
+		"one that gave the network up":                          {false, other("office", "office", earlier, held(), []string{"10.0.5.0/24"}, "10.0.6.0/24"), "Accepted"},
+		"one that held it before its Connector was deleted":     {false, other("office", "office", earlier, refused("ConnectorNotFound"), []string{"10.0.5.0/24"}, "10.0.5.0/24"), "Accepted"},
+		"a newer one holds it while its Connector is not ready": {false, other("office", "office", later, refused("ConnectorNotReady"), []string{"10.0.5.0/24"}, "10.0.5.0/24"), "NetworkOverlap"},
+		"one whose Connector is not ready and never held it":    {false, other("office", "office", earlier, refused("ConnectorNotReady"), nil, "10.0.5.0/24"), "Accepted"},
 		// Age decides between two that ask at once, or that both hold.
 		"both ask, the other is older":              {false, other("office", "office", earlier, nil, nil, "10.0.5.0/24"), "NetworkOverlap"},
 		"both ask, the other is newer":              {false, other("office", "office", later, nil, nil, "10.0.5.0/24"), "Accepted"},
@@ -199,5 +201,63 @@ func TestAdvertisementCannotTakeANetworkAnotherConnectorHolds(t *testing.T) {
 		if holds := len(subject.Status.Networks) != 0; holds != (test.reason == "Accepted") || (!holds && len(subject.Status.Routes) != 0) {
 			t.Errorf("%s: status networks = %v, routes = %+v", name, subject.Status.Networks, subject.Status.Routes)
 		}
+	}
+}
+
+func TestAdvertisementKeepsItsNetworksWhileItsConnectorIsNotReady(t *testing.T) {
+	ctx := context.Background()
+	holder, objects := advertisementFixture("192.168.1.0/24")
+	claimant := &connectv1alpha1.ConnectorAdvertisement{
+		ObjectMeta: metav1.ObjectMeta{Name: "office", Namespace: "default", Generation: 1},
+		Spec:       connectv1alpha1.ConnectorAdvertisementSpec{ConnectorRef: "office", Networks: []string{"192.168.1.0/24"}},
+	}
+	office := &connectv1alpha1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: "office", Namespace: "default"},
+		Status:     connectv1alpha1.ConnectorStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}},
+	}
+	c := testClient(t).WithObjects(objects...).WithObjects(claimant, office).Build()
+	reconcile := func(name string) *connectv1alpha1.ConnectorAdvertisement {
+		t.Helper()
+		var obj connectv1alpha1.ConnectorAdvertisement
+		if err := c.Get(ctx, client.ObjectKey{Namespace: "default", Name: name}, &obj); err != nil {
+			t.Fatal(err)
+		}
+		if err := reconcileAdvertisement(ctx, c, &obj); err != nil {
+			t.Fatal(err)
+		}
+		return &obj
+	}
+	ready := func(status metav1.ConditionStatus) {
+		t.Helper()
+		var connector connectv1alpha1.Connector
+		if err := c.Get(ctx, client.ObjectKey{Namespace: "default", Name: "home"}, &connector); err != nil {
+			t.Fatal(err)
+		}
+		connector.Status.Conditions[0].Status = status
+		if err := c.Status().Update(ctx, &connector); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reason := func(obj *connectv1alpha1.ConnectorAdvertisement) string {
+		return meta.FindStatusCondition(obj.Status.Conditions, "Accepted").Reason
+	}
+
+	if got := reconcile(holder.Name); reason(got) != "Accepted" {
+		t.Fatalf("holder = %+v", got.Status)
+	}
+	ready(metav1.ConditionFalse)
+	down := reconcile(holder.Name)
+	if reason(down) != "ConnectorNotReady" || len(down.Status.Routes) != 0 || !reflect.DeepEqual(down.Status.Networks, []string{"192.168.1.0/24"}) {
+		t.Fatalf("holder while not ready = %+v", down.Status)
+	}
+	if got := reconcile(claimant.Name); reason(got) != "NetworkOverlap" {
+		t.Fatalf("claimant took the network during the outage: %+v", got.Status)
+	}
+	ready(metav1.ConditionTrue)
+	if got := reconcile(holder.Name); reason(got) != "Accepted" || len(got.Status.Routes) == 0 {
+		t.Fatalf("holder after recovery = %+v", got.Status)
+	}
+	if got := reconcile(claimant.Name); reason(got) != "NetworkOverlap" {
+		t.Fatalf("claimant after recovery = %+v", got.Status)
 	}
 }

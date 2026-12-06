@@ -459,9 +459,20 @@ func reconcileAdvertisement(ctx context.Context, c client.Client, obj *connectv1
 		}
 	}
 	obj.Status.Routes = routes
+	// A Connector that is not ready keeps the networks its advertisement
+	// held. Otherwise an outage, or a restart, would hand them to whoever
+	// asked next.
+	held := obj.Status.Networks
 	obj.Status.Networks = nil
-	if status == metav1.ConditionTrue {
+	switch {
+	case status == metav1.ConditionTrue:
 		obj.Status.Networks = append([]string(nil), obj.Spec.Networks...)
+	case reason == "ConnectorNotReady":
+		for _, network := range held {
+			if slices.Contains(obj.Spec.Networks, network) {
+				obj.Status.Networks = append(obj.Status.Networks, network)
+			}
+		}
 	}
 	meta.SetStatusCondition(&obj.Status.Conditions, metav1.Condition{Type: "Accepted", Status: status, Reason: reason, Message: message, ObservedGeneration: obj.Generation})
 	obj.Status.ObservedGeneration = obj.Generation
@@ -481,7 +492,9 @@ func reconcileAdvertisement(ctx context.Context, c client.Client, obj *connectv1
 // editing an old advertisement gains nothing. Age decides only between two
 // advertisements that ask for a free network at once, or that both came to
 // hold it in the same moment: the older keeps it, by creation time and then
-// name. An advertisement refused for another reason asks for nothing.
+// name. An advertisement refused for another reason asks for nothing. One
+// whose Connector is not ready keeps what it held, so an outage does not
+// hand a site's network to whoever asks next.
 func overlappingAdvertisement(ctx context.Context, c client.Client, obj *connectv1alpha1.ConnectorAdvertisement, networks []netip.Prefix) (string, netip.Prefix, error) {
 	var advertisements connectv1alpha1.ConnectorAdvertisementList
 	if err := c.List(ctx, &advertisements, client.InNamespace(obj.Namespace)); err != nil {
@@ -530,9 +543,11 @@ func overlappingAdvertisement(ctx context.Context, c client.Client, obj *connect
 }
 
 // heldNetworks are the networks an advertisement was last accepted with and
-// still lists.
+// still lists. It keeps them while its Connector is not ready, and loses them
+// when it is refused for any other reason.
 func heldNetworks(obj *connectv1alpha1.ConnectorAdvertisement) []netip.Prefix {
-	if !meta.IsStatusConditionTrue(obj.Status.Conditions, "Accepted") {
+	condition := meta.FindStatusCondition(obj.Status.Conditions, "Accepted")
+	if condition == nil || (condition.Status != metav1.ConditionTrue && condition.Reason != "ConnectorNotReady") {
 		return nil
 	}
 	var held []netip.Prefix

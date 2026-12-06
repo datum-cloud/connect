@@ -60,7 +60,8 @@ that overlaps loopback, link-local, multicast or a reserved range, with reason
 Connector's advertisement holds, with reason `NetworkOverlap`, because a host
 at another site reaches an IPv4 address through one Connector only. An
 advertisement holds the networks it was last accepted with, recorded in
-`status.networks`, for as long as its spec lists them. Age, by creation time
+`status.networks`, for as long as its spec lists them, and keeps them while
+its Connector is not ready. Age, by creation time
 and then name, decides only between advertisements that ask for a free
 network at once. For an accepted advertisement the controller publishes
 `status.routes`:

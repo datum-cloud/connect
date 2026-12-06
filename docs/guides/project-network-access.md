@@ -153,8 +153,9 @@ The limits of this preview:
   address, not from the host that opened it.
 - Two Connectors cannot advertise overlapping networks. An advertisement
   that asks for a network another Connector's advertisement already holds is
-  refused with the reason `NetworkOverlap`, and stays refused until the
-  holder gives the network up.
+  refused with the reason `NetworkOverlap`. It stays refused until the holder
+  drops the network from its advertisement, or the holder's advertisement or
+  Connector is deleted. A Connector that is offline keeps its networks.
 - Packets are at most 1260 bytes. Hosts learn this from the Connector machine
   when it forwards, which needs ICMP to pass between it and the hosts.
 - One attachment on a machine can route between sites at a time.
