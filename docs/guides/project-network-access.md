@@ -102,8 +102,8 @@ traffic policy lets reach this Connector can reach the advertised hosts.
 ## Connect two sites
 
 Hosts behind one Connector can open connections to hosts behind another, each
-using the other's ordinary IPv4 address. This is a preview and its setup is
-manual.
+using the other's ordinary IPv4 address. This is a preview, and part of its
+setup is manual.
 
 Take a site on `192.168.1.0/24` and a site on `10.0.5.0/24`, each with a
 Connector joined to the same network. For hosts of the first site to reach the
@@ -116,15 +116,19 @@ second:
    which names the hosts that may send, and `--site-networks 10.0.5.0/24`,
    which names where they may send. The environment variable for the second
    is `DATUM_CONNECT_SITE_NETWORKS`.
-3. An administrator of the first site's machine approves the site interface
-   in the networking helper's configuration, turns on IPv4 forwarding, and
-   lets forwarded traffic through the machine's firewall. Connect changes
-   neither setting.
-4. The first site's LAN routes `10.0.5.0/24` to the Connector machine, with
+3. Run `datumctl connect join` for the network in a terminal on the first
+   site's machine. It shows the site routing approval beside the VPC one and
+   asks for an administrator password. An attachment that is already joined
+   needs `leave` and `join` to ask.
+4. An administrator of that machine turns on IPv4 forwarding and lets
+   forwarded traffic through its firewall. Connect changes neither setting.
+5. The first site's LAN routes `10.0.5.0/24` to the Connector machine, with
    a static route on the LAN router for example.
 
-The approval in step 3 is one entry in the helper's root-owned configuration.
-Its interface name is the attachment's, with `ds` in place of `dc`:
+The approval in step 3 names the networks on both sides and nothing else is
+approved with it. It is stored as one entry in the helper's root-owned
+configuration. Its interface name is the attachment's, with `ds` in place of
+`dc`:
 
 ```json
 {

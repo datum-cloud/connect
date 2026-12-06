@@ -1140,8 +1140,21 @@ async fn describe_helper_approval(mut plan: Value) -> Result<Value, ApiError> {
         .is_some_and(helper_inspection_requires_upgrade);
     let (action, changes) = if let Some(requested_policy) = expected.managed_policy.as_ref() {
         match current {
+            // A managed plan may also ask for a site router's interface,
+            // which needs an exact approval beside the policy.
             Ok(current) if current.managed_policy.as_ref() == Some(requested_policy) => {
-                ("unchanged", Vec::new())
+                let site = expected.approvals.iter().map(|requested| {
+                    current
+                        .approvals
+                        .iter()
+                        .find(|approval| approval.interface_name == requested.interface_name)
+                        .map(|approval| approval == requested)
+                });
+                match site.min() {
+                    Some(Some(false)) => ("replace", vec!["site routes"]),
+                    Some(None) => ("add", Vec::new()),
+                    Some(Some(true)) | None => ("unchanged", Vec::new()),
+                }
             }
             Ok(current) if current.managed_policy.is_some() => {
                 ("replace", vec!["managed VPC policy"])
