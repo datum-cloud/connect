@@ -476,6 +476,8 @@ pub struct ManagedAttachment {
     sent: Arc<std::sync::atomic::AtomicU64>,
     received: Arc<std::sync::atomic::AtomicU64>,
     failure: Arc<Mutex<Option<String>>>,
+    forwarded_networks: Option<crate::lan_router::Networks>,
+    forwarder_dropped: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl ManagedAttachment {
@@ -506,6 +508,8 @@ impl ManagedAttachment {
             "packets_sent": self.sent.load(Ordering::Relaxed),
             "packets_received": self.received.load(Ordering::Relaxed),
             "last_error": self.failure.lock().await.clone(),
+            "forwarded_networks": self.forwarded_networks.as_ref().map(crate::lan_router::Networks::list).unwrap_or_default(),
+            "forwarder_packets_dropped": self.forwarder_dropped.as_ref().map_or(0, |dropped| dropped.load(Ordering::Relaxed)),
         })
     }
 
@@ -526,6 +530,7 @@ pub async fn activate<F, R>(
     cancel: CancellationToken,
     helper: Option<&std::path::Path>,
     rejoin: Arc<tokio::sync::Notify>,
+    forwarded: Option<crate::lan_router::Networks>,
     renew: F,
 ) -> Result<ManagedAttachment, crate::error::ApiError>
 where
@@ -590,6 +595,32 @@ where
     })?;
     let actual_interface = tun.name().to_owned();
     let attachment_cancel = cancel.child_token();
+    // Packets for the rest of the /96 never reach the kernel interface. With
+    // a forwarder they go to the hosts behind this Connector; without one
+    // they are dropped.
+    let host_address = verified.host_address;
+    let mut lan = match forwarded {
+        Some(networks) => Some(
+            crate::lan_router::LanRouter::start(
+                verified.prefix,
+                host_address,
+                verified.routes.clone(),
+                networks,
+                EFFECTIVE_MTU,
+                attachment_cancel.clone(),
+            )
+            .map_err(|error| {
+                session.cancel();
+                attachment_cancel.cancel();
+                crate::error::ApiError::internal(format!(
+                    "Could not start the LAN forwarder: {error}"
+                ))
+            })?,
+        ),
+        None => None,
+    };
+    let forwarded_networks = lan.as_ref().map(|router| router.networks().clone());
+    let forwarder_dropped = lan.as_ref().map(crate::lan_router::LanRouter::dropped);
     let task_cancel = attachment_cancel.clone();
     let transport = Arc::new(Mutex::new(session.transport()));
     let current_transport = transport.clone();
@@ -617,11 +648,29 @@ where
                                 *task_failure.lock().await = Some("Galactic CONNECT-IP session ended".into());
                                 break;
                             };
+                            if destination(&packet) != Some(host_address) {
+                                if let Some(router) = lan.as_ref().filter(|router| router.wants(&packet)) {
+                                    router.offer(packet);
+                                    task_received.fetch_add(1, Ordering::Relaxed);
+                                }
+                                continue;
+                            }
                             if let Err(error) = tun.write_packet(&packet).await {
                                 *task_failure.lock().await = Some(format!("write to managed CONNECT-IP interface: {error}"));
                                 break;
                             }
                             task_received.fetch_add(1, Ordering::Relaxed);
+                        }
+                        packet = next_forwarded(&mut lan) => {
+                            let Some(packet) = packet else {
+                                *task_failure.lock().await = Some("LAN forwarder stopped".into());
+                                break;
+                            };
+                            if task_session.send(packet).await.is_err() {
+                                *task_failure.lock().await = Some("Galactic CONNECT-IP packet transport ended".into());
+                                break;
+                            }
+                            task_sent.fetch_add(1, Ordering::Relaxed);
                         }
                         packet = tun.read_packet(&mut buffer) => {
                             let length = match packet {
@@ -710,7 +759,21 @@ where
         sent,
         received,
         failure,
+        forwarded_networks,
+        forwarder_dropped,
     })
+}
+
+fn destination(packet: &[u8]) -> Option<Ipv6Addr> {
+    (packet.len() >= 40 && packet[0] >> 4 == 6)
+        .then(|| Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).expect("checked length")))
+}
+
+async fn next_forwarded(router: &mut Option<crate::lan_router::LanRouter>) -> Option<Bytes> {
+    match router {
+        Some(router) => router.next().await,
+        None => std::future::pending().await,
+    }
 }
 
 async fn retry_renewal<T, F: std::future::Future<Output = Result<T, crate::error::ApiError>>>(
@@ -1612,13 +1675,15 @@ fn packet_allowed(packet: &[u8], assigned: Ipv6Net, routes: &[Ipv6Net], sending:
     let source = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).expect("checked length"));
     let destination =
         Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).expect("checked length"));
-    let host = Ipv6Addr::from(u128::from(assigned.network()) + 1);
     let (local, remote) = if sending {
         (source, destination)
     } else {
         (destination, source)
     };
-    local == host && routes.iter().any(|route| route.contains(&remote))
+    // The whole assigned /96 is the Connector's: its first address is the
+    // Connector, the rest stand for hosts behind it. Which of those a packet
+    // may reach is decided where the session is used, not here.
+    assigned.contains(&local) && routes.iter().any(|route| route.contains(&remote))
 }
 
 fn encode_varint(value: u64, output: &mut Vec<u8>) {
@@ -1868,7 +1933,7 @@ mod tests {
     }
 
     #[test]
-    fn packet_policy_uses_the_selected_host_and_authorized_routes() {
+    fn packet_policy_uses_the_assigned_range_and_authorized_routes() {
         let assigned: Ipv6Net = "fd20:0:27:10:1:1::/96".parse().unwrap();
         let route: Ipv6Net = "fd20:0:27::/48".parse().unwrap();
         let host = Ipv6Addr::from(u128::from(assigned.network()) + 1);
@@ -1883,6 +1948,21 @@ mod tests {
         assert!(packet_allowed(&packet, assigned, &[route], false));
         packet[24..40].copy_from_slice(&"fd20:0:28::1".parse::<Ipv6Addr>().unwrap().octets());
         assert!(!packet_allowed(&packet, assigned, &[route], true));
+
+        // The rest of the /96 stands for hosts behind the Connector.
+        let behind = Ipv6Addr::from(u128::from(assigned.network()) | 0xc0a8_0105);
+        packet[8..24].copy_from_slice(&destination.octets());
+        packet[24..40].copy_from_slice(&behind.octets());
+        assert!(packet_allowed(&packet, assigned, &[route], false));
+        packet[8..24].copy_from_slice(&behind.octets());
+        packet[24..40].copy_from_slice(&destination.octets());
+        assert!(packet_allowed(&packet, assigned, &[route], true));
+        let beside = Ipv6Addr::from(u128::from(assigned.network()) + (1 << 32));
+        packet[8..24].copy_from_slice(&beside.octets());
+        assert!(!packet_allowed(&packet, assigned, &[route], true));
+        packet[8..24].copy_from_slice(&destination.octets());
+        packet[24..40].copy_from_slice(&beside.octets());
+        assert!(!packet_allowed(&packet, assigned, &[route], false));
     }
 
     #[test]

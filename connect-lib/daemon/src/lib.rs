@@ -3,6 +3,7 @@ pub mod auth;
 pub mod control;
 pub mod error;
 pub mod galactic_masque;
+pub mod lan_router;
 pub mod local_ip;
 pub mod masque;
 pub mod model;

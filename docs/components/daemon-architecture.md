@@ -96,6 +96,32 @@ authorization, resources, and policy every 30 seconds. If refresh fails, it
 marks authorization unavailable, empties service policy, cancels dials and
 network attachments, and records the error stage.
 
+### LAN Forwarder
+
+A managed gateway routes a Connector's whole /96 to its session. The first
+address is the Connector and goes to the kernel interface. Every other address
+stands for the IPv4 host in its last 32 bits, and `lan_router` handles those in
+the daemon:
+
+- A userspace TCP/IP stack ends each TCP connection and UDP flow, and the
+  daemon opens it again from an ordinary socket. The LAN host sees the
+  Connector machine's own address, so it needs no route back, and the daemon
+  needs no extra privilege.
+- Only hosts inside a network the project advertises for this Connector
+  (`ConnectorAdvertisement.spec.networks`) are reachable. The daemon reads the
+  list when it attaches and every 30 seconds after. A withdrawn network stops
+  taking packets on the next read. If a read fails, the last list stays.
+- Loopback, link-local, multicast and reserved IPv4 ranges are never
+  forwarded to, whatever is advertised.
+- Only TCP and UDP are forwarded. Ping to a host behind a Connector gets no
+  answer.
+- At most 512 TCP connections and 256 UDP flows are forwarded at once. A TCP
+  connection idle for 15 minutes, or a UDP flow idle for 60 seconds, is closed.
+- The stack accepts a TCP connection before the daemon has reached the LAN
+  host. A client therefore sees a connection open and then close when the host
+  is down or refuses the port.
+- A UDP reply too large for one packet to the client is dropped.
+
 ### Transport Policy
 
 The daemon rebuilds a complete destination policy from durable services and

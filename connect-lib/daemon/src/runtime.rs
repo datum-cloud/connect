@@ -1236,6 +1236,25 @@ impl Control for RealControl {
                 let renewal_authority = descriptor.transport.authority.clone();
                 let renewal_selector = descriptor.transport.vpc_selector.clone();
                 let original_plan = session.observed().clone();
+                // What this Connector forwards to behind it is whatever the
+                // project advertises for it. A list that cannot be read starts
+                // empty, so nothing is forwarded until a later read succeeds.
+                let forwarded = crate::lan_router::Networks::default();
+                match runtime.cloud.advertised_networks().await {
+                    Ok(advertised) => {
+                        forwarded.set(crate::lan_router::Networks::parse(
+                            advertised.iter().map(String::as_str),
+                        ));
+                    }
+                    Err(error) => {
+                        tracing::warn!(project, network, %error, "could not read advertised networks; forwarding none");
+                    }
+                }
+                tracing::info!(project, network, networks = ?forwarded.list(), "forwarding to advertised networks");
+                tokio::spawn(follow_advertised_networks(
+                    Arc::downgrade(&runtime),
+                    forwarded.downgrade(),
+                ));
                 let attachment = crate::local_ip::NetworkAttachment::Galactic(
                     crate::galactic_masque::activate(
                         project,
@@ -1247,6 +1266,7 @@ impl Control for RealControl {
                         runtime.cancel.child_token(),
                         helper_socket.as_deref(),
                         runtime.managed_rejoin.clone(),
+                        Some(forwarded),
                         // Replaces a broker credential before it expires. A
                         // Connector key session is never renewed, so this is
                         // not called for one.
@@ -1596,6 +1616,39 @@ fn require_network_authorization(
         ));
     }
     Ok(())
+}
+
+/// How often an attached Connector re-reads the networks it forwards to.
+const ADVERTISED_NETWORKS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Keeps an attachment's forwarded networks in step with the project's
+/// ConnectorAdvertisements until the attachment, or the project, is gone. A
+/// read that fails leaves the last list in place.
+async fn follow_advertised_networks(
+    runtime: std::sync::Weak<ProjectRuntime>,
+    forwarded: crate::lan_router::WeakNetworks,
+) {
+    loop {
+        tokio::time::sleep(ADVERTISED_NETWORKS_INTERVAL).await;
+        let (Some(runtime), Some(forwarded)) = (runtime.upgrade(), forwarded.upgrade()) else {
+            return;
+        };
+        if runtime.cancel.is_cancelled() {
+            return;
+        }
+        match runtime.cloud.advertised_networks().await {
+            Ok(advertised) => {
+                let networks =
+                    crate::lan_router::Networks::parse(advertised.iter().map(String::as_str));
+                if forwarded.set(networks) {
+                    tracing::info!(networks = ?forwarded.list(), "advertised networks changed");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not re-read advertised networks; keeping the last list");
+            }
+        }
+    }
 }
 
 async fn mint_managed_descriptor(

@@ -514,6 +514,29 @@ impl CloudConnector {
         self.renew_connect_connector_lease(&connector).await
     }
 
+    /// The IPv4 networks this Connector's ConnectorAdvertisements say it
+    /// forwards to, as written. The caller decides which of them it accepts.
+    pub async fn advertised_networks(&self) -> Result<Vec<String>> {
+        let Some(advertisements) = self
+            .request(
+                Method::GET,
+                &self.connect_resource("connectoradvertisements", ""),
+                None,
+            )
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(advertisements["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["spec"]["connectorRef"] == self.name)
+            .flat_map(|item| item["spec"]["networks"].as_array().into_iter().flatten())
+            .filter_map(|network| network.as_str().map(str::to_owned))
+            .collect())
+    }
+
     /// Create or reuse this Connector's project binding to a gateway in the
     /// edge-selected location. If no gateway exists there, create one from the
     /// network's assigned prefix and the operator's default gateway class.
