@@ -165,8 +165,9 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			return ctrl.Result{}, err
 		}
 		// A binding of the Connector gaining or losing its range changes
-		// status.routes without changing the advertisement, so recheck.
-		if condition := meta.FindStatusCondition(obj.Status.Conditions, "Accepted"); condition != nil && (len(obj.Spec.Networks) > 0 && condition.Status == metav1.ConditionTrue || condition.Reason == "ConnectorNotFound" || condition.Reason == "ConnectorNotReady") {
+		// status.routes without changing the advertisement, and so does
+		// another advertisement taking or giving up a network, so recheck.
+		if condition := meta.FindStatusCondition(obj.Status.Conditions, "Accepted"); condition != nil && (len(obj.Spec.Networks) > 0 && condition.Status == metav1.ConditionTrue || condition.Reason == "ConnectorNotFound" || condition.Reason == "ConnectorNotReady" || condition.Reason == "NetworkOverlap") {
 			return ctrl.Result{RequeueAfter: time.Minute}, nil
 		}
 	case "connectgateway":
@@ -441,6 +442,15 @@ func reconcileAdvertisement(ctx context.Context, c client.Client, obj *connectv1
 		}
 		networks = append(networks, network)
 	}
+	if status == metav1.ConditionTrue && len(networks) > 0 {
+		holder, network, err := overlappingAdvertisement(ctx, c, obj, networks)
+		if err != nil {
+			return err
+		}
+		if holder != "" {
+			status, reason, message = metav1.ConditionFalse, "NetworkOverlap", fmt.Sprintf("network %q overlaps a network ConnectorAdvertisement %q already advertises for another Connector", network, holder)
+		}
+	}
 	var routes []connectv1alpha1.AdvertisedRoute
 	if status == metav1.ConditionTrue && len(networks) > 0 {
 		if routes, err = advertisedRoutes(ctx, c, obj, networks); err != nil {
@@ -454,6 +464,42 @@ func reconcileAdvertisement(ctx context.Context, c client.Client, obj *connectv1
 		return nil
 	}
 	return c.Status().Update(ctx, obj)
+}
+
+// overlappingAdvertisement names an older advertisement in the project that
+// advertises a network overlapping one of networks for another Connector,
+// and the network of obj that overlaps. An IPv4 address must lead to one
+// Connector for a host at another site to reach it, so the older
+// advertisement keeps the network. Age is the creation time, then the name.
+func overlappingAdvertisement(ctx context.Context, c client.Client, obj *connectv1alpha1.ConnectorAdvertisement, networks []netip.Prefix) (string, netip.Prefix, error) {
+	var advertisements connectv1alpha1.ConnectorAdvertisementList
+	if err := c.List(ctx, &advertisements, client.InNamespace(obj.Namespace)); err != nil {
+		return "", netip.Prefix{}, err
+	}
+	sort.Slice(advertisements.Items, func(i, j int) bool { return advertisements.Items[i].Name < advertisements.Items[j].Name })
+	for i := range advertisements.Items {
+		other := &advertisements.Items[i]
+		if other.Name == obj.Name || other.Spec.ConnectorRef == obj.Spec.ConnectorRef {
+			continue
+		}
+		older := other.CreationTimestamp.Before(&obj.CreationTimestamp) ||
+			(other.CreationTimestamp.Equal(&obj.CreationTimestamp) && other.Name < obj.Name)
+		if !older {
+			continue
+		}
+		for _, value := range other.Spec.Networks {
+			held, err := advertisedNetwork(value)
+			if err != nil {
+				continue
+			}
+			for _, network := range networks {
+				if held.Overlaps(network) {
+					return other.Name, network, nil
+				}
+			}
+		}
+	}
+	return "", netip.Prefix{}, nil
 }
 
 // unroutedNetworks are the IPv4 ranges a Connector never forwards to: its

@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -127,5 +128,48 @@ func TestAdvertisementWithdrawsRoutesWhenItStopsBeingAccepted(t *testing.T) {
 	}
 	if len(advertisement.Status.Routes) != 0 || meta.IsStatusConditionTrue(advertisement.Status.Conditions, "Accepted") {
 		t.Fatalf("status = %+v", advertisement.Status)
+	}
+}
+
+func TestAdvertisementYieldsAnOverlappingNetworkToAnOlderOneForAnotherConnector(t *testing.T) {
+	ctx := context.Background()
+	advertisement, objects := advertisementFixture("192.168.1.0/24", "10.0.5.0/24")
+	created := metav1.NewTime(time.Now().Truncate(time.Second))
+	earlier := metav1.NewTime(created.Add(-time.Hour))
+	advertisement.CreationTimestamp = created
+	other := func(name, connector string, at metav1.Time, networks ...string) *connectv1alpha1.ConnectorAdvertisement {
+		return &connectv1alpha1.ConnectorAdvertisement{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", Generation: 1, CreationTimestamp: at},
+			Spec:       connectv1alpha1.ConnectorAdvertisementSpec{ConnectorRef: connector, Networks: networks},
+		}
+	}
+	accepted := func(others ...client.Object) *metav1.Condition {
+		t.Helper()
+		subject := advertisement.DeepCopy()
+		c := testClient(t).WithObjects(append(append([]client.Object{}, objects[1:]...), subject)...).WithObjects(others...).Build()
+		if err := reconcileAdvertisement(ctx, c, subject); err != nil {
+			t.Fatal(err)
+		}
+		if condition := meta.FindStatusCondition(subject.Status.Conditions, "Accepted"); condition != nil && condition.Status != metav1.ConditionTrue && len(subject.Status.Routes) != 0 {
+			t.Errorf("a refused advertisement published routes %+v", subject.Status.Routes)
+		}
+		return meta.FindStatusCondition(subject.Status.Conditions, "Accepted")
+	}
+	for name, test := range map[string]struct {
+		other  *connectv1alpha1.ConnectorAdvertisement
+		reason string
+	}{
+		"an older one holds the network":              {other("office", "office", earlier, "10.0.0.0/8"), "NetworkOverlap"},
+		"an older one holds part of the network":      {other("office", "office", earlier, "192.168.1.128/25"), "NetworkOverlap"},
+		"as old, and first by name":                   {other("a", "office", created, "10.0.5.0/24"), "NetworkOverlap"},
+		"as old, and later by name":                   {other("office", "office", created, "10.0.5.0/24"), "Accepted"},
+		"a newer one":                                 {other("office", "office", metav1.NewTime(created.Add(time.Hour)), "10.0.5.0/24"), "Accepted"},
+		"an older one for the same Connector":         {other("office", "home", earlier, "10.0.5.0/24"), "Accepted"},
+		"an older one for other networks":             {other("office", "office", earlier, "10.0.6.0/24"), "Accepted"},
+		"an older one whose network is not a network": {other("office", "office", earlier, "10.0.5.1/24"), "Accepted"},
+	} {
+		if condition := accepted(test.other); condition == nil || condition.Reason != test.reason {
+			t.Errorf("%s: condition = %+v, want reason %s", name, condition, test.reason)
+		}
 	}
 }
