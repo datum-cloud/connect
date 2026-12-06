@@ -423,9 +423,32 @@ func TestManagedPlanCarriesOnlyTheDisplayedSiteApproval(t *testing.T) {
 		"a default route":           func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"0.0.0.0/0"} },
 		"an unmasked network":       func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"10.0.5.1/24"} },
 		"overlapping sides":         func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"192.168.0.0/16"} },
+		"a loopback network":        func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"127.0.0.0/8"} },
+		"a multicast network":       func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"224.0.0.0/8"} },
+		"a link-local network":      func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"169.254.0.0/16"} },
+		"its own tunnel addresses":  func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"192.0.0.0/24"} },
 	} {
 		if validateNetworkPlan(with(change), "vpc") == nil {
 			t.Errorf("accepted a site approval with %s", name)
+		}
+	}
+
+	for name, change := range map[string]func(*networkPlan){
+		"an attachment that is not a managed interface": func(p *networkPlan) {
+			p.Binding.Interface, p.ManagedApproval.InterfaceName = "dc", "dc"
+			p.SiteApproval.InterfaceName, p.HelperConfig.Approvals[0].InterfaceName = "ds", "ds"
+		},
+		"an MTU no interface can have": func(p *networkPlan) {
+			p.Binding.MTU, p.ManagedApproval.MTU = 65535, 65535
+			p.SiteApproval.MTU, p.HelperConfig.Approvals[0].MTU = 65515, 65515
+		},
+	} {
+		changed := with(nil)
+		approval := *changed.ManagedApproval
+		changed.ManagedApproval = &approval
+		change(&changed)
+		if validateNetworkPlan(changed, "vpc") == nil {
+			t.Errorf("accepted a site approval for %s", name)
 		}
 	}
 

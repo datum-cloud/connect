@@ -1314,6 +1314,11 @@ async fn networking_status(state: &DaemonState, project: &str) -> Value {
 #[derive(Deserialize)]
 struct NetworkRequest {
     network: String,
+    /// Set by a client that can walk an administrator through an approval.
+    /// Only then is a missing site routing approval a reason to stop: a
+    /// script still joins, and the site router reports that it is not set up.
+    #[serde(default)]
+    interactive: bool,
 }
 
 async fn join_network(
@@ -1390,10 +1395,11 @@ async fn join_network(
         let helper =
             connect_ip_adapter::helper::inspect(&crate::networking::helper_socket()?).await;
         if !helper.is_ok_and(|helper| {
-            expected
-                .approvals
-                .iter()
-                .all(|approval| helper.approvals.contains(approval))
+            (!request.interactive
+                || expected
+                    .approvals
+                    .iter()
+                    .all(|approval| helper.approvals.contains(approval)))
                 && helper
                     .managed_policy
                     .as_ref()
