@@ -11,7 +11,7 @@ recovery role.
 | `ConnectorClass` | Cluster | Allowed transports and capabilities | Valid configuration and Ready |
 | `ConnectGatewayClass` | Cluster | Controller, lifecycle policy, operator parameter reference | Accepted and Ready |
 | `Connector` | Project | Class, public key, endpoint, relay URLs | Ready, assigned addresses, Lease reference |
-| `ConnectorAdvertisement` | Project | Connector reference and TCP/UDP ports | Accepted/Ready conditions |
+| `ConnectorAdvertisement` | Project | Connector reference, TCP/UDP ports, and the IPv4 networks behind the Connector that it forwards to | Accepted/Ready conditions, and the VPC range for each network per binding |
 | `ConnectGateway` | Project | Gateway class, network, routes, relay policy, peer routing | Service assignment, phase, idle time, endpoint ID, Ready |
 | `ConnectNetworkBinding` | Project | Connector and gateway references | Assigned and peer addresses, routes, relays, Ready |
 | `Lease` | Project | Connector liveness record | Renew time |

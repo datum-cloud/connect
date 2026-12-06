@@ -124,7 +124,11 @@ The legacy controller provisions the first single-project CONNECT-IP gateway sli
   `masque-v1`, then creates a 30-second project Lease and reports Ready only
   while the agent renews that Lease.
 - ConnectorAdvertisement is accepted only when its Connector is ready and its
-  service protocol/port fields are valid.
+  service protocol/port fields and its `networks` are valid. Each network is a
+  masked IPv4 CIDR that overlaps no loopback, link-local, multicast or reserved
+  range. For an accepted advertisement, `status.routes` gives the IPv6 range
+  that reaches each network through each of the Connector's bindings: the
+  binding's /96 with the IPv4 address as its last 32 bits.
 - ConnectGateway selects a ConnectGatewayClass and creates a stable private
   gateway key plus a ConfigMap containing the gateway's durable peer grants.
   An `AlwaysOn` class maintains a one-replica Compute Workload. An `OnDemand`

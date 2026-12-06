@@ -1,0 +1,131 @@
+package controller
+
+import (
+	"context"
+	"reflect"
+	"strings"
+	"testing"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
+)
+
+func advertisementFixture(networks ...string) (*connectv1alpha1.ConnectorAdvertisement, []client.Object) {
+	binding := func(name, connector, prefix string) *connectv1alpha1.ConnectNetworkBinding {
+		b := &connectv1alpha1.ConnectNetworkBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec:       connectv1alpha1.ConnectNetworkBindingSpec{ConnectorRef: connector, GatewayRef: "gw"},
+		}
+		if prefix != "" {
+			b.Status.NetworkPlan = &connectv1alpha1.ConnectNetworkPlanSummary{ExpectedPrefix: prefix}
+		}
+		return b
+	}
+	advertisement := &connectv1alpha1.ConnectorAdvertisement{
+		ObjectMeta: metav1.ObjectMeta{Name: "home", Namespace: "default", Generation: 1},
+		Spec:       connectv1alpha1.ConnectorAdvertisementSpec{ConnectorRef: "home", Networks: networks},
+	}
+	return advertisement, []client.Object{
+		advertisement,
+		&connectv1alpha1.Connector{
+			ObjectMeta: metav1.ObjectMeta{Name: "home", Namespace: "default"},
+			Status:     connectv1alpha1.ConnectorStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}},
+		},
+		binding("west", "home", "fd20:0:4c::a:0:0/96"),
+		binding("east", "home", "fd20:0:4c::c:0:0/96"),
+		binding("pending", "home", ""),
+		binding("malformed", "home", "fd20:0:4c::/64"),
+		binding("other", "office", "fd20:0:4c::e:0:0/96"),
+	}
+}
+
+func reconcileAdvertisementFixture(t *testing.T, networks ...string) *connectv1alpha1.ConnectorAdvertisement {
+	t.Helper()
+	advertisement, objects := advertisementFixture(networks...)
+	c := testClient(t).WithObjects(objects...).Build()
+	if err := reconcileAdvertisement(context.Background(), c, advertisement); err != nil {
+		t.Fatal(err)
+	}
+	var stored connectv1alpha1.ConnectorAdvertisement
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(advertisement), &stored); err != nil {
+		t.Fatal(err)
+	}
+	return &stored
+}
+
+func TestAdvertisementMapsNetworksIntoEachBindingRange(t *testing.T) {
+	stored := reconcileAdvertisementFixture(t, "192.168.1.0/24", "10.0.0.5/32")
+	if !meta.IsStatusConditionTrue(stored.Status.Conditions, "Accepted") {
+		t.Fatalf("advertisement was not accepted: %+v", stored.Status.Conditions)
+	}
+	want := []connectv1alpha1.AdvertisedRoute{
+		{Network: "10.0.0.5/32", Binding: "east", Prefix: "fd20:0:4c::c:a00:5/128"},
+		{Network: "192.168.1.0/24", Binding: "east", Prefix: "fd20:0:4c::c:c0a8:100/120"},
+		{Network: "10.0.0.5/32", Binding: "west", Prefix: "fd20:0:4c::a:a00:5/128"},
+		{Network: "192.168.1.0/24", Binding: "west", Prefix: "fd20:0:4c::a:c0a8:100/120"},
+	}
+	if !reflect.DeepEqual(stored.Status.Routes, want) {
+		t.Fatalf("routes = %+v, want %+v", stored.Status.Routes, want)
+	}
+}
+
+func TestAdvertisementWithoutNetworksHasNoRoutes(t *testing.T) {
+	stored := reconcileAdvertisementFixture(t)
+	if !meta.IsStatusConditionTrue(stored.Status.Conditions, "Accepted") || len(stored.Status.Routes) != 0 {
+		t.Fatalf("status = %+v", stored.Status)
+	}
+}
+
+func TestAdvertisementRefusesNetworksAConnectorNeverForwardsTo(t *testing.T) {
+	for network, reason := range map[string]string{
+		"0.0.0.0/0":           "overlaps",
+		"127.0.0.0/8":         "overlaps",
+		"127.0.0.1/32":        "overlaps",
+		"169.254.169.254/32":  "overlaps",
+		"168.0.0.0/6":         "overlaps",
+		"224.0.0.0/4":         "overlaps",
+		"255.255.255.255/32":  "overlaps",
+		"192.168.1.7/24":      "must be masked",
+		"192.168.1.0":         "must be an IPv4 CIDR",
+		"fd00::/64":           "must be an IPv4 CIDR",
+		"::ffff:10.0.0.0/104": "must be an IPv4 CIDR",
+	} {
+		stored := reconcileAdvertisementFixture(t, "10.0.0.0/8", network)
+		condition := meta.FindStatusCondition(stored.Status.Conditions, "Accepted")
+		if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "InvalidNetwork" || !strings.Contains(condition.Message, reason) {
+			t.Errorf("%s: condition = %+v, want InvalidNetwork mentioning %q", network, condition, reason)
+		}
+		if len(stored.Status.Routes) != 0 {
+			t.Errorf("%s: a refused advertisement published routes %+v", network, stored.Status.Routes)
+		}
+	}
+}
+
+func TestAdvertisementWithdrawsRoutesWhenItStopsBeingAccepted(t *testing.T) {
+	advertisement, objects := advertisementFixture("192.168.1.0/24")
+	c := testClient(t).WithObjects(objects...).Build()
+	ctx := context.Background()
+	if err := reconcileAdvertisement(ctx, c, advertisement); err != nil {
+		t.Fatal(err)
+	}
+	if len(advertisement.Status.Routes) != 2 {
+		t.Fatalf("routes = %+v", advertisement.Status.Routes)
+	}
+	var connector connectv1alpha1.Connector
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "default", Name: "home"}, &connector); err != nil {
+		t.Fatal(err)
+	}
+	connector.Status.Conditions[0].Status = metav1.ConditionFalse
+	if err := c.Status().Update(ctx, &connector); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileAdvertisement(ctx, c, advertisement); err != nil {
+		t.Fatal(err)
+	}
+	if len(advertisement.Status.Routes) != 0 || meta.IsStatusConditionTrue(advertisement.Status.Conditions, "Accepted") {
+		t.Fatalf("status = %+v", advertisement.Status)
+	}
+}
