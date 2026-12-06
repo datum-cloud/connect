@@ -514,8 +514,10 @@ impl CloudConnector {
         self.renew_connect_connector_lease(&connector).await
     }
 
-    /// The IPv4 networks this Connector's ConnectorAdvertisements say it
-    /// forwards to, as written. The caller decides which of them it accepts.
+    /// The IPv4 networks the project advertises for this Connector, as
+    /// written. Only advertisements the controller accepted at their current
+    /// generation count, so what is forwarded matches the routes the
+    /// controller published. The caller decides which networks it accepts.
     pub async fn advertised_networks(&self) -> Result<Vec<String>> {
         let Some(advertisements) = self
             .request(
@@ -532,6 +534,17 @@ impl CloudConnector {
             .into_iter()
             .flatten()
             .filter(|item| item["spec"]["connectorRef"] == self.name)
+            .filter(|item| {
+                !item["metadata"]["generation"].is_null()
+                    && item["status"]["observedGeneration"] == item["metadata"]["generation"]
+                    && item["status"]["conditions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|condition| {
+                            condition["type"] == "Accepted" && condition["status"] == "True"
+                        })
+            })
             .flat_map(|item| item["spec"]["networks"].as_array().into_iter().flatten())
             .filter_map(|network| network.as_str().map(str::to_owned))
             .collect())

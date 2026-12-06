@@ -166,7 +166,7 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 		}
 		// A binding of the Connector gaining or losing its range changes
 		// status.routes without changing the advertisement, so recheck.
-		if condition := meta.FindStatusCondition(obj.Status.Conditions, "Accepted"); len(obj.Spec.Networks) > 0 || condition != nil && condition.Reason == "ConnectorNotFound" || condition != nil && condition.Reason == "ConnectorNotReady" {
+		if condition := meta.FindStatusCondition(obj.Status.Conditions, "Accepted"); condition != nil && (len(obj.Spec.Networks) > 0 && condition.Status == metav1.ConditionTrue || condition.Reason == "ConnectorNotFound" || condition.Reason == "ConnectorNotReady") {
 			return ctrl.Result{RequeueAfter: time.Minute}, nil
 		}
 	case "connectgateway":

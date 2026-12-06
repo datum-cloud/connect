@@ -107,20 +107,37 @@ the daemon:
   daemon opens it again from an ordinary socket. The LAN host sees the
   Connector machine's own address, so it needs no route back, and the daemon
   needs no extra privilege.
-- Only hosts inside a network the project advertises for this Connector
-  (`ConnectorAdvertisement.spec.networks`) are reachable. The daemon reads the
-  list when it attaches and every 30 seconds after. A withdrawn network stops
-  taking packets on the next read. If a read fails, the last list stays.
+- A network is forwarded only when two parties agree. The machine's operator
+  permits it with `--forward-networks` (or `DATUM_CONNECT_FORWARD_NETWORKS`),
+  and the project advertises it for this Connector in an accepted
+  `ConnectorAdvertisement`. An advertised network must lie wholly inside a
+  permitted one. Without the option the daemon starts no forwarder.
+- The daemon reads the advertisements when it attaches and every 30 seconds
+  after. A withdrawn network stops taking packets on the next read, and its
+  open TCP connections are closed. If the control plane refuses the read, the
+  daemon stops forwarding at once. After four failed reads in a row for any
+  other reason, it stops as well.
 - Loopback, link-local, multicast and reserved IPv4 ranges are never
-  forwarded to, whatever is advertised.
+  forwarded to, whatever is permitted or advertised. Neither are the
+  machine's own addresses: use the Connector's own address in the VPC to
+  reach the machine.
 - Only TCP and UDP are forwarded. Ping to a host behind a Connector gets no
   answer.
-- At most 512 TCP connections and 256 UDP flows are forwarded at once. A TCP
-  connection idle for 15 minutes, or a UDP flow idle for 60 seconds, is closed.
+- At most 512 TCP connections and 256 UDP flows are forwarded at once, and one
+  VPC address may hold 128 and 64 of them. A TCP handshake the client does not
+  finish in 10 seconds, a TCP connection idle for 15 minutes, and a UDP flow
+  idle for 60 seconds are closed.
 - The stack accepts a TCP connection before the daemon has reached the LAN
   host. A client therefore sees a connection open and then close when the host
   is down or refuses the port.
 - A UDP reply too large for one packet to the client is dropped.
+
+Every peer in the VPC can send to the forwarder, and the stack library is not
+written for hostile input. The forwarder therefore checks each packet's
+addresses and TCP or UDP header before the stack sees it, lets the stack see
+one SYN per connection, keeps client resets from it, and closes finished
+connections in the stack itself. If any part of the forwarder stops, the
+attachment fails and rejoins.
 
 ### Transport Policy
 

@@ -52,6 +52,12 @@ struct Args {
     #[arg(long, env = "DATUM_CONNECT_RELAY_URLS")]
     relay_urls: Option<String>,
 
+    /// Comma-separated IPv4 networks behind this machine that it may forward to, such as
+    /// 192.168.1.0/24. A network is forwarded only when the project also advertises it for
+    /// this Connector. Without this, the machine forwards nothing.
+    #[arg(long, env = "DATUM_CONNECT_FORWARD_NETWORKS")]
+    forward_networks: Option<String>,
+
     /// Private JSON configuration for the opt-in standards-facing MASQUE listener.
     #[arg(long, env = "DATUM_CONNECT_MASQUE_CONFIG")]
     masque_config: Option<PathBuf>,
@@ -113,6 +119,14 @@ async fn run(
     let control: Arc<dyn Control> = Arc::new(
         RealControl::new(args.repo.clone(), store.clone(), mutation_lock.clone())
             .with_local_ip_config(local_ip)
+            .with_forward_networks(
+                args.forward_networks
+                    .as_deref()
+                    .map(datum_connect_daemon::lan_router::permitted_networks)
+                    .transpose()
+                    .map_err(|error| ApiError::bad_request(format!("--forward-networks: {error}")))?
+                    .unwrap_or_default(),
+            )
             .with_relay_urls(
                 args.relay_urls
                     .as_deref()

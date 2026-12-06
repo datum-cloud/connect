@@ -55,8 +55,15 @@ return path and permit the intended traffic.
 ## Reach hosts behind a Connector
 
 A Connector can forward to IPv4 hosts on its own network, so that workloads and
-other Connectors in the VPC can reach them. List the networks in a
-`ConnectorAdvertisement` for the Connector:
+other Connectors in the VPC can reach them. Two parties must agree to it.
+
+First, whoever runs the Connector's machine permits the networks. Start the
+daemon with `--forward-networks 192.168.1.0/24`, or set
+`DATUM_CONNECT_FORWARD_NETWORKS` on the daemon service. Without it, the machine
+forwards nothing, whatever the project advertises.
+
+Then list the networks in a `ConnectorAdvertisement` for the Connector. Each
+must lie inside a permitted network:
 
 ```yaml
 apiVersion: connect.datumapis.com/v1alpha1
@@ -85,11 +92,12 @@ A host's address is the binding's range with the host's IPv4 address as the
 last 32 bits. Here `192.168.1.5` is `fd20:0:4c::a:c0a8:105`. The address
 differs for each binding, because each binding has its own range.
 
-The Connector's daemon picks the list up within 30 seconds; it does not need a
-restart. It forwards TCP and UDP only, and connects to the host from the
-Connector machine's own address. Loopback, link-local, multicast and reserved
-ranges cannot be advertised. Every Connector and workload that the VPC's traffic
-policy lets reach this Connector can reach the advertised hosts.
+The Connector's daemon picks an accepted advertisement up within 30 seconds; it
+does not need a restart. It forwards TCP and UDP only, and connects to the host
+from the Connector machine's own address. Loopback, link-local, multicast and
+reserved ranges cannot be advertised or permitted, and the machine's own
+addresses are never forwarded to. Every Connector and workload that the VPC's
+traffic policy lets reach this Connector can reach the advertised hosts.
 
 ## Leave the network
 

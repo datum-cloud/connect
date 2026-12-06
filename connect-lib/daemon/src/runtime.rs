@@ -95,6 +95,8 @@ pub struct RealControl {
     mutation_lock: Arc<Mutex<()>>,
     local_ip: Option<Arc<crate::local_ip::LocalIpConfig>>,
     relay_urls: Option<Vec<iroh::RelayUrl>>,
+    /// IPv4 networks behind this machine its operator lets it forward to.
+    forward_networks: Arc<Vec<ipnet::Ipv4Net>>,
 }
 
 struct ProjectRuntime {
@@ -204,7 +206,15 @@ impl RealControl {
             mutation_lock,
             local_ip: None,
             relay_urls: None,
+            forward_networks: Arc::default(),
         }
+    }
+
+    /// Lets this machine forward to hosts in `networks` when the project
+    /// advertises them for its Connector. Without any, it forwards nothing.
+    pub fn with_forward_networks(mut self, networks: Vec<ipnet::Ipv4Net>) -> Self {
+        self.forward_networks = Arc::new(networks);
+        self
     }
 
     pub fn with_local_ip_config(mut self, config: Option<crate::local_ip::LocalIpConfig>) -> Self {
@@ -1236,25 +1246,34 @@ impl Control for RealControl {
                 let renewal_authority = descriptor.transport.authority.clone();
                 let renewal_selector = descriptor.transport.vpc_selector.clone();
                 let original_plan = session.observed().clone();
-                // What this Connector forwards to behind it is whatever the
-                // project advertises for it. A list that cannot be read starts
-                // empty, so nothing is forwarded until a later read succeeds.
-                let forwarded = crate::lan_router::Networks::default();
-                match runtime.cloud.advertised_networks().await {
-                    Ok(advertised) => {
-                        forwarded.set(crate::lan_router::Networks::parse(
-                            advertised.iter().map(String::as_str),
-                        ));
+                // This Connector forwards to a network behind it only when
+                // the project advertises it and this machine's operator
+                // permits it. With nothing permitted there is no forwarder.
+                let forwarded = if self.forward_networks.is_empty() {
+                    None
+                } else {
+                    let forwarded = crate::lan_router::Networks::default();
+                    match runtime.cloud.advertised_networks().await {
+                        Ok(advertised) => {
+                            let (networks, refused) = crate::lan_router::Networks::select(
+                                advertised.iter().map(String::as_str),
+                                &self.forward_networks,
+                            );
+                            forwarded.set(networks);
+                            tracing::info!(project, network, networks = ?forwarded.list(), ?refused, "forwarding to advertised networks");
+                        }
+                        // Nothing is forwarded until a later read succeeds.
+                        Err(error) => {
+                            tracing::warn!(project, network, %error, "could not read advertised networks; forwarding none");
+                        }
                     }
-                    Err(error) => {
-                        tracing::warn!(project, network, %error, "could not read advertised networks; forwarding none");
-                    }
-                }
-                tracing::info!(project, network, networks = ?forwarded.list(), "forwarding to advertised networks");
-                tokio::spawn(follow_advertised_networks(
-                    Arc::downgrade(&runtime),
-                    forwarded.downgrade(),
-                ));
+                    tokio::spawn(follow_advertised_networks(
+                        Arc::downgrade(&runtime),
+                        forwarded.downgrade(),
+                        self.forward_networks.clone(),
+                    ));
+                    Some(forwarded)
+                };
                 let attachment = crate::local_ip::NetworkAttachment::Galactic(
                     crate::galactic_masque::activate(
                         project,
@@ -1266,7 +1285,7 @@ impl Control for RealControl {
                         runtime.cancel.child_token(),
                         helper_socket.as_deref(),
                         runtime.managed_rejoin.clone(),
-                        Some(forwarded),
+                        forwarded,
                         // Replaces a broker credential before it expires. A
                         // Connector key session is never renewed, so this is
                         // not called for one.
@@ -1620,14 +1639,20 @@ fn require_network_authorization(
 
 /// How often an attached Connector re-reads the networks it forwards to.
 const ADVERTISED_NETWORKS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Reads in a row that may fail before the Connector stops forwarding.
+const ADVERTISED_NETWORKS_FAILURES: u32 = 4;
 
 /// Keeps an attachment's forwarded networks in step with the project's
-/// ConnectorAdvertisements until the attachment, or the project, is gone. A
-/// read that fails leaves the last list in place.
+/// ConnectorAdvertisements until the attachment, or the project, is gone.
+/// Access must not outlive the means to check it: a read the control plane
+/// refuses clears the list at once, and any other failure does after
+/// [`ADVERTISED_NETWORKS_FAILURES`] reads in a row.
 async fn follow_advertised_networks(
     runtime: std::sync::Weak<ProjectRuntime>,
     forwarded: crate::lan_router::WeakNetworks,
+    permitted: Arc<Vec<ipnet::Ipv4Net>>,
 ) {
+    let mut failures = 0;
     loop {
         tokio::time::sleep(ADVERTISED_NETWORKS_INTERVAL).await;
         let (Some(runtime), Some(forwarded)) = (runtime.upgrade(), forwarded.upgrade()) else {
@@ -1638,14 +1663,29 @@ async fn follow_advertised_networks(
         }
         match runtime.cloud.advertised_networks().await {
             Ok(advertised) => {
-                let networks =
-                    crate::lan_router::Networks::parse(advertised.iter().map(String::as_str));
+                failures = 0;
+                let (networks, refused) = crate::lan_router::Networks::select(
+                    advertised.iter().map(String::as_str),
+                    &permitted,
+                );
                 if forwarded.set(networks) {
-                    tracing::info!(networks = ?forwarded.list(), "advertised networks changed");
+                    tracing::info!(networks = ?forwarded.list(), ?refused, "advertised networks changed");
                 }
             }
             Err(error) => {
-                tracing::warn!(%error, "could not re-read advertised networks; keeping the last list");
+                failures += 1;
+                let refused = matches!(
+                    error,
+                    connect_lib::successor::Error::Authentication(_)
+                        | connect_lib::successor::Error::Api(401 | 403)
+                );
+                if refused || failures >= ADVERTISED_NETWORKS_FAILURES {
+                    if forwarded.set(Vec::new()) {
+                        tracing::warn!(%error, failures, "could not re-read advertised networks; forwarding stopped");
+                    }
+                } else {
+                    tracing::warn!(%error, failures, "could not re-read advertised networks; keeping the last list for now");
+                }
             }
         }
     }

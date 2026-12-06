@@ -607,7 +607,7 @@ where
                 verified.routes.clone(),
                 networks,
                 EFFECTIVE_MTU,
-                attachment_cancel.clone(),
+                &attachment_cancel,
             )
             .map_err(|error| {
                 session.cancel();
