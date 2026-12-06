@@ -156,6 +156,29 @@ type ConnectorAdvertisementSpec struct {
 	// +kubebuilder:validation:Required
 	ConnectorRef string              `json:"connectorRef"`
 	Services     []AdvertisedService `json:"services,omitempty"`
+	// Networks are the IPv4 networks behind the Connector that it forwards
+	// TCP and UDP to. Each is a masked CIDR. A host in one is reached inside
+	// the VPC at the Connector's /96 with the host's IPv4 address as the last
+	// 32 bits; status.routes gives that range for each binding. The Connector
+	// forwards to nothing outside these networks. Loopback, link-local,
+	// multicast and reserved ranges are refused, which also rules out
+	// 0.0.0.0/0.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MaxLength=18
+	Networks []string `json:"networks,omitempty"`
+}
+
+// AdvertisedRoute is where one advertised network is reached through one
+// binding of the Connector.
+type AdvertisedRoute struct {
+	// Network is the advertised IPv4 network.
+	Network string `json:"network"`
+	// Binding names the ConnectNetworkBinding the range belongs to.
+	Binding string `json:"binding"`
+	// Prefix is the IPv6 range inside the binding's VPC that maps to Network.
+	Prefix string `json:"prefix"`
 }
 
 type AdvertisedService struct {
@@ -172,6 +195,12 @@ type AdvertisedService struct {
 type ConnectorAdvertisementStatus struct {
 	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
 	Conditions         []metav1.Condition `json:"conditions,omitempty"`
+	// Routes lists, for every binding of the Connector that has an address
+	// range, the range inside the VPC that reaches each advertised network.
+	// It is empty unless the advertisement is accepted.
+	// +optional
+	// +listType=atomic
+	Routes []AdvertisedRoute `json:"routes,omitempty"`
 }
 
 // +kubebuilder:object:root=true

@@ -53,6 +53,14 @@ Ready conditions. Ready depends on Lease renewal by the enrolled agent.
 Requires a Ready Connector and valid TCP/UDP ports. It represents discovery
 metadata; the controller never opens the local service or proxies its bytes.
 
+`spec.networks` lists the IPv4 networks behind the Connector that its daemon
+forwards to. The controller refuses a network that is not a masked IPv4 CIDR or
+that overlaps loopback, link-local, multicast or a reserved range, with reason
+`InvalidNetwork`. For an accepted advertisement it publishes `status.routes`:
+for every binding of the Connector that has a /96, the part of that /96 that
+maps to each network. It programs nothing; the daemon reads the advertisement
+and does the forwarding.
+
 ### ConnectGateway
 
 Resolves a ready project-installed `ConnectGatewayClass` and validates routes,

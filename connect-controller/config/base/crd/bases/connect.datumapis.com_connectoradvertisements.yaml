@@ -43,6 +43,21 @@ spec:
               connectorRef:
                 description: ConnectorRef names a Connector in this project.
                 type: string
+              networks:
+                description: |-
+                  Networks are the IPv4 networks behind the Connector that it forwards
+                  TCP and UDP to. Each is a masked CIDR. A host in one is reached inside
+                  the VPC at the Connector's /96 with the host's IPv4 address as the last
+                  32 bits; status.routes gives that range for each binding. The Connector
+                  forwards to nothing outside these networks. Loopback, link-local,
+                  multicast and reserved ranges are refused, which also rules out
+                  0.0.0.0/0.
+                items:
+                  maxLength: 18
+                  type: string
+                maxItems: 16
+                type: array
+                x-kubernetes-list-type: set
               services:
                 items:
                   properties:
@@ -129,6 +144,34 @@ spec:
               observedGeneration:
                 format: int64
                 type: integer
+              routes:
+                description: |-
+                  Routes lists, for every binding of the Connector that has an address
+                  range, the range inside the VPC that reaches each advertised network.
+                  It is empty unless the advertisement is accepted.
+                items:
+                  description: |-
+                    AdvertisedRoute is where one advertised network is reached through one
+                    binding of the Connector.
+                  properties:
+                    binding:
+                      description: Binding names the ConnectNetworkBinding the range
+                        belongs to.
+                      type: string
+                    network:
+                      description: Network is the advertised IPv4 network.
+                      type: string
+                    prefix:
+                      description: Prefix is the IPv6 range inside the binding's VPC
+                        that maps to Network.
+                      type: string
+                  required:
+                  - binding
+                  - network
+                  - prefix
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
             type: object
         type: object
     served: true

@@ -164,7 +164,9 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			logger.Error(err, "reconcile ConnectorAdvertisement")
 			return ctrl.Result{}, err
 		}
-		if condition := meta.FindStatusCondition(obj.Status.Conditions, "Accepted"); condition != nil && condition.Reason == "ConnectorNotFound" || condition != nil && condition.Reason == "ConnectorNotReady" {
+		// A binding of the Connector gaining or losing its range changes
+		// status.routes without changing the advertisement, so recheck.
+		if condition := meta.FindStatusCondition(obj.Status.Conditions, "Accepted"); len(obj.Spec.Networks) > 0 || condition != nil && condition.Reason == "ConnectorNotFound" || condition != nil && condition.Reason == "ConnectorNotReady" {
 			return ctrl.Result{RequeueAfter: time.Minute}, nil
 		}
 	case "connectgateway":
@@ -416,7 +418,7 @@ func reconcileAdvertisement(ctx context.Context, c client.Client, obj *connectv1
 	before := obj.Status.DeepCopy()
 	status, reason, message := metav1.ConditionTrue, "Accepted", "advertisement is accepted"
 	var connector connectv1alpha1.Connector
-	err := c.Get(ctx, types.NamespacedName{Name: obj.Spec.ConnectorRef}, &connector)
+	err := c.Get(ctx, types.NamespacedName{Name: obj.Spec.ConnectorRef, Namespace: obj.Namespace}, &connector)
 	if apierrors.IsNotFound(err) {
 		status, reason, message = metav1.ConditionFalse, "ConnectorNotFound", "referenced Connector does not exist in this project"
 	} else if err != nil {
@@ -430,12 +432,91 @@ func reconcileAdvertisement(ctx context.Context, c client.Client, obj *connectv1
 			break
 		}
 	}
+	networks := make([]netip.Prefix, 0, len(obj.Spec.Networks))
+	for _, value := range obj.Spec.Networks {
+		network, err := advertisedNetwork(value)
+		if err != nil {
+			status, reason, message = metav1.ConditionFalse, "InvalidNetwork", fmt.Sprintf("network %q: %v", value, err)
+			break
+		}
+		networks = append(networks, network)
+	}
+	var routes []connectv1alpha1.AdvertisedRoute
+	if status == metav1.ConditionTrue && len(networks) > 0 {
+		if routes, err = advertisedRoutes(ctx, c, obj, networks); err != nil {
+			return err
+		}
+	}
+	obj.Status.Routes = routes
 	meta.SetStatusCondition(&obj.Status.Conditions, metav1.Condition{Type: "Accepted", Status: status, Reason: reason, Message: message, ObservedGeneration: obj.Generation})
 	obj.Status.ObservedGeneration = obj.Generation
 	if reflect.DeepEqual(before, &obj.Status) {
 		return nil
 	}
 	return c.Status().Update(ctx, obj)
+}
+
+// unroutedNetworks are the IPv4 ranges a Connector never forwards to: its
+// own loopback, link-local (which holds cloud metadata services), multicast
+// and the reserved blocks. An advertised network may not overlap any of them.
+var unroutedNetworks = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+}
+
+func advertisedNetwork(value string) (netip.Prefix, error) {
+	network, err := netip.ParsePrefix(value)
+	switch {
+	case err != nil || !network.Addr().Is4():
+		return netip.Prefix{}, errors.New("must be an IPv4 CIDR")
+	case network != network.Masked():
+		return netip.Prefix{}, fmt.Errorf("must be masked: use %s", network.Masked())
+	}
+	for _, unrouted := range unroutedNetworks {
+		if network.Overlaps(unrouted) {
+			return netip.Prefix{}, fmt.Errorf("overlaps %s, which a Connector never forwards to", unrouted)
+		}
+	}
+	return network, nil
+}
+
+// advertisedRoute is the part of a binding's /96 that maps to network: the
+// /96 with the IPv4 address as its last 32 bits.
+func advertisedRoute(assigned, network netip.Prefix) netip.Prefix {
+	address := assigned.Addr().As16()
+	host := network.Addr().As4()
+	copy(address[12:], host[:])
+	return netip.PrefixFrom(netip.AddrFrom16(address), 96+network.Bits())
+}
+
+func advertisedRoutes(ctx context.Context, c client.Client, obj *connectv1alpha1.ConnectorAdvertisement, networks []netip.Prefix) ([]connectv1alpha1.AdvertisedRoute, error) {
+	var bindings connectv1alpha1.ConnectNetworkBindingList
+	if err := c.List(ctx, &bindings, client.InNamespace(obj.Namespace)); err != nil {
+		return nil, err
+	}
+	var routes []connectv1alpha1.AdvertisedRoute
+	for _, binding := range bindings.Items {
+		if binding.Spec.ConnectorRef != obj.Spec.ConnectorRef || binding.Status.NetworkPlan == nil {
+			continue
+		}
+		assigned, err := netip.ParsePrefix(binding.Status.NetworkPlan.ExpectedPrefix)
+		if err != nil || !assigned.Addr().Is6() || assigned.Addr().Is4In6() || assigned.Bits() != 96 || assigned != assigned.Masked() {
+			continue
+		}
+		for _, network := range networks {
+			routes = append(routes, connectv1alpha1.AdvertisedRoute{Network: network.String(), Binding: binding.Name, Prefix: advertisedRoute(assigned, network).String()})
+		}
+	}
+	sort.Slice(routes, func(i, j int) bool {
+		if routes[i].Binding != routes[j].Binding {
+			return routes[i].Binding < routes[j].Binding
+		}
+		return routes[i].Network < routes[j].Network
+	})
+	return routes, nil
 }
 
 type gatewayClassConfig struct {
