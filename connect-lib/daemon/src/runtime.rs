@@ -1942,6 +1942,9 @@ fn managed_connect_error(failure: crate::galactic_masque::AttemptFailure) -> Api
             "Galactic authorization was revoked or the VPC selector no longer matches",
         )
         .with_code("managed_authorization_revoked"),
+        AttemptFailure::UnavailableWithDelay(_) => {
+            managed_connect_error(AttemptFailure::HttpStatus(503))
+        }
         AttemptFailure::HttpStatus(status) if transient_status(status) => ApiError::new(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "Galactic managed-network capacity is temporarily unavailable",
