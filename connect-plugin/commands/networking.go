@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,6 +32,7 @@ type networkPlan struct {
 	ApprovalChanges []string                         `json:"approval_changes"`
 	HelperConfig    daemonservice.HelperApprovals    `json:"helper_config"`
 	ManagedApproval *daemonservice.InterfaceApproval `json:"managed_approval,omitempty"`
+	SiteApproval    *daemonservice.InterfaceApproval `json:"site_approval,omitempty"`
 	Binding         struct {
 		Peer            string        `json:"peer"`
 		Address         string        `json:"assigned_address"`
@@ -133,6 +135,16 @@ func writeNetworkApproval(out io.Writer, plan networkPlan, peer string) {
 			fmt.Fprintln(out, "Later compliant managed VPC joins will not ask for an administrator password.")
 		}
 		fmt.Fprintln(out, "  VPC firewall rules still control access to workloads.")
+		if site := plan.SiteApproval; site != nil {
+			fmt.Fprintln(out, "\nSite routing approval:")
+			fmt.Fprintf(out, "  Hosts on this network may send: %s\n", strings.Join(site.AdvertiseRoutes, ", "))
+			fmt.Fprintf(out, "  To networks behind other Connectors: %s\n", strings.Join(site.Routes, ", "))
+			fmt.Fprintln(out, "  This device becomes a router for them. Turn on IPv4 forwarding and")
+			fmt.Fprintln(out, "  route those networks to this device yourself; Connect changes neither.")
+			if plan.ApprovalAction == "replace" {
+				fmt.Fprintln(out, "  This replaces the site routing approval this device holds now.")
+			}
+		}
 		writeApprovalChange(out, plan)
 		return
 	}
@@ -205,8 +217,20 @@ func validateNetworkPlan(plan networkPlan, network string) error {
 		return fmt.Errorf("daemon returned an ambiguous networking approval plan")
 	}
 	if plan.ManagedGateway {
-		if len(plan.HelperConfig.Approvals) != 0 || plan.HelperConfig.ManagedPolicy == nil || plan.ManagedApproval == nil {
+		if plan.HelperConfig.ManagedPolicy == nil || plan.ManagedApproval == nil {
 			return fmt.Errorf("daemon returned an ambiguous managed networking policy")
+		}
+		// The only exact approval a managed plan may carry is the site
+		// router's, and only the one that is displayed.
+		switch {
+		case plan.SiteApproval == nil && len(plan.HelperConfig.Approvals) != 0,
+			plan.SiteApproval != nil && (len(plan.HelperConfig.Approvals) != 1 || !sameInterfaceApproval(plan.HelperConfig.Approvals[0], *plan.SiteApproval)):
+			return fmt.Errorf("daemon returned an approval that is not displayed; nothing was elevated")
+		}
+		if plan.SiteApproval != nil {
+			if err := validateSiteApproval(*plan.SiteApproval, plan.Binding.Interface, plan.Binding.MTU); err != nil {
+				return err
+			}
 		}
 		approval := *plan.ManagedApproval
 		if approval.InterfaceName != plan.Binding.Interface || approval.AssignedAddress != plan.Binding.Address || approval.PeerAddress != plan.Binding.PeerAddress || approval.MTU != plan.Binding.MTU || !slices.Equal(approval.Routes, plan.Binding.Routes) || len(approval.AdvertiseRoutes) != 0 {
@@ -222,6 +246,62 @@ func validateNetworkPlan(plan networkPlan, network string) error {
 		return fmt.Errorf("daemon approval differs from displayed attachment; nothing was elevated")
 	}
 	return nil
+}
+
+func sameInterfaceApproval(a, b daemonservice.InterfaceApproval) bool {
+	return a.InterfaceName == b.InterfaceName && a.AssignedAddress == b.AssignedAddress && a.PeerAddress == b.PeerAddress && a.MTU == b.MTU && slices.Equal(a.Routes, b.Routes) && slices.Equal(a.AdvertiseRoutes, b.AdvertiseRoutes)
+}
+
+// validateSiteApproval accepts only the IPv4 interface of a site router that
+// belongs to the displayed attachment: its name, the tunnel addresses, an MTU
+// that fits the attachment's, and IPv4 networks on both sides that do not
+// overlap. Everything the administrator approves is in the two lists shown.
+func validateSiteApproval(approval daemonservice.InterfaceApproval, attachment string, mtu uint16) error {
+	invalid := fmt.Errorf("daemon returned an invalid site routing approval; nothing was elevated")
+	// The helper would refuse anything else, but only after the password
+	// prompt. These are its rules, applied before elevating.
+	if !managedInterface.MatchString(attachment) || approval.InterfaceName != "ds"+strings.TrimPrefix(attachment, "dc") ||
+		approval.AssignedAddress != siteAddress.String() || approval.PeerAddress != sitePeer.String() ||
+		mtu < 1280 || mtu > 1500 || approval.MTU != mtu-20 ||
+		len(approval.Routes) == 0 || len(approval.AdvertiseRoutes) == 0 || len(approval.Routes)+len(approval.AdvertiseRoutes) > 32 {
+		return invalid
+	}
+	var networks []netip.Prefix
+	for _, value := range append(append([]string{}, approval.Routes...), approval.AdvertiseRoutes...) {
+		network, err := netip.ParsePrefix(value)
+		if err != nil || !network.Addr().Is4() || network != network.Masked() || network.Bits() < 8 ||
+			!unicastIPv4(network.Addr()) || !unicastIPv4(lastAddress(network)) ||
+			network.Overlaps(siteAddress) || network.Overlaps(sitePeer) {
+			return invalid
+		}
+		for _, other := range networks {
+			if other.Overlaps(network) {
+				return invalid
+			}
+		}
+		networks = append(networks, network)
+	}
+	return nil
+}
+
+var (
+	managedInterface = regexp.MustCompile(`^dc[0-9a-f]{10}$`)
+	siteAddress      = netip.MustParsePrefix("192.0.0.2/32")
+	sitePeer         = netip.MustParsePrefix("192.0.0.1/32")
+)
+
+// unicastIPv4 is the helper's rule for an address a route may start or end on.
+func unicastIPv4(address netip.Addr) bool {
+	first := address.As4()[0]
+	return first != 0 && first < 224 && !address.IsLoopback() && !address.IsLinkLocalUnicast()
+}
+
+func lastAddress(network netip.Prefix) netip.Addr {
+	bytes := network.Addr().As4()
+	for bit := network.Bits(); bit < 32; bit++ {
+		bytes[bit/8] |= 1 << (7 - bit%8)
+	}
+	return netip.AddrFrom4(bytes)
 }
 
 func shouldWaitForJoin(wait, noWait bool, network networkDisplay) bool {
@@ -322,7 +402,9 @@ func newJoin(opts *options) *cobra.Command {
 			}
 		}
 		join := func() (json.RawMessage, error) {
-			return client.Request(cmd.Context(), http.MethodPost, "/v1/networks", project, map[string]string{"network": args[0]})
+			// An interactive join is told about an approval the daemon would
+			// otherwise do without, such as a site router's.
+			return client.Request(cmd.Context(), http.MethodPost, "/v1/networks", project, map[string]any{"network": args[0], "interactive": guidedSetupEnabled(cmd, opts)})
 		}
 		var result json.RawMessage
 		if !upgrade {

@@ -169,3 +169,21 @@ func TestHelperActivationErrorsNameTheFailedStep(t *testing.T) {
 		t.Fatalf("error does not name the failed step: %v", err)
 	}
 }
+
+func TestManagedPlanReplacesOnlyASiteRoutingApproval(t *testing.T) {
+	policy := &ManagedPolicy{ClientOnly: true, AddressRanges: []string{"fc00::/7"}, RouteRanges: []string{"fc00::/7"}, MinimumRoutePrefix: 16, MinimumMTU: 1280, MaximumMTU: 1500, InterfacePrefix: "dc", InterfaceBehavior: "ephemeral_exclusive", MaximumActiveAttachments: 8, MaximumRoutesPerAttachment: 32, DenyConnectRouteOverlap: true}
+	site := InterfaceApproval{InterfaceName: "ds0123456789", AssignedAddress: "192.0.0.2/32", PeerAddress: "192.0.0.1/32", MTU: 1260, Routes: []string{"10.0.5.0/24"}, AdvertiseRoutes: []string{"192.168.1.0/24"}}
+	wider := site
+	wider.Routes = []string{"10.0.0.0/16"}
+	requested := HelperApprovals{AllowedUID: 501, Approvals: []InterfaceApproval{wider}, ManagedPolicy: policy}
+
+	merged, changed, err := mergeApprovals(HelperApprovals{AllowedUID: 501, Approvals: []InterfaceApproval{site}, ManagedPolicy: policy}, requested, true)
+	if err != nil || !changed || len(merged.Approvals) != 1 || merged.Approvals[0].Routes[0] != "10.0.0.0/16" {
+		t.Fatalf("site approval was not replaced: %+v changed=%v err=%v", merged, changed, err)
+	}
+
+	other := InterfaceApproval{InterfaceName: "ds0123456789", AssignedAddress: "fd60::10/128", PeerAddress: "fd60::1/128", MTU: 1280, Routes: []string{"fd20:27::/48"}}
+	if _, _, err := mergeApprovals(HelperApprovals{AllowedUID: 501, Approvals: []InterfaceApproval{other}, ManagedPolicy: policy}, requested, true); err == nil {
+		t.Fatal("a managed plan replaced an approval that is not a site routing approval")
+	}
+}

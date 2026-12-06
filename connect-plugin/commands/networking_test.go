@@ -372,6 +372,95 @@ func TestManagedPlanRequiresDisplayedExactPlanAndOneTimePolicy(t *testing.T) {
 	}
 }
 
+func TestManagedPlanCarriesOnlyTheDisplayedSiteApproval(t *testing.T) {
+	plan := networkPlan{Network: "vpc", ManagedGateway: true}
+	plan.Binding.Interface = "dc0123456789"
+	plan.Binding.Address = "fd60::10/128"
+	plan.Binding.PeerAddress = "fd60::1/128"
+	plan.Binding.MTU = 1280
+	plan.Binding.Routes = []string{"fd20:27::/48"}
+	plan.ManagedApproval = &daemonservice.InterfaceApproval{InterfaceName: plan.Binding.Interface, AssignedAddress: plan.Binding.Address, PeerAddress: plan.Binding.PeerAddress, MTU: plan.Binding.MTU, Routes: plan.Binding.Routes}
+	plan.HelperConfig.ManagedPolicy = &daemonservice.ManagedPolicy{ClientOnly: true}
+	site := daemonservice.InterfaceApproval{InterfaceName: "ds0123456789", AssignedAddress: "192.0.0.2/32", PeerAddress: "192.0.0.1/32", MTU: 1260, Routes: []string{"10.0.5.0/24"}, AdvertiseRoutes: []string{"192.168.1.0/24"}}
+	with := func(change func(*daemonservice.InterfaceApproval)) networkPlan {
+		displayed, approved := site, site
+		if change != nil {
+			change(&displayed)
+			change(&approved)
+		}
+		copied := plan
+		copied.SiteApproval = &displayed
+		copied.HelperConfig.Approvals = []daemonservice.InterfaceApproval{approved}
+		return copied
+	}
+	if err := validateNetworkPlan(with(nil), "vpc"); err != nil {
+		t.Fatal(err)
+	}
+
+	hidden := plan
+	hidden.HelperConfig.Approvals = []daemonservice.InterfaceApproval{site}
+	if validateNetworkPlan(hidden, "vpc") == nil {
+		t.Error("accepted an approval that is not displayed")
+	}
+	differing := with(nil)
+	differing.HelperConfig.Approvals[0].Routes = []string{"10.0.0.0/8"}
+	if validateNetworkPlan(differing, "vpc") == nil {
+		t.Error("accepted an approval that differs from the one displayed")
+	}
+	extra := with(nil)
+	extra.HelperConfig.Approvals = append(extra.HelperConfig.Approvals, daemonservice.InterfaceApproval{InterfaceName: "utun9"})
+	if validateNetworkPlan(extra, "vpc") == nil {
+		t.Error("accepted a second approval")
+	}
+	for name, change := range map[string]func(*daemonservice.InterfaceApproval){
+		"another interface":         func(a *daemonservice.InterfaceApproval) { a.InterfaceName = "ds9999999999" },
+		"another address":           func(a *daemonservice.InterfaceApproval) { a.AssignedAddress = "192.168.1.1/32" },
+		"another peer address":      func(a *daemonservice.InterfaceApproval) { a.PeerAddress = "10.0.5.1/32" },
+		"an MTU the VPC cannot fit": func(a *daemonservice.InterfaceApproval) { a.MTU = 1280 },
+		"no remote network":         func(a *daemonservice.InterfaceApproval) { a.Routes = nil },
+		"no local network":          func(a *daemonservice.InterfaceApproval) { a.AdvertiseRoutes = nil },
+		"an IPv6 route":             func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"fd20:27::/48"} },
+		"a default route":           func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"0.0.0.0/0"} },
+		"an unmasked network":       func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"10.0.5.1/24"} },
+		"overlapping sides":         func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"192.168.0.0/16"} },
+		"a loopback network":        func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"127.0.0.0/8"} },
+		"a multicast network":       func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"224.0.0.0/8"} },
+		"a link-local network":      func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"169.254.0.0/16"} },
+		"its own tunnel addresses":  func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"192.0.0.0/24"} },
+	} {
+		if validateNetworkPlan(with(change), "vpc") == nil {
+			t.Errorf("accepted a site approval with %s", name)
+		}
+	}
+
+	for name, change := range map[string]func(*networkPlan){
+		"an attachment that is not a managed interface": func(p *networkPlan) {
+			p.Binding.Interface, p.ManagedApproval.InterfaceName = "dc", "dc"
+			p.SiteApproval.InterfaceName, p.HelperConfig.Approvals[0].InterfaceName = "ds", "ds"
+		},
+		"an MTU no interface can have": func(p *networkPlan) {
+			p.Binding.MTU, p.ManagedApproval.MTU = 65535, 65535
+			p.SiteApproval.MTU, p.HelperConfig.Approvals[0].MTU = 65515, 65515
+		},
+	} {
+		changed := with(nil)
+		approval := *changed.ManagedApproval
+		changed.ManagedApproval = &approval
+		change(&changed)
+		if validateNetworkPlan(changed, "vpc") == nil {
+			t.Errorf("accepted a site approval for %s", name)
+		}
+	}
+
+	var output bytes.Buffer
+	writeNetworkApproval(&output, with(nil), "")
+	for _, shown := range []string{"Site routing approval:", "Hosts on this network may send: 192.168.1.0/24", "To networks behind other Connectors: 10.0.5.0/24", "IPv4 forwarding"} {
+		if !strings.Contains(output.String(), shown) {
+			t.Errorf("approval output lacks %q:\n%s", shown, output.String())
+		}
+	}
+}
+
 func TestNetworkApprovalShowsOnlyActionableAccess(t *testing.T) {
 	plan := networkPlan{}
 	plan.Network = "staging-vpc-mac"

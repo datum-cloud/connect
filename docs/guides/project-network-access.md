@@ -102,8 +102,8 @@ traffic policy lets reach this Connector can reach the advertised hosts.
 ## Connect two sites
 
 Hosts behind one Connector can open connections to hosts behind another, each
-using the other's ordinary IPv4 address. This is a preview and its setup is
-manual.
+using the other's ordinary IPv4 address. This is a preview, and part of its
+setup is manual.
 
 Take a site on `192.168.1.0/24` and a site on `10.0.5.0/24`, each with a
 Connector joined to the same network. For hosts of the first site to reach the
@@ -116,15 +116,21 @@ second:
    which names the hosts that may send, and `--site-networks 10.0.5.0/24`,
    which names where they may send. The environment variable for the second
    is `DATUM_CONNECT_SITE_NETWORKS`.
-3. An administrator of the first site's machine approves the site interface
-   in the networking helper's configuration, turns on IPv4 forwarding, and
-   lets forwarded traffic through the machine's firewall. Connect changes
-   neither setting.
-4. The first site's LAN routes `10.0.5.0/24` to the Connector machine, with
+3. Run `datumctl connect join` for the network in a terminal on the first
+   site's machine. It shows the site routing approval beside the VPC one and
+   asks for an administrator password. An attachment that is already joined
+   needs `leave` and `join` to ask. With both flags set, an interactive join
+   does not finish until the approval is given. A join from a script never
+   asks: the attachment comes up without site routing.
+4. An administrator of that machine turns on IPv4 forwarding and lets
+   forwarded traffic through its firewall. Connect changes neither setting.
+5. The first site's LAN routes `10.0.5.0/24` to the Connector machine, with
    a static route on the LAN router for example.
 
-The approval in step 3 is one entry in the helper's root-owned configuration.
-Its interface name is the attachment's, with `ds` in place of `dc`:
+The approval in step 3 names the networks on both sides and nothing else is
+approved with it. It is stored as one entry in the helper's root-owned
+configuration. Its interface name is the attachment's, with `ds` in place of
+`dc`:
 
 ```json
 {
@@ -137,13 +143,30 @@ Its interface name is the attachment's, with `ds` in place of `dc`:
 }
 ```
 
+The entry stays after `leave`, and after the flags are removed. It lets the
+daemon's user open that one interface and nothing else. To withdraw it, an
+administrator deletes the entry from `approvals.json` in
+`/var/lib/datum-connect-network-<uid>` (on macOS,
+`/Library/PrivilegedHelperTools/datum-connect-network-<uid>`) and restarts
+the helper. A join that changes the two lists replaces the entry and says so.
+
+Join offers no site routing approval when the helper would refuse it. The
+daemon logs a warning and the attachment comes up without site routing. That
+happens when:
+
+- A network in one list overlaps a network in the other, or covers
+  `192.0.0.1` or `192.0.0.2`.
+- A network is wider than `/8`, or the two lists name more than 32 networks.
+- Another network on this machine already holds a site routing approval.
+
 Do the same in the other direction for hosts of the second site to open
 connections to the first.
 
 `datumctl connect status` reports `site_networks`, the sites the attachment
 routes to now, and `site_error` when the interface could not be opened or has
-failed since. The rest of the attachment keeps working without it; leave and
-join the network again to restore site routing. A site is routed to within 30
+failed since, which includes an approval that was never given. The rest of
+the attachment keeps working without it; leave and join the network again in
+a terminal to restore site routing. A site is routed to within 30
 seconds of its advertisement being accepted.
 
 The limits of this preview:
@@ -158,7 +181,9 @@ The limits of this preview:
   Connector is deleted. A Connector that is offline keeps its networks.
 - Packets are at most 1260 bytes. Hosts learn this from the Connector machine
   when it forwards, which needs ICMP to pass between it and the hosts.
-- One attachment on a machine can route between sites at a time.
+- One network on a machine can route between sites. The site flags apply to
+  the whole daemon, and only the first network joined is offered the
+  approval.
 
 ## Leave the network
 

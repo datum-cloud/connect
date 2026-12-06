@@ -881,32 +881,77 @@ where
     })
 }
 
+/// The IPv4 interface of a site router: what the daemon asks the helper to
+/// open, and so what an administrator approves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiteInterface {
+    pub name: String,
+    pub address: connect_ip_adapter::IpNet,
+    pub peer_address: connect_ip_adapter::IpNet,
+    pub mtu: u16,
+    /// The other sites' networks, which the interface carries.
+    pub routes: Vec<connect_ip_adapter::IpNet>,
+    /// This site's networks, whose hosts send through it.
+    pub local: Vec<connect_ip_adapter::IpNet>,
+}
+
+impl SiteInterface {
+    pub fn new(
+        attachment_interface: &str,
+        local: &[ipnet::Ipv4Net],
+        permitted: &[ipnet::Ipv4Net],
+    ) -> Self {
+        use crate::site_router::{INTERFACE_ADDRESS, INTERFACE_PEER, SiteRouter};
+        use connect_ip_adapter::IpNet;
+        let networks = |networks: &[ipnet::Ipv4Net]| -> Vec<IpNet> {
+            networks.iter().copied().map(IpNet::V4).collect()
+        };
+        let host =
+            |address| IpNet::V4(ipnet::Ipv4Net::new(address, 32).expect("constant prefix length"));
+        Self {
+            // The attachment's interface is named `dc` and ten hex digits.
+            // The site interface keeps the digits, so the two are easy to
+            // pair.
+            name: match attachment_interface.strip_prefix("dc") {
+                Some(digits) => format!("ds{digits}"),
+                None => format!("ds{attachment_interface}"),
+            },
+            address: host(INTERFACE_ADDRESS),
+            peer_address: host(INTERFACE_PEER),
+            mtu: SiteRouter::interface_mtu(EFFECTIVE_MTU),
+            routes: networks(permitted),
+            local: networks(local),
+        }
+    }
+
+    /// The exact approval the helper must hold to open the interface.
+    #[cfg(unix)]
+    pub fn approval(&self) -> connect_ip_adapter::helper::Approval {
+        connect_ip_adapter::helper::Approval {
+            interface_name: self.name.clone(),
+            assigned_address: self.address,
+            peer_address: self.peer_address,
+            mtu: self.mtu,
+            routes: self.routes.clone(),
+            advertise_routes: self.local.clone(),
+        }
+    }
+}
+
 /// Opens the IPv4 interface of a site router, beside the attachment's own.
 async fn site_device(
     attachment_interface: &str,
     site: &Site,
     helper: Option<&std::path::Path>,
 ) -> std::io::Result<connect_ip_adapter::PacketDevice> {
-    use crate::site_router::{INTERFACE_ADDRESS, INTERFACE_PEER, SiteRouter};
-    use connect_ip_adapter::IpNet;
-    let networks = |networks: &[ipnet::Ipv4Net]| -> Vec<IpNet> {
-        networks.iter().copied().map(IpNet::V4).collect()
-    };
-    let host =
-        |address| IpNet::V4(ipnet::Ipv4Net::new(address, 32).expect("constant prefix length"));
-    // The attachment's interface is named `dc` and ten hex digits. The site
-    // interface keeps the digits, so the two are easy to pair.
-    let name = match attachment_interface.strip_prefix("dc") {
-        Some(digits) => format!("ds{digits}"),
-        None => format!("ds{attachment_interface}"),
-    };
+    let interface = SiteInterface::new(attachment_interface, &site.local, &site.permitted);
     connect_ip_adapter::PacketDevice::create_site(
-        &name,
-        host(INTERFACE_ADDRESS),
-        host(INTERFACE_PEER),
-        SiteRouter::interface_mtu(EFFECTIVE_MTU),
-        &networks(&site.permitted),
-        &networks(&site.local),
+        &interface.name,
+        interface.address,
+        interface.peer_address,
+        interface.mtu,
+        &interface.routes,
+        &interface.local,
         helper,
     )
     .await
@@ -2088,6 +2133,38 @@ mod tests {
         let packet = Bytes::from_static(&[0x60; 40]);
         let wire = encode_http_datagram(12, &packet);
         assert_eq!(decode_http_datagram(wire, 12).unwrap(), Some(packet));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_site_interface_asks_for_an_approval_the_helper_accepts() {
+        let interface = SiteInterface::new(
+            "dc0123456789",
+            &["192.168.1.0/24".parse().unwrap()],
+            &[
+                "10.0.5.0/24".parse().unwrap(),
+                "10.0.6.0/24".parse().unwrap(),
+            ],
+        );
+        let approval = interface.approval();
+        assert_eq!(
+            serde_json::to_value(&approval).unwrap(),
+            serde_json::json!({
+                "interface_name": "ds0123456789",
+                "assigned_address": "192.0.0.2/32",
+                "peer_address": "192.0.0.1/32",
+                "mtu": 1260,
+                "routes": ["10.0.5.0/24", "10.0.6.0/24"],
+                "advertise_routes": ["192.168.1.0/24"],
+            })
+        );
+        connect_ip_adapter::helper::Config {
+            allowed_uid: 501,
+            approvals: vec![approval],
+            managed_policy: Some(connect_ip_adapter::helper::ManagedPolicy::managed_vpc_default()),
+        }
+        .validate()
+        .unwrap();
     }
 
     #[test]

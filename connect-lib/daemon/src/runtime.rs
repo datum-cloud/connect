@@ -783,9 +783,59 @@ impl Control for RealControl {
                     routes: routes.clone(),
                     advertise_routes: vec![],
                 };
+                // A site router needs a second interface, which the managed
+                // policy does not cover: it gets an exact approval of its
+                // own, shown to the administrator with the rest.
+                let site_approval = (!self.site_networks.is_empty()
+                    && !self.forward_networks.is_empty())
+                .then(|| {
+                    crate::galactic_masque::SiteInterface::new(
+                        &interface_name,
+                        &self.forward_networks,
+                        &self.site_networks,
+                    )
+                    .approval()
+                });
+                // The site router is optional, so an approval the helper
+                // would refuse is left out instead of failing the join: the
+                // attachment comes up and reports the site router's error.
+                // The helper refuses networks that overlap, and a second
+                // attachment asking for the addresses the first one holds.
+                let site_approval = match site_approval {
+                    Some(approval) => {
+                        let mut approvals = match crate::networking::helper_socket() {
+                            Ok(socket) => connect_ip_adapter::helper::inspect(&socket)
+                                .await
+                                .map(|helper| helper.approvals)
+                                .unwrap_or_default(),
+                            Err(_) => Vec::new(),
+                        };
+                        approvals.retain(|held| held.interface_name != approval.interface_name);
+                        approvals.push(approval.clone());
+                        let merged = connect_ip_adapter::helper::Config {
+                            allowed_uid: unsafe { libc::geteuid() },
+                            approvals,
+                            managed_policy: Some(
+                                connect_ip_adapter::helper::ManagedPolicy::managed_vpc_default(),
+                            ),
+                        };
+                        match merged.validate() {
+                            Ok(()) => Some(approval),
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    network,
+                                    "site routing cannot be approved for this network and is left out of its setup"
+                                );
+                                None
+                            }
+                        }
+                    }
+                    None => None,
+                };
                 let config = connect_ip_adapter::helper::Config {
                     allowed_uid: unsafe { libc::geteuid() },
-                    approvals: vec![],
+                    approvals: site_approval.iter().cloned().collect(),
                     managed_policy: Some(
                         connect_ip_adapter::helper::ManagedPolicy::managed_vpc_default(),
                     ),
@@ -818,7 +868,8 @@ impl Control for RealControl {
                     },
                     "helper_socket": crate::networking::helper_socket()?,
                     "helper_config": config,
-                    "managed_approval": approval
+                    "managed_approval": approval,
+                    "site_approval": site_approval
                 })));
             }
             let endpoint_id = json_string(&status, "gatewayEndpointID")?;

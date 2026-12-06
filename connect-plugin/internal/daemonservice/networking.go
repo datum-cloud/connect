@@ -204,6 +204,12 @@ func mergeApprovals(existing, requested HelperApprovals, replace bool) (HelperAp
 		for i, current := range merged.Approvals {
 			if current.InterfaceName == incoming.InterfaceName {
 				if !sameApproval(current, incoming) {
+					// A managed plan replaces a site routing approval only
+					// with another: what the administrator is shown says
+					// nothing about an approval of some other kind.
+					if requested.ManagedPolicy != nil && (current.AssignedAddress != incoming.AssignedAddress || current.PeerAddress != incoming.PeerAddress) {
+						return HelperApprovals{}, false, fmt.Errorf("existing administrator approval %q is not a site routing approval; left unchanged", current.InterfaceName)
+					}
 					if !replace {
 						return HelperApprovals{}, false, fmt.Errorf("existing administrator approval %q differs; review the displayed routes and retry with --replace-helper-approval", current.InterfaceName)
 					}
