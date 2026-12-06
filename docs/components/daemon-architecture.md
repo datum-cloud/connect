@@ -131,12 +131,15 @@ the daemon:
   host. A client therefore sees a connection open and then close when the host
   is down or refuses the port.
 - A UDP reply too large for one packet to the client is dropped.
+- After a TCP connection closes, the same client address and port cannot
+  open a new one to the same host and port for about 13 seconds.
 
 Every peer in the VPC can send to the forwarder, and the stack library is not
 written for hostile input. The forwarder therefore checks each packet's
 addresses and TCP or UDP header before the stack sees it, lets the stack see
-one SYN per connection, keeps client resets from it, and closes finished
-connections in the stack itself. If any part of the forwarder stops, the
+one SYN per connection, lets only the right acknowledgement end a handshake,
+keeps client resets from it, and closes finished connections in the stack
+itself. If any part of the forwarder stops, the
 attachment fails and rejoins.
 
 ### Transport Policy

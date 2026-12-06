@@ -292,19 +292,14 @@ fn segment(packet: &[u8]) -> Option<Segment> {
     })
 }
 
-/// A bare segment from the client's side of `tuple`, for the stack only.
-fn forged(
-    (client, client_port, target, target_port): Tuple,
-    sequence: u32,
-    acknowledged: u32,
-    flags: u8,
-) -> Vec<u8> {
+/// A reset from the client's side of `tuple`, for the stack only, at the
+/// sequence number the stack expects next.
+fn reset((client, client_port, target, target_port): Tuple, sequence: u32) -> Vec<u8> {
     let mut tcp = Vec::with_capacity(20);
     tcp.extend_from_slice(&client_port.to_be_bytes());
     tcp.extend_from_slice(&target_port.to_be_bytes());
     tcp.extend_from_slice(&sequence.to_be_bytes());
-    tcp.extend_from_slice(&acknowledged.to_be_bytes());
-    tcp.extend_from_slice(&[0x50, flags, 0, 0, 0, 0, 0, 0]);
+    tcp.extend_from_slice(&[0, 0, 0, 0, 0x50, RST, 0, 0, 0, 0, 0, 0]);
     let mut sum = 0_u32;
     let mut add = |bytes: &[u8]| {
         for pair in bytes.chunks(2) {
@@ -330,8 +325,8 @@ struct Connection {
     /// Stops the task carrying the connection.
     stop: CancellationToken,
     opened: Instant,
-    /// The client has sent something after its SYN.
-    answered: bool,
+    /// The client has acknowledged the stack's SYN-ACK.
+    established: bool,
     /// Since when the forwarder is done with the connection.
     closing: Option<Instant>,
     /// The stack's own first sequence number, from its SYN-ACK.
@@ -345,10 +340,12 @@ struct Connection {
 
 /// Every TCP connection the stack holds. Left to itself the stack makes a
 /// socket for each SYN it is given, keeps one whose client went away for up
-/// to two hours, and never frees one that is reset during its handshake. So
-/// the forwarder decides which SYNs the stack sees, keeps client resets from
-/// it, and closes what it has finished with there itself. An entry leaves
-/// only once the stack has let go of the connection, which makes
+/// to two hours, and never frees one that is reset during its handshake. It
+/// also answers a wrong handshake acknowledgement with a reset while keeping
+/// the socket. So the forwarder decides which SYNs the stack sees, lets
+/// nothing but the right acknowledgement end a handshake, keeps client
+/// resets from it, and closes what it has finished with there itself. An
+/// entry leaves only once the stack has let go of the connection, which makes
 /// [`TCP_FLOWS`] a bound on the stack's sockets.
 #[derive(Default)]
 struct Connections(Mutex<HashMap<Tuple, Connection>>);
@@ -367,18 +364,30 @@ impl Connections {
         );
         let mut connections = self.0.lock().expect("connections lock");
         if segment.flags & (SYN | ACK) != SYN {
-            return match connections.get_mut(&tuple) {
-                Some(connection) if segment.flags & RST != 0 => {
-                    connection.stop.cancel();
-                    connection.closing.get_or_insert_with(Instant::now);
-                    Err("reset by the client")
-                }
-                Some(connection) => {
-                    connection.answered = true;
-                    Ok(())
-                }
-                None => Err("no such TCP connection"),
+            let Some(connection) = connections.get_mut(&tuple) else {
+                return Err("no such TCP connection");
             };
+            if segment.flags & RST != 0 {
+                connection.stop.cancel();
+                connection.closing.get_or_insert_with(Instant::now);
+                return Err("reset by the client");
+            }
+            if segment.flags & SYN != 0 {
+                return Err("SYN on an open TCP connection");
+            }
+            if !connection.established {
+                // Until the handshake is over, the stack sees only the
+                // segment that ends it.
+                let ends_handshake = segment.flags & ACK != 0
+                    && connection.expected == Some(segment.sequence)
+                    && connection.initial.map(|initial| initial.wrapping_add(1))
+                        == Some(segment.acknowledged);
+                if !ends_handshake {
+                    return Err("not the end of the TCP handshake");
+                }
+                connection.established = true;
+            }
+            return Ok(());
         }
         if connections.contains_key(&tuple) {
             return Err("repeated SYN");
@@ -399,7 +408,7 @@ impl Connections {
             Connection {
                 stop: parent.child_token(),
                 opened: Instant::now(),
-                answered: false,
+                established: false,
                 closing: None,
                 initial: None,
                 expected: None,
@@ -434,13 +443,15 @@ impl Connections {
             segment.source.1,
         );
         let mut connections = self.0.lock().expect("connections lock");
+        let Some(connection) = connections.get_mut(&tuple) else {
+            return;
+        };
         if segment.flags & RST != 0 {
-            if let Some(connection) = connections.remove(&tuple) {
-                connection.stop.cancel();
-            }
-        } else if let Some(connection) = connections.get_mut(&tuple)
-            && segment.flags & ACK != 0
-        {
+            // The stack gave up on the connection, but may still hold its
+            // socket. The entry stays until `sweep` has closed that too.
+            connection.stop.cancel();
+            connection.closing.get_or_insert_with(Instant::now);
+        } else if segment.flags & ACK != 0 {
             if segment.flags & SYN != 0 {
                 connection.initial = Some(segment.sequence);
             }
@@ -450,9 +461,11 @@ impl Connections {
     }
 
     /// Closes connections that stalled in the handshake or whose host is no
-    /// longer `allowed`, and returns the segments that make the stack drop
-    /// the ones the forwarder is done with: an acknowledgement of the stack's
-    /// SYN-ACK, so that the connection is past its handshake, then a reset.
+    /// longer `allowed`, and returns the resets that make the stack drop the
+    /// ones the forwarder is done with. A reset waits [`TCP_CLOSE_GRACE`]
+    /// after the connection's task was stopped: by then the task has dropped
+    /// its stream, which takes the stack's socket out of the handshake, where
+    /// a reset would leave it behind for good.
     fn sweep(&self, allowed: impl Fn(&Tuple) -> bool) -> Vec<Vec<u8>> {
         let now = Instant::now();
         let mut resets = Vec::new();
@@ -460,11 +473,11 @@ impl Connections {
             .lock()
             .expect("connections lock")
             .retain(|tuple, connection| {
-                let stalled = !connection.answered
+                let stalled = !connection.established
                     && now.duration_since(connection.opened) >= TCP_HANDSHAKE_TIMEOUT;
                 if connection.closing.is_none() && (stalled || !allowed(tuple)) {
                     connection.stop.cancel();
-                    connection.closing = Some(now.checked_sub(TCP_CLOSE_GRACE).unwrap_or(now));
+                    connection.closing = Some(now);
                 }
                 let Some(closing) = connection.closing else {
                     return true;
@@ -474,11 +487,10 @@ impl Connections {
                 }
                 // A reset the stack accepted is answered with silence. One it
                 // refused is answered with the number it wants, and goes again.
-                match (connection.initial, connection.expected) {
-                    (Some(initial), Some(expected)) if !connection.reset => {
+                match connection.expected {
+                    Some(expected) if !connection.reset => {
                         connection.reset = true;
-                        resets.push(forged(*tuple, expected, initial.wrapping_add(1), ACK));
-                        resets.push(forged(*tuple, expected, 0, RST));
+                        resets.push(reset(*tuple, expected));
                         true
                     }
                     _ => false,
@@ -713,11 +725,13 @@ impl LanRouter {
                     }
                     flows.insert(key, UdpFlow { id, datagrams });
                 }
-                let (flows, reply) = (flows.clone(), reply.clone());
+                let (flows, reply, networks) = (flows.clone(), reply.clone(), udp_networks.clone());
                 run(&udp_stopped, async move {
                     if !(refuse_local && local(target).await) {
                         udp_flow(target, queued, largest_reply, |data| {
-                            reply.try_send((data, mapped_target, client)).is_ok()
+                            // A withdrawn network takes its replies with it.
+                            networks.allows(*target.ip())
+                                && reply.try_send((data, mapped_target, client)).is_ok()
                         })
                         .await;
                     }
@@ -1411,39 +1425,33 @@ mod tests {
         let connections = Connections::default();
         let parent = CancellationToken::new();
         let host = mapped(prefix(), Ipv4Addr::new(192, 168, 1, 5));
-        let from_client = |source: Ipv6Addr, port: u16, flags: u8| Segment {
+        let from_client = |source: Ipv6Addr, port: u16, flags: u8, numbers: (u32, u32)| Segment {
             source: (source, port),
             destination: (host, 80),
-            sequence: 0,
-            acknowledged: 0,
+            sequence: numbers.0,
+            acknowledged: numbers.1,
             flags,
         };
         let other: Ipv6Addr = "fd20:0:4c::8:0:1".parse().unwrap();
+        let admit = |segment: Segment| connections.admit(&segment, &parent);
         for port in 0..TCP_FLOWS_PER_SOURCE as u16 {
-            assert_eq!(
-                connections.admit(&from_client(client(), port, SYN), &parent),
-                Ok(())
-            );
+            assert_eq!(admit(from_client(client(), port, SYN, (76, 0))), Ok(()));
         }
         assert_eq!(
-            connections.admit(&from_client(client(), 9000, SYN), &parent),
+            admit(from_client(client(), 9000, SYN, (76, 0))),
             Err("the source holds its share of TCP slots")
         );
         assert_eq!(
-            connections.admit(&from_client(client(), 0, SYN), &parent),
+            admit(from_client(client(), 0, SYN, (76, 0))),
             Err("repeated SYN")
         );
+        assert_eq!(admit(from_client(other, 1, SYN, (76, 0))), Ok(()));
         assert_eq!(
-            connections.admit(&from_client(other, 1, SYN), &parent),
-            Ok(())
-        );
-        assert_eq!(
-            connections.admit(&from_client(other, 2, ACK), &parent),
+            admit(from_client(other, 2, ACK, (77, 501))),
             Err("no such TCP connection")
         );
 
-        // The stack answered three SYNs. One client completed the handshake,
-        // one reset, and the rest stall.
+        // The stack answered four SYNs: it starts at 500 and expects 77.
         let from_stack = |port: u16, flags: u8, acknowledged: u32| Segment {
             source: (host, 80),
             destination: (client(), port),
@@ -1451,62 +1459,134 @@ mod tests {
             acknowledged,
             flags,
         };
-        for port in 0..3 {
+        for port in 0..4 {
             connections.sent(&from_stack(port, SYN | ACK, 77));
         }
+        // Only the acknowledgement of that SYN-ACK ends a handshake. Anything
+        // else would have the stack reset the client and keep the socket.
+        let unfinished = Err("not the end of the TCP handshake");
+        assert_eq!(admit(from_client(client(), 0, ACK, (77, 508))), unfinished);
+        assert_eq!(admit(from_client(client(), 0, ACK, (78, 501))), unfinished);
+        assert_eq!(admit(from_client(client(), 0, 0, (77, 501))), unfinished);
         assert_eq!(
-            connections.admit(&from_client(client(), 0, ACK), &parent),
-            Ok(())
+            admit(from_client(client(), 5, ACK, (77, 501))),
+            unfinished,
+            "no SYN-ACK yet"
         );
+        assert_eq!(
+            admit(from_client(client(), 0, SYN | ACK, (77, 501))),
+            Err("SYN on an open TCP connection")
+        );
+        assert_eq!(admit(from_client(client(), 0, ACK, (77, 501))), Ok(()));
+        assert_eq!(
+            admit(from_client(client(), 0, ACK, (90, 600))),
+            Ok(()),
+            "established"
+        );
+
+        // One client resets, and the stack resets another. Neither entry
+        // leaves before the stack's socket has been closed.
         let reset_by_client = connections.stop_token(&(client(), 2, host, 80)).unwrap();
         assert_eq!(
-            connections.admit(&from_client(client(), 2, RST), &parent),
+            admit(from_client(client(), 2, RST, (77, 0))),
             Err("reset by the client")
         );
         assert!(reset_by_client.is_cancelled());
+        let reset_by_stack = connections.stop_token(&(client(), 3, host, 80)).unwrap();
+        connections.sent(&from_stack(3, RST, 0));
+        assert!(reset_by_stack.is_cancelled());
+        assert_eq!(connections.len(), TCP_FLOWS_PER_SOURCE + 1);
         assert!(
             connections.sweep(|_| true).is_empty(),
             "closing has a grace period"
         );
 
-        let stalled = connections.stop_token(&(client(), 1, host, 80)).unwrap();
-        tokio::time::advance(TCP_HANDSHAKE_TIMEOUT).await;
+        tokio::time::advance(TCP_CLOSE_GRACE).await;
         let closing = connections.sweep(|_| true);
-        assert_eq!(
-            closing.len(),
-            4,
-            "an ACK and a RST for each connection the stack answered"
-        );
-        assert!(stalled.is_cancelled());
-        for pair in closing.chunks(2) {
-            assert_eq!((pair[0][53], pair[1][53]), (ACK, RST));
-            assert_eq!(
-                &pair[0][44..52],
-                &[77_u32.to_be_bytes(), 501_u32.to_be_bytes()].concat()[..]
-            );
-            assert_eq!(&pair[1][44..48], &77_u32.to_be_bytes());
-            for packet in pair {
-                assert_eq!(checksum(client(), host, TCP, &packet[40..]), 0);
-            }
+        assert_eq!(closing.len(), 2);
+        for packet in &closing {
+            assert_eq!(packet[53], RST);
+            assert_eq!(&packet[44..48], &77_u32.to_be_bytes());
+            assert_eq!(checksum(client(), host, TCP, &packet[40..]), 0);
         }
-        // Stalled connections the stack never answered are simply forgotten.
-        assert_eq!(connections.len(), 3);
         assert!(connections.sweep(|_| true).is_empty());
         assert_eq!(
             connections.len(),
-            1,
+            TCP_FLOWS_PER_SOURCE - 1,
             "silence after a reset releases the slot"
         );
 
+        // Every handshake still open stalls, and waits out the grace period
+        // so that its task has let go of the stream before the reset.
+        let stalled = connections.stop_token(&(client(), 1, host, 80)).unwrap();
+        tokio::time::advance(TCP_HANDSHAKE_TIMEOUT).await;
+        assert!(connections.sweep(|_| true).is_empty());
+        assert!(stalled.is_cancelled());
+        tokio::time::advance(TCP_CLOSE_GRACE).await;
+        assert_eq!(
+            connections.sweep(|_| true).len(),
+            1,
+            "the one the stack answered"
+        );
+        // Stalled connections the stack never answered are simply forgotten.
+        assert_eq!(connections.len(), 2);
+        assert!(connections.sweep(|_| true).is_empty());
+        assert_eq!(connections.len(), 1, "the established connection");
+
         // A withdrawn network closes what is still open.
-        assert_eq!(connections.sweep(|_| false).len(), 2);
+        assert!(connections.sweep(|_| false).is_empty());
+        tokio::time::advance(TCP_CLOSE_GRACE).await;
+        assert_eq!(connections.sweep(|_| false).len(), 1);
         // The stack answers a reset it refused, and the reset goes again.
         connections.sent(&from_stack(0, ACK, 99));
         let again = connections.sweep(|_| false);
-        assert_eq!(&again[1][44..48], &99_u32.to_be_bytes());
-        // The stack's own reset releases the slot at once.
-        connections.sent(&from_stack(0, RST, 0));
+        assert_eq!(&again[0][44..48], &99_u32.to_be_bytes());
+        assert!(connections.sweep(|_| false).is_empty());
         assert_eq!(connections.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_handshake_acknowledgement_never_reaches_the_stack() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (mut router, cancel) = loopback_router(&["127.0.0.0/8"]);
+        let (us, them) = (
+            (client(), 4000),
+            (mapped(prefix(), Ipv4Addr::LOCALHOST), port),
+        );
+        router.offer(tcp(us, them, 1000, 0, SYN, b""));
+        let accepted = next(&mut router).await;
+        let theirs = u32::from_be_bytes(accepted[44..48].try_into().unwrap());
+
+        // Given this acknowledgement the stack would reset the client and
+        // keep its socket, with nothing left here to close it.
+        router.offer(tcp(us, them, 1001, theirs.wrapping_add(8), ACK, b""));
+        let reset = tokio::time::timeout(Duration::from_millis(1500), async {
+            loop {
+                let packet = router.next().await.expect("the forwarder stopped");
+                if packet[53] & RST != 0 {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(reset.is_err(), "the stack saw the wrong acknowledgement");
+        assert_eq!(router.dropped().load(Ordering::Relaxed), 1);
+        assert_eq!(router.connections.len(), 1);
+
+        // The right one still completes the handshake and carries data.
+        router.offer(tcp(us, them, 1001, theirs.wrapping_add(1), 0x18, b"hello"));
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buffer = [0_u8; 5];
+        tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut buffer))
+            .await
+            .expect("the data never reached the host")
+            .unwrap();
+        assert_eq!(&buffer, b"hello");
+        cancel.cancel();
     }
 
     #[tokio::test]
