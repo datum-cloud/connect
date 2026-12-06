@@ -136,11 +136,11 @@ the daemon:
 
 Every peer in the VPC can send to the forwarder, and the stack library is not
 written for hostile input. The forwarder therefore checks each packet's
-addresses and TCP or UDP header before the stack sees it, lets the stack see
-one SYN per connection, lets only the right acknowledgement end a handshake, contacts the LAN host
-only once that handshake is over,
-keeps client resets from it, and closes finished connections in the stack
-itself. If any part of the forwarder stops, the
+addresses and checksum, and passes on only what the stack's own parser
+takes. It lets the stack see one SYN per connection, lets only the right
+acknowledgement end a handshake, contacts the LAN host only once that
+handshake is over, keeps client resets from the stack, and closes finished
+connections in the stack itself. If any part of the forwarder stops, the
 attachment fails and rejoins.
 
 ### Transport Policy

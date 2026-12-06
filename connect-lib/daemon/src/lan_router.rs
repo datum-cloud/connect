@@ -236,6 +236,11 @@ impl Plan {
         if folded_sum(&source, &destination, packet[6], &packet[IPV6_HEADER..]) != 0xffff {
             return Err("wrong TCP or UDP checksum");
         }
+        // Nor one it drops for any other reason, such as a malformed TCP
+        // option or a port of zero. The stack's own parser decides that.
+        if !stack_parses(packet, source, destination) {
+            return Err("the stack would not take the packet");
+        }
         if self.prefix.contains(&source) || !self.routes.iter().any(|route| route.contains(&source))
         {
             return Err("source outside the VPC routes");
@@ -316,6 +321,33 @@ fn folded_sum(source: &Ipv6Addr, destination: &Ipv6Addr, protocol: u8, body: &[u
         sum = (sum & 0xffff) + (sum >> 16);
     }
     sum as u16
+}
+
+/// Whether the stack's parser takes a TCP or UDP packet. A segment it drops
+/// changes nothing in the stack, so it must change nothing here either.
+fn stack_parses(packet: &[u8], source: Ipv6Addr, destination: Ipv6Addr) -> bool {
+    use netstack_smoltcp::smoltcp::{
+        phy::ChecksumCapabilities,
+        wire::{IpAddress, Ipv6Packet, Ipv6Repr, TcpPacket, TcpRepr, UdpPacket, UdpRepr},
+    };
+    let Ok(ip) = Ipv6Packet::new_checked(packet) else {
+        return false;
+    };
+    if Ipv6Repr::parse(&ip).is_err() {
+        return false;
+    }
+    let (source, destination) = (IpAddress::Ipv6(source), IpAddress::Ipv6(destination));
+    let checksums = ChecksumCapabilities::default();
+    let body = &packet[IPV6_HEADER..];
+    match packet[6] {
+        TCP => TcpPacket::new_checked(body)
+            .and_then(|tcp| TcpRepr::parse(&tcp, &source, &destination, &checksums))
+            .is_ok(),
+        UDP => UdpPacket::new_checked(body)
+            .and_then(|udp| UdpRepr::parse(&udp, &source, &destination, &checksums))
+            .is_ok(),
+        _ => false,
+    }
 }
 
 /// A reset from the client's side of `tuple`, for the stack only, at the
@@ -1357,6 +1389,25 @@ mod tests {
         let mut datagram = udp((client(), 4000), (host, 53), b"abcd").to_vec();
         datagram[46..48].copy_from_slice(&[0, 0]);
         assert_eq!(refused(Bytes::from(datagram)), wrong);
+
+        // So would it drop a malformed option, a port of zero, or flags that
+        // do not go together, whatever the checksum says.
+        let unparsed = Err("the stack would not take the packet");
+        let with = |ports: (u16, u16), flags: u8, options: &[u8]| {
+            let mut body = ports.0.to_be_bytes().to_vec();
+            body.extend_from_slice(&ports.1.to_be_bytes());
+            body.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0]);
+            body.push(((20 + options.len()) as u8 / 4) << 4);
+            body.extend_from_slice(&[flags, 0xff, 0xff, 0, 0, 0, 0]);
+            body.extend_from_slice(options);
+            ipv6(client(), host, TCP, body, 16)
+        };
+        assert!(refused(with((4000, 80), ACK, &[1, 1, 1, 1])).is_ok());
+        assert_eq!(refused(with((4000, 80), ACK, &[2, 3, 0, 0])), unparsed);
+        assert_eq!(refused(with((4000, 80), ACK, &[8, 10, 0, 0])), unparsed);
+        assert_eq!(refused(with((0, 80), ACK, &[])), unparsed);
+        assert_eq!(refused(with((4000, 0), ACK, &[])), unparsed);
+        assert_eq!(refused(with((4000, 80), SYN | 0x01, &[])), unparsed);
     }
 
     #[tokio::test]
@@ -1437,7 +1488,18 @@ mod tests {
             (mapped(prefix(), Ipv4Addr::LOCALHOST), port),
         );
         router.offer(tcp(us, them, 1000, 0, SYN, b""));
-        assert_eq!(next(&mut router).await[53] & 0x12, 0x12);
+        let accepted = next(&mut router).await;
+        assert_eq!(accepted[53] & 0x12, 0x12);
+
+        // An acknowledgement the stack drops, here for a malformed option,
+        // does not count as the end of the handshake either.
+        let mut body = us.1.to_be_bytes().to_vec();
+        body.extend_from_slice(&them.1.to_be_bytes());
+        body.extend_from_slice(&1001_u32.to_be_bytes());
+        let theirs = u32::from_be_bytes(accepted[44..48].try_into().unwrap()).wrapping_add(1);
+        body.extend_from_slice(&theirs.to_be_bytes());
+        body.extend_from_slice(&[0x60, ACK, 0xff, 0xff, 0, 0, 0, 0, 2, 3, 0, 0]);
+        router.offer(ipv6(us.0, them.0, TCP, body, 16));
 
         // The table lets go only once the stack has. After that the stack
         // must stay silent instead of sending its SYN-ACK or a FIN again.
