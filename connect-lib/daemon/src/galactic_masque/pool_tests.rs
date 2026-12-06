@@ -267,7 +267,7 @@ async fn verify_pool(
     let first = open(&pool, protocol, &descriptor(&authority, 1))
         .await
         .unwrap();
-    let second = open(&pool, protocol, &descriptor(&authority, 2))
+    let mut second = open(&pool, protocol, &descriptor(&authority, 2))
         .await
         .unwrap();
     assert_eq!(identity(&first), identity(&second));
@@ -310,6 +310,20 @@ async fn verify_pool(
         .unwrap();
     assert_eq!(identity(&second), identity(&refreshed));
     second.cancel();
+    if let ManagedSession::H3(session) = &mut second {
+        tokio::time::timeout(std::time::Duration::from_secs(3), &mut session.worker)
+            .await
+            .expect("cancelled H3 worker did not exit")
+            .expect("cancelled H3 worker panicked");
+        assert!(
+            !session
+                .transport
+                .datagrams
+                .lock()
+                .await
+                .contains_key(&session.stream_id)
+        );
+    }
     drop(second);
     exchange(&refreshed, 2).await;
     assert_eq!(accepts.load(Ordering::SeqCst), 2);

@@ -471,6 +471,8 @@ const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// A live RFC 9484 HTTP/3 association. The credential is consumed while the
 /// request is built and is never retained in diagnostics.
 pub struct H3Session {
+    #[cfg(test)]
+    worker: JoinHandle<()>,
     pub observed: ObservedProviderPlan,
     stream_id: u64,
     transport: Arc<H3Transport>,
@@ -1541,7 +1543,7 @@ async fn open_h3(
     let task_advertised = advertised.clone();
     let (outgoing, mut packets_to_provider) = mpsc::channel::<Bytes>(64);
     let (packets_from_provider, incoming) = mpsc::channel::<Bytes>(64);
-    tokio::spawn(async move {
+    let _worker = tokio::spawn(async move {
         let refresh = session_expiry(session_lifetime);
         tokio::pin!(refresh);
         loop {
@@ -1570,11 +1572,13 @@ async fn open_h3(
         }
         task_cancel.cancel();
         destinations.lock().await.remove(&stream_id);
-        stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
         stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        drop(stream);
     });
 
     Ok(H3Session {
+        #[cfg(test)]
+        worker: _worker,
         observed: ObservedProviderPlan {
             assigned,
             advertised,
