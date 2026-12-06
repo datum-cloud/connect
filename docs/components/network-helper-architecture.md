@@ -59,7 +59,7 @@ Direct-peer and router approvals fix:
 
 - interface name or label;
 - assigned host address and remote peer address;
-- MTU between 1280 and 1500;
+- MTU between 1280 and 1500, or between 576 and 1500 for an IPv4 interface;
 - installed routes;
 - any explicitly advertised router prefixes.
 

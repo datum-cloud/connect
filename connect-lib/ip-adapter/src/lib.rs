@@ -88,6 +88,52 @@ impl PacketDevice {
             .map(Self::Native)
     }
 
+    /// Create the IPv4 device of a site router. `routes` are the other
+    /// sites' networks, which the device carries; `local` are this site's
+    /// own, whose hosts send through it. The helper opens it only against an
+    /// exact administrator approval naming both.
+    pub async fn create_site(
+        name: &str,
+        address: IpNet,
+        peer_address: IpNet,
+        mtu: u16,
+        routes: &[IpNet],
+        local: &[IpNet],
+        helper: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        #[cfg(not(unix))]
+        let _ = (peer_address, local);
+
+        validate(name, address, mtu, routes)?;
+        if let Some(socket) = helper {
+            #[cfg(unix)]
+            return helper::Client::connect_approved(
+                socket,
+                helper::Approval {
+                    interface_name: name.into(),
+                    assigned_address: address,
+                    peer_address,
+                    mtu,
+                    routes: routes.to_vec(),
+                    advertise_routes: local.to_vec(),
+                },
+            )
+            .await
+            .map(Self::Helper);
+            #[cfg(not(unix))]
+            {
+                let _ = socket;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "The networking helper currently supports Unix only",
+                ));
+            }
+        }
+        Tun::create(name, address, mtu, routes)
+            .await
+            .map(Self::Native)
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::Native(tun) => tun.name(),
@@ -249,8 +295,13 @@ pub fn validate(name: &str, address: IpNet, mtu: u16, routes: &[IpNet]) -> io::R
             "TUN address must be a unicast IPv4 /32 or global/ULA IPv6 /128 address",
         ));
     }
-    if !(1280..=1500).contains(&mtu) {
-        return Err(invalid("TUN MTU must be between 1280 and 1500"));
+    // IPv6 needs 1280 on every link. An IPv4 interface whose packets are
+    // carried inside IPv6 has to be smaller than the link that carries them.
+    let smallest = if address.addr().is_ipv4() { 576 } else { 1280 };
+    if !(smallest..=1500).contains(&mtu) {
+        return Err(invalid(
+            "TUN MTU must be between 1280 and 1500, or between 576 and 1500 for IPv4",
+        ));
     }
     if routes.len() > 64 {
         return Err(invalid("at most 64 TUN routes are allowed"));

@@ -478,6 +478,25 @@ pub struct ManagedAttachment {
     failure: Arc<Mutex<Option<String>>>,
     forwarded_networks: Option<crate::lan_router::Networks>,
     forwarder_dropped: Option<Arc<std::sync::atomic::AtomicU64>>,
+    site: Option<SiteStatus>,
+}
+
+/// The other sites an attachment routes this site's hosts to.
+#[derive(Clone, Debug)]
+pub struct Site {
+    /// This site's networks, whose hosts may send.
+    pub local: Vec<ipnet::Ipv4Net>,
+    /// The networks the operator permits sending to. The interface carries
+    /// all of them; packets go only to those another Connector advertises.
+    pub permitted: Vec<ipnet::Ipv4Net>,
+    pub remotes: crate::site_router::Remotes,
+}
+
+struct SiteStatus {
+    interface_name: Option<String>,
+    remotes: crate::site_router::Remotes,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+    error: Option<String>,
 }
 
 impl ManagedAttachment {
@@ -510,6 +529,10 @@ impl ManagedAttachment {
             "last_error": self.failure.lock().await.clone(),
             "forwarded_networks": self.forwarded_networks.as_ref().map(crate::lan_router::Networks::list).unwrap_or_default(),
             "forwarder_packets_dropped": self.forwarder_dropped.as_ref().map_or(0, |dropped| dropped.load(Ordering::Relaxed)),
+            "site_interface_name": self.site.as_ref().and_then(|site| site.interface_name.clone()),
+            "site_networks": self.site.as_ref().map(|site| site.remotes.list()).unwrap_or_default(),
+            "site_packets_dropped": self.site.as_ref().map_or(0, |site| site.dropped.load(Ordering::Relaxed)),
+            "site_error": self.site.as_ref().and_then(|site| site.error.clone()),
         })
     }
 
@@ -531,6 +554,7 @@ pub async fn activate<F, R>(
     helper: Option<&std::path::Path>,
     rejoin: Arc<tokio::sync::Notify>,
     forwarded: Option<crate::lan_router::Networks>,
+    site: Option<Site>,
     renew: F,
 ) -> Result<ManagedAttachment, crate::error::ApiError>
 where
@@ -619,6 +643,41 @@ where
         ),
         None => None,
     };
+    // Hosts of this site reach other sites through a second, IPv4 interface.
+    // Without it the attachment still works in every other way, so a
+    // failure to open it is reported and not fatal.
+    let site_dropped = Arc::new(AtomicU64::new(0));
+    let (mut site_router, site_tun, site_status) = match site {
+        Some(site) => {
+            let status = |interface_name, error| SiteStatus {
+                interface_name,
+                remotes: site.remotes.clone(),
+                dropped: site_dropped.clone(),
+                error,
+            };
+            match site_device(interface_name, &site, helper).await {
+                Ok(device) => {
+                    let name = device.name().to_owned();
+                    tracing::info!(project, network, interface = %name, local = ?site.local, permitted = ?site.permitted, "site routing started");
+                    (
+                        Some(crate::site_router::SiteRouter::new(
+                            verified.prefix,
+                            site.local.clone(),
+                            site.remotes.clone(),
+                            EFFECTIVE_MTU,
+                        )),
+                        Some(device),
+                        Some(status(Some(name), None)),
+                    )
+                }
+                Err(error) => {
+                    tracing::warn!(project, network, %error, "could not open the site interface; hosts of this site cannot reach other sites");
+                    (None, None, Some(status(None, Some(error.to_string()))))
+                }
+            }
+        }
+        None => (None, None, None),
+    };
     let forwarded_networks = lan.as_ref().map(|router| router.networks().clone());
     let forwarder_dropped = lan.as_ref().map(crate::lan_router::LanRouter::dropped);
     let task_cancel = attachment_cancel.clone();
@@ -636,8 +695,10 @@ where
     let task_received = received.clone();
     let failure = Arc::new(Mutex::new(None));
     let task_failure = failure.clone();
+    let task_site_dropped = site_dropped;
     let task = tokio::spawn(async move {
         let mut buffer = vec![0u8; usize::from(EFFECTIVE_MTU)];
+        let mut site_buffer = vec![0u8; usize::from(EFFECTIVE_MTU)];
         loop {
             let forward = async {
                 loop {
@@ -649,6 +710,19 @@ where
                                 break;
                             };
                             if destination(&packet) != Some(host_address) {
+                                // An answer to a flow a host of this site
+                                // opened goes back to that host. Anything
+                                // else is for the forwarder.
+                                if let (Some(router), Some(device)) = (site_router.as_mut(), site_tun.as_ref())
+                                    && let Some(answer) = router.inbound(&packet)
+                                {
+                                    if let Err(error) = device.write_packet(&answer).await {
+                                        *task_failure.lock().await = Some(format!("write to site interface: {error}"));
+                                        break;
+                                    }
+                                    task_received.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
                                 if let Some(router) = lan.as_ref().filter(|router| router.wants(&packet)) {
                                     router.offer(packet);
                                     task_received.fetch_add(1, Ordering::Relaxed);
@@ -671,6 +745,34 @@ where
                                 break;
                             }
                             task_sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                        packet = read_site(site_tun.as_ref(), &mut site_buffer) => {
+                            let length = match packet {
+                                Ok(length) if length > 0 => length,
+                                Ok(_) => {
+                                    *task_failure.lock().await = Some("site interface closed".into());
+                                    break;
+                                }
+                                Err(error) => {
+                                    *task_failure.lock().await = Some(format!("read from site interface: {error}"));
+                                    break;
+                                }
+                            };
+                            let Some(router) = site_router.as_mut() else { continue };
+                            match router.outbound(&site_buffer[..length]) {
+                                Ok(packet) => {
+                                    if task_session.send(packet).await.is_err() {
+                                        *task_failure.lock().await = Some("Galactic CONNECT-IP packet transport ended".into());
+                                        break;
+                                    }
+                                    task_sent.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(reason) => {
+                                    if task_site_dropped.fetch_add(1, Ordering::Relaxed).is_multiple_of(1024) {
+                                        tracing::debug!(reason, "site router dropped a packet");
+                                    }
+                                }
+                            }
                         }
                         packet = tun.read_packet(&mut buffer) => {
                             let length = match packet {
@@ -761,7 +863,49 @@ where
         failure,
         forwarded_networks,
         forwarder_dropped,
+        site: site_status,
     })
+}
+
+/// Opens the IPv4 interface of a site router, beside the attachment's own.
+async fn site_device(
+    attachment_interface: &str,
+    site: &Site,
+    helper: Option<&std::path::Path>,
+) -> std::io::Result<connect_ip_adapter::PacketDevice> {
+    use crate::site_router::{INTERFACE_ADDRESS, INTERFACE_PEER, SiteRouter};
+    use connect_ip_adapter::IpNet;
+    let networks = |networks: &[ipnet::Ipv4Net]| -> Vec<IpNet> {
+        networks.iter().copied().map(IpNet::V4).collect()
+    };
+    let host =
+        |address| IpNet::V4(ipnet::Ipv4Net::new(address, 32).expect("constant prefix length"));
+    // The attachment's interface is named `dc` and ten hex digits. The site
+    // interface keeps the digits, so the two are easy to pair.
+    let name = match attachment_interface.strip_prefix("dc") {
+        Some(digits) => format!("ds{digits}"),
+        None => format!("ds{attachment_interface}"),
+    };
+    connect_ip_adapter::PacketDevice::create_site(
+        &name,
+        host(INTERFACE_ADDRESS),
+        host(INTERFACE_PEER),
+        SiteRouter::interface_mtu(EFFECTIVE_MTU),
+        &networks(&site.permitted),
+        &networks(&site.local),
+        helper,
+    )
+    .await
+}
+
+async fn read_site(
+    device: Option<&connect_ip_adapter::PacketDevice>,
+    buffer: &mut [u8],
+) -> std::io::Result<usize> {
+    match device {
+        Some(device) => device.read_packet(buffer).await,
+        None => std::future::pending().await,
+    }
 }
 
 fn destination(packet: &[u8]) -> Option<Ipv6Addr> {

@@ -260,12 +260,10 @@ impl Config {
         let mut names = HashSet::new();
         let mut addresses = HashSet::new();
         for approval in &self.approvals {
-            if (!approval.routes.is_empty() && !approval.advertise_routes.is_empty())
-                || approval.routes.len() + approval.advertise_routes.len() > 32
-            {
-                return Err(invalid(
-                    "approve at most 32 prefixes on only one side of a peer attachment",
-                ));
+            // A site router has prefixes on both sides: its own LAN's and
+            // the other sites'. The overlap check below keeps them apart.
+            if approval.routes.len() + approval.advertise_routes.len() > 32 {
+                return Err(invalid("approve at most 32 prefixes for an attachment"));
             }
             let subnet_routes: Vec<_> = approval
                 .routes
@@ -1012,6 +1010,49 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+    #[test]
+    fn a_site_approval_carries_only_its_own_hosts_to_the_other_sites() {
+        let site = Approval {
+            interface_name: "ds0123456789".into(),
+            assigned_address: "192.0.0.2/32".parse().unwrap(),
+            peer_address: "192.0.0.1/32".parse().unwrap(),
+            mtu: 1260,
+            routes: vec!["10.0.5.0/24".parse().unwrap()],
+            advertise_routes: vec!["192.168.1.0/24".parse().unwrap()],
+        };
+        let config = |approval: &Approval| Config {
+            allowed_uid: 501,
+            approvals: vec![approval.clone()],
+            managed_policy: None,
+        };
+        config(&site).validate().unwrap();
+        let mut overlapping = site.clone();
+        overlapping.routes = vec!["192.168.0.0/16".parse().unwrap()];
+        assert!(config(&overlapping).validate().is_err());
+        let mut small = site.clone();
+        small.mtu = 575;
+        assert!(config(&small).validate().is_err());
+
+        let mut packet = vec![0; 40];
+        packet[0] = 0x45;
+        packet[3] = 40;
+        packet[8] = 64;
+        packet[9] = 6;
+        packet[12..16].copy_from_slice(&[192, 168, 1, 10]);
+        packet[16..20].copy_from_slice(&[10, 0, 5, 20]);
+        assert!(site.packet_allowed(&packet, true));
+        assert!(!site.packet_allowed(&packet, false));
+        let mut answer = packet.clone();
+        answer[12..16].copy_from_slice(&[10, 0, 5, 20]);
+        answer[16..20].copy_from_slice(&[192, 168, 1, 10]);
+        assert!(site.packet_allowed(&answer, false));
+        // A host outside the site, and a destination outside the other sites.
+        packet[14] = 2;
+        assert!(!site.packet_allowed(&packet, true));
+        packet[14] = 1;
+        packet[18] = 6;
+        assert!(!site.packet_allowed(&packet, true));
     }
     #[test]
     fn managed_policy_is_client_only_and_bounded() {

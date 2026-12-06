@@ -143,6 +143,38 @@ handshake is over, keeps client resets from the stack, and closes finished
 connections in the stack itself. If any part of the forwarder stops, the
 attachment fails and rejoins.
 
+### Site Router
+
+`site_router` carries connections that hosts behind this Connector open to
+hosts behind another. It runs only when the operator names both ends:
+`--forward-networks` for the hosts of this site that may send, and
+`--site-networks` for the networks elsewhere they may send to.
+
+The attachment then opens a second interface, for IPv4, that carries the
+permitted site networks. The LAN routes those networks to the machine and the
+kernel forwards the packets into the interface. The daemon rewrites each one
+to IPv6: the sender becomes its IPv4 address inside this Connector's /96, and
+the destination the same inside the range the other Connector's advertisement
+was given. The other Connector's LAN forwarder delivers it.
+
+Answers return to an address in this Connector's /96, which is also where
+peers send to reach hosts here. The router keeps a table of the flows its own
+hosts opened. A packet that answers one is rewritten back to IPv4. Anything
+else goes to the LAN forwarder. So a peer can put an IPv4 packet on this LAN
+only as the answer to a flow a host here opened.
+
+- Destinations come from the other Connectors' accepted advertisements, read
+  every 30 seconds under the same failure rules as the LAN forwarder's list.
+  A route is used only when the operator permitted its network, it overlaps
+  none of this site's networks, and its range lies in the attached VPC.
+- At most 4096 flows at once, of which one host may hold 1024. A TCP flow
+  ends after 15 minutes of silence and a UDP flow after 60 seconds.
+- TCP and UDP without IPv4 options or fragments. The interface MTU is 1260,
+  which is the VPC's 1280 less the larger IPv6 header.
+- The interface goes through the networking helper under an exact
+  administrator approval that names both sets of networks. If it cannot be
+  opened, the attachment runs without site routing and reports `site_error`.
+
 ### Transport Policy
 
 The daemon rebuilds a complete destination policy from durable services and

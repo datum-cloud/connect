@@ -99,6 +99,62 @@ reserved ranges cannot be advertised or permitted, and the machine's own
 addresses are never forwarded to. Every Connector and workload that the VPC's
 traffic policy lets reach this Connector can reach the advertised hosts.
 
+## Connect two sites
+
+Hosts behind one Connector can open connections to hosts behind another, each
+using the other's ordinary IPv4 address. This is a preview and its setup is
+manual.
+
+Take a site on `192.168.1.0/24` and a site on `10.0.5.0/24`, each with a
+Connector joined to the same network. For hosts of the first site to reach the
+second:
+
+1. The second site forwards its network as described above: its daemon runs
+   with `--forward-networks 10.0.5.0/24`, and an accepted advertisement lists
+   that network.
+2. The first site's daemon runs with `--forward-networks 192.168.1.0/24`,
+   which names the hosts that may send, and `--site-networks 10.0.5.0/24`,
+   which names where they may send. The environment variable for the second
+   is `DATUM_CONNECT_SITE_NETWORKS`.
+3. An administrator of the first site's machine approves the site interface
+   in the networking helper's configuration, turns on IPv4 forwarding, and
+   lets forwarded traffic through the machine's firewall. Connect changes
+   neither setting.
+4. The first site's LAN routes `10.0.5.0/24` to the Connector machine, with
+   a static route on the LAN router for example.
+
+The approval in step 3 is one entry in the helper's root-owned configuration.
+Its interface name is the attachment's, with `ds` in place of `dc`:
+
+```json
+{
+  "interface_name": "ds0123456789",
+  "assigned_address": "192.0.0.2/32",
+  "peer_address": "192.0.0.1/32",
+  "mtu": 1260,
+  "routes": ["10.0.5.0/24"],
+  "advertise_routes": ["192.168.1.0/24"]
+}
+```
+
+Do the same in the other direction for hosts of the second site to open
+connections to the first.
+
+`datumctl connect status` reports `site_networks`, the sites the attachment
+routes to now, and `site_error` when the interface could not be opened. A site
+is routed to within 30 seconds of its advertisement being accepted.
+
+The limits of this preview:
+
+- TCP and UDP only. `ping` between sites does not work.
+- A host sees a connection from another site arrive from its own Connector's
+  address, not from the host that opened it.
+- Two Connectors cannot advertise overlapping networks. The newer
+  advertisement is refused with the reason `NetworkOverlap`.
+- Packets are at most 1260 bytes. Hosts learn this from the Connector machine
+  when it forwards, which needs ICMP to pass between it and the hosts.
+- One attachment on a machine can route between sites at a time.
+
 ## Leave the network
 
 Remove the attachment intent and project binding with:
