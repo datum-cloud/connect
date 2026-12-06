@@ -404,6 +404,8 @@ func TestDemandKeysAuthorizeEveryProjectConnector(t *testing.T) {
 	laptop := world.keyNamed(laptopKey)
 	wantSpec := map[string]any{"endpointRef": map[string]any{"name": world.name}, "publicKey": laptopKey, "vpcRef": map[string]any{"namespace": world.vpc.Namespace, "name": world.vpc.Name}, "routes": []any{networkPrefixValue}, "enabled": true}
 	wantSpec["prefix"], wantSpec["clientPool"] = world.claimed(world.gateway, laptopKey)
+	private := map[string]any{"rules": []any{map[string]any{"name": "allow-private", "action": "Allow", "match": map[string]any{"path": "Private"}}}}
+	wantSpec["trafficPolicy"] = map[string]any{"ingress": private, "egress": private}
 	if laptop == nil || !equalJSON(laptop.Object["spec"], wantSpec) {
 		t.Fatalf("laptop key: %v", laptop)
 	}

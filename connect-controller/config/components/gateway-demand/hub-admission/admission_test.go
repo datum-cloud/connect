@@ -552,6 +552,26 @@ func TestDemandHubAdmission(t *testing.T) {
 	samePool := keySpec()
 	samePool["prefix"], samePool["clientPool"] = "fd20:0:4c::1:0:0/96", "fd20:0:4c::1:0:0/96"
 	deny("authorized key whose pool is its prefix", create(keys, authorizedKey(keyName, samePool, nil)), keyContract)
+	direction := func(name, action string, match object) object {
+		return object{"rules": []any{object{"name": name, "action": action, "match": match}}}
+	}
+	private := object{"path": "Private"}
+	ruled := keySpec()
+	ruled["prefix"], ruled["clientPool"] = "fd20:0:4c::1:0:0/96", "fd20:0:4c::2:0:0/96"
+	ruled["trafficPolicy"] = object{"ingress": direction("allow-private", "Allow", private), "egress": direction("allow-private", "Allow", private)}
+	allow("authorized key gaining the private traffic policy", replace(keys, keyName, "", authorizedKey(keyName, ruled, object{"annotations": object{nonce: "first"}})))
+	for name, policy := range map[string]object{
+		"one direction":      {"egress": direction("allow-private", "Allow", private)},
+		"a public path":      {"ingress": direction("allow-private", "Allow", private), "egress": direction("allow-private", "Allow", object{"path": "PublicNAT"})},
+		"an unmatched allow": {"ingress": direction("allow-private", "Allow", private), "egress": object{"rules": []any{object{"name": "allow-private", "action": "Allow"}}}},
+		"a second rule":      {"ingress": direction("allow-private", "Allow", private), "egress": object{"rules": []any{object{"name": "allow-private", "action": "Allow", "match": private}, object{"name": "more", "action": "Allow", "match": private}}}},
+		"a wider match":      {"ingress": direction("allow-private", "Allow", private), "egress": direction("allow-private", "Allow", object{"path": "Private", "protocol": "TCP"})},
+		"another direction":  {"ingress": direction("allow-private", "Allow", private), "egress": direction("allow-private", "Allow", private), "other": direction("allow-private", "Allow", private)},
+	} {
+		spec := keySpec()
+		spec["trafficPolicy"] = policy
+		deny("authorized key with a traffic policy of "+name, create(keys, authorizedKey(keyName+"0", spec, nil)), keyContract)
+	}
 	stringEnabled := keySpec()
 	stringEnabled["enabled"] = "true"
 	deny("authorized key with non-boolean enabled", create(keys, authorizedKey(keyName, stringEnabled, nil)), keyContract)

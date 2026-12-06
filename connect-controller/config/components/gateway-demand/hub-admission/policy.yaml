@@ -273,7 +273,16 @@ spec:
         variables.target != variables.authorizedKeys || (
           variables.obj.metadata.name.matches(variables.keyName) &&
           has(variables.obj.spec) &&
-          variables.obj.spec.all(k, k in ['endpointRef', 'publicKey', 'vpcRef', 'routes', 'enabled', 'prefix', 'clientPool']) &&
+          variables.obj.spec.all(k, k in ['endpointRef', 'publicKey', 'vpcRef', 'routes', 'enabled', 'prefix', 'clientPool', 'trafficPolicy']) &&
+          (!has(variables.obj.spec.trafficPolicy) || (
+            variables.obj.spec.trafficPolicy.all(k, k in ['ingress', 'egress']) &&
+            has(variables.obj.spec.trafficPolicy.ingress) && has(variables.obj.spec.trafficPolicy.egress) &&
+            [variables.obj.spec.trafficPolicy.ingress, variables.obj.spec.trafficPolicy.egress].all(d,
+              d.size() == 1 && has(d.rules) && d.rules.size() == 1 &&
+              d.rules[0].size() == 3 && has(d.rules[0].name) && d.rules[0].name == 'allow-private' &&
+              has(d.rules[0].action) && d.rules[0].action == 'Allow' &&
+              has(d.rules[0].match) && d.rules[0].match.size() == 1 &&
+              has(d.rules[0].match.path) && d.rules[0].match.path == 'Private'))) &&
           has(variables.obj.spec.prefix) == has(variables.obj.spec.clientPool) &&
           (!has(variables.obj.spec.prefix) || (
             isCIDR(variables.obj.spec.prefix) && cidr(variables.obj.spec.prefix).prefixLength() == 96 &&
