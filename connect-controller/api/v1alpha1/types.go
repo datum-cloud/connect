@@ -201,6 +201,13 @@ type ConnectorAdvertisementStatus struct {
 	// +optional
 	// +listType=atomic
 	Routes []AdvertisedRoute `json:"routes,omitempty"`
+	// Networks lists the networks of the spec that were accepted. A network
+	// listed here is held by this advertisement: another Connector's
+	// advertisement that overlaps it is refused until this one gives it up.
+	// The list is kept while the Connector is not ready.
+	// +optional
+	// +listType=atomic
+	Networks []string `json:"networks,omitempty"`
 }
 
 // +kubebuilder:object:root=true

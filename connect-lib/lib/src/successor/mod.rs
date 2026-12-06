@@ -550,6 +550,56 @@ impl CloudConnector {
             .collect())
     }
 
+    /// The routes the project's other Connectors were given for the networks
+    /// behind them: the Connector, each IPv4 network and the IPv6 range it
+    /// maps to. Only
+    /// advertisements the controller accepted at their current generation
+    /// count. The caller decides which routes it sends to.
+    pub async fn advertised_routes(&self) -> Result<Vec<(String, String, String)>> {
+        let Some(advertisements) = self
+            .request(
+                Method::GET,
+                &self.connect_resource("connectoradvertisements", ""),
+                None,
+            )
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(advertisements["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["spec"]["connectorRef"] != self.name)
+            .filter(|item| {
+                !item["metadata"]["generation"].is_null()
+                    && item["status"]["observedGeneration"] == item["metadata"]["generation"]
+                    && item["status"]["conditions"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|condition| {
+                            condition["type"] == "Accepted" && condition["status"] == "True"
+                        })
+            })
+            .flat_map(|item| {
+                let connector = item["spec"]["connectorRef"].as_str().unwrap_or_default();
+                item["status"]["routes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(move |route| (connector, route))
+            })
+            .filter_map(|(connector, route)| {
+                Some((
+                    connector.to_owned(),
+                    route["network"].as_str()?.to_owned(),
+                    route["prefix"].as_str()?.to_owned(),
+                ))
+            })
+            .collect())
+    }
+
     /// Create or reuse this Connector's project binding to a gateway in the
     /// edge-selected location. If no gateway exists there, create one from the
     /// network's assigned prefix and the operator's default gateway class.

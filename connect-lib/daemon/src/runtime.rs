@@ -97,6 +97,7 @@ pub struct RealControl {
     relay_urls: Option<Vec<iroh::RelayUrl>>,
     /// IPv4 networks behind this machine its operator lets it forward to.
     forward_networks: Arc<Vec<ipnet::Ipv4Net>>,
+    site_networks: Arc<Vec<ipnet::Ipv4Net>>,
 }
 
 struct ProjectRuntime {
@@ -207,11 +208,20 @@ impl RealControl {
             local_ip: None,
             relay_urls: None,
             forward_networks: Arc::default(),
+            site_networks: Arc::default(),
         }
     }
 
     /// Lets this machine forward to hosts in `networks` when the project
     /// advertises them for its Connector. Without any, it forwards nothing.
+    /// The networks behind other Connectors this machine may route its own
+    /// site's hosts to. The hosts that may send are those of the networks
+    /// given to [`with_forward_networks`](Self::with_forward_networks).
+    pub fn with_site_networks(mut self, networks: Vec<ipnet::Ipv4Net>) -> Self {
+        self.site_networks = Arc::new(networks);
+        self
+    }
+
     pub fn with_forward_networks(mut self, networks: Vec<ipnet::Ipv4Net>) -> Self {
         self.forward_networks = Arc::new(networks);
         self
@@ -1274,6 +1284,46 @@ impl Control for RealControl {
                     ));
                     Some(forwarded)
                 };
+                // Hosts of this site reach another site only when the
+                // operator permits both ends: the networks here that may
+                // send, and the networks elsewhere they may send to. Which
+                // of those exist follows the project's advertisements.
+                let site = if self.site_networks.is_empty() || self.forward_networks.is_empty() {
+                    None
+                } else {
+                    let remotes = crate::site_router::Remotes::default();
+                    let vpc = Arc::new(original_plan.advertised.clone());
+                    match runtime.cloud.advertised_routes().await {
+                        Ok(advertised) => {
+                            let (taken, refused) = crate::site_router::Remotes::select(
+                                advertised.iter().map(|(connector, network, range)| {
+                                    (connector.as_str(), network.as_str(), range.as_str())
+                                }),
+                                &self.site_networks,
+                                &self.forward_networks,
+                                &vpc,
+                            );
+                            remotes.set(taken);
+                            tracing::info!(project, network, networks = ?remotes.list(), ?refused, "routing to other sites");
+                        }
+                        // Nothing is routed until a later read succeeds.
+                        Err(error) => {
+                            tracing::warn!(project, network, %error, "could not read other sites' routes; routing to none");
+                        }
+                    }
+                    tokio::spawn(follow_advertised_routes(
+                        Arc::downgrade(&runtime),
+                        remotes.downgrade(),
+                        self.site_networks.clone(),
+                        self.forward_networks.clone(),
+                        vpc,
+                    ));
+                    Some(crate::galactic_masque::Site {
+                        local: self.forward_networks.to_vec(),
+                        permitted: self.site_networks.to_vec(),
+                        remotes,
+                    })
+                };
                 let attachment = crate::local_ip::NetworkAttachment::Galactic(
                     crate::galactic_masque::activate(
                         project,
@@ -1286,6 +1336,7 @@ impl Control for RealControl {
                         helper_socket.as_deref(),
                         runtime.managed_rejoin.clone(),
                         forwarded,
+                        site,
                         // Replaces a broker credential before it expires. A
                         // Connector key session is never renewed, so this is
                         // not called for one.
@@ -1685,6 +1736,59 @@ async fn follow_advertised_networks(
                     }
                 } else {
                     tracing::warn!(%error, failures, "could not re-read advertised networks; keeping the last list for now");
+                }
+            }
+        }
+    }
+}
+
+/// Keeps the sites an attachment routes to in step with the project's
+/// advertisements, under the same failure rules as
+/// [`follow_advertised_networks`].
+async fn follow_advertised_routes(
+    runtime: std::sync::Weak<ProjectRuntime>,
+    remotes: crate::site_router::WeakRemotes,
+    permitted: Arc<Vec<ipnet::Ipv4Net>>,
+    local: Arc<Vec<ipnet::Ipv4Net>>,
+    vpc: Arc<Vec<ipnet::Ipv6Net>>,
+) {
+    let mut failures = 0;
+    loop {
+        tokio::time::sleep(ADVERTISED_NETWORKS_INTERVAL).await;
+        let (Some(runtime), Some(remotes)) = (runtime.upgrade(), remotes.upgrade()) else {
+            return;
+        };
+        if runtime.cancel.is_cancelled() {
+            return;
+        }
+        match runtime.cloud.advertised_routes().await {
+            Ok(advertised) => {
+                failures = 0;
+                let (taken, refused) = crate::site_router::Remotes::select(
+                    advertised.iter().map(|(connector, network, range)| {
+                        (connector.as_str(), network.as_str(), range.as_str())
+                    }),
+                    &permitted,
+                    &local,
+                    &vpc,
+                );
+                if remotes.set(taken) {
+                    tracing::info!(networks = ?remotes.list(), ?refused, "other sites' routes changed");
+                }
+            }
+            Err(error) => {
+                failures += 1;
+                let refused = matches!(
+                    error,
+                    connect_lib::successor::Error::Authentication(_)
+                        | connect_lib::successor::Error::Api(401 | 403)
+                );
+                if refused || failures >= ADVERTISED_NETWORKS_FAILURES {
+                    if remotes.set(Vec::new()) {
+                        tracing::warn!(%error, failures, "could not re-read other sites' routes; routing to them stopped");
+                    }
+                } else {
+                    tracing::warn!(%error, failures, "could not re-read other sites' routes; keeping the last list for now");
                 }
             }
         }

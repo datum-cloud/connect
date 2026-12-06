@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -165,8 +166,9 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			return ctrl.Result{}, err
 		}
 		// A binding of the Connector gaining or losing its range changes
-		// status.routes without changing the advertisement, so recheck.
-		if condition := meta.FindStatusCondition(obj.Status.Conditions, "Accepted"); condition != nil && (len(obj.Spec.Networks) > 0 && condition.Status == metav1.ConditionTrue || condition.Reason == "ConnectorNotFound" || condition.Reason == "ConnectorNotReady") {
+		// status.routes without changing the advertisement, and so does
+		// another advertisement taking or giving up a network, so recheck.
+		if condition := meta.FindStatusCondition(obj.Status.Conditions, "Accepted"); condition != nil && (len(obj.Spec.Networks) > 0 && condition.Status == metav1.ConditionTrue || condition.Reason == "ConnectorNotFound" || condition.Reason == "ConnectorNotReady" || condition.Reason == "NetworkOverlap") {
 			return ctrl.Result{RequeueAfter: time.Minute}, nil
 		}
 	case "connectgateway":
@@ -441,6 +443,15 @@ func reconcileAdvertisement(ctx context.Context, c client.Client, obj *connectv1
 		}
 		networks = append(networks, network)
 	}
+	if status == metav1.ConditionTrue && len(networks) > 0 {
+		holder, network, err := overlappingAdvertisement(ctx, c, obj, networks)
+		if err != nil {
+			return err
+		}
+		if holder != "" {
+			status, reason, message = metav1.ConditionFalse, "NetworkOverlap", fmt.Sprintf("network %q overlaps a network ConnectorAdvertisement %q advertises for another Connector", network, holder)
+		}
+	}
 	var routes []connectv1alpha1.AdvertisedRoute
 	if status == metav1.ConditionTrue && len(networks) > 0 {
 		if routes, err = advertisedRoutes(ctx, c, obj, networks); err != nil {
@@ -448,12 +459,107 @@ func reconcileAdvertisement(ctx context.Context, c client.Client, obj *connectv1
 		}
 	}
 	obj.Status.Routes = routes
+	// A Connector that is not ready keeps the networks its advertisement
+	// held. Otherwise an outage, or a restart, would hand them to whoever
+	// asked next.
+	held := obj.Status.Networks
+	obj.Status.Networks = nil
+	switch {
+	case status == metav1.ConditionTrue:
+		obj.Status.Networks = append([]string(nil), obj.Spec.Networks...)
+	case reason == "ConnectorNotReady":
+		for _, network := range held {
+			if slices.Contains(obj.Spec.Networks, network) {
+				obj.Status.Networks = append(obj.Status.Networks, network)
+			}
+		}
+	}
 	meta.SetStatusCondition(&obj.Status.Conditions, metav1.Condition{Type: "Accepted", Status: status, Reason: reason, Message: message, ObservedGeneration: obj.Generation})
 	obj.Status.ObservedGeneration = obj.Generation
 	if reflect.DeepEqual(before, &obj.Status) {
 		return nil
 	}
 	return c.Status().Update(ctx, obj)
+}
+
+// overlappingAdvertisement names an advertisement for another Connector
+// that keeps obj from a network, and the network of obj it overlaps. An IPv4
+// address must lead to one Connector for a host at another site to reach it.
+//
+// An advertisement holds the networks it was last accepted with, for as long
+// as its spec lists them. A network that is held cannot be taken: whoever
+// asks for it later is refused, whatever the age of either object, so
+// editing an old advertisement gains nothing. Age decides only between two
+// advertisements that ask for a free network at once, or that both came to
+// hold it in the same moment: the older keeps it, by creation time and then
+// name. An advertisement refused for another reason asks for nothing. One
+// whose Connector is not ready keeps what it held, so an outage does not
+// hand a site's network to whoever asks next.
+func overlappingAdvertisement(ctx context.Context, c client.Client, obj *connectv1alpha1.ConnectorAdvertisement, networks []netip.Prefix) (string, netip.Prefix, error) {
+	var advertisements connectv1alpha1.ConnectorAdvertisementList
+	if err := c.List(ctx, &advertisements, client.InNamespace(obj.Namespace)); err != nil {
+		return "", netip.Prefix{}, err
+	}
+	sort.Slice(advertisements.Items, func(i, j int) bool { return advertisements.Items[i].Name < advertisements.Items[j].Name })
+	own := heldNetworks(obj)
+	holds := func(held []netip.Prefix, network netip.Prefix) bool {
+		for _, candidate := range held {
+			if candidate.Overlaps(network) {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range advertisements.Items {
+		other := &advertisements.Items[i]
+		if other.Name == obj.Name || other.Spec.ConnectorRef == obj.Spec.ConnectorRef {
+			continue
+		}
+		older := other.CreationTimestamp.Before(&obj.CreationTimestamp) ||
+			(other.CreationTimestamp.Equal(&obj.CreationTimestamp) && other.Name < obj.Name)
+		theirs := heldNetworks(other)
+		condition := meta.FindStatusCondition(other.Status.Conditions, "Accepted")
+		asks := condition == nil || condition.Status == metav1.ConditionTrue || condition.Reason == "NetworkOverlap"
+		for _, value := range other.Spec.Networks {
+			wanted, err := advertisedNetwork(value)
+			if err != nil {
+				break
+			}
+			for _, network := range networks {
+				if !wanted.Overlaps(network) {
+					continue
+				}
+				switch theirHold, ourHold := holds(theirs, network), holds(own, network); {
+				case theirHold && !ourHold:
+					return other.Name, network, nil
+				case ourHold && !theirHold:
+				case theirHold == ourHold && older && (theirHold || asks):
+					return other.Name, network, nil
+				}
+			}
+		}
+	}
+	return "", netip.Prefix{}, nil
+}
+
+// heldNetworks are the networks an advertisement was last accepted with and
+// still lists. It keeps them while its Connector is not ready, and loses them
+// when it is refused for any other reason.
+func heldNetworks(obj *connectv1alpha1.ConnectorAdvertisement) []netip.Prefix {
+	condition := meta.FindStatusCondition(obj.Status.Conditions, "Accepted")
+	if condition == nil || (condition.Status != metav1.ConditionTrue && condition.Reason != "ConnectorNotReady") {
+		return nil
+	}
+	var held []netip.Prefix
+	for _, value := range obj.Status.Networks {
+		if !slices.Contains(obj.Spec.Networks, value) {
+			continue
+		}
+		if network, err := advertisedNetwork(value); err == nil {
+			held = append(held, network)
+		}
+	}
+	return held
 }
 
 // unroutedNetworks are the IPv4 ranges a Connector never forwards to: its

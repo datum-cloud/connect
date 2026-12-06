@@ -58,6 +58,13 @@ struct Args {
     #[arg(long, env = "DATUM_CONNECT_FORWARD_NETWORKS")]
     forward_networks: Option<String>,
 
+    /// Comma-separated IPv4 networks behind other Connectors that hosts of this site may
+    /// reach, such as 10.0.5.0/24. It takes effect with --forward-networks, which names the
+    /// networks of this site whose hosts may send. A network is routed to only while another
+    /// Connector in the project advertises it.
+    #[arg(long, env = "DATUM_CONNECT_SITE_NETWORKS")]
+    site_networks: Option<String>,
+
     /// Private JSON configuration for the opt-in standards-facing MASQUE listener.
     #[arg(long, env = "DATUM_CONNECT_MASQUE_CONFIG")]
     masque_config: Option<PathBuf>,
@@ -125,6 +132,14 @@ async fn run(
                     .map(datum_connect_daemon::lan_router::permitted_networks)
                     .transpose()
                     .map_err(|error| ApiError::bad_request(format!("--forward-networks: {error}")))?
+                    .unwrap_or_default(),
+            )
+            .with_site_networks(
+                args.site_networks
+                    .as_deref()
+                    .map(datum_connect_daemon::lan_router::permitted_networks)
+                    .transpose()
+                    .map_err(|error| ApiError::bad_request(format!("--site-networks: {error}")))?
                     .unwrap_or_default(),
             )
             .with_relay_urls(
