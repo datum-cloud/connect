@@ -1318,6 +1318,7 @@ struct NetworkRequest {
     /// Only then is a missing site routing approval a reason to stop: a
     /// script still joins, and the site router reports that it is not set up.
     #[serde(default)]
+    #[cfg_attr(not(unix), allow(dead_code))]
     interactive: bool,
 }
 

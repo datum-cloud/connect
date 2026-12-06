@@ -413,20 +413,21 @@ func TestManagedPlanCarriesOnlyTheDisplayedSiteApproval(t *testing.T) {
 		t.Error("accepted a second approval")
 	}
 	for name, change := range map[string]func(*daemonservice.InterfaceApproval){
-		"another interface":         func(a *daemonservice.InterfaceApproval) { a.InterfaceName = "ds9999999999" },
-		"another address":           func(a *daemonservice.InterfaceApproval) { a.AssignedAddress = "192.168.1.1/32" },
-		"another peer address":      func(a *daemonservice.InterfaceApproval) { a.PeerAddress = "10.0.5.1/32" },
-		"an MTU the VPC cannot fit": func(a *daemonservice.InterfaceApproval) { a.MTU = 1280 },
-		"no remote network":         func(a *daemonservice.InterfaceApproval) { a.Routes = nil },
-		"no local network":          func(a *daemonservice.InterfaceApproval) { a.AdvertiseRoutes = nil },
-		"an IPv6 route":             func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"fd20:27::/48"} },
-		"a default route":           func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"0.0.0.0/0"} },
-		"an unmasked network":       func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"10.0.5.1/24"} },
-		"overlapping sides":         func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"192.168.0.0/16"} },
-		"a loopback network":        func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"127.0.0.0/8"} },
-		"a multicast network":       func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"224.0.0.0/8"} },
-		"a link-local network":      func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"169.254.0.0/16"} },
-		"its own tunnel addresses":  func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"192.0.0.0/24"} },
+		"another interface":           func(a *daemonservice.InterfaceApproval) { a.InterfaceName = "ds9999999999" },
+		"another address":             func(a *daemonservice.InterfaceApproval) { a.AssignedAddress = "192.168.1.1/32" },
+		"another peer address":        func(a *daemonservice.InterfaceApproval) { a.PeerAddress = "10.0.5.1/32" },
+		"an MTU the VPC cannot fit":   func(a *daemonservice.InterfaceApproval) { a.MTU = 1280 },
+		"no remote network":           func(a *daemonservice.InterfaceApproval) { a.Routes = nil },
+		"no local network":            func(a *daemonservice.InterfaceApproval) { a.AdvertiseRoutes = nil },
+		"an IPv6 route":               func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"fd20:27::/48"} },
+		"a default route":             func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"0.0.0.0/0"} },
+		"an unmasked network":         func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"10.0.5.1/24"} },
+		"overlapping sides":           func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"192.168.0.0/16"} },
+		"a loopback network":          func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"127.0.0.0/8"} },
+		"a multicast network":         func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"224.0.0.0/8"} },
+		"a network ending link-local": func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"169.252.0.0/14"} },
+		"a link-local network":        func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"169.254.0.0/16"} },
+		"its own tunnel addresses":    func(a *daemonservice.InterfaceApproval) { a.Routes = []string{"192.0.0.0/24"} },
 	} {
 		if validateNetworkPlan(with(change), "vpc") == nil {
 			t.Errorf("accepted a site approval with %s", name)
