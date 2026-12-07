@@ -84,7 +84,17 @@ fn client(base: &str) -> CloudConnector {
 }
 
 fn set_edge_url(cloud: &mut CloudConnector, base: &str) {
-    cloud.edge_info_url = format!("{base}/edge");
+    let endpoint = reqwest::Url::parse(&cloud.edge_info_url).unwrap();
+    cloud.edge_info_url = format!("{base}{}", endpoint.path());
+}
+
+#[tokio::test]
+async fn location_discovery_requests_plain_text_trace() {
+    let (base, requests) = server(vec![edge_location()]).await;
+    let mut cloud = client(&base);
+    set_edge_url(&mut cloud, &base);
+    assert_eq!(cloud.edge_location().await.unwrap(), "us-central-1");
+    assert_eq!(requests.await.unwrap()[0].0, "GET /cdn-cgi/trace HTTP/1.1");
 }
 
 fn edge_location() -> Reply {

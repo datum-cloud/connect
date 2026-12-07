@@ -22,7 +22,8 @@ spec:
           local annotations = meta.annotations or {}
           local result = { current = false, sourceUID = annotations['resourcetemplate.karmada.io/uid'],
             memberUID = meta.uid, memberGeneration = meta.generation, publicKey = spec.publicKey,
-            endpointRef = spec.endpointRef, vpcRef = spec.vpcRef, routes = spec.routes, enabled = spec.enabled }
+            endpointRef = spec.endpointRef, vpcRef = spec.vpcRef, routes = spec.routes, enabled = spec.enabled,
+            resolverRoute = spec.resolverRoute }
           if meta.deletionTimestamp or not status or not meta.generation or
              status.observedGeneration ~= meta.generation then
             return result

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"reflect"
 	"regexp"
@@ -18,6 +19,7 @@ import (
 
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
+	"go.datum.net/connect-controller/internal/resolverproof"
 	"go.miloapis.com/milo/pkg/downstreamclient"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -52,6 +54,7 @@ func (vpc VPCRef) Selector() string { return vpc.Namespace + "/" + vpc.Name }
 // AuthorizedKey is one public key the controller wants authorized on a
 // demand endpoint for a VPC, with the routes the client is offered.
 type AuthorizedKey struct {
+	Resolver  *resolverproof.Candidate
 	PublicKey string
 	VPC       VPCRef
 	Routes    []string
@@ -64,10 +67,11 @@ type AuthorizedKey struct {
 
 // KeyState is the reflected state of an authorized key on its cell.
 type KeyState struct {
-	Ready   bool
-	Prefix  string
-	Reason  string
-	Message string
+	ResolverCurrent bool
+	Ready           bool
+	Prefix          string
+	Reason          string
+	Message         string
 }
 
 // AuthorizedKeyName names the hub key and its policy. Bindings that share a
@@ -131,6 +135,9 @@ func authorizedKeyChildren(endpoint *connect.ConnectEndpoint, key AuthorizedKey,
 	if key.Prefix != "" {
 		spec := authorized.Object["spec"].(map[string]interface{})
 		spec["prefix"], spec["clientPool"] = key.Prefix, key.ClientPool
+	}
+	if candidate := key.Resolver; candidate != nil {
+		authorized.Object["spec"].(map[string]interface{})["resolverRoute"] = map[string]interface{}{"host": candidate.Resolver.String(), "notAfter": candidate.ValidUntil.UTC().Format(time.RFC3339), "consumerVPCUID": candidate.Identity.ConsumerVPCUID}
 	}
 	authorized.Object["spec"].(map[string]interface{})["trafficPolicy"] = demandKeyTrafficPolicy()
 	_, requestPolicy := demandChildren(endpoint, namespace)
@@ -447,15 +454,16 @@ func (d *KubernetesDriver) forgetDelivery(ctx context.Context, endpoint *connect
 // describes and, when the status is current for the member generation, the
 // Ready condition and the allocated prefix.
 type keyReflection struct {
-	SourceUID   string            `json:"sourceUID"`
-	Current     bool              `json:"current"`
-	PublicKey   string            `json:"publicKey"`
-	EndpointRef map[string]string `json:"endpointRef"`
-	VPCRef      map[string]string `json:"vpcRef"`
-	Routes      []string          `json:"routes"`
-	Enabled     bool              `json:"enabled"`
-	Prefix      string            `json:"prefix"`
-	Ready       *struct {
+	ResolverRoute map[string]interface{} `json:"resolverRoute"`
+	SourceUID     string                 `json:"sourceUID"`
+	Current       bool                   `json:"current"`
+	PublicKey     string                 `json:"publicKey"`
+	EndpointRef   map[string]string      `json:"endpointRef"`
+	VPCRef        map[string]string      `json:"vpcRef"`
+	Routes        []string               `json:"routes"`
+	Enabled       bool                   `json:"enabled"`
+	Prefix        string                 `json:"prefix"`
+	Ready         *struct {
 		Status  string `json:"status"`
 		Reason  string `json:"reason"`
 		Message string `json:"message"`
@@ -484,7 +492,12 @@ func (s *Service) AuthorizedKeyState(ctx context.Context, endpoint *connect.Conn
 		return KeyState{}, err
 	}
 	receipt := deliveryReceipt(endpoint, current)
-	if receipt == nil || receipt.State != "Created" || receipt.UID != string(current.GetUID()) || current.GetDeletionTimestamp() != nil || !reflect.DeepEqual(current.Object["spec"], desired.Object["spec"]) {
+	currentSpec, ok := current.Object["spec"].(map[string]interface{})
+	desiredSpec := desired.Object["spec"].(map[string]interface{})
+	currentBase, desiredBase := maps.Clone(currentSpec), maps.Clone(desiredSpec)
+	delete(currentBase, "resolverRoute")
+	delete(desiredBase, "resolverRoute")
+	if !ok || receipt == nil || receipt.State != "Created" || receipt.UID != string(current.GetUID()) || current.GetDeletionTimestamp() != nil || !reflect.DeepEqual(currentBase, desiredBase) {
 		return pending("the authorized key delivery is not current")
 	}
 	cell := endpoint.Spec.Assignment.Cell
@@ -531,5 +544,6 @@ func (s *Service) AuthorizedKeyState(ctx context.Context, endpoint *connect.Conn
 	if err != nil || !prefix.Addr().Is6() || prefix.Bits() != 96 || prefix != prefix.Masked() {
 		return pending("the cell reported no valid /96 for the authorized key")
 	}
-	return KeyState{Ready: true, Prefix: prefix.String(), Reason: "Authorized", Message: reflection.Ready.Message}, nil
+	resolverCurrent := key.Resolver != nil && reflect.DeepEqual(currentSpec["resolverRoute"], desiredSpec["resolverRoute"]) && reflect.DeepEqual(reflection.ResolverRoute, desiredSpec["resolverRoute"])
+	return KeyState{Ready: true, ResolverCurrent: resolverCurrent, Prefix: prefix.String(), Reason: "Authorized", Message: reflection.Ready.Message}, nil
 }

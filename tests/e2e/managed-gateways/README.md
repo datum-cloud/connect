@@ -287,3 +287,27 @@ trusted CA, and a narrow ReferenceGrant for cross-namespace routing. Never trust
 forwarded identity headers or enable plaintext backend fallback. Verify an
 unauthenticated POST is Forbidden, unrelated API paths still reach Milo, and
 valid credentials remain no-store. Public route installation belongs to Infra.
+
+## Joined Linux client: private DNS acceptance
+
+Run from the joined guest, not from another workload inside the VPC. Record
+the target instance's published private FQDN and assigned IPv6 address from
+the project API. Use a fresh name and first connect by numeric address as a
+control. A successful control is not a DNS pass.
+
+1. Verify the permanent per-interface dnsmasq split rule described in the
+   [guest setup](../../../docs/managed-network-galactic-prototype.md#linux-guest-dns-opt-in),
+   the guest's loopback-only nameserver, and `ip -6 route get "$resolver"`. The private
+   suffix and resolver must belong to the joined interface and the resolver
+   route must select that interface. Stop before querying if the private name
+   could be sent to an unrelated resolver. Do not add routes or DNS by hand.
+2. Exclude a hosts-file entry and flush the disposable guest's resolver cache.
+   Run `getent ahostsv6 "$fqdn"` using the absolute name (including the final
+   dot). Compare the returned address to the recorded IPv6 address, then
+   connect by name to the same service used for the numeric control. A query
+   sent directly to a chosen nameserver does not exercise OS resolver routing.
+3. Restart the user daemon and repeat after reconnect, checking the Connector
+   UID is unchanged. On leave, confirm the attachment's listener and resolver
+   host route are gone, but the permanent split rule and unrelated resolver
+   settings remain. The split rule prevents public fallback while disconnected.
+   Do not test withdrawal by sending the private name to public DNS.

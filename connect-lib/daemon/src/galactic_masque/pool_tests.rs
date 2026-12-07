@@ -34,6 +34,7 @@ fn descriptor(authority: &str, network: u16) -> ConnectionDescriptor {
         binding: format!("binding-{network}"),
         policy_revision: "policy".into(),
         network_plan: NetworkPlan {
+            resolver_intent: None,
             expected_prefix: format!("fd00:{network}::/96").parse().unwrap(),
             destination_prefixes: vec![format!("fd00:{network}::/48").parse().unwrap()],
             mtu: 1280,
@@ -104,6 +105,15 @@ fn authorized(request: &Request<impl Sized>) -> Option<u16> {
             .get(name)
             .and_then(|value| value.to_str().ok())
     };
+    if header("Galactic-VPC") == Some("internal/vpc-1")
+        && (header("authorization").is_some_and(|value| value.starts_with("Bearer dns-short:"))
+            || matches!(
+                header("authorization"),
+                Some("Bearer dns-valid" | "Bearer dns-duplicate" | "Bearer dns-legacy")
+            ))
+    {
+        return Some(1);
+    }
     if let Some(bearer) = header("authorization").and_then(|value| value.strip_prefix("Bearer "))
         && bearer.starts_with(key_token::PREFIX)
     {
@@ -143,9 +153,138 @@ fn keyed_refusal(request: &Request<impl Sized>, attempts: &AtomicUsize) -> Optio
     )
 }
 
-fn plans(network: u16) -> Bytes {
-    let prefix: Ipv6Net = format!("fd00:{network}::/96").parse().unwrap();
+const DNS_HOST: &str = "fd33::53/128";
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires linux-resolver-guest.py's isolated Linux network and helper"]
+async fn linux_guest_managed_activation() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::UnixDatagram;
+    let bridge = UnixDatagram::bind("/run/bridge/client").unwrap();
+    bridge.connect("/run/bridge/gateway").unwrap();
+    let (mut tls, roots) = tls();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let authority = "127.0.0.1:14444";
+    let listener = tokio::net::TcpListener::bind(authority).await.unwrap();
+    let withdraw = CancellationToken::new();
+    let withdrawn = withdraw.clone();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls))
+            .accept(tcp)
+            .await
+            .unwrap();
+        let mut builder = h2::server::Builder::new();
+        builder.enable_connect_protocol();
+        let mut connection = builder.handshake::<_, Bytes>(tls).await.unwrap();
+        let (request, mut respond) = connection.accept().await.unwrap().unwrap();
+        assert_eq!(authorized(&request), Some(1));
+        let (response, _) = serving_response(&request, 1);
+        let initial = plans_for_route(1, true, "fd00:1:0:1::/64".parse().unwrap());
+        let mut outgoing = respond.send_response(response, false).unwrap();
+        outgoing.send_data(initial, false).unwrap();
+        let mut incoming = request.into_body();
+        let mut buffered = BytesMut::new();
+        let mut packet = [0; 1500];
+        let driver = tokio::spawn(async move { while connection.accept().await.is_some() {} });
+        loop {
+            tokio::select! {
+                _=withdrawn.cancelled()=>{outgoing.send_data(encode_capsule(3,&[]),false).unwrap();break;},
+                capsule=next_h2_capsule(&mut incoming,&mut buffered)=>{let Ok((0,payload))=capsule else{break;};bridge.send(&payload[1..]).await.unwrap();},
+                result=bridge.recv(&mut packet[1..])=>{let count=result.unwrap();outgoing.send_data(encode_capsule(0,&packet[..count+1]),false).unwrap();},
+            }
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), incoming.data()).await;
+        driver.abort();
+    });
+    let pool = TransportPool {
+        roots,
+        ..TransportPool::default()
+    };
+    let mut desc = descriptor(authority, 1);
+    desc.network_plan.destination_prefixes = vec!["fd00:1:0:1::/64".parse().unwrap()];
+    desc.transport.auth = broker("dns-valid", chrono::Duration::minutes(5));
+    desc.network_plan.resolver_intent = Some(resolver::ResolverIntent {
+        project: "project".into(),
+        network: "network-1".into(),
+        binding: desc.binding.clone(),
+        policy_revision: desc.policy_revision.clone(),
+        vpc_selector: desc.transport.vpc_selector.clone(),
+        authority: authority.into(),
+        host: DNS_HOST.parse().unwrap(),
+        suffix: "vpc.test".into(),
+        not_after: DNS_UNTIL.parse().unwrap(),
+    });
+    let session = open(&pool, "h2", &desc).await.unwrap();
+    let attachment = activate(
+        "project",
+        "network-1",
+        &desc.binding,
+        "dc0000000003",
+        &desc,
+        session,
+        CancellationToken::new(),
+        Some(std::path::Path::new("/run/control.sock")),
+        Arc::new(tokio::sync::Notify::new()),
+        None,
+        None,
+        std::future::pending,
+    )
+    .await
+    .unwrap();
+    let address = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Ok(mut addresses) = tokio::net::lookup_host(("app.vpc.test", 8080)).await
+                && let Some(addr) = addresses.find(|addr| addr.is_ipv6())
+            {
+                break addr;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+    let mut reply = [0; 10];
+    tcp.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"backend-ok");
+    withdraw.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !attachment.is_finished() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    attachment.stop().await;
+    server.await.unwrap();
+}
+const DNS_UNTIL: &str = "2099-01-01T00:00:00Z";
+
+fn serving_response(request: &Request<impl Sized>, network: u16) -> (Response<()>, Bytes) {
+    let mut result = Response::builder().header("capsule-protocol", "?1");
+    let token = request.headers()["authorization"].to_str().unwrap();
+    let short = token.strip_prefix("Bearer dns-short:");
+    let dns = short.is_some() || matches!(token, "Bearer dns-valid" | "Bearer dns-duplicate");
+    if dns {
+        result = result
+            .header("galactic-resolver-host", DNS_HOST)
+            .header("galactic-resolver-not-after", short.unwrap_or(DNS_UNTIL));
+    }
+    if token == "Bearer dns-duplicate" {
+        result = result.header("galactic-resolver-host", DNS_HOST);
+    }
+    (result.body(()).unwrap(), plans(network, dns))
+}
+
+fn plans(network: u16, dns: bool) -> Bytes {
     let route: Ipv6Net = format!("fd00:{network}::/48").parse().unwrap();
+    plans_for_route(network, dns, route)
+}
+
+fn plans_for_route(network: u16, dns: bool, route: Ipv6Net) -> Bytes {
+    let prefix: Ipv6Net = format!("fd00:{network}::/96").parse().unwrap();
     let mut assignment = vec![0, 6];
     assignment.extend_from_slice(&prefix.network().octets());
     assignment.push(96);
@@ -153,6 +292,13 @@ fn plans(network: u16) -> Bytes {
     advertisement.extend_from_slice(&route.network().octets());
     advertisement.extend_from_slice(&route.broadcast().octets());
     advertisement.push(0);
+    if dns {
+        let host: Ipv6Net = DNS_HOST.parse().unwrap();
+        advertisement.push(6);
+        advertisement.extend_from_slice(&host.addr().octets());
+        advertisement.extend_from_slice(&host.addr().octets());
+        advertisement.push(0);
+    }
     let mut result = encode_capsule(1, &assignment).to_vec();
     result.extend_from_slice(&encode_capsule(3, &advertisement));
     result.into()
@@ -295,7 +441,94 @@ async fn verify_pool(
         open(&pool, protocol, &replay).await,
         Err(AttemptFailure::HttpStatus(403))
     ));
+    let mut dns = descriptor(&authority, 1);
+    dns.transport.auth = broker("dns-valid", chrono::Duration::minutes(5));
+    assert!(matches!(
+        open(&pool, protocol, &dns).await,
+        Err(AttemptFailure::PlanMismatch)
+    ));
+    dns.network_plan.resolver_intent = Some(resolver::ResolverIntent {
+        project: "project".into(),
+        network: "network-1".into(),
+        binding: dns.binding.clone(),
+        policy_revision: dns.policy_revision.clone(),
+        authority: authority.clone(),
+        vpc_selector: dns.transport.vpc_selector.clone(),
+        host: DNS_HOST.parse().unwrap(),
+        suffix: "private.example".into(),
+        not_after: DNS_UNTIL.parse().unwrap(),
+    });
+    let dns_session = open(&pool, protocol, &dns).await.unwrap();
+    let proof = dns_session.resolver().unwrap();
+    assert!(proof.matches("project", "network-1", &dns));
+    assert!(!proof.matches("project", "network-2", &dns));
+    assert!(proof.active(Utc::now()).is_some());
+    assert!(proof.active(DNS_UNTIL.parse().unwrap()).is_none());
+    let mut short = dns.clone();
+    let until = Utc::now() + chrono::Duration::seconds(1);
+    short.transport.auth = broker(
+        &format!("dns-short:{}", until.to_rfc3339()),
+        chrono::Duration::minutes(5),
+    );
+    short
+        .network_plan
+        .resolver_intent
+        .as_mut()
+        .unwrap()
+        .not_after = until;
+    let expiring = open(&pool, protocol, &short).await.unwrap();
+    let mut probe = packet(1).to_vec();
+    probe[24..40].copy_from_slice(&DNS_HOST.parse::<Ipv6Net>().unwrap().addr().octets());
+    let probe = Bytes::from(probe);
+    expiring.send(probe.clone()).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), expiring.recv())
+            .await
+            .unwrap(),
+        Some(reply(probe.clone()))
+    );
+    expiring.send(probe.clone()).await.unwrap();
+    tokio::time::sleep((until - Utc::now()).to_std().unwrap_or_default()).await;
+    assert!(expiring.resolver().unwrap().active(Utc::now()).is_none());
+    expiring.send(probe.clone()).await.unwrap();
+    exchange(&expiring, 1).await;
+    assert!(proof.active(Utc::now()).is_some());
+    for mismatch in ["duplicate", "deadline", "scope", "route", "suffix"] {
+        let mut invalid = dns.clone();
+        let intent = invalid.network_plan.resolver_intent.as_mut().unwrap();
+        match mismatch {
+            "duplicate" => {
+                invalid.transport.auth = broker("dns-duplicate", chrono::Duration::minutes(5))
+            }
+            "deadline" => intent.not_after += chrono::Duration::seconds(1),
+            "scope" => intent.vpc_selector = "internal/vpc-2".into(),
+            "route" => invalid.network_plan.destination_prefixes.clear(),
+            _ => intent.suffix = ".".into(),
+        }
+        assert!(
+            matches!(
+                open(&pool, protocol, &invalid).await,
+                Err(AttemptFailure::PlanMismatch)
+            ),
+            "{mismatch}"
+        );
+    }
+    let sibling = open(&pool, protocol, &dns).await.unwrap();
+    sibling.cancel();
+    assert!(sibling.resolver().unwrap().active(Utc::now()).is_none());
+    assert!(proof.active(Utc::now()).is_some());
+    dns.transport.auth = broker("dns-legacy", chrono::Duration::minutes(5));
+    let legacy = open(&pool, protocol, &dns).await.unwrap();
+    assert!(legacy.resolver().is_none());
+    exchange(&legacy, 1).await;
     revoke.cancel();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(3), dns_session.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(proof.active(Utc::now()).is_none());
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(3), first.recv())
             .await
@@ -417,23 +650,16 @@ async fn h2_two_vpcs_share_transport_not_authorization() {
                         respond.send_response(response, true).unwrap();
                         continue;
                     }
-                    let mut outgoing = respond
-                        .send_response(
-                            Response::builder()
-                                .header("capsule-protocol", "?1")
-                                .body(())
-                                .unwrap(),
-                            false,
-                        )
-                        .unwrap();
-                    outgoing.send_data(plans(network), false).unwrap();
+                    let (response, initial) = serving_response(&request, network);
+                    let mut outgoing = respond.send_response(response, false).unwrap();
+                    outgoing.send_data(initial, false).unwrap();
                     let mut incoming = request.into_body();
                     let revoked = revoked.clone();
                     tokio::spawn(async move {
                         let mut buffered = BytesMut::new();
                         loop {
                             tokio::select! {
-                                _ = revoked.cancelled(), if network == 1 => break,
+                                _ = revoked.cancelled(), if network == 1 => { let _ = outgoing.send_data(encode_capsule(3, &[]), false); let _ = next_h2_capsule(&mut incoming, &mut buffered).await; break; },
                                 capsule = next_h2_capsule(&mut incoming, &mut buffered) => {
                                     let Ok((0, payload)) = capsule else { break };
                                     let mut data = vec![0];
@@ -507,20 +733,13 @@ async fn h3_two_vpcs_share_transport_not_authorization() {
                         stream.finish().await.unwrap();
                         continue;
                     }
-                    stream
-                        .send_response(
-                            Response::builder()
-                                .header("capsule-protocol", "?1")
-                                .body(())
-                                .unwrap(),
-                        )
-                        .await
-                        .unwrap();
-                    stream.send_data(plans(network)).await.unwrap();
+                    let (response, initial) = serving_response(&request, network);
+                    stream.send_response(response).await.unwrap();
+                    stream.send_data(initial).await.unwrap();
                     let revoked = revoked.clone();
                     tokio::spawn(async move {
                         tokio::select! {
-                            _ = revoked.cancelled(), if network == 1 => {},
+                            _ = revoked.cancelled(), if network == 1 => { let _ = stream.send_data(encode_capsule(3, &[])).await; let _ = stream.recv_data().await; },
                             _ = stream.recv_data() => {},
                         }
                         stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);

@@ -4,6 +4,7 @@
 use std::{io, net::IpAddr};
 
 pub use ipnet::{IpNet, Ipv4Net};
+pub mod split_dns;
 
 #[cfg(unix)]
 pub mod helper;
@@ -438,7 +439,7 @@ mod linux {
         Ok(file)
     }
 
-    fn ip_executable() -> io::Result<PathBuf> {
+    pub(super) fn ip_executable() -> io::Result<PathBuf> {
         for candidate in ["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"] {
             let path = match Path::new(candidate).canonicalize() {
                 Ok(path) => path,

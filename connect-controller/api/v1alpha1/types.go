@@ -348,9 +348,22 @@ type ConnectTransportSummary struct {
 }
 
 type ConnectNetworkPlanSummary struct {
-	ExpectedPrefix      string   `json:"expectedPrefix,omitempty"`
-	DestinationPrefixes []string `json:"destinationPrefixes,omitempty"`
-	MTU                 int32    `json:"mtu,omitempty"`
+	ResolverIntent      *ConnectResolverIntent `json:"resolverIntent,omitempty"`
+	ExpectedPrefix      string                 `json:"expectedPrefix,omitempty"`
+	DestinationPrefixes []string               `json:"destinationPrefixes,omitempty"`
+	MTU                 int32                  `json:"mtu,omitempty"`
+}
+
+type ConnectResolverIntent struct {
+	Project        string      `json:"project"`
+	Network        string      `json:"network"`
+	Binding        string      `json:"binding"`
+	PolicyRevision string      `json:"policyRevision"`
+	VPCSelector    string      `json:"vpcSelector"`
+	Authority      string      `json:"authority"`
+	Host           string      `json:"host"`
+	Suffix         string      `json:"suffix"`
+	NotAfter       metav1.Time `json:"notAfter"`
 }
 
 // +kubebuilder:object:root=true
