@@ -26,7 +26,7 @@ type settings struct {
 }
 type observation struct {
 	Conditions []metav1.Condition `json:"conditions"`
-	DNSAccess  struct {
+	DNSAccess  *struct {
 		ContextRef       reference `json:"contextRef"`
 		AccessBindingRef reference `json:"accessBindingRef"`
 		Nameservers      []string  `json:"nameservers"`
@@ -65,10 +65,13 @@ func Derive(obj *unstructured.Unstructured, networkUID, locationName string) *Ca
 	if !ok || err != nil || runtime.DefaultUnstructuredConverter.FromUnstructured(dnsMap, &dns) != nil {
 		return nil
 	}
-	if dns.ContextRef.Name == "" || dns.ContextRef != access.ContextRef || dns.AccessBindingRef.Name == "" || dns.AccessBindingRef != access.AccessBindingRef || len(access.Nameservers) != 1 || len(dns.Nameservers) != 1 || dns.Nameservers[0] != access.Nameservers[0] || len(dns.Searches) == 0 || len(dns.Searches) > 6 {
+	if dns.ContextRef.Name == "" || dns.AccessBindingRef.Name == "" || len(dns.Nameservers) != 1 {
 		return nil
 	}
-	addr, err := netip.ParseAddr(access.Nameservers[0])
+	if access != nil && (dns.ContextRef != access.ContextRef || dns.AccessBindingRef != access.AccessBindingRef || len(access.Nameservers) != 1 || dns.Nameservers[0] != access.Nameservers[0]) {
+		return nil
+	}
+	addr, err := netip.ParseAddr(dns.Nameservers[0])
 	if err != nil || !addr.Is6() || addr.Is4In6() || !addr.IsGlobalUnicast() || addr.Zone() != "" {
 		return nil
 	}
