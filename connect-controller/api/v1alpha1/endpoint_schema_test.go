@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -95,8 +96,14 @@ func TestEndpointCRDSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stored ConnectNetworkBinding
-	if err := project.Get(ctx, client.ObjectKeyFromObject(binding), &stored); err != nil || stored.Status.NetworkPlan == nil || stored.Status.NetworkPlan.ResolverIntent == nil || *stored.Status.NetworkPlan.ResolverIntent != *intent {
-		t.Fatalf("resolver intent schema round trip: %+v, %v", stored.Status.NetworkPlan, err)
+	if err := project.Get(ctx, client.ObjectKeyFromObject(binding), &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.NetworkPlan == nil {
+		t.Fatal("missing network plan after schema round trip")
+	}
+	if got := stored.Status.NetworkPlan.ResolverIntent; !equality.Semantic.DeepEqual(got, intent) {
+		t.Fatalf("resolver intent schema round trip: got %+v, want %+v", got, intent)
 	}
 	binding.Spec.NetworkRef = "two"
 	if err := project.Update(ctx, binding); !apierrors.IsInvalid(err) {
