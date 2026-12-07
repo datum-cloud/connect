@@ -134,39 +134,49 @@ func resolveDemandBinding(ctx context.Context, c client.Client, service *endpoin
 		return nil, reason, message, err
 	}
 	key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}, Prefix: assigned, ClientPool: pool}
-	resolver := demandResolver(ctx, c, service, endpoint, networkName, prefix, vpc)
+	resolver, err := demandResolver(ctx, c, service, endpoint, networkName, prefix, vpc)
+	if err != nil {
+		return nil, "", "", err
+	}
 	if resolver != nil {
 		key.Routes = append(key.Routes, resolver.Resolver.String())
 	}
 	return &demandGrant{resolver: resolver, endpoint: endpoint, placement: placement.Name, revision: demandAccessRevision(key), key: key}, "", "", nil
 }
 
-func demandResolver(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint, networkName, prefix string, vpc endpoints.VPCRef) *networkdns.Candidate {
+func demandResolver(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint, networkName, prefix string, vpc endpoints.VPCRef) (*networkdns.Candidate, error) {
 	if !service.PrivateDNS || endpoint.Spec.CustomerProject == "" {
-		return nil
+		return nil, nil
 	}
-	read := func(kind, name string) *unstructured.Unstructured {
+	read := func(kind, name string) (*unstructured.Unstructured, error) {
 		obj := &unstructured.Unstructured{}
 		obj.SetGroupVersionKind(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: kind})
-		if err := customer.Get(ctx, client.ObjectKey{Namespace: endpoint.Spec.GatewayNamespace, Name: name}, obj); err != nil {
-			return nil
+		key := client.ObjectKey{Namespace: endpoint.Spec.GatewayNamespace, Name: name}
+		if err := customer.Get(ctx, key, obj); apierrors.IsNotFound(err) {
+			return nil, nil
+		} else if err != nil {
+			return nil, fmt.Errorf("read %s %s for private DNS: %w", kind, key, err)
 		}
-		return obj
+		return obj, nil
 	}
-	network, observation := read("Network", networkName), read("NetworkContext", vpc.Name)
-	if network == nil || observation == nil || network.GetDeletionTimestamp() != nil {
-		return nil
+	network, err := read("Network", networkName)
+	if err != nil || network == nil || network.GetDeletionTimestamp() != nil {
+		return nil, err
+	}
+	observation, err := read("NetworkContext", vpc.Name)
+	if err != nil || observation == nil {
+		return nil, err
 	}
 	name, _, _ := unstructured.NestedString(observation.Object, "spec", "network", "name")
 	if name != networkName {
-		return nil
+		return nil, nil
 	}
 	candidate := networkdns.Derive(observation, string(network.GetUID()), endpoint.Spec.Metro)
 	baseline, err := netip.ParsePrefix(prefix)
 	if candidate == nil || err != nil || baseline == candidate.Resolver {
-		return nil
+		return nil, nil
 	}
-	return candidate
+	return candidate, nil
 }
 
 // selectDemandPlacement keeps a binding on its previously selected placement
@@ -277,7 +287,10 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		return nil, err
 	}
 	keys := map[string]endpoints.AuthorizedKey{}
-	resolver := demandResolver(ctx, customer, service, endpoint, networkName, prefix, vpc)
+	resolver, err := demandResolver(ctx, customer, service, endpoint, networkName, prefix, vpc)
+	if err != nil {
+		return nil, err
+	}
 	for index := range connectors.Items {
 		publicKey, reason, _ := connectorKey(&connectors.Items[index])
 		if reason != "" {

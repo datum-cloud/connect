@@ -55,7 +55,7 @@ type ConnectReconciler struct {
 // +kubebuilder:rbac:groups=core,resources=configmaps;secrets,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=locations.miloapis.com,resources=locations,verbs=get;list;watch
-// +kubebuilder:rbac:groups=networking.datumapis.com,resources=networks,verbs=get;list;watch
+// +kubebuilder:rbac:groups=networking.datumapis.com,resources=networks;networkcontexts,verbs=get;list;watch
 // +kubebuilder:rbac:groups=ipam.miloapis.com,resources=ipclaims,verbs=get;list;watch;create;delete
 
 func (r *ConnectReconciler) SetupWithManager(mgr mcmanager.Manager) error {

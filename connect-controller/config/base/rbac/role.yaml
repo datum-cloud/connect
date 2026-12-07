@@ -99,6 +99,7 @@ rules:
 - apiGroups:
   - networking.datumapis.com
   resources:
+  - networkcontexts
   - networks
   verbs:
   - get

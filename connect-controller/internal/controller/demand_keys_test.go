@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -531,6 +532,19 @@ func TestDemandResolverProjection(t *testing.T) {
 	if plan == nil || !equalJSON(wire, want) || !slices.Equal(plan.DestinationPrefixes, routes) {
 		t.Fatalf("client plan: %+v want %v", plan, want)
 	}
+	gateway := &connectv1alpha1.ConnectGateway{}
+	if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(world.gateway), gateway); err != nil {
+		t.Fatal(err)
+	}
+	for _, failure := range []error{apierrors.NewTimeoutError("timed out", 1), apierrors.NewServiceUnavailable("retry later"), apierrors.NewForbidden(schema.GroupResource{Group: "networking.datumapis.com", Resource: "networkcontexts"}, obj.GetName(), errors.New("denied"))} {
+		failing := resolverReadFailure{Client: world.customer, failure: failure}
+		if keys, err := DemandAuthorizedKeys(world.ctx, failing, world.service, world.endpoint()); keys != nil || !errors.Is(err, failure) {
+			t.Fatalf("failed resolver read produced keys %v, error %v; want %v", keys, err, failure)
+		}
+		if grant, _, _, err := resolveDemandBinding(world.ctx, failing, world.service, binding, gateway); grant != nil || !errors.Is(err, failure) {
+			t.Fatalf("failed resolver read produced grant %v, error %v; want %v", grant, err, failure)
+		}
+	}
 	world.clock = world.clock.Add(24 * time.Hour)
 	if world.reconcile(binding.Name).Status.NetworkPlan.ResolverIntent == nil {
 		t.Fatal("DNS expired without withdrawal")
@@ -546,6 +560,18 @@ func TestDemandResolverProjection(t *testing.T) {
 	if plan == nil || plan.ResolverIntent != nil || !slices.Equal(plan.DestinationPrefixes, []string{networkPrefixValue}) {
 		t.Fatalf("withdrawn plan: %+v", plan)
 	}
+}
+
+type resolverReadFailure struct {
+	client.Client
+	failure error
+}
+
+func (reader resolverReadFailure) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if obj.GetObjectKind().GroupVersionKind().Kind == "NetworkContext" {
+		return reader.failure
+	}
+	return reader.Client.Get(ctx, key, obj, opts...)
 }
 
 func TestDemandBindingPublishesWithoutPolicy(t *testing.T) {
