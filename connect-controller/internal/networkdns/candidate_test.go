@@ -23,6 +23,11 @@ func TestDerive(t *testing.T) {
 	if Derive(obj, "other", "cell") != nil || Derive(obj, "network", "other") != nil {
 		t.Fatal("wrong NetworkContext")
 	}
+	project := obj.DeepCopy()
+	unstructured.RemoveNestedField(project.Object, "status", "dnsAccess")
+	if candidate := Derive(project, "network", "cell"); candidate == nil || *candidate != *got {
+		t.Fatalf("project resolver: %+v", candidate)
+	}
 	for name, mutate := range map[string]func(*unstructured.Unstructured){
 		"stale condition": func(copy *unstructured.Unstructured) { copy.SetGeneration(3) },
 		"ambiguous suffix": func(copy *unstructured.Unstructured) {
@@ -30,6 +35,7 @@ func TestDerive(t *testing.T) {
 		},
 		"withdrawn with settings retained": func(copy *unstructured.Unstructured) {
 			unstructured.RemoveNestedField(copy.Object, "status", "dnsAccess")
+			_ = unstructured.SetNestedSlice(copy.Object, []any{map[string]any{"type": "DNSReady", "status": "Unknown", "observedGeneration": int64(2)}}, "status", "conditions")
 		},
 		"unverified frontend": func(copy *unstructured.Unstructured) {
 			unstructured.RemoveNestedField(copy.Object, "status", "dnsAccess", "nameservers")
