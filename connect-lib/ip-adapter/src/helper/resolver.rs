@@ -1,10 +1,5 @@
 use super::*;
-use std::{
-    ffi::CString,
-    net::Ipv6Addr,
-    sync::Mutex as Lock,
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
+use std::{ffi::CString, net::Ipv6Addr, sync::Mutex as Lock};
 use tokio::sync::watch;
 mod forward;
 
@@ -26,7 +21,6 @@ pub struct Scope {
 pub struct Lease {
     pub scope: Scope,
     pub index: u32,
-    pub until_ms: u64,
 }
 
 pub fn index(name: &str) -> io::Result<u32> {
@@ -66,7 +60,6 @@ struct State {
 }
 struct Claim {
     lease: Lease,
-    deadline: Instant,
     port: Option<u16>,
     forwarder: Option<JoinHandle<()>>,
     installed: bool,
@@ -134,33 +127,24 @@ fn approved_port(scope: &Scope) -> Option<u16> {
     (matches && (54..1024).contains(&port) && port < unprivileged).then_some(port)
 }
 
-fn current_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(u64::MAX, |d| {
-            u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
 impl State {
     fn eligible(&self, id: u64) -> bool {
         let claim = &self.claims[&id];
         let lease = &claim.lease;
         claim.port.is_some()
-            && Instant::now() < claim.deadline
-            && current_ms() < lease.until_ms
             && self.links.contains_key(&lease.index)
             && !self.claims.iter().any(|(other_id, other)| {
                 *other_id != id
                     && (overlaps(&other.lease.scope.suffix, &lease.scope.suffix)
                         || other.lease.scope.host == lease.scope.host)
             })
-            && !self.links.values().any(|link| {
+            && !self.links.iter().any(|(index, link)| {
                 link.assigned_address.addr() == lease.scope.host
-                    || link
-                        .tun_routes()
-                        .iter()
-                        .any(|route| route.contains(&IpAddr::V6(lease.scope.host)))
+                    || (*index != lease.index
+                        && link
+                            .tun_routes()
+                            .iter()
+                            .any(|route| route.contains(&IpAddr::V6(lease.scope.host))))
             })
     }
 }
@@ -190,7 +174,7 @@ impl Registry {
         _write: &mut WriteHalf<UnixStream>,
     ) -> io::Result<()> {
         let mut revision = self.revision.subscribe();
-        let (id, deadline) = {
+        let id = {
             let mut state = self.state.lock().unwrap();
             let link = state
                 .links
@@ -211,14 +195,6 @@ impl Registry {
             {
                 return Err(invalid("invalid resolver scope"));
             }
-            let deadline = Instant::now()
-                .checked_add(Duration::from_millis(
-                    lease
-                        .until_ms
-                        .checked_sub(current_ms())
-                        .ok_or_else(|| invalid("expired resolver"))?,
-                ))
-                .ok_or_else(|| invalid("invalid resolver deadline"))?;
             let id = state.next;
             state.next = state
                 .next
@@ -229,13 +205,12 @@ impl Registry {
                 id,
                 Claim {
                     lease,
-                    deadline,
                     port,
                     forwarder: None,
                     installed: false,
                 },
             );
-            (id, deadline)
+            id
         };
         let guard = ClaimGuard {
             registry: self.clone(),
@@ -246,7 +221,7 @@ impl Registry {
             if !guard.refresh()? {
                 break;
             }
-            tokio::select! { _=receive(read)=>break, _=tokio::time::sleep_until(deadline.into())=>break, _=revision.changed()=>{} }
+            tokio::select! { _=receive(read)=>break, _=revision.changed()=>{} }
         }
         Ok(())
     }

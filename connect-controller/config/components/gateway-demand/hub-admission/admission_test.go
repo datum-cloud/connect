@@ -538,11 +538,6 @@ func TestDemandHubAdmission(t *testing.T) {
 	manyRoutes["routes"] = routes
 	deny("authorized key with too many routes", create(keys, authorizedKey(keyName, manyRoutes, nil)), keyContract)
 	addressed := keySpec()
-	withResolver := keySpec()
-	withResolver["resolverRoute"] = object{"host": "fd53::53/128", "consumerVPCUID": "uid", "notAfter": "2026-12-07T12:00:00Z"}
-	allow("current resolver field shape", replace(keys, keyName, "", authorizedKey(keyName, withResolver, object{"annotations": object{nonce: "first"}})))
-	withResolver["resolverRoute"].(object)["host"] = "fd53::/64"
-	deny("resolver subnet", create(keys, authorizedKey(keyName, withResolver, nil)), keyContract)
 	addressed["prefix"], addressed["clientPool"] = "fd20:0:4c::1:0:0/96", "fd20:0:4c::2:0:0/96"
 	allow("authorized key gaining assigned addresses", replace(keys, keyName, "", authorizedKey(keyName, addressed, object{"annotations": object{nonce: "first"}})))
 	unmasked := keySpec()

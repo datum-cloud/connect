@@ -273,13 +273,7 @@ spec:
         variables.target != variables.authorizedKeys || (
           variables.obj.metadata.name.matches(variables.keyName) &&
           has(variables.obj.spec) &&
-          variables.obj.spec.all(k, k in ['endpointRef', 'publicKey', 'vpcRef', 'routes', 'enabled', 'prefix', 'clientPool', 'trafficPolicy', 'resolverRoute']) &&
-          (!has(variables.obj.spec.resolverRoute) || (
-            variables.obj.spec.resolverRoute.size() == 3 && has(variables.obj.spec.resolverRoute.host) &&
-            isCIDR(variables.obj.spec.resolverRoute.host) && cidr(variables.obj.spec.resolverRoute.host).ip().family() == 6 &&
-            cidr(variables.obj.spec.resolverRoute.host).prefixLength() == 128 &&
-            has(variables.obj.spec.resolverRoute.consumerVPCUID) && variables.obj.spec.resolverRoute.consumerVPCUID.size() > 0 &&
-            has(variables.obj.spec.resolverRoute.notAfter) && timestamp(variables.obj.spec.resolverRoute.notAfter) > timestamp('1970-01-01T00:00:00Z'))) &&
+          variables.obj.spec.all(k, k in ['endpointRef', 'publicKey', 'vpcRef', 'routes', 'enabled', 'prefix', 'clientPool', 'trafficPolicy']) &&
           (!has(variables.obj.spec.trafficPolicy) || (
             variables.obj.spec.trafficPolicy.all(k, k in ['ingress', 'egress']) &&
             has(variables.obj.spec.trafficPolicy.ingress) && has(variables.obj.spec.trafficPolicy.egress) &&

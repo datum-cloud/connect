@@ -44,17 +44,17 @@ type dialDisplay struct {
 const noAttachmentDNS = "Private DNS: no resolver configuration reported for this attachment."
 
 func (network networkDisplay) dnsSummary() string {
-	if lease := network.StreamResolver; lease != nil && lease.Host != "" && lease.Suffix != "" {
-		return fmt.Sprintf("Private DNS: stream verified %s for %s; guest resolver setup is separate.", lease.Host, lease.Suffix)
+	if lease := network.AttachmentResolver; lease != nil && lease.Host != "" && lease.Suffix != "" {
+		return fmt.Sprintf("Private DNS: attachment authorizes %s for %s; guest resolver setup is separate.", lease.Host, lease.Suffix)
 	}
 	return noAttachmentDNS
 }
 
 type networkDisplay struct {
-	StreamResolver *struct {
+	AttachmentResolver *struct {
 		Host   string `json:"host"`
 		Suffix string `json:"suffix"`
-	} `json:"stream_resolver"`
+	} `json:"attachment_resolver"`
 	Network                    string   `json:"network"`
 	Mode                       string   `json:"mode"`
 	Gateway                    string   `json:"gateway_resource"`

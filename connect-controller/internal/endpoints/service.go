@@ -99,7 +99,7 @@ type Config struct {
 }
 
 type Service struct {
-	ResolverProof    bool
+	PrivateDNS       bool
 	PresenceNetworks func(context.Context, client.Client, *connect.ConnectGateway) (map[string]string, error)
 	Demand           *KubernetesDriver
 	Reachability     []Reachability

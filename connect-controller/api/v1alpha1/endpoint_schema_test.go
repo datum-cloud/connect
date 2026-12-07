@@ -90,7 +90,7 @@ func TestEndpointCRDSchema(t *testing.T) {
 	if err := project.Create(ctx, binding); err != nil {
 		t.Fatal(err)
 	}
-	intent := &ConnectResolverIntent{Project: "project", Network: "one", Binding: binding.Name, PolicyRevision: "revision", VPCSelector: "namespace/vpc", Authority: "gateway.example", Host: "fd53::53/128", Suffix: "example.internal", NotAfter: metav1.Now().Rfc3339Copy()}
+	intent := &ConnectResolverIntent{Project: "project", Network: "one", Binding: binding.Name, PolicyRevision: "revision", VPCSelector: "namespace/vpc", Authority: "gateway.example", Host: "fd53::53/128", Suffix: "example.internal"}
 	binding.Status.NetworkPlan = &ConnectNetworkPlanSummary{ResolverIntent: intent}
 	if err := project.Status().Update(ctx, binding); err != nil {
 		t.Fatal(err)

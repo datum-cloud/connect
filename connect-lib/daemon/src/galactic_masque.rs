@@ -598,7 +598,7 @@ impl ManagedAttachment {
             "assigned_address": self.assigned_address,
             "routes": self.routes,
             "interface_name": self.interface_name,
-            "stream_resolver": self.resolver.lock().await.as_ref().and_then(|lease| lease.active(Utc::now())).filter(|_| !self.is_finished()),
+            "attachment_resolver": self.resolver.lock().await.as_ref().and_then(|lease| lease.active()).filter(|_| !self.is_finished()),
             "mtu": EFFECTIVE_MTU,
             "running": !self.task.is_finished(),
             "connected": !self.task.is_finished() && self.failure.lock().await.is_none(),
@@ -671,9 +671,15 @@ where
     let assigned: IpNet = format!("{}/128", verified.host_address)
         .parse()
         .map_err(|_| crate::error::ApiError::internal("Invalid verified Galactic host address"))?;
+    let dns_host = descriptor
+        .network_plan
+        .resolver_intent
+        .as_ref()
+        .map(|intent| intent.host);
     let routes = verified
         .routes
         .iter()
+        .filter(|route| Some(**route) != dns_host)
         .map(|route| route.to_string().parse::<IpNet>())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| crate::error::ApiError::internal("Invalid verified Galactic route"))?;
@@ -1169,7 +1175,7 @@ impl H3Session {
     }
 
     pub async fn recv(&self) -> Option<Bytes> {
-        resolver::receive(&self.incoming, self.resolver.as_ref()).await
+        self.incoming.lock().await.recv().await
     }
 
     pub fn cancel(&self) {
@@ -1202,7 +1208,7 @@ impl H2Session {
     }
 
     pub async fn recv(&self) -> Option<Bytes> {
-        resolver::receive(&self.incoming, self.resolver.as_ref()).await
+        self.incoming.lock().await.recv().await
     }
 
     pub fn cancel(&self) {
@@ -1569,26 +1575,26 @@ async fn open_h3(
     if kind != 3 {
         return Err(AttemptFailure::PlanMismatch);
     }
-    let mut advertised = decode_route_advertisement(&routes)?;
+    let advertised = decode_route_advertisement(&routes)?;
 
     let session_lifetime = descriptor.transport.auth.session_lifetime();
     let local = cancel.child_token();
     let task_cancel = local.clone();
     let task_connection = transport.connection.clone();
-    let resolver = resolver::verify(
-        descriptor,
-        response.headers(),
-        assigned,
-        &mut advertised,
-        &local,
-    );
+    let resolver = resolver::verify(descriptor, &advertised, &local);
+    if descriptor.network_plan.resolver_intent.is_some() && resolver.is_none() {
+        return Err(AttemptFailure::PlanMismatch);
+    }
     descriptor
         .verify_provider_plan(assigned, &advertised)
         .map_err(|_| AttemptFailure::PlanMismatch)?;
     let destinations = transport.datagrams.clone();
     let (datagram_sender, mut datagram_receiver) = mpsc::channel(64);
     destinations.lock().await.insert(stream_id, datagram_sender);
-    let allowed = resolver::packet_filter(assigned, advertised.clone(), resolver.clone());
+    let allowed = {
+        let routes = advertised.clone();
+        move |packet: &[u8], sending| packet_allowed(packet, assigned, &routes, sending)
+    };
     let (outgoing, mut packets_to_provider) = mpsc::channel::<Bytes>(64);
     let (packets_from_provider, incoming) = mpsc::channel::<Bytes>(64);
     let _worker = tokio::spawn(async move {
@@ -1758,7 +1764,7 @@ async fn open_h2(
     {
         return Err(AttemptFailure::PlanMismatch);
     }
-    let (response, mut recv_stream) = response.into_parts();
+    let mut recv_stream = response.into_body();
     let mut capsule_bytes = BytesMut::new();
     let (kind, assignment) = next_h2_capsule(&mut recv_stream, &mut capsule_bytes).await?;
     if kind != 1 {
@@ -1769,7 +1775,7 @@ async fn open_h2(
     if kind != 3 {
         return Err(AttemptFailure::PlanMismatch);
     }
-    let mut advertised = decode_route_advertisement(&routes)?;
+    let advertised = decode_route_advertisement(&routes)?;
 
     let session_lifetime = descriptor.transport.auth.session_lifetime();
     let local = cancel.child_token();
@@ -1777,17 +1783,17 @@ async fn open_h2(
     let (outgoing, mut packets_to_provider) = mpsc::channel::<Bytes>(64);
     let (packets_from_provider, incoming) = mpsc::channel::<Bytes>(64);
     let transport_closed = transport.closed.clone();
-    let resolver = resolver::verify(
-        descriptor,
-        &response.headers,
-        assigned,
-        &mut advertised,
-        &local,
-    );
+    let resolver = resolver::verify(descriptor, &advertised, &local);
+    if descriptor.network_plan.resolver_intent.is_some() && resolver.is_none() {
+        return Err(AttemptFailure::PlanMismatch);
+    }
     descriptor
         .verify_provider_plan(assigned, &advertised)
         .map_err(|_| AttemptFailure::PlanMismatch)?;
-    let allowed = resolver::packet_filter(assigned, advertised.clone(), resolver.clone());
+    let allowed = {
+        let routes = advertised.clone();
+        move |packet: &[u8], sending| packet_allowed(packet, assigned, &routes, sending)
+    };
     tokio::spawn(async move {
         let read = async {
             loop {

@@ -498,17 +498,14 @@ func TestDemandKeysAuthorizeEveryProjectConnector(t *testing.T) {
 // it becomes Ready once that key is reflected Ready, with no policy.
 func TestDemandResolverProjection(t *testing.T) {
 	world := newKeyWorld(t)
-	world.service.ResolverProof = true
-	deadline := world.clock.Add(time.Minute).Format(time.RFC3339)
+	world.service.PrivateDNS = true
 	obj := unstructuredObject(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "NetworkContext"}, "default", world.vpc.Name)
 	obj.SetGeneration(2)
 	obj.SetLabels(map[string]string{"networking.datumapis.com/network-uid": "network-uid"})
-	obj.SetAnnotations(map[string]string{"networking.datumapis.com/internal-dns-suffix": "example.internal", "networking.datumapis.com/internal-dns-source-revision": "source"})
 	dns := map[string]any{"nameservers": []any{"fd53::53"}, "contextRef": map[string]any{"name": "dns"}, "accessBindingRef": map[string]any{"name": "access"}, "searches": []any{"example.internal"}}
 	obj.Object["spec"] = map[string]any{"network": map[string]any{"name": "default"}, "location": map[string]any{"name": "dfw"}, "dns": dns}
 	access := runtime.DeepCopyJSON(dns)
 	delete(access, "searches")
-	access["proof"] = map[string]any{"networkUID": "network-uid", "locationName": "dfw", "consumerVPCUID": "consumer", "sourceRevision": "source", "validUntil": deadline}
 	obj.Object["status"] = map[string]any{"conditions": []any{map[string]any{"type": "DNSReady", "status": "True", "observedGeneration": int64(2)}}, "dnsAccess": access}
 	if err := world.customer.Create(world.ctx, obj); err != nil {
 		t.Fatal(err)
@@ -516,14 +513,14 @@ func TestDemandResolverProjection(t *testing.T) {
 	world.sweep(1)
 	world.bind("laptop-default", "laptop")
 	key := world.keyNamed(laptopKey)
-	route, _, _ := unstructured.NestedMap(key.Object, "spec", "resolverRoute")
-	if !equalJSON(route, map[string]any{"host": "fd53::53/128", "notAfter": deadline, "consumerVPCUID": "consumer"}) {
-		t.Fatalf("hub route: %v", route)
+	routes, _, _ := unstructured.NestedStringSlice(key.Object, "spec", "routes")
+	if !slices.Equal(routes, []string{networkPrefixValue, "fd53::53/128"}) {
+		t.Fatalf("key routes: %v", routes)
 	}
 	world.placeKey(key, "cell-a", galacticStatus(true, "Authorized", 4))
 	binding := world.reconcile("laptop-default")
 	plan := binding.Status.NetworkPlan
-	want := map[string]any{"project": "customer", "network": "default", "binding": binding.Name, "policyRevision": binding.Status.EffectivePolicyRevision, "vpcSelector": world.vpc.Selector(), "authority": world.hostname, "host": "fd53::53/128", "suffix": "example.internal", "notAfter": deadline}
+	want := map[string]any{"project": "customer", "network": "default", "binding": binding.Name, "policyRevision": binding.Status.EffectivePolicyRevision, "vpcSelector": world.vpc.Selector(), "authority": world.hostname, "host": "fd53::53/128", "suffix": "example.internal"}
 	var wire map[string]any
 	if plan != nil {
 		data, err := json.Marshal(plan.ResolverIntent)
@@ -531,37 +528,23 @@ func TestDemandResolverProjection(t *testing.T) {
 			t.Fatal("cannot serialize intent")
 		}
 	}
-	if plan == nil || !equalJSON(wire, want) || !slices.Equal(plan.DestinationPrefixes, []string{networkPrefixValue}) {
+	if plan == nil || !equalJSON(wire, want) || !slices.Equal(plan.DestinationPrefixes, routes) {
 		t.Fatalf("client plan: %+v want %v", plan, want)
 	}
-	refreshed := world.clock.Add(2 * time.Minute)
-	if err := unstructured.SetNestedField(obj.Object, refreshed.Format(time.RFC3339), "status", "dnsAccess", "proof", "validUntil"); err != nil {
-		t.Fatal(err)
+	world.clock = world.clock.Add(24 * time.Hour)
+	if world.reconcile(binding.Name).Status.NetworkPlan.ResolverIntent == nil {
+		t.Fatal("DNS expired without withdrawal")
 	}
+	unstructured.RemoveNestedField(obj.Object, "spec", "dns")
 	if err := world.customer.Update(world.ctx, obj); err != nil {
 		t.Fatal(err)
 	}
 	world.sweep(1)
-	plan = world.reconcile(binding.Name).Status.NetworkPlan
-	if plan == nil || plan.ResolverIntent != nil {
-		t.Fatalf("old cell report granted refresh: %+v", plan)
-	}
 	key = world.keyNamed(laptopKey)
-	world.placeKey(key, "cell-a", galacticStatus(true, "Authorized", 4))
-	plan = world.reconcile(binding.Name).Status.NetworkPlan
-	if plan == nil || plan.ResolverIntent == nil || !plan.ResolverIntent.NotAfter.Time.Equal(refreshed) {
-		t.Fatalf("refresh not published: %+v", plan)
-	}
-	world.clock = refreshed
-	world.sweep(1)
-	key = world.keyNamed(laptopKey)
-	if _, ok, _ := unstructured.NestedMap(key.Object, "spec", "resolverRoute"); ok {
-		t.Fatal("expired host retained")
-	}
 	world.placeKey(key, "cell-a", galacticStatus(true, "Authorized", 4))
 	plan = world.reconcile(binding.Name).Status.NetworkPlan
 	if plan == nil || plan.ResolverIntent != nil || !slices.Equal(plan.DestinationPrefixes, []string{networkPrefixValue}) {
-		t.Fatalf("expired plan: %+v", plan)
+		t.Fatalf("withdrawn plan: %+v", plan)
 	}
 }
 

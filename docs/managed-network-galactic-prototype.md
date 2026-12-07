@@ -72,22 +72,15 @@ PATH="$HOME/.rustup/toolchains/1.98.0-aarch64-apple-darwin/bin:$PATH" \
 See [the example resources](examples/managed-network-galactic.yaml). Placement
 objects are intentionally absent because the controller owns them.
 
-### Stream-local resolver evidence
+### Attachment-scoped resolver configuration
 
-The daemon can consume optional `networkPlan.resolverIntent` from an authorized
-binding or broker descriptor. It names `project`, `network`, `binding`,
-`policyRevision`, `authority`, `vpcSelector`, `host` (an IPv6 `/128`), one
-lowercase DNS `suffix`, and an RFC 3339 `notAfter`. Neither a provider header
-nor an advertised route authorizes a suffix. The demand controller publishes
-intent only with `--demand-resolver-proof` enabled and current cell evidence.
-
-On H2 or H3, the authenticated CONNECT response must have exactly one
-`Galactic-Resolver-Host` and one `Galactic-Resolver-Not-After`, matching the
-intent. The same stream must advertise that exact host, outside baseline
-routes. Removing just that host must leave the complete authorized baseline.
-An extra unexplained route still rejects the connection. The daemon reports
-`stream_resolver` only while the matching attachment and proof are live; it
-does not persist the receipt or reuse it on another stream.
+With `--demand-private-dns` enabled, the demand controller reads the selected
+NetworkContext's current DNS settings. It adds the configured IPv6 host as an
+exact `/128` to the existing key route list, preserving the Network prefix and
+traffic policy. The binding publishes the suffix and host once the ordinary
+key reflection matches. No independent DNS grant, expiry or provider headers
+are required. The client verifies the full advertised route set against the
+authorized binding on every connection, including reconnect.
 
 ### Linux guest DNS opt-in
 
@@ -121,10 +114,10 @@ privileged port in 54–1023 for each rule. Verify the port is below the guest's
 allows ordinary users to bind that port, do not install it. Check and reload
 the guest dnsmasq when provisioning; don't install competing rules for the same
 suffix. Treat the permanent negative route as administrator-owned: leave it
-in place on leave, expiry, and withdrawal. Removing it would allow fallback.
+in place on leave and withdrawal. Removing it would allow fallback.
 
-Only while the approved scope matches a verified stream lease does the helper
+Only while the approved scope matches an active authorized attachment does the helper
 open the loopback UDP/TCP listener and add the exact IPv6 host route on the
 attachment. Upstream sockets bind to its interface index. Conflicting live
-hosts or suffixes disable forwarding; disconnect or expiry removes the
+hosts or suffixes disable forwarding; disconnect or withdrawal removes the
 attachment-owned listener and route, without flushing other links or DNS.

@@ -66,9 +66,8 @@ def scope(name):
                 authority='gateway.test', interface=name, host='fd53::53', suffix='vpc.test')
 
 
-def lease(name, seconds=60):
-    return request(resolver=dict(scope=scope(name), index=socket.if_nametoindex(name),
-                                 until_ms=int((time.time()+seconds)*1000)))
+def lease(name):
+    return request(resolver=dict(scope=scope(name), index=socket.if_nametoindex(name)))
 
 
 def backend(integrated=False):
@@ -139,11 +138,11 @@ def main(helper):
     conflict=lease(red_name);wait(lambda:not route()); private(False)
     conflict.close();wait(route);wait(lambda: 'fd20:1::80' in sp.run(['getent','ahostsv6','app.vpc.test'],text=True,capture_output=True).stdout);private(True)
     live.close();wait(lambda:not route());private(False)
-    short=lease(blue_name,1);wait(route);wait(lambda:not route());private(False);short.close()
+    assert blue_name in run('ip','-6','route','show','fd20:1::/64')
     live=lease(blue_name);wait(route);blue.shutdown(socket.SHUT_RDWR);blue.close();wait(lambda:not route());private(False);live.close()
     assert red_name in run('ip','-6','route','show','fd20:2::/64');red.close()
     log=Path('/run/public.log').read_text(); assert 'public.test' in log and 'vpc.test' not in log,log
-    print('PASS: normal DNS, backend TCP, ambiguity, withdrawal, expiry, reconnect, leave, unrelated route and no private query on public upstream')
+    print('PASS: normal DNS, backend TCP, ambiguity, withdrawal, reconnect, leave, unrelated route and no private query on public upstream')
     if len(sys.argv)>2:
         front.terminate();front.wait();conf.unlink();name='dc0000000003'
         intent=dict(project='project',network='network-1',binding='binding-1',selector='internal/vpc-1',authority='127.0.0.1:14444',interface=name,host='fd33::53',suffix='vpc.test')
@@ -156,7 +155,7 @@ def main(helper):
                 packet=os.read(peer,65535)
                 if packet[24:40]==socket.inet_pton(socket.AF_INET6,'fd00:1::1') and packet[6] in (6,17):
                     try:wire.sendto(packet,'/run/bridge/client')
-                    except (ConnectionRefusedError,FileNotFoundError):return
+                    except (ConnectionRefusedError,FileNotFoundError):continue
         def receive():
             while True:os.write(peer,wire.recv(65535))
         for target in (send,receive):threading.Thread(target=target,daemon=True).start()
@@ -164,8 +163,13 @@ def main(helper):
         listed = sp.check_output([*command, '--list'], text=True)
         if sum(line.endswith('::linux_guest_managed_activation: test') for line in listed.splitlines()) != 1:
             raise RuntimeError('expected exactly one ignored Linux daemon activation test')
-        sp.run([*command, '--nocapture'],check=True,timeout=30)
-        wait(lambda:not run('ip','-6','route','show','exact','fd33::53/128'));private(False);assert 'vpc.test' not in Path('/run/public.log').read_text()
+        for _ in range(2):
+            sp.run([*command, '--nocapture'],check=True,timeout=30)
+            wait(lambda:not run('ip','-6','route','show','exact','fd33::53/128'))
+            result = sp.run(['getent','ahostsv6','app.vpc.test'],capture_output=True,timeout=5)
+            assert result.returncode != 0 and not result.stdout, result
+            assert 'vpc.test' not in Path('/run/public.log').read_text()
+            (rundir/'client').unlink(missing_ok=True)
 
 
 if __name__=='__main__': main(os.path.abspath(sys.argv[1]))

@@ -355,15 +355,14 @@ type ConnectNetworkPlanSummary struct {
 }
 
 type ConnectResolverIntent struct {
-	Project        string      `json:"project"`
-	Network        string      `json:"network"`
-	Binding        string      `json:"binding"`
-	PolicyRevision string      `json:"policyRevision"`
-	VPCSelector    string      `json:"vpcSelector"`
-	Authority      string      `json:"authority"`
-	Host           string      `json:"host"`
-	Suffix         string      `json:"suffix"`
-	NotAfter       metav1.Time `json:"notAfter"`
+	Project        string `json:"project"`
+	Network        string `json:"network"`
+	Binding        string `json:"binding"`
+	PolicyRevision string `json:"policyRevision"`
+	VPCSelector    string `json:"vpcSelector"`
+	Authority      string `json:"authority"`
+	Host           string `json:"host"`
+	Suffix         string `json:"suffix"`
 }
 
 // +kubebuilder:object:root=true

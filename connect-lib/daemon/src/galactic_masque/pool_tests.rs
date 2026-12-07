@@ -106,11 +106,10 @@ fn authorized(request: &Request<impl Sized>) -> Option<u16> {
             .and_then(|value| value.to_str().ok())
     };
     if header("Galactic-VPC") == Some("internal/vpc-1")
-        && (header("authorization").is_some_and(|value| value.starts_with("Bearer dns-short:"))
-            || matches!(
-                header("authorization"),
-                Some("Bearer dns-valid" | "Bearer dns-duplicate" | "Bearer dns-legacy")
-            ))
+        && matches!(
+            header("authorization"),
+            Some("Bearer dns-valid" | "Bearer dns-legacy")
+        )
     {
         return Some(1);
     }
@@ -214,8 +213,10 @@ async fn linux_guest_managed_activation() {
         authority: authority.into(),
         host: DNS_HOST.parse().unwrap(),
         suffix: "vpc.test".into(),
-        not_after: DNS_UNTIL.parse().unwrap(),
     });
+    desc.network_plan
+        .destination_prefixes
+        .push(DNS_HOST.parse().unwrap());
     let session = open(&pool, "h2", &desc).await.unwrap();
     let attachment = activate(
         "project",
@@ -260,21 +261,9 @@ async fn linux_guest_managed_activation() {
     attachment.stop().await;
     server.await.unwrap();
 }
-const DNS_UNTIL: &str = "2099-01-01T00:00:00Z";
-
 fn serving_response(request: &Request<impl Sized>, network: u16) -> (Response<()>, Bytes) {
-    let mut result = Response::builder().header("capsule-protocol", "?1");
-    let token = request.headers()["authorization"].to_str().unwrap();
-    let short = token.strip_prefix("Bearer dns-short:");
-    let dns = short.is_some() || matches!(token, "Bearer dns-valid" | "Bearer dns-duplicate");
-    if dns {
-        result = result
-            .header("galactic-resolver-host", DNS_HOST)
-            .header("galactic-resolver-not-after", short.unwrap_or(DNS_UNTIL));
-    }
-    if token == "Bearer dns-duplicate" {
-        result = result.header("galactic-resolver-host", DNS_HOST);
-    }
+    let result = Response::builder().header("capsule-protocol", "?1");
+    let dns = request.headers()["authorization"] == "Bearer dns-valid";
     (result.body(()).unwrap(), plans(network, dns))
 }
 
@@ -456,55 +445,23 @@ async fn verify_pool(
         vpc_selector: dns.transport.vpc_selector.clone(),
         host: DNS_HOST.parse().unwrap(),
         suffix: "private.example".into(),
-        not_after: DNS_UNTIL.parse().unwrap(),
     });
+    dns.network_plan
+        .destination_prefixes
+        .push(DNS_HOST.parse().unwrap());
     let dns_session = open(&pool, protocol, &dns).await.unwrap();
     let proof = dns_session.resolver().unwrap();
     assert!(proof.matches("project", "network-1", &dns));
     assert!(!proof.matches("project", "network-2", &dns));
-    assert!(proof.active(Utc::now()).is_some());
-    assert!(proof.active(DNS_UNTIL.parse().unwrap()).is_none());
-    let mut short = dns.clone();
-    let until = Utc::now() + chrono::Duration::seconds(1);
-    short.transport.auth = broker(
-        &format!("dns-short:{}", until.to_rfc3339()),
-        chrono::Duration::minutes(5),
-    );
-    short
-        .network_plan
-        .resolver_intent
-        .as_mut()
-        .unwrap()
-        .not_after = until;
-    let expiring = open(&pool, protocol, &short).await.unwrap();
-    let mut probe = packet(1).to_vec();
-    probe[24..40].copy_from_slice(&DNS_HOST.parse::<Ipv6Net>().unwrap().addr().octets());
-    let probe = Bytes::from(probe);
-    expiring.send(probe.clone()).await.unwrap();
-    assert_eq!(
-        tokio::time::timeout(std::time::Duration::from_secs(2), expiring.recv())
-            .await
-            .unwrap(),
-        Some(reply(probe.clone()))
-    );
-    expiring.send(probe.clone()).await.unwrap();
-    tokio::time::sleep((until - Utc::now()).to_std().unwrap_or_default()).await;
-    assert!(expiring.resolver().unwrap().active(Utc::now()).is_none());
-    expiring.send(probe.clone()).await.unwrap();
-    exchange(&expiring, 1).await;
-    assert!(proof.active(Utc::now()).is_some());
-    for mismatch in ["duplicate", "deadline", "scope", "route", "suffix"] {
+    assert!(proof.active().is_some());
+    for mismatch in ["scope", "route", "suffix"] {
         let mut invalid = dns.clone();
         let intent = invalid.network_plan.resolver_intent.as_mut().unwrap();
         match mismatch {
-            "duplicate" => {
-                invalid.transport.auth = broker("dns-duplicate", chrono::Duration::minutes(5))
-            }
-            "deadline" => intent.not_after += chrono::Duration::seconds(1),
             "scope" => intent.vpc_selector = "internal/vpc-2".into(),
             "route" => invalid.network_plan.destination_prefixes.clear(),
             _ => intent.suffix = ".".into(),
-        }
+        };
         assert!(
             matches!(
                 open(&pool, protocol, &invalid).await,
@@ -515,9 +472,11 @@ async fn verify_pool(
     }
     let sibling = open(&pool, protocol, &dns).await.unwrap();
     sibling.cancel();
-    assert!(sibling.resolver().unwrap().active(Utc::now()).is_none());
-    assert!(proof.active(Utc::now()).is_some());
+    assert!(sibling.resolver().unwrap().active().is_none());
+    assert!(proof.active().is_some());
     dns.transport.auth = broker("dns-legacy", chrono::Duration::minutes(5));
+    dns.network_plan.resolver_intent = None;
+    dns.network_plan.destination_prefixes.pop();
     let legacy = open(&pool, protocol, &dns).await.unwrap();
     assert!(legacy.resolver().is_none());
     exchange(&legacy, 1).await;
@@ -528,7 +487,7 @@ async fn verify_pool(
             .unwrap()
             .is_none()
     );
-    assert!(proof.active(Utc::now()).is_none());
+    assert!(proof.active().is_none());
     assert!(
         tokio::time::timeout(std::time::Duration::from_secs(3), first.recv())
             .await

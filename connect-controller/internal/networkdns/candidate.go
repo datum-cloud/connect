@@ -1,10 +1,9 @@
-// Package resolverproof reads NSO observations. A candidate is not a forwarding grant.
-package resolverproof
+// Package networkdns reads the resolver settings of a single NetworkContext.
+package networkdns
 
 import (
 	"net/netip"
 	"strings"
-	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -12,15 +11,10 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
-type Identity struct{ NetworkUID, LocationName, ConsumerVPCUID string }
 type Candidate struct {
-	Identity       Identity
-	SourceRevision string
-	Resolver       netip.Prefix
-	Suffixes       []string
-	ValidUntil     time.Time
+	Resolver netip.Prefix
+	Suffix   string
 }
-
 type reference struct {
 	Name string `json:"name"`
 }
@@ -30,30 +24,22 @@ type settings struct {
 	Nameservers      []string  `json:"nameservers"`
 	Searches         []string  `json:"searches"`
 }
-type proof struct {
-	NetworkUID     string      `json:"networkUID"`
-	LocationName   string      `json:"locationName"`
-	ConsumerVPCUID string      `json:"consumerVPCUID"`
-	SourceRevision string      `json:"sourceRevision"`
-	ValidUntil     metav1.Time `json:"validUntil"`
-}
 type observation struct {
 	Conditions []metav1.Condition `json:"conditions"`
 	DNSAccess  struct {
 		ContextRef       reference `json:"contextRef"`
 		AccessBindingRef reference `json:"accessBindingRef"`
 		Nameservers      []string  `json:"nameservers"`
-		Proof            proof     `json:"proof"`
 	} `json:"dnsAccess"`
 }
 
-func Derive(enabled bool, obj *unstructured.Unstructured, expected Identity, now time.Time) *Candidate {
-	if !enabled || obj == nil || obj.GetDeletionTimestamp() != nil || obj.GetGeneration() < 1 || now.IsZero() || expected.NetworkUID == "" || expected.LocationName == "" || expected.ConsumerVPCUID == "" || obj.GetLabels()["networking.datumapis.com/network-uid"] != expected.NetworkUID {
+func Derive(obj *unstructured.Unstructured, networkUID, locationName string) *Candidate {
+	if obj == nil || obj.GetDeletionTimestamp() != nil || obj.GetGeneration() < 1 || networkUID == "" || locationName == "" || obj.GetLabels()["networking.datumapis.com/network-uid"] != networkUID {
 		return nil
 	}
 	location, _, _ := unstructured.NestedString(obj.Object, "spec", "location", "name")
 	deleting, _, err := unstructured.NestedBool(obj.Object, "spec", "networkDeleting")
-	if err != nil || deleting || location != expected.LocationName {
+	if err != nil || deleting || location != locationName {
 		return nil
 	}
 	var status observation
@@ -72,8 +58,7 @@ func Derive(enabled bool, obj *unstructured.Unstructured, expected Identity, now
 		}
 	}
 	access := status.DNSAccess
-	path := access.Proof
-	if !ready || (Identity{path.NetworkUID, path.LocationName, path.ConsumerVPCUID}) != expected || path.SourceRevision == "" || path.SourceRevision != obj.GetAnnotations()["networking.datumapis.com/internal-dns-source-revision"] || !path.ValidUntil.After(now) {
+	if !ready {
 		return nil
 	}
 	dnsMap, ok, err := unstructured.NestedMap(obj.Object, "spec", "dns")
@@ -87,12 +72,12 @@ func Derive(enabled bool, obj *unstructured.Unstructured, expected Identity, now
 	if err != nil || !addr.Is6() || addr.Is4In6() || !addr.IsGlobalUnicast() || addr.Zone() != "" {
 		return nil
 	}
-	if len(dns.Searches) != 1 || dns.Searches[0] != obj.GetAnnotations()["networking.datumapis.com/internal-dns-suffix"] {
+	if len(dns.Searches) != 1 {
 		return nil
 	}
 	suffix := strings.TrimSuffix(strings.ToLower(dns.Searches[0]), ".")
 	if len(validation.IsDNS1123Subdomain(suffix)) != 0 {
 		return nil
 	}
-	return &Candidate{expected, path.SourceRevision, netip.PrefixFrom(addr, 128), []string{suffix}, path.ValidUntil.Time}
+	return &Candidate{netip.PrefixFrom(addr, 128), suffix}
 }

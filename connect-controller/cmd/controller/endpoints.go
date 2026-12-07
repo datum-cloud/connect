@@ -26,7 +26,7 @@ import (
 )
 
 type endpointFlags struct {
-	ResolverProof         bool
+	PrivateDNS            bool
 	Demand                bool
 	WithdrawalProviderKey string
 	WithdrawalReceipt     string
@@ -53,7 +53,7 @@ type endpointFlags struct {
 }
 
 func (options *endpointFlags) register() {
-	flag.BoolVar(&options.ResolverProof, "demand-resolver-proof", false, "project verified NetworkContext DNS proofs for resolver-capable demand cells")
+	flag.BoolVar(&options.PrivateDNS, "demand-private-dns", false, "authorize the configured NetworkContext resolver on demand attachments")
 	flag.BoolVar(&options.Demand, "gateway-demand", false, "deliver project-selected gateway provisioning requests through Karmada (no cell credentials)")
 	flag.StringVar(&options.WithdrawalProviderKey, "staging-withdrawal-provider-key", "", "base64 Ed25519 public key of the staging zone evidence provider")
 	flag.StringVar(&options.WithdrawalReceipt, "staging-withdrawal-receipt", "", "read-only provider withdrawal receipt file for the exact acceptance hostname")
@@ -126,7 +126,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		driver := &endpoints.KubernetesDriver{Project: project, Karmada: hub, Certificates: certificates, CertificateNamespace: options.CertificateNamespace, RuntimeNamespace: options.RuntimeNamespace, Zone: options.Zone, Domain: options.Domain, Now: time.Now}
 		service := &endpoints.Service{Demand: driver, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now, ExpiryMargin: 5 * time.Minute}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
 		service.PresenceNetworks = controller.GatewayPresenceNetworks
-		service.ResolverProof = options.ResolverProof
+		service.PrivateDNS = options.PrivateDNS
 		service.AuthorizedKeys = func(ctx context.Context, customer client.Client, endpoint *connect.ConnectEndpoint) ([]endpoints.AuthorizedKey, error) {
 			return controller.DemandAuthorizedKeys(ctx, customer, service, endpoint)
 		}

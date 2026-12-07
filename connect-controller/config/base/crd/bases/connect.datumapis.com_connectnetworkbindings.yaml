@@ -146,9 +146,6 @@ spec:
                         type: string
                       network:
                         type: string
-                      notAfter:
-                        format: date-time
-                        type: string
                       policyRevision:
                         type: string
                       project:
@@ -162,7 +159,6 @@ spec:
                     - binding
                     - host
                     - network
-                    - notAfter
                     - policyRevision
                     - project
                     - suffix
