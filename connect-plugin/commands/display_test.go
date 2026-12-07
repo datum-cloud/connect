@@ -14,6 +14,9 @@ func TestHumanOutput(t *testing.T) {
 		contains, absent    []string
 	}{
 		{"health", "health", `{"status":"ok"}`, []string{"daemon is reachable"}, []string{"{", "connected to project"}},
+		{"gateway with authorized resolver", "join", `{"mode":"gateway","running":true,"attachment_resolver":{"host":"fd53::53/128","suffix":"vpc.test"}}`, []string{"attachment authorizes fd53::53/128 for vpc.test; guest resolver setup is separate"}, []string{noAttachmentDNS}},
+		{"gateway without DNS", "join", `{"mode":"gateway","network":"blue","running":true,"connected":true,"routes":["fd20:0:27::/48"]}`, []string{"Connected to blue", "Private DNS: no resolver configuration reported for this attachment."}, nil},
+		{"two gateways without DNS", "status", `{"project":"test","running":true,"credential_configured":true,"networks":[{"mode":"gateway","network":"blue","running":true},{"mode":"gateway","network":"red","running":true}]}`, []string{"Network blue:", "Network red:", "Private DNS: no resolver configuration reported for this attachment."}, []string{"fd53::53", "datum.internal"}},
 		{"new project", "status", `{"project":"demo","credential_configured":false}`, []string{"not configured", `up --project "demo"`, "datumctl login"}, []string{"/v1/up"}},
 		{"down", "down", `{"project":"demo","credential_configured":true,"desired_up":false}`, []string{"Disconnected", `up --project "demo"`}, nil},
 		{"running", "up", `{"project":"demo","running":true,"credential_configured":true,"connector":{"name":"device-a"}}`, []string{"Connected", "Connector: device-a", "No services"}, nil},

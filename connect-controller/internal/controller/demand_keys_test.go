@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -496,6 +497,83 @@ func TestDemandKeysAuthorizeEveryProjectConnector(t *testing.T) {
 
 // A binding is only where its Connector's connection details are published:
 // it becomes Ready once that key is reflected Ready, with no policy.
+func TestDemandResolverProjection(t *testing.T) {
+	world := newKeyWorld(t)
+	world.service.PrivateDNS = true
+	obj := unstructuredObject(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "NetworkContext"}, "default", world.vpc.Name)
+	obj.SetGeneration(2)
+	obj.SetLabels(map[string]string{"networking.datumapis.com/network-uid": "network-uid"})
+	dns := map[string]any{"nameservers": []any{"fd53::53"}, "contextRef": map[string]any{"name": "dns"}, "accessBindingRef": map[string]any{"name": "access"}, "searches": []any{"example.internal"}}
+	obj.Object["spec"] = map[string]any{"network": map[string]any{"name": "default"}, "location": map[string]any{"name": "dfw"}, "dns": dns}
+	access := runtime.DeepCopyJSON(dns)
+	delete(access, "searches")
+	obj.Object["status"] = map[string]any{"conditions": []any{map[string]any{"type": "DNSReady", "status": "True", "observedGeneration": int64(2)}}, "dnsAccess": access}
+	if err := world.customer.Create(world.ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	world.sweep(1)
+	world.bind("laptop-default", "laptop")
+	key := world.keyNamed(laptopKey)
+	routes, _, _ := unstructured.NestedStringSlice(key.Object, "spec", "routes")
+	if !slices.Equal(routes, []string{networkPrefixValue, "fd53::53/128"}) {
+		t.Fatalf("key routes: %v", routes)
+	}
+	world.placeKey(key, "cell-a", galacticStatus(true, "Authorized", 4))
+	binding := world.reconcile("laptop-default")
+	plan := binding.Status.NetworkPlan
+	want := map[string]any{"project": "customer", "network": "default", "binding": binding.Name, "policyRevision": binding.Status.EffectivePolicyRevision, "vpcSelector": world.vpc.Selector(), "authority": world.hostname, "host": "fd53::53/128", "suffix": "example.internal"}
+	var wire map[string]any
+	if plan != nil {
+		data, err := json.Marshal(plan.ResolverIntent)
+		if err != nil || json.Unmarshal(data, &wire) != nil {
+			t.Fatal("cannot serialize intent")
+		}
+	}
+	if plan == nil || !equalJSON(wire, want) || !slices.Equal(plan.DestinationPrefixes, routes) {
+		t.Fatalf("client plan: %+v want %v", plan, want)
+	}
+	gateway := &connectv1alpha1.ConnectGateway{}
+	if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(world.gateway), gateway); err != nil {
+		t.Fatal(err)
+	}
+	for _, failure := range []error{apierrors.NewTimeoutError("timed out", 1), apierrors.NewServiceUnavailable("retry later"), apierrors.NewForbidden(schema.GroupResource{Group: "networking.datumapis.com", Resource: "networkcontexts"}, obj.GetName(), errors.New("denied"))} {
+		failing := resolverReadFailure{Client: world.customer, failure: failure}
+		if keys, err := DemandAuthorizedKeys(world.ctx, failing, world.service, world.endpoint()); keys != nil || !errors.Is(err, failure) {
+			t.Fatalf("failed resolver read produced keys %v, error %v; want %v", keys, err, failure)
+		}
+		if grant, _, _, err := resolveDemandBinding(world.ctx, failing, world.service, binding, gateway); grant != nil || !errors.Is(err, failure) {
+			t.Fatalf("failed resolver read produced grant %v, error %v; want %v", grant, err, failure)
+		}
+	}
+	world.clock = world.clock.Add(24 * time.Hour)
+	if world.reconcile(binding.Name).Status.NetworkPlan.ResolverIntent == nil {
+		t.Fatal("DNS expired without withdrawal")
+	}
+	unstructured.RemoveNestedField(obj.Object, "spec", "dns")
+	if err := world.customer.Update(world.ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	world.sweep(1)
+	key = world.keyNamed(laptopKey)
+	world.placeKey(key, "cell-a", galacticStatus(true, "Authorized", 4))
+	plan = world.reconcile(binding.Name).Status.NetworkPlan
+	if plan == nil || plan.ResolverIntent != nil || !slices.Equal(plan.DestinationPrefixes, []string{networkPrefixValue}) {
+		t.Fatalf("withdrawn plan: %+v", plan)
+	}
+}
+
+type resolverReadFailure struct {
+	client.Client
+	failure error
+}
+
+func (reader resolverReadFailure) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if obj.GetObjectKind().GroupVersionKind().Kind == "NetworkContext" {
+		return reader.failure
+	}
+	return reader.Client.Get(ctx, key, obj, opts...)
+}
+
 func TestDemandBindingPublishesWithoutPolicy(t *testing.T) {
 	world := newKeyWorld(t)
 	world.sweep(1)

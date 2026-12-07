@@ -32,6 +32,7 @@ pub mod binding_status;
 pub mod key_token;
 #[cfg(test)]
 mod pool_tests;
+mod resolver;
 
 #[derive(Clone, Deserialize)]
 #[serde(transparent)]
@@ -67,6 +68,7 @@ pub struct ConnectionDescriptor {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NetworkPlan {
+    pub resolver_intent: Option<resolver::ResolverIntent>,
     pub expected_prefix: Ipv6Net,
     pub destination_prefixes: Vec<Ipv6Net>,
     pub mtu: u16,
@@ -471,6 +473,7 @@ const SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// A live RFC 9484 HTTP/3 association. The credential is consumed while the
 /// request is built and is never retained in diagnostics.
 pub struct H3Session {
+    resolver: Option<resolver::StreamResolver>,
     #[cfg(test)]
     worker: JoinHandle<()>,
     pub observed: ObservedProviderPlan,
@@ -482,6 +485,7 @@ pub struct H3Session {
 }
 
 pub struct H2Session {
+    resolver: Option<resolver::StreamResolver>,
     transport: Arc<H2Transport>,
     stream_id: u32,
     pub observed: ObservedProviderPlan,
@@ -496,6 +500,13 @@ pub enum ManagedSession {
 }
 
 impl ManagedSession {
+    fn resolver(&self) -> Option<&resolver::StreamResolver> {
+        match self {
+            Self::H3(session) => session.resolver.as_ref(),
+            Self::H2(session) => session.resolver.as_ref(),
+        }
+    }
+
     pub fn observed(&self) -> &ObservedProviderPlan {
         match self {
             Self::H3(session) => &session.observed,
@@ -538,6 +549,7 @@ pub struct ManagedAttachment {
     binding: String,
     authority: String,
     transport: Arc<Mutex<&'static str>>,
+    resolver: Arc<Mutex<Option<resolver::StreamResolver>>>,
     interface_name: String,
     routes: Vec<String>,
     assigned_address: String,
@@ -586,6 +598,7 @@ impl ManagedAttachment {
             "assigned_address": self.assigned_address,
             "routes": self.routes,
             "interface_name": self.interface_name,
+            "attachment_resolver": self.resolver.lock().await.as_ref().and_then(|lease| lease.active()).filter(|_| !self.is_finished()),
             "mtu": EFFECTIVE_MTU,
             "running": !self.task.is_finished(),
             "connected": !self.task.is_finished() && self.failure.lock().await.is_none(),
@@ -636,7 +649,11 @@ where
     use connect_ip_adapter::{IpNet, PacketDevice};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    if descriptor.binding != binding {
+    if descriptor.binding != binding
+        || session
+            .resolver()
+            .is_some_and(|lease| !lease.matches(project, network, descriptor))
+    {
         return Err(crate::error::ApiError::bad_request(
             "Managed descriptor binding mismatch",
         ));
@@ -654,9 +671,15 @@ where
     let assigned: IpNet = format!("{}/128", verified.host_address)
         .parse()
         .map_err(|_| crate::error::ApiError::internal("Invalid verified Galactic host address"))?;
+    let dns_host = descriptor
+        .network_plan
+        .resolver_intent
+        .as_ref()
+        .map(|intent| intent.host);
     let routes = verified
         .routes
         .iter()
+        .filter(|route| Some(**route) != dns_host)
         .map(|route| route.to_string().parse::<IpNet>())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| crate::error::ApiError::internal("Invalid verified Galactic route"))?;
@@ -688,6 +711,12 @@ where
         ))
     })?;
     let actual_interface = tun.name().to_owned();
+    #[cfg(target_os = "linux")]
+    let dns_link = helper.and_then(|socket| {
+        connect_ip_adapter::helper::resolver::index(&actual_interface)
+            .ok()
+            .map(|index| (socket.to_owned(), actual_interface.clone(), index))
+    });
     let attachment_cancel = cancel.child_token();
     // Packets for the rest of the /96 never reach the kernel interface. With
     // a forwarder they go to the hosts behind this Connector; without one
@@ -757,6 +786,10 @@ where
     let task_cancel = attachment_cancel.clone();
     let transport = Arc::new(Mutex::new(session.transport()));
     let current_transport = transport.clone();
+    let resolver = Arc::new(Mutex::new(session.resolver().cloned()));
+    let current_resolver = resolver.clone();
+    let project_scope = project.to_owned();
+    let network_scope = network.to_owned();
     let mut task_session = session;
     let mut expires = descriptor.transport.auth.expires_at();
     let binding_scope = binding.to_owned();
@@ -776,8 +809,14 @@ where
         let mut site_buffer = vec![0u8; usize::from(EFFECTIVE_MTU)];
         loop {
             let forward = async {
+                #[cfg(target_os = "linux")]
+                let dns = resolver::hold_link(task_session.resolver(), dns_link.as_ref());
+                #[cfg(not(target_os = "linux"))]
+                let dns = std::future::pending::<()>();
+                tokio::pin!(dns);
                 loop {
                     tokio::select! {
+                        _ = &mut dns => unreachable!(),
                         _ = task_cancel.cancelled() => break,
                         packet = task_session.recv() => {
                             let Some(packet) = packet else {
@@ -913,13 +952,17 @@ where
                 next_session.observed(),
                 expires_at,
                 Utc::now(),
-            ) {
+            ) || next_session
+                .resolver()
+                .is_some_and(|lease| !lease.matches(&project_scope, &network_scope, &fresh))
+            {
                 *task_failure.lock().await =
                     Some("Managed grant replacement differs from approved attachment".into());
                 break;
             }
             expires = fresh.transport.auth.expires_at();
             task_session.cancel();
+            *current_resolver.lock().await = next_session.resolver().cloned();
             *current_transport.lock().await = next_session.transport();
             task_session = next_session;
         }
@@ -937,6 +980,7 @@ where
         binding: binding.to_owned(),
         authority: descriptor.transport.authority.clone(),
         transport,
+        resolver,
         interface_name: actual_interface,
         routes: verified.routes.iter().map(ToString::to_string).collect(),
         assigned_address: format!("{}/128", verified.host_address),
@@ -1537,16 +1581,26 @@ async fn open_h3(
     let local = cancel.child_token();
     let task_cancel = local.clone();
     let task_connection = transport.connection.clone();
+    let resolver = resolver::verify(descriptor, &advertised, &local);
+    if descriptor.network_plan.resolver_intent.is_some() && resolver.is_none() {
+        return Err(AttemptFailure::PlanMismatch);
+    }
+    descriptor
+        .verify_provider_plan(assigned, &advertised)
+        .map_err(|_| AttemptFailure::PlanMismatch)?;
     let destinations = transport.datagrams.clone();
     let (datagram_sender, mut datagram_receiver) = mpsc::channel(64);
     destinations.lock().await.insert(stream_id, datagram_sender);
-    let task_advertised = advertised.clone();
+    let allowed = {
+        let routes = advertised.clone();
+        move |packet: &[u8], sending| packet_allowed(packet, assigned, &routes, sending)
+    };
     let (outgoing, mut packets_to_provider) = mpsc::channel::<Bytes>(64);
     let (packets_from_provider, incoming) = mpsc::channel::<Bytes>(64);
     let _worker = tokio::spawn(async move {
         let refresh = session_expiry(session_lifetime);
         tokio::pin!(refresh);
-        loop {
+        while capsule_bytes.is_empty() {
             tokio::select! {
                 _ = task_cancel.cancelled() => break,
                 _ = &mut refresh => break,
@@ -1558,14 +1612,14 @@ async fn open_h3(
                 }
                 packet = packets_to_provider.recv() => {
                     let Some(packet) = packet else { break };
-                    if !packet_allowed(&packet, assigned, &task_advertised, true) { continue; }
+                    if !allowed(&packet, true) { continue; }
                     let wire = encode_http_datagram(stream_id, &packet);
                     if task_connection.send_datagram(wire).is_err() { break; }
                 }
                 wire = datagram_receiver.recv() => {
                     let Some(wire) = wire else { break };
                     let Ok(Some(packet)) = decode_http_datagram(wire, stream_id) else { continue };
-                    if !packet_allowed(&packet, assigned, &task_advertised, false) { continue; }
+                    if !allowed(&packet, false) { continue; }
                     if let Err(mpsc::error::TrySendError::Closed(_)) = packets_from_provider.try_send(packet) { break; }
                 }
             }
@@ -1577,6 +1631,7 @@ async fn open_h3(
     });
 
     Ok(H3Session {
+        resolver,
         #[cfg(test)]
         worker: _worker,
         observed: ObservedProviderPlan {
@@ -1725,47 +1780,75 @@ async fn open_h2(
     let session_lifetime = descriptor.transport.auth.session_lifetime();
     let local = cancel.child_token();
     let task_cancel = local.clone();
-    let task_advertised = advertised.clone();
     let (outgoing, mut packets_to_provider) = mpsc::channel::<Bytes>(64);
     let (packets_from_provider, incoming) = mpsc::channel::<Bytes>(64);
     let transport_closed = transport.closed.clone();
+    let resolver = resolver::verify(descriptor, &advertised, &local);
+    if descriptor.network_plan.resolver_intent.is_some() && resolver.is_none() {
+        return Err(AttemptFailure::PlanMismatch);
+    }
+    descriptor
+        .verify_provider_plan(assigned, &advertised)
+        .map_err(|_| AttemptFailure::PlanMismatch)?;
+    let allowed = {
+        let routes = advertised.clone();
+        move |packet: &[u8], sending| packet_allowed(packet, assigned, &routes, sending)
+    };
     tokio::spawn(async move {
-        let refresh = session_expiry(session_lifetime);
-        tokio::pin!(refresh);
-        loop {
-            tokio::select! {
-                _ = task_cancel.cancelled() => break,
-                _ = &mut refresh => break,
-                _ = transport_closed.cancelled() => break,
-                capsule = next_h2_capsule(&mut recv_stream, &mut capsule_bytes) => {
-                    let Ok((kind, payload)) = capsule else { break };
-                    if kind != 0 { break; }
-                    let Some((context, context_len)) = decode_varint(&payload) else { break };
-                    if context != 0 { continue; }
-                    let packet = payload.slice(context_len..);
-                    if !packet_allowed(&packet, assigned, &task_advertised, false) { continue; }
-                    if let Err(mpsc::error::TrySendError::Closed(_)) = packets_from_provider.try_send(packet) { break; }
+        let read = async {
+            loop {
+                let capsule = next_h2_capsule(&mut recv_stream, &mut capsule_bytes).await;
+                let Ok((kind, payload)) = capsule else { break };
+                if kind != 0 {
+                    break;
                 }
-                packet = packets_to_provider.recv() => {
-                    let Some(packet) = packet else { break };
-                    if !packet_allowed(&packet, assigned, &task_advertised, true) { continue; }
-                    let mut payload = Vec::with_capacity(packet.len() + 1);
-                    encode_varint(0, &mut payload);
-                    payload.extend_from_slice(&packet);
-                    let capsule = encode_capsule(0, &payload);
-                    tokio::select! { biased;
-                        _ = task_cancel.cancelled() => break,
-                        _ = &mut refresh => break,
-                        result = send_h2_data(&mut send_stream, capsule) => if result.is_err() {break;},
-                    }
+                let Some((context, context_len)) = decode_varint(&payload) else {
+                    break;
+                };
+                if context != 0 {
+                    continue;
+                }
+                let packet = payload.slice(context_len..);
+                if !allowed(&packet, false) {
+                    continue;
+                }
+                if let Err(mpsc::error::TrySendError::Closed(_)) =
+                    packets_from_provider.try_send(packet)
+                {
+                    break;
                 }
             }
+        };
+        let write = async {
+            while let Some(packet) = packets_to_provider.recv().await {
+                if !allowed(&packet, true) {
+                    continue;
+                }
+                let mut payload = Vec::with_capacity(packet.len() + 1);
+                encode_varint(0, &mut payload);
+                payload.extend_from_slice(&packet);
+                let capsule = encode_capsule(0, &payload);
+                if send_h2_data(&mut send_stream, capsule, || allowed(&packet, true))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        };
+        tokio::select! { biased;
+            _ = task_cancel.cancelled() => {},
+            _ = session_expiry(session_lifetime) => {},
+            _ = transport_closed.cancelled() => {},
+            _ = read => {},
+            _ = write => {},
         }
         let _ = send_stream.send_data(Bytes::new(), true);
         task_cancel.cancel();
     });
 
     Ok(H2Session {
+        resolver,
         transport,
         stream_id,
         observed: ObservedProviderPlan {
@@ -1810,6 +1893,7 @@ async fn next_h2_capsule(
 async fn send_h2_data(
     stream: &mut h2::SendStream<Bytes>,
     bytes: Bytes,
+    still_allowed: impl FnOnce() -> bool,
 ) -> Result<(), AttemptFailure> {
     let length = bytes.len();
     stream.reserve_capacity(length);
@@ -1821,6 +1905,10 @@ async fn send_h2_data(
         if capacity == 0 {
             return Err(AttemptFailure::Connectivity);
         }
+    }
+    if !still_allowed() {
+        stream.reserve_capacity(0);
+        return Ok(());
     }
     stream
         .send_data(bytes, false)

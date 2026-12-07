@@ -17,7 +17,7 @@ const CONNECT_GROUP: &str = "connect.datumapis.com/v1alpha1";
 const OWNER: &str = "connect.datum.net/connector";
 const GATEWAYS: &str = "connect.datum.net/gateway-connectors";
 const GATEWAY_CONTROLLER: &str = "connect.datum.net/gateway-controller";
-const EDGE_INFO_URL: &str = "https://edge.datum.net/";
+const EDGE_INFO_URL: &str = "https://edge.datum.net/cdn-cgi/trace";
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]

@@ -32,6 +32,7 @@ struct PublishedStatus {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PublishedNetworkPlan {
+    resolver_intent: Option<super::resolver::ResolverIntent>,
     expected_prefix: Ipv6Net,
     destination_prefixes: Vec<Ipv6Net>,
     mtu: u16,
@@ -103,6 +104,7 @@ pub fn descriptor_from_binding_status(
             .or(status.effective_policy_revision)
             .ok_or(BindingStatusError::Missing("effectivePolicyRevision"))?,
         network_plan: NetworkPlan {
+            resolver_intent: plan.resolver_intent,
             expected_prefix: plan.expected_prefix,
             destination_prefixes: plan.destination_prefixes,
             mtu: plan.mtu,

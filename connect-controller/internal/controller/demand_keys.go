@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"reflect"
 	"sort"
 	"strings"
@@ -13,12 +14,15 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/credentials"
 	"go.datum.net/connect-controller/internal/endpoints"
+	"go.datum.net/connect-controller/internal/networkdns"
 )
 
 // demandGrant is a binding's key on one demand endpoint: the key Connect
@@ -26,6 +30,7 @@ import (
 // Ready.
 type demandGrant struct {
 	endpoint  *connectv1alpha1.ConnectEndpoint
+	resolver  *networkdns.Candidate
 	placement string
 	revision  string
 	key       endpoints.AuthorizedKey
@@ -129,7 +134,49 @@ func resolveDemandBinding(ctx context.Context, c client.Client, service *endpoin
 		return nil, reason, message, err
 	}
 	key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}, Prefix: assigned, ClientPool: pool}
-	return &demandGrant{endpoint: endpoint, placement: placement.Name, revision: demandAccessRevision(key), key: key}, "", "", nil
+	resolver, err := demandResolver(ctx, c, service, endpoint, networkName, prefix, vpc)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if resolver != nil {
+		key.Routes = append(key.Routes, resolver.Resolver.String())
+	}
+	return &demandGrant{resolver: resolver, endpoint: endpoint, placement: placement.Name, revision: demandAccessRevision(key), key: key}, "", "", nil
+}
+
+func demandResolver(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint, networkName, prefix string, vpc endpoints.VPCRef) (*networkdns.Candidate, error) {
+	if !service.PrivateDNS || endpoint.Spec.CustomerProject == "" {
+		return nil, nil
+	}
+	read := func(kind, name string) (*unstructured.Unstructured, error) {
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: kind})
+		key := client.ObjectKey{Namespace: endpoint.Spec.GatewayNamespace, Name: name}
+		if err := customer.Get(ctx, key, obj); apierrors.IsNotFound(err) {
+			return nil, nil
+		} else if err != nil {
+			return nil, fmt.Errorf("read %s %s for private DNS: %w", kind, key, err)
+		}
+		return obj, nil
+	}
+	network, err := read("Network", networkName)
+	if err != nil || network == nil || network.GetDeletionTimestamp() != nil {
+		return nil, err
+	}
+	observation, err := read("NetworkContext", vpc.Name)
+	if err != nil || observation == nil {
+		return nil, err
+	}
+	name, _, _ := unstructured.NestedString(observation.Object, "spec", "network", "name")
+	if name != networkName {
+		return nil, nil
+	}
+	candidate := networkdns.Derive(observation, string(network.GetUID()), endpoint.Spec.Metro)
+	baseline, err := netip.ParsePrefix(prefix)
+	if candidate == nil || err != nil || baseline == candidate.Resolver {
+		return nil, nil
+	}
+	return candidate, nil
 }
 
 // selectDemandPlacement keeps a binding on its previously selected placement
@@ -240,6 +287,10 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		return nil, err
 	}
 	keys := map[string]endpoints.AuthorizedKey{}
+	resolver, err := demandResolver(ctx, customer, service, endpoint, networkName, prefix, vpc)
+	if err != nil {
+		return nil, err
+	}
 	for index := range connectors.Items {
 		publicKey, reason, _ := connectorKey(&connectors.Items[index])
 		if reason != "" {
@@ -256,6 +307,9 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 			continue
 		}
 		key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}, Prefix: assigned, ClientPool: pool}
+		if resolver != nil {
+			key.Routes = append(key.Routes, resolver.Resolver.String())
+		}
 		keys[endpoints.AuthorizedKeyName(endpoint.Name, key)] = key
 	}
 	// Releasing unneeded addresses is best effort and never blocks keys.
@@ -315,6 +369,9 @@ func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding
 		return setCondition(metav1.ConditionFalse, "AddressMismatch", fmt.Sprintf("the gateway reports %s for this Connector, not the %s the IPAM service assigned", state.Prefix, grant.key.Prefix))
 	}
 	binding.Status.NetworkPlan = &connectv1alpha1.ConnectNetworkPlanSummary{ExpectedPrefix: state.Prefix, DestinationPrefixes: grant.key.Routes, MTU: 1280}
+	if resolver := grant.resolver; resolver != nil {
+		binding.Status.NetworkPlan.ResolverIntent = &connectv1alpha1.ConnectResolverIntent{Project: grant.endpoint.Spec.CustomerProject, Network: gateway.Spec.NetworkRef, Binding: binding.Name, PolicyRevision: grant.revision, VPCSelector: grant.key.VPC.Selector(), Authority: grant.endpoint.Spec.Hostname, Host: resolver.Resolver.String(), Suffix: resolver.Suffix}
+	}
 	binding.Status.Transport = &connectv1alpha1.ConnectTransportSummary{Type: credentials.TransportType, Authority: grant.endpoint.Spec.Hostname, VPCSelector: grant.key.VPC.Selector(), Transports: []string{"h3", "h2"}}
 	return setCondition(metav1.ConditionTrue, "Authorized", "the gateway accepts this Connector's key for the network")
 }

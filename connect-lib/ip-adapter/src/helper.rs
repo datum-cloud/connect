@@ -23,6 +23,9 @@ use tokio_util::codec::{FramedRead, LengthDelimitedCodec};
 const VERSION: u8 = 2;
 const MAX_CONTROL: usize = 65535;
 
+#[cfg(target_os = "linux")]
+pub mod resolver;
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Approval {
@@ -373,6 +376,9 @@ pub fn trusted_path(path: &Path, directory: bool) -> io::Result<()> {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    #[cfg(target_os = "linux")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolver: Option<resolver::Lease>,
     version: u8,
     #[serde(default)]
     approval: Option<Approval>,
@@ -406,7 +412,7 @@ pub async fn inspect(socket: &Path) -> io::Result<Status> {
         let stream = UnixStream::connect(socket).await?;
         if stream.peer_cred()?.uid() != 0 { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "network helper is not root-owned")); }
         let (read, mut write) = tokio::io::split(stream);
-        send_frame(&mut write, &serde_json::to_vec(&Request { version:VERSION, approval:None, managed:false, inspect:true })?).await?;
+        send_frame(&mut write, &serde_json::to_vec(&Request { #[cfg(target_os="linux")] resolver:None, version:VERSION, approval:None, managed:false, inspect:true })?).await?;
         let response: Response = serde_json::from_slice(&receive(&mut reader(read, MAX_CONTROL)).await?)?;
         if response.version != VERSION { return Err(invalid("network helper protocol mismatch; upgrade the helper with the matching Connect release")); }
         Ok(Status { version:response.version, approvals:response.approvals.ok_or_else(|| invalid("network helper needs an upgrade; approval inspection is unavailable"))?, managed_policy:response.managed_policy })
@@ -500,6 +506,8 @@ impl Client {
             send_frame(
                 &mut write,
                 &serde_json::to_vec(&Request {
+                    #[cfg(target_os = "linux")]
+                    resolver: None,
                     version: VERSION,
                     approval: Some(approval),
                     managed,
@@ -635,6 +643,8 @@ pub async fn serve_reloadable(
     }
     let config = Arc::new(config);
     let active = Arc::new(Mutex::new(HashMap::<String, Approval>::new()));
+    #[cfg(target_os = "linux")]
+    let dns = resolver::Registry::default();
     let mut tasks = tokio::task::JoinSet::new();
     tokio::pin!(shutdown);
     tracing::info!(
@@ -660,8 +670,10 @@ pub async fn serve_reloadable(
                     }
                 } else { config.clone() };
                 let (config, active) = (current, active.clone());
+                #[cfg(target_os = "linux")]
+                let dns = dns.clone();
                 tasks.spawn(async move {
-                    if let Err(error) = session(stream, config, active).await {
+                    if let Err(error) = session(stream, config, active, #[cfg(target_os="linux")] dns).await {
                         tracing::warn!(stage="network_helper", %error, "helper_session_closed");
                     }
                 });
@@ -677,6 +689,7 @@ async fn session(
     stream: UnixStream,
     config: Arc<Config>,
     active: Arc<Mutex<HashMap<String, Approval>>>,
+    #[cfg(target_os = "linux")] dns: resolver::Registry,
 ) -> io::Result<()> {
     let (read, mut write) = tokio::io::split(stream);
     let mut read = reader(read, MAX_CONTROL);
@@ -686,6 +699,17 @@ async fn session(
     })
     .await
     .map_err(|_| invalid("helper request timed out"))??;
+    #[cfg(target_os = "linux")]
+    if let Some(lease) = request.resolver {
+        if request.version != VERSION
+            || request.inspect
+            || request.managed
+            || request.approval.is_some()
+        {
+            return Err(invalid("ambiguous resolver request"));
+        }
+        return dns.serve(lease, &mut read, &mut write).await;
+    }
     if request.version == VERSION
         && request.inspect
         && request.approval.is_none()
@@ -760,7 +784,14 @@ async fn session(
     active_set.insert(approval.interface_name.clone(), approval.clone());
     drop(active_set);
     // Keep reservation cleanup on all exits, including setup failure.
-    let result = session_approved(&approval, &mut read, &mut write).await;
+    let result = session_approved(
+        &approval,
+        &mut read,
+        &mut write,
+        #[cfg(target_os = "linux")]
+        request.managed.then_some(&dns),
+    )
+    .await;
     active.lock().await.remove(&approval.interface_name);
     result
 }
@@ -769,6 +800,7 @@ async fn session_approved(
     approval: &Approval,
     read: &mut Reader,
     write: &mut WriteHalf<UnixStream>,
+    #[cfg(target_os = "linux")] dns: Option<&resolver::Registry>,
 ) -> io::Result<()> {
     let tun = Tun::create(
         &approval.interface_name,
@@ -777,6 +809,20 @@ async fn session_approved(
         &approval.tun_routes(),
     )
     .await?;
+    #[cfg(target_os = "linux")]
+    let link = dns
+        .map(|registry| registry.attach(tun.name(), approval))
+        .transpose()?;
+    let permits = |packet: &[u8], sending| {
+        #[cfg(target_os = "linux")]
+        if link
+            .as_ref()
+            .is_some_and(|link| link.permits(packet, sending))
+        {
+            return true;
+        }
+        approval.packet_allowed(packet, sending)
+    };
     let response = Response {
         approvals: None,
         managed_policy: None,
@@ -795,7 +841,16 @@ async fn session_approved(
     let inbound = async {
         loop {
             let packet = receive(read).await?;
-            if !approval.packet_allowed(&packet, false) {
+            if !permits(&packet, false) {
+                #[cfg(target_os = "linux")]
+                if link.is_some()
+                    && packet.len() >= 48
+                    && packet[0] >> 4 == 6
+                    && matches!(packet[6], 6 | 17)
+                    && packet[40..42] == 53u16.to_be_bytes()
+                {
+                    continue;
+                }
                 return Err(invalid("helper rejected packet outside approved host pair"));
             }
             tun.write_packet(&packet).await?;
@@ -807,7 +862,7 @@ async fn session_approved(
         let mut packet = vec![0; usize::from(approval.mtu)];
         loop {
             let len = tun.read_packet(&mut packet).await?;
-            if approval.packet_allowed(&packet[..len], true) {
+            if permits(&packet[..len], true) {
                 send_frame(write, &packet[..len]).await?;
             }
         }

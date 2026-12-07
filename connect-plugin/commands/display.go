@@ -41,7 +41,20 @@ type dialDisplay struct {
 	LastErrorStage string  `json:"last_error_stage"`
 }
 
+const noAttachmentDNS = "Private DNS: no resolver configuration reported for this attachment."
+
+func (network networkDisplay) dnsSummary() string {
+	if lease := network.AttachmentResolver; lease != nil && lease.Host != "" && lease.Suffix != "" {
+		return fmt.Sprintf("Private DNS: attachment authorizes %s for %s; guest resolver setup is separate.", lease.Host, lease.Suffix)
+	}
+	return noAttachmentDNS
+}
+
 type networkDisplay struct {
+	AttachmentResolver *struct {
+		Host   string `json:"host"`
+		Suffix string `json:"suffix"`
+	} `json:"attachment_resolver"`
 	Network                    string   `json:"network"`
 	Mode                       string   `json:"mode"`
 	Gateway                    string   `json:"gateway_resource"`
@@ -263,6 +276,9 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 				}
 			}
 			fmt.Fprintf(&out, "  Routes: %s\n", strings.Join(network.Routes, ", "))
+			if network.Mode == "gateway" && network.Running {
+				fmt.Fprintf(&out, "  %s\n", network.dnsSummary())
+			}
 			if len(network.AdvertiseRoutes) > 0 {
 				fmt.Fprintf(&out, "  Approved subnet access for peer: %s\n  Forwarding, firewall, and return routing are managed separately on this device.\n", strings.Join(network.AdvertiseRoutes, ", "))
 			}
@@ -421,6 +437,9 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 		}
 		if network.Mode == "gateway" && network.Gateway != "" && network.GatewayLocation != "" {
 			fmt.Fprintf(&out, "VPC gateway: %s (%s).\n", network.Gateway, network.GatewayLocation)
+		}
+		if network.Mode == "gateway" {
+			fmt.Fprintln(&out, network.dnsSummary())
 		}
 		if len(network.Routes) > 0 {
 			if len(network.Routes) == 1 {
