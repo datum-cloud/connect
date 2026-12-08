@@ -1,5 +1,46 @@
 # Staging managed gateway qualification
 
+## Installed Linux client lifecycle (separate from transport qualification)
+
+Run `bash tests/e2e/managed-gateways/installed-join.sh` only on a disposable,
+dedicated Linux guest after the fixture owner releases a ready backend. It
+stops and starts the guest's **normal user daemon service**. Do not use a
+production project, shared guest, existing binding, or foreground daemon.
+
+1. Install the trusted plugin and matching daemon/helper candidate. Record
+   `command -v datumctl`, `datumctl plugin list`, `datumctl connect version`,
+   and the actual plugin executable (`strace -f -e execve datumctl connect
+   --version` on the guest; do not trace enrollment or bearer arguments).
+   Record SHA-256 of that plugin, datumctl, and the running daemon/helper via
+   `/proc/<service-pid>/exe`. A binary in PATH is not proof of dispatch:
+   the managed plugin directory takes precedence. Keep version evidence
+   with results. A validated source revision does not identify guest binaries.
+2. Use normal `datumctl login` and `datumctl connect up --project "$PROJECT"`
+   for the guest's enrolled identity. Provision the administrator-approved
+   managed helper policy and [per-attachment DNS rule](../../../docs/managed-network-galactic-prototype.md#linux-guest-dns-opt-in).
+   The script assumes existing scoped **local** daemon authorization for
+   noninteractive calls. Do not load a setup token, change tenant permissions,
+   or give an enrollment credential to the data plane. The admin rule, not
+   ordinary route approval, opts this guest into private DNS.
+3. The fixture owner must confirm no pre-existing binding, Ready transport,
+   tenant DNS opt-in, policy reflection, working DNS and TCP backend, and one
+   public-upstream witness that observes **all** ordinary DNS egress. Use an
+   uncached guest and fixture-owned public DNS sink; no alternate resolvers.
+   Export `PROJECT NETWORK FQDN SUFFIX AAAA PORT RESOLVER PUBLIC_LOG
+   PUBLIC_CANARY_ZONE FIXTURE_READY`. Names are bare (no trailing dot),
+   `RESOLVER` is the bare IPv6 resolver, and `FIXTURE_READY` must equal
+   `NETWORK`. `PUBLIC_LOG` must be append-only, unrotated query logs of the
+   public sink, not logs of the local forwarding dnsmasq. The unique public
+   canary must reach that sink. Requires bash, GNU timeout/stat/tail, jq,
+   getent, iproute2 and Python 3.
+4. Require successful join, live verified managed session, exact OS AAAA and
+   TCP by hostname before and after daemon restart, withdrawal while stopped
+   and after leave, and a witnessed public query with no private suffix on
+   that upstream. The fixture owner independently verifies binding deletion
+   by its recorded UID. A 403 is a failed run: correlate the daemon's
+   `control_plane_request_rejected` or `managed_credential_mint` stage with
+   upstream audit records; do not retry using stronger credentials.
+
 This runner uses the production Rust transport pool, the real credential API,
 normal public TLS trust, and ICMPv6 echo traffic inside CONNECT-IP. It creates no
 Kubernetes resources, routes, interfaces, certificates, or policy. Infra is the

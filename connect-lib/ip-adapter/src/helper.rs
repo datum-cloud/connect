@@ -124,7 +124,7 @@ impl ManagedPolicy {
             approvals: vec![approval.clone()],
             managed_policy: None,
         }
-        .validate()?;
+        .validate_approvals(true)?;
         if !approval.advertise_routes.is_empty() {
             return Err(invalid(
                 "managed VPC policy permits client attachments only; advertised routes require exact approval",
@@ -219,7 +219,7 @@ impl Approval {
         } else {
             self.routes.iter().any(|r| r.contains(&remote))
         };
-        local_ok && remote_ok
+        local_ok && remote_ok && remote != self.assigned_address.addr()
     }
 }
 
@@ -248,6 +248,10 @@ pub struct Config {
 
 impl Config {
     pub fn validate(&self) -> io::Result<()> {
+        self.validate_approvals(false)
+    }
+
+    fn validate_approvals(&self, managed_client: bool) -> io::Result<()> {
         if self.allowed_uid == 0
             || self.allowed_uid == u32::MAX
             || (self.approvals.is_empty() && self.managed_policy.is_none())
@@ -289,7 +293,8 @@ impl Config {
                 &subnet_routes,
             )?;
             for (i, route) in subnet_routes.iter().enumerate() {
-                if route.contains(&approval.assigned_address.addr())
+                let contains_assigned = route.contains(&approval.assigned_address.addr());
+                if (contains_assigned && (!managed_client || route.prefix_len() == 128))
                     || route.contains(&approval.peer_address.addr())
                     || subnet_routes[..i]
                         .iter()
@@ -1139,6 +1144,24 @@ mod tests {
             advertise_routes: vec![],
         };
         policy.approve(&approval).unwrap();
+
+        let mut same_vpc = approval.clone();
+        same_vpc.assigned_address = "fd20:27::10/128".parse().unwrap();
+        policy.approve(&same_vpc).unwrap();
+        assert!(
+            Config {
+                allowed_uid: 1,
+                approvals: vec![same_vpc.clone()],
+                managed_policy: None
+            }
+            .validate()
+            .is_err()
+        );
+        same_vpc.routes = vec![same_vpc.assigned_address];
+        assert!(policy.approve(&same_vpc).is_err());
+        same_vpc.routes = approval.routes.clone();
+        same_vpc.peer_address = "fd20:27::1/128".parse().unwrap();
+        assert!(policy.approve(&same_vpc).is_err());
 
         let mut public_route = approval.clone();
         public_route.routes = vec!["2001:db8::/32".parse().unwrap()];
