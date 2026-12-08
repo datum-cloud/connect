@@ -1871,6 +1871,7 @@ async fn mint_managed_descriptor(
     )
 }
 
+#[cfg(any(unix, test))]
 async fn setup_descriptor(
     binding: &str,
     status: &serde_json::Value,
