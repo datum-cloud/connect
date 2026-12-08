@@ -737,7 +737,13 @@ impl Control for RealControl {
             };
             if status["contractVersion"] == "managed-network-v1" {
                 let binding_name = json_string(&status, "bindingName")?;
-                let descriptor = mint_managed_descriptor(&runtime.cloud, &binding_name).await?;
+                let descriptor = setup_descriptor(
+                    &binding_name,
+                    &status,
+                    runtime.transport.endpoint().secret_key().clone(),
+                    mint_managed_descriptor(&runtime.cloud, &binding_name),
+                )
+                .await?;
                 let plan = descriptor
                     .verify_provider_plan(
                         descriptor.network_plan.expected_prefix,
@@ -1865,6 +1871,21 @@ async fn mint_managed_descriptor(
     )
 }
 
+#[cfg(any(unix, test))]
+async fn setup_descriptor(
+    binding: &str,
+    status: &serde_json::Value,
+    key: SecretKey,
+    broker: impl std::future::Future<
+        Output = Result<crate::galactic_masque::ConnectionDescriptor, ApiError>,
+    >,
+) -> Result<crate::galactic_masque::ConnectionDescriptor, ApiError> {
+    match crate::galactic_masque::binding_status::connection_source(status) {
+        ConnectionSource::BindingStatus => published_managed_descriptor(binding, status, key),
+        ConnectionSource::CredentialBroker => broker.await,
+    }
+}
+
 /// Build the dial plan from the connection details a Ready binding publishes
 /// in its status, to be signed with the Connector's device key.
 fn published_managed_descriptor(
@@ -2426,8 +2447,8 @@ mod network_backoff_tests {
         );
     }
 
-    #[test]
-    fn published_binding_status_becomes_a_key_signed_plan() {
+    #[tokio::test]
+    async fn published_binding_status_becomes_a_key_signed_plan_without_minting() {
         let status = serde_json::json!({
             "bindingName": "laptop-vpc",
             "contractVersion": "managed-network-v1",
@@ -2439,18 +2460,30 @@ mod network_backoff_tests {
             crate::galactic_masque::binding_status::connection_source(&status),
             ConnectionSource::BindingStatus
         );
-        let descriptor =
-            published_managed_descriptor("laptop-vpc", &status, SecretKey::generate()).unwrap();
+        let no_mint = || async { panic!("published status must not contact the broker") };
+        let descriptor = setup_descriptor("laptop-vpc", &status, SecretKey::generate(), no_mint())
+            .await
+            .unwrap();
         assert_eq!(descriptor.binding, "laptop-vpc");
         let mut incomplete = status.clone();
         incomplete.as_object_mut().unwrap().remove("networkPlan");
-        let error = published_managed_descriptor("laptop-vpc", &incomplete, SecretKey::generate())
+        let error = setup_descriptor("laptop-vpc", &incomplete, SecretKey::generate(), no_mint())
+            .await
             .unwrap_err();
         assert_eq!(
             error.code.as_deref(),
             Some("managed_binding_status_invalid")
         );
         assert!(error.message.contains("networkPlan"));
+        let legacy = setup_descriptor(
+            "laptop-vpc",
+            &serde_json::json!({}),
+            SecretKey::generate(),
+            async { Err(ApiError::bad_request("broker called")) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(legacy.message, "broker called");
     }
 
     #[test]
