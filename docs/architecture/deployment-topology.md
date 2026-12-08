@@ -75,7 +75,7 @@ Each project control plane stores the desired and observed resources for that
 tenant. It does not run a per-project Connect server process. The shared
 controller watches these remote APIs and reconciles:
 
-- Connector identity and its 30-second Lease;
+- Connector identity and configuration readiness;
 - service advertisements;
 - logical gateway intent, assignment, and grants;
 - Connector-to-gateway bindings and their derived addresses and routes;

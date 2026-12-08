@@ -130,7 +130,6 @@ type ConnectorStatus struct {
 	ObservedGeneration int64              `json:"observedGeneration,omitempty"`
 	Conditions         []metav1.Condition `json:"conditions,omitempty"`
 	AssignedAddresses  []string           `json:"assignedAddresses,omitempty"`
-	LeaseRef           string             `json:"leaseRef,omitempty"`
 }
 
 // +kubebuilder:object:root=true

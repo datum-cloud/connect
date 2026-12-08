@@ -11,7 +11,6 @@ derives the exact client grant consumed by the daemon.
 flowchart TD
     class[ConnectorClass]
     connector[Connector]
-    lease[Lease]
     gatewayClass[ConnectGatewayClass]
     gateway[ConnectGateway]
     service[Connect Gateway service]
@@ -21,7 +20,6 @@ flowchart TD
     daemon[Connector daemon]
 
     connector --> class
-    connector --> lease
     gateway --> gatewayClass
     gateway -->|logical assignment| service
     service -->|isolated attachment| network
@@ -131,7 +129,7 @@ arbitrary source prefixes or change host firewall policy.
 | Condition | Behavior |
 | --- | --- |
 | Assigned gateway capacity unavailable | Gateway and dependent bindings remain not Ready |
-| Connector Lease expires | Connector is not Ready; new admission fails |
+| Connector is configured but disconnected | Connector readiness alone does not establish a tunnel |
 | Grant absent from applied configuration | Binding waits and gateway rejects the session |
 | Route capacity exceeds 32 | Reconciliation reports an explicit capacity error |
 | Helper approval differs | No local interface is created until explicit replacement approval |

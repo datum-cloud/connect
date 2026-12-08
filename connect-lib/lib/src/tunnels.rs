@@ -37,8 +37,7 @@ pub struct TunnelSummary {
     pub programmed: bool,
     pub connector_metadata_programmed: bool,
     /// True when the backing Connector's `Ready` condition is `True`.
-    /// False means the connector lease has expired and the tunnel agent is
-    /// offline (traffic will be dropped).
+    /// Controller readiness does not establish that the peer is online.
     pub connector_ready: bool,
     /// The name of the Connector resource backing this tunnel.
     pub connector_name: Option<String>,
@@ -118,7 +117,7 @@ pub enum ProgressStepKind {
     ProxyAccepted,
     /// HTTPProxy `CertificatesReady` — TLS certs issued for the hostname.
     CertificatesReady,
-    /// Connector `Ready` — agent is online and renewing its lease.
+    /// The controller reports Connector `Ready`.
     ConnectorReady,
     /// HTTPProxy `Programmed` — edge actually programmed the route.
     ProxyProgrammed,
@@ -822,8 +821,7 @@ impl TunnelService {
                 HTTP_PROXY_CONDITION_CONNECTOR_METADATA_PROGRAMMED,
                 false,
             ),
-            // connector_ready is not checked at creation time; the heartbeat
-            // agent will establish the lease shortly after.
+            // Connector readiness is not checked at creation time.
             connector_ready: false,
             connector_name: Some(connector_name.clone()),
             connector_device: Some(friendly_device_name()),
@@ -1277,12 +1275,7 @@ impl TunnelService {
         let connectors: Api<Connector> = Api::namespaced(client.clone(), DEFAULT_PCP_NAMESPACE);
 
         // Reuse an existing connector rather than deleting and recreating it.
-        // Delete-and-recreate causes a new generation-1 object; the replicator
-        // mirrors the status annotation once (at Ready:False while the lease
-        // hasn't renewed yet) and then never re-mirrors when Ready flips to
-        // True, so the extension server permanently sees the connector as
-        // offline and returns 503. Patching in-place keeps the same generation
-        // and the replicator re-mirrors on spec changes, avoiding the race.
+        // Preserve its identity and let the replicator observe spec changes.
         if let Some(connector) = self.find_connector(project_id).await? {
             let name = connector.name_any();
             debug!(%name, "reusing existing Connect Connector");

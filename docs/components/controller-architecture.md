@@ -13,7 +13,7 @@ does not proxy application or packet traffic.
 - **Deterministic**: stable child names, gateway identity, and peer addresses.
 - **Least privilege**: controller deployment is non-root; privileged packet
   forwarding remains inside the platform gateway data plane.
-- **Eventually consistent**: periodic requeues cover Lease expiry and external
+- **Eventually consistent**: periodic requeues cover external
   gateway-service configuration convergence.
 
 ## Architecture Diagram
@@ -45,8 +45,8 @@ exactly one Ready class that advertises `masque-v1`.
 ### Connector
 
 Validates the 32-byte hex public key, resolves the class from the management
-cluster, creates a deterministic 30-second Lease, and publishes Accepted and
-Ready conditions. Ready depends on Lease renewal by the enrolled agent.
+cluster, and publishes Accepted and Ready conditions. Ready indicates eligibility,
+not an authenticated gateway session.
 
 ### ConnectorAdvertisement
 
@@ -131,8 +131,7 @@ control planes.
 ## Failure Semantics
 
 - Invalid specs produce conditions rather than partial child resources.
-- Lease expiry removes Connector readiness without forcing a disruptive gateway
-  restart for every peer.
+- A disconnected device does not invalidate the configuration of other peers.
 - Route count, grant convergence, and gateway-service readiness are explicit
   binding failure reasons.
 - Gateway Ready means the assigned endpoint and network attachment are

@@ -18,7 +18,6 @@ import (
 	"strings"
 	"time"
 
-	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -50,7 +49,6 @@ type ConnectReconciler struct {
 
 // +kubebuilder:rbac:groups=connect.datumapis.com,resources=connectorclasses;connectgatewayclasses;connectors;connectoradvertisements;connectgateways;connectgatewayplacements;connectconnectionpolicies;connectnetworkbindings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=connect.datumapis.com,resources=connectorclasses/status;connectgatewayclasses/status;connectors/status;connectoradvertisements/status;connectgateways/status;connectgatewayplacements/status;connectconnectionpolicies/status;connectnetworkbindings/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=compute.datumapis.com,resources=workloads,verbs=get;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=configmaps;secrets,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
@@ -76,9 +74,6 @@ func (r *ConnectReconciler) SetupWithManager(mgr mcmanager.Manager) error {
 	} {
 		builder := mcbuilder.ControllerManagedBy(mgr).Named(item.name).For(item.obj,
 			mcbuilder.WithEngageWithLocalCluster(false))
-		if item.name == "connector" {
-			builder = builder.Owns(&coordinationv1.Lease{})
-		}
 		if item.name == "connectgateway" {
 			builder = builder.Owns(&connectv1alpha1.ConnectGatewayPlacement{})
 		}
@@ -150,9 +145,8 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			logger.Error(err, "reconcile Connector")
 			return ctrl.Result{}, err
 		}
-		// Recheck expiry even if no Lease update arrives at the exact TTL edge.
-		// Lease renewals also enqueue the owning Connector through Owns above.
-		return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
+		// The referenced management-cluster class can change independently.
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	case "connectoradvertisement":
 		var obj connectv1alpha1.ConnectorAdvertisement
 		if err := c.Get(ctx, key, &obj); err != nil {
@@ -339,7 +333,9 @@ func reconcileProjectedClass(ctx context.Context, projectClient, classClient cli
 func reconcileConnector(ctx context.Context, c, classClient client.Client, obj *connectv1alpha1.Connector) error {
 	before := obj.Status.DeepCopy()
 	accepted, acceptedReason, acceptedMessage := metav1.ConditionTrue, "Accepted", "Connector class and identity are valid"
-	if _, err := hex.DecodeString(obj.Spec.PublicKey); err != nil || len(obj.Spec.PublicKey) != 64 {
+	if !obj.DeletionTimestamp.IsZero() {
+		accepted, acceptedReason, acceptedMessage = metav1.ConditionFalse, "Deleting", "Connector is being deleted"
+	} else if _, err := hex.DecodeString(obj.Spec.PublicKey); err != nil || len(obj.Spec.PublicKey) != 64 {
 		accepted, acceptedReason, acceptedMessage = metav1.ConditionFalse, "InvalidPublicKey", "publicKey must be a 32-byte hexadecimal iroh public key"
 	} else if errs := validation.IsDNS1123Subdomain(obj.Spec.ClassRef); len(errs) > 0 {
 		accepted, acceptedReason, acceptedMessage = metav1.ConditionFalse, "InvalidClassReference", "classRef must be a DNS subdomain resource name"
@@ -357,21 +353,7 @@ func reconcileConnector(ctx context.Context, c, classClient client.Client, obj *
 	meta.SetStatusCondition(&obj.Status.Conditions, metav1.Condition{Type: "Accepted", Status: accepted, Reason: acceptedReason, Message: acceptedMessage, ObservedGeneration: obj.Generation})
 	ready, readyReason, readyMessage := metav1.ConditionFalse, "NotReady", "waiting for a valid Connector configuration"
 	if accepted == metav1.ConditionTrue {
-		lease, err := ensureConnectorLease(ctx, c, obj)
-		if err != nil {
-			return err
-		}
-		obj.Status.LeaseRef = lease.Name
-		if lease.Spec.RenewTime == nil || lease.Spec.LeaseDurationSeconds == nil {
-			readyReason, readyMessage = "AgentOffline", "Connector has not renewed its liveness lease"
-		} else {
-			expiresAt := lease.Spec.RenewTime.Add(time.Duration(*lease.Spec.LeaseDurationSeconds) * time.Second)
-			if time.Now().Before(expiresAt) {
-				ready, readyReason, readyMessage = metav1.ConditionTrue, "ConnectorReady", "Connector has a current liveness lease"
-			} else {
-				readyReason, readyMessage = "AgentOffline", "Connector liveness lease has expired"
-			}
-		}
+		ready, readyReason, readyMessage = metav1.ConditionTrue, "Configured", "Connector identity and class are valid"
 	}
 	meta.SetStatusCondition(&obj.Status.Conditions, metav1.Condition{Type: "Ready", Status: ready, Reason: readyReason, Message: readyMessage, ObservedGeneration: obj.Generation})
 	obj.Status.ObservedGeneration = obj.Generation
@@ -379,41 +361,6 @@ func reconcileConnector(ctx context.Context, c, classClient client.Client, obj *
 		return nil
 	}
 	return c.Status().Update(ctx, obj)
-}
-
-func ensureConnectorLease(ctx context.Context, c client.Client, connector *connectv1alpha1.Connector) (*coordinationv1.Lease, error) {
-	// Use a Connector-specific Lease name to avoid collisions with other Lease
-	// owners and keep each Connector's liveness record independently owned.
-	lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: connectorLeaseName(connector.Name), Namespace: connector.Namespace}}
-	_, err := controllerutil.CreateOrUpdate(ctx, c, lease, func() error {
-		if err := controllerutil.SetControllerReference(connector, lease, schemeForConnector()); err != nil {
-			return err
-		}
-		if lease.Spec.LeaseDurationSeconds == nil || *lease.Spec.LeaseDurationSeconds == 0 {
-			duration := int32(30)
-			lease.Spec.LeaseDurationSeconds = &duration
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	return lease, nil
-}
-
-func connectorLeaseName(connectorName string) string {
-	// Hash the Connector name so the derived Lease is DNS-safe, short, and
-	// collision-resistant even when a user-supplied Connector name is 63 chars.
-	sum := sha256.Sum256([]byte(connectorName))
-	return "connect-lease-" + hex.EncodeToString(sum[:8])
-}
-
-func schemeForConnector() *runtime.Scheme {
-	s := runtime.NewScheme()
-	_ = corev1.AddToScheme(s)
-	_ = coordinationv1.AddToScheme(s)
-	_ = connectv1alpha1.AddToScheme(s)
-	return s
 }
 
 func reconcileAdvertisement(ctx context.Context, c client.Client, obj *connectv1alpha1.ConnectorAdvertisement) error {
@@ -425,7 +372,7 @@ func reconcileAdvertisement(ctx context.Context, c client.Client, obj *connectv1
 		status, reason, message = metav1.ConditionFalse, "ConnectorNotFound", "referenced Connector does not exist in this project"
 	} else if err != nil {
 		return err
-	} else if !meta.IsStatusConditionTrue(connector.Status.Conditions, "Ready") {
+	} else if !connector.DeletionTimestamp.IsZero() || !meta.IsStatusConditionTrue(connector.Status.Conditions, "Ready") {
 		status, reason, message = metav1.ConditionFalse, "ConnectorNotReady", "referenced Connector is not ready"
 	}
 	for _, service := range obj.Spec.Services {
@@ -974,8 +921,8 @@ func reconcileNetworkBinding(ctx context.Context, c client.Client, project strin
 			reason, message = "ConnectorNotFound", "referenced Connector does not exist in this project"
 		} else if err != nil {
 			return err
-		} else if !meta.IsStatusConditionTrue(connector.Status.Conditions, "Ready") {
-			status, reason, message = metav1.ConditionFalse, "ConnectorNotReady", "referenced Connector is not online"
+		} else if !connector.DeletionTimestamp.IsZero() || !meta.IsStatusConditionTrue(connector.Status.Conditions, "Ready") {
+			status, reason, message = metav1.ConditionFalse, "ConnectorNotReady", "referenced Connector is not configured"
 		} else if gateway.Status.EndpointID == "" {
 			status, reason, message = metav1.ConditionUnknown, "GatewayProvisioning", "waiting for the gateway identity to be created"
 		} else {
@@ -1062,13 +1009,7 @@ func readyGatewayGrants(ctx context.Context, c client.Client, project string, ga
 			}
 			return nil, err
 		}
-		// Gateway grants represent durable authorization from the existence of
-		// the Connector and its binding. Do not remove a grant just because the
-		// Connector's liveness lease expires temporarily: that would change the
-		// gateway Workload config and restart the gateway, interrupting every
-		// other attached Connector. Binding readiness still checks the liveness
-		// condition before allowing a client to join.
-		if !meta.IsStatusConditionTrue(connector.Status.Conditions, "Accepted") {
+		if !connector.DeletionTimestamp.IsZero() || !meta.IsStatusConditionTrue(connector.Status.Conditions, "Accepted") {
 			continue
 		}
 		peer := strings.ToLower(connector.Spec.PublicKey)

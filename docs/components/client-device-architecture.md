@@ -53,7 +53,7 @@ The daemon is the device's authority for:
 
 - one Connector identity and cloud authorization context per project;
 - atomic private storage of project, service, dial, and managed-network intent;
-- enrollment and Connector Lease renewal;
+- enrollment and publication of peer connection details;
 - private service policy and exact local targets;
 - loopback TCP listeners and UDP associations for dials;
 - direct, relayed, and managed-gateway transport sessions;

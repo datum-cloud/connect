@@ -576,6 +576,18 @@ func (reader resolverReadFailure) Get(ctx context.Context, key client.ObjectKey,
 
 func TestDemandBindingPublishesWithoutPolicy(t *testing.T) {
 	world := newKeyWorld(t)
+	laptop := &connectv1alpha1.Connector{}
+	if err := world.customer.Get(world.ctx, client.ObjectKey{Namespace: "default", Name: "laptop"}, laptop); err != nil {
+		t.Fatal(err)
+	}
+	meta.SetStatusCondition(&laptop.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "AgentOffline"})
+	if err := world.customer.Status().Update(world.ctx, laptop); err != nil {
+		t.Fatal(err)
+	}
+	class := &connectv1alpha1.ConnectorClass{ObjectMeta: metav1.ObjectMeta{Name: laptop.Spec.ClassRef}, Spec: connectv1alpha1.ConnectorClassSpec{Transports: []string{"masque-v1"}}}
+	if err := reconcileConnector(world.ctx, world.customer, testClient(t, class).Build(), laptop); err != nil {
+		t.Fatal(err)
+	}
 	world.sweep(1)
 	world.bind("laptop-default", "laptop")
 	key := world.keyNamed(laptopKey)
@@ -859,19 +871,19 @@ func TestDemandAddressesComeFromIPAM(t *testing.T) {
 	}
 	prefix, pool := world.claimed(world.gateway, laptopKey)
 
-	// An offline Connector loses its key and keeps its addresses.
+	// An ineligible Connector loses its key and keeps its addresses.
 	connector := &connectv1alpha1.Connector{}
 	if err := world.customer.Get(world.ctx, client.ObjectKey{Namespace: "default", Name: "laptop"}, connector); err != nil {
 		t.Fatal(err)
 	}
 	ready := connector.Status.DeepCopy()
-	meta.SetStatusCondition(&connector.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "LeaseExpired"})
+	meta.SetStatusCondition(&connector.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "NotReady"})
 	if err := world.customer.Status().Update(world.ctx, connector); err != nil {
 		t.Fatal(err)
 	}
 	world.sweep(2)
 	if got := world.publicKeys(); !slices.Equal(got, []string{phoneKey}) || len(world.claims(world.gateway)) != 4 {
-		t.Fatalf("offline Connector: keys %v, %d claims", got, len(world.claims(world.gateway)))
+		t.Fatalf("ineligible Connector: keys %v, %d claims", got, len(world.claims(world.gateway)))
 	}
 	connector.Status = *ready
 	if err := world.customer.Status().Update(world.ctx, connector); err != nil {

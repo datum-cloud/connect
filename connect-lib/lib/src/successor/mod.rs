@@ -10,7 +10,7 @@ use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Digest;
-use std::{collections::HashSet, net::SocketAddr, sync::Arc, time::Duration};
+use std::{collections::HashSet, net::SocketAddr, time::Duration};
 
 pub type Result<T> = std::result::Result<T, Error>;
 const CONNECT_GROUP: &str = "connect.datumapis.com/v1alpha1";
@@ -95,7 +95,6 @@ pub struct CloudConnector {
     name: String,
     public_key: String,
     edge_info_url: String,
-    lease_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 pub(crate) fn validate_url(value: &str) -> Result<url::Url> {
@@ -209,7 +208,6 @@ impl CloudConnector {
             name,
             public_key,
             edge_info_url: EDGE_INFO_URL.into(),
-            lease_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -378,7 +376,6 @@ impl CloudConnector {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut connector = connector;
         loop {
-            self.renew_connect_connector_lease(&connector).await?;
             if current_condition(&connector, "Ready") {
                 return self.connect_identity(&connector, details);
             }
@@ -392,7 +389,7 @@ impl CloudConnector {
                     .and_then(|condition| condition["reason"].as_str())
                     .unwrap_or("waiting for controller");
                 return Err(Error::Unsupported(format!(
-                    "Connect Connector {} is not Ready ({reason}); check ConnectorClass and Lease reconciliation",
+                    "Connect Connector {} is not Ready ({reason}); check ConnectorClass and controller readiness; older controllers requiring Lease renewal must be upgraded",
                     self.name
                 )));
             }
@@ -461,57 +458,6 @@ impl CloudConnector {
             relay_url,
             addresses,
         })
-    }
-
-    async fn renew_connect_connector_lease(&self, connector: &Value) -> Result<()> {
-        let Some(name) = connector.pointer("/status/leaseRef").and_then(|lease| {
-            lease
-                .as_str()
-                .or_else(|| lease.get("name").and_then(Value::as_str))
-        }) else {
-            // The controller creates the Lease after observing the Connector.
-            return Ok(());
-        };
-        validate_name(name)?;
-        // Liveness, authorization refresh, and gateway setup can all renew the
-        // same Lease concurrently. Serialize updates and retry resourceVersion
-        // conflicts so a harmless race cannot fail-close the Connector.
-        let _lease_guard = self.lease_lock.lock().await;
-        let url = format!(
-            "{}/apis/coordination.k8s.io/v1/namespaces/default/leases/{name}",
-            self.base
-        );
-        for attempt in 0..4 {
-            let Some(mut lease) = self.request(Method::GET, &url, None).await? else {
-                return Ok(());
-            };
-            lease["spec"]["renewTime"] =
-                json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
-            match self.request(Method::PUT, &url, Some(&lease)).await {
-                Ok(_) => return Ok(()),
-                Err(Error::Api(409)) if attempt < 3 => {
-                    tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-
-    /// Renew this device's Connect Connector lease without reconciling any
-    /// other project resources. The daemon runs this independently of slow
-    /// operations such as waiting for a gateway workload rollout.
-    pub async fn renew_connect_connector_liveness(&self) -> Result<()> {
-        let connector = self
-            .connect_get("connectors", &self.name)
-            .await?
-            .ok_or(Error::Api(404))?;
-        if connector.pointer("/spec/publicKey").and_then(Value::as_str)
-            != Some(self.public_key.as_str())
-        {
-            return Err(Error::Ownership(self.name.clone()));
-        }
-        self.renew_connect_connector_lease(&connector).await
     }
 
     /// The IPv4 networks the project advertises for this Connector, as
@@ -810,9 +756,6 @@ impl CloudConnector {
                         "ConnectNetworkBinding was rejected ({reason})"
                     )));
                 }
-                // Connector Ready can lag behind the liveness lease renewal
-                // immediately before binding creation. This rejection is
-                // recoverable: keep polling rather than returning stale state.
                 if !connector_not_ready_logged {
                     tracing::info!(
                         network,
@@ -850,7 +793,7 @@ impl CloudConnector {
             if tokio::time::Instant::now() >= until {
                 if connector_not_ready_logged {
                     return Err(Error::Unsupported(format!(
-                        "ConnectNetworkBinding {binding_name} is still rejected because Connector {} is not Ready; verify its liveness lease and retry `datumctl connect join {network}`",
+                        "ConnectNetworkBinding {binding_name} is still rejected because Connector {} is not Ready; check its Ready condition and retry `datumctl connect join {network}`",
                         self.name
                     )));
                 }

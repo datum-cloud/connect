@@ -5,13 +5,10 @@ use std::{
     time::Duration,
 };
 
-use chrono::Utc;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime;
 use kube::api::{ListParams, Patch, PatchParams};
 use kube::{Api, ResourceExt};
 use n0_error::{Result, StdResultExt};
 use n0_future::task::AbortOnDropHandle;
-use rand::Rng;
 use serde_json::json;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -19,9 +16,8 @@ use tracing::{debug, info, warn};
 
 use crate::ListenNode;
 use crate::datum_apis::connector::Connector;
-use crate::datum_apis::lease::Lease;
 use crate::datum_cloud::DatumCloudClient;
-use crate::kube_error::{is_not_found, is_unauthorized};
+use crate::kube_error::is_unauthorized;
 use crate::tunnels::select_unique_connector;
 
 type ProjectRunner = Arc<
@@ -36,7 +32,7 @@ type ProjectRunner = Arc<
 >;
 
 use crate::DEFAULT_PCP_NAMESPACE;
-const DEFAULT_LEASE_DURATION_SECS: i32 = 30;
+const METADATA_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const BACKOFF_INITIAL: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
@@ -266,37 +262,6 @@ impl HeartbeatAgent {
     }
 }
 
-struct ConnectorCache {
-    name: String,
-    lease_name: Option<String>,
-    lease_duration_seconds: Option<i32>,
-    last_endpoint: Option<String>,
-    last_relay_urls: Vec<String>,
-}
-
-/// Returns true if `err` is a kube API error with HTTP status 401.
-/// What the heartbeat loop should do with its cache after a lease op fails.
-#[derive(Debug, PartialEq, Eq)]
-enum LeaseErrorAction {
-    /// Keep the cached connector/lease names; retry after backoff.
-    Retain,
-    /// Drop the cache so the next iteration re-resolves connector and lease
-    /// from scratch. Used when the lease no longer exists server-side.
-    Reset,
-    /// Force a token refresh, then retain the cache and retry.
-    RefreshAuth,
-}
-
-fn classify_lease_error(err: &kube::Error) -> LeaseErrorAction {
-    if is_not_found(err) {
-        LeaseErrorAction::Reset
-    } else if is_unauthorized(err) {
-        LeaseErrorAction::RefreshAuth
-    } else {
-        LeaseErrorAction::Retain
-    }
-}
-
 /// Force a token refresh after a 401. The proactive refresh timer in
 /// [`ExternalTokenSource`] only fires when the access token is within 60s of
 /// JWT expiry, so a token rejected before that (clock skew, revocation,
@@ -335,7 +300,6 @@ async fn run_project(
     cancel: CancellationToken,
 ) {
     let mut backoff = Backoff::new();
-    let mut cache: Option<ConnectorCache> = None;
 
     loop {
         if cancel.is_cancelled() {
@@ -351,193 +315,49 @@ async fn run_project(
             }
         };
         let client = pcp.client();
-        let connectors: Api<Connector> = Api::namespaced(client.clone(), DEFAULT_PCP_NAMESPACE);
-        let leases: Api<Lease> = Api::namespaced(client, DEFAULT_PCP_NAMESPACE);
-
-        if cache.is_none() {
-            match find_connector(&connectors, provider.endpoint_id()).await {
-                Ok(Some(connector)) => {
-                    let connector_name = connector.name_any();
-                    let lease_name = connector
-                        .status
-                        .as_ref()
-                        .map(|status| status.lease_ref.clone())
-                        .filter(|name| !name.is_empty());
-                    let last_endpoint = Some(connector.spec.endpoint.clone())
-                        .filter(|endpoint| !endpoint.is_empty());
-                    let last_relay_urls = connector.spec.relay_urls.clone();
-                    info!(
-                        %project_id,
-                        connector = %connector_name,
-                        lease = lease_name.as_deref().unwrap_or("<pending>"),
-                        "heartbeat: registered connector, starting lease renewals"
-                    );
-                    cache = Some(ConnectorCache {
-                        name: connector_name,
-                        lease_name,
-                        lease_duration_seconds: None,
-                        last_endpoint,
-                        last_relay_urls,
-                    });
-                    backoff.reset();
-                }
-                Ok(None) => {
-                    debug!(%project_id, "heartbeat: no connector yet");
-                    sleep_with_cancel(backoff.next(), &cancel).await;
-                    continue;
-                }
-                Err(err) => {
-                    warn!(%project_id, "heartbeat: connector lookup failed: {err:#}");
-                    if matches!(&err, ConnectorLookupError::Kube(error) if is_unauthorized(error)) {
-                        force_refresh_auth(&project_id, &datum).await;
-                    }
-                    sleep_with_cancel(backoff.next(), &cancel).await;
-                    continue;
-                }
+        let connectors: Api<Connector> = Api::namespaced(client, DEFAULT_PCP_NAMESPACE);
+        let connector = match find_connector(&connectors, provider.endpoint_id()).await {
+            Ok(Some(connector)) => connector,
+            Ok(None) => {
+                sleep_with_cancel(backoff.next(), &cancel).await;
+                continue;
             }
-        }
-
-        let Some(mut cached) = cache.take() else {
-            continue;
-        };
-
-        if cached.lease_name.is_none() {
-            match connectors.get(&cached.name).await {
-                Ok(connector) => {
-                    cached.lease_name = connector
-                        .status
-                        .as_ref()
-                        .map(|status| status.lease_ref.clone())
-                        .filter(|name| !name.is_empty());
-                    if cached.lease_name.is_none() {
-                        sleep_with_cancel(backoff.next(), &cancel).await;
-                        cache = Some(cached);
-                        continue;
-                    }
-                    cached.last_endpoint = Some(connector.spec.endpoint.clone())
-                        .filter(|endpoint| !endpoint.is_empty());
-                    cached.last_relay_urls = connector.spec.relay_urls.clone();
+            Err(err) => {
+                warn!(%project_id, "connector lookup failed: {err:#}");
+                if matches!(&err, ConnectorLookupError::Kube(error) if is_unauthorized(error)) {
+                    force_refresh_auth(&project_id, &datum).await;
                 }
-                Err(err) => {
-                    warn!(
-                        %project_id,
-                        connector = %cached.name,
-                        "heartbeat: failed to fetch connector: {err:#}"
-                    );
-                    if is_unauthorized(&err) {
-                        force_refresh_auth(&project_id, &datum).await;
-                    }
-                    cache = None;
-                    sleep_with_cancel(backoff.next(), &cancel).await;
-                    continue;
-                }
-            }
-        }
-
-        let details = match provider.connection_details() {
-            Some(details) => details,
-            None => {
-                warn!(%project_id, connector = %cached.name, "heartbeat: missing home relay");
-                cache = Some(cached);
                 sleep_with_cancel(backoff.next(), &cancel).await;
                 continue;
             }
         };
-
-        let (endpoint, relay_urls) = details;
-        if cached.last_endpoint.as_deref() != Some(endpoint.as_str())
-            || cached.last_relay_urls != relay_urls
-        {
-            let patch = json!({ "spec": { "endpoint": endpoint, "relayURLs": relay_urls } });
-            match connectors
-                .patch(&cached.name, &PatchParams::default(), &Patch::Merge(&patch))
+        let Some((endpoint, relay_urls)) = provider.connection_details() else {
+            sleep_with_cancel(backoff.next(), &cancel).await;
+            continue;
+        };
+        if connector.spec.endpoint != endpoint || connector.spec.relay_urls != relay_urls {
+            let patch = json!({
+                "metadata": {"resourceVersion": connector.resource_version()},
+                "spec": {"endpoint": endpoint, "relayURLs": relay_urls}
+            });
+            if let Err(err) = connectors
+                .patch(
+                    &connector.name_any(),
+                    &PatchParams::default(),
+                    &Patch::Merge(&patch),
+                )
                 .await
             {
-                Ok(_) => {
-                    cached.last_endpoint = Some(endpoint);
-                    cached.last_relay_urls = relay_urls;
+                warn!(%project_id, "failed to update Connector connection details: {err:#}");
+                if is_unauthorized(&err) {
+                    force_refresh_auth(&project_id, &datum).await;
                 }
-                Err(err) => {
-                    warn!(
-                        %project_id,
-                        connector = %cached.name,
-                        "heartbeat: failed to patch connection details: {err:#}"
-                    );
-                    if is_unauthorized(&err) {
-                        force_refresh_auth(&project_id, &datum).await;
-                        cache = Some(cached);
-                        sleep_with_cancel(backoff.next(), &cancel).await;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        if cached.lease_duration_seconds.is_none() {
-            let Some(lease_name) = cached.lease_name.as_ref() else {
-                cache = Some(cached);
                 sleep_with_cancel(backoff.next(), &cancel).await;
                 continue;
-            };
-            match leases.get(lease_name).await {
-                Ok(lease) => {
-                    cached.lease_duration_seconds = lease
-                        .spec
-                        .as_ref()
-                        .and_then(|spec| spec.lease_duration_seconds);
-                }
-                Err(err) => {
-                    warn!(
-                        %project_id,
-                        lease = %lease_name,
-                        "heartbeat: failed to fetch lease: {err:#}"
-                    );
-                    match classify_lease_error(&err) {
-                        LeaseErrorAction::Reset => cache = None,
-                        LeaseErrorAction::RefreshAuth => {
-                            force_refresh_auth(&project_id, &datum).await;
-                            cache = Some(cached);
-                        }
-                        LeaseErrorAction::Retain => cache = Some(cached),
-                    }
-                    sleep_with_cancel(backoff.next(), &cancel).await;
-                    continue;
-                }
             }
         }
-
-        let Some(lease_name) = cached.lease_name.as_ref() else {
-            cache = Some(cached);
-            sleep_with_cancel(backoff.next(), &cancel).await;
-            continue;
-        };
-
-        let renew_time = MicroTime(Utc::now());
-        let patch = json!({ "spec": { "renewTime": renew_time } });
-        if let Err(err) = leases
-            .patch(lease_name, &PatchParams::default(), &Patch::Merge(&patch))
-            .await
-        {
-            warn!(%project_id, lease = %lease_name, "heartbeat: lease renew failed: {err:#}");
-            match classify_lease_error(&err) {
-                LeaseErrorAction::Reset => cache = None,
-                LeaseErrorAction::RefreshAuth => {
-                    force_refresh_auth(&project_id, &datum).await;
-                    cache = Some(cached);
-                }
-                LeaseErrorAction::Retain => cache = Some(cached),
-            }
-            sleep_with_cancel(backoff.next(), &cancel).await;
-            continue;
-        }
-
-        let lease_duration = cached
-            .lease_duration_seconds
-            .unwrap_or(DEFAULT_LEASE_DURATION_SECS);
-        let interval = renewal_interval(lease_duration);
         backoff.reset();
-        cache = Some(cached);
-        sleep_with_cancel(interval, &cancel).await;
+        sleep_with_cancel(METADATA_REFRESH_INTERVAL, &cancel).await;
     }
 }
 
@@ -610,15 +430,6 @@ impl HeartbeatDetailsProvider for ListenNodeDetailsProvider {
     }
 }
 
-fn renewal_interval(lease_duration_seconds: i32) -> Duration {
-    let lease_duration_seconds = lease_duration_seconds.max(1) as u64;
-    let base = Duration::from_secs((lease_duration_seconds / 2).max(1));
-    let jitter_max = (base.as_secs() / 5).max(1);
-    let mut rng = rand::rng();
-    let jitter = rng.random_range(0..=jitter_max);
-    base + Duration::from_secs(jitter)
-}
-
 async fn sleep_with_cancel(duration: Duration, cancel: &CancellationToken) {
     tokio::select! {
         _ = cancel.cancelled() => {}
@@ -654,7 +465,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::datum_cloud::{ApiEnv, DatumCloudClient, RefreshError};
-    use crate::test_util::{api_error, setup_plugin_env};
+    use crate::test_util::setup_plugin_env;
 
     struct TestProvider {
         endpoint_id: String,
@@ -811,35 +622,5 @@ mod tests {
         assert!(
             format!("{}", RefreshError::Permanent(n0_error::anyerr!("x"))).contains("permanently")
         );
-    }
-
-    #[test]
-    fn classify_lease_error_resets_on_not_found() {
-        // Mirrors the production wedge: the Lease was deleted server-side and
-        // the renew loop kept patching the dead name. A 404 must clear the
-        // cache so the next iteration re-resolves the connector + lease.
-        assert_eq!(
-            classify_lease_error(&api_error(404, "NotFound")),
-            LeaseErrorAction::Reset
-        );
-    }
-
-    #[test]
-    fn classify_lease_error_refreshes_on_unauthorized() {
-        assert_eq!(
-            classify_lease_error(&api_error(401, "Unauthorized")),
-            LeaseErrorAction::RefreshAuth
-        );
-    }
-
-    #[test]
-    fn classify_lease_error_retains_on_transient() {
-        for code in [403, 409, 429, 500, 502, 503] {
-            assert_eq!(
-                classify_lease_error(&api_error(code, "Transient")),
-                LeaseErrorAction::Retain,
-                "code {code} should retain cache"
-            );
-        }
     }
 }

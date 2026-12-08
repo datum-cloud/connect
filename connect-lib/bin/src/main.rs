@@ -673,7 +673,7 @@ async fn run() -> n0_error::Result<()> {
             // state, which in turn triggers Envoy Gateway to re-translate xDS
             // so the extension server injects the iroh cluster config.
             // Without this, if the annotation was captured at Ready:False
-            // (race between replicator and lease renewal), the extension
+            // (race between replication and readiness reconciliation), the extension
             // server serves 503 indefinitely.
             service.refresh_endpoint().await?;
 

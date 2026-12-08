@@ -93,7 +93,7 @@ them with VPC and gateway-service telemetry for final diagnosis.
 
 The preview does not ship a complete alert set. Useful production signals are:
 
-- Connector Lease renewal failure or Ready loss;
+- Connector configuration rejection or gateway session failure (distinct signals);
 - repeated project reconciliation failures;
 - assigned gateway capacity unavailable or applied-config lag;
 - persistent transport errors or MTU capacity below approval;

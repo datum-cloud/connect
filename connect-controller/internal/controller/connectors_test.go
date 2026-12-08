@@ -10,7 +10,6 @@ import (
 	"time"
 
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
-	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -30,9 +29,6 @@ func testClient(t *testing.T, objs ...runtime.Object) *fake.ClientBuilder {
 		t.Fatal(err)
 	}
 	if err := corev1.AddToScheme(s); err != nil {
-		t.Fatal(err)
-	}
-	if err := coordinationv1.AddToScheme(s); err != nil {
 		t.Fatal(err)
 	}
 	s.AddKnownTypeWithName(schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"}, &unstructured.Unstructured{})
@@ -83,32 +79,26 @@ func TestReconcileConnectorChecksPlatformClass(t *testing.T) {
 
 	class := &connectv1alpha1.ConnectorClass{ObjectMeta: metav1.ObjectMeta{Name: "masque"}, Spec: connectv1alpha1.ConnectorClassSpec{Transports: []string{"masque-v1"}}}
 	classClient = testClient(t, class).Build()
+	meta.SetStatusCondition(&connector.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "AgentOffline"})
+	if err := projectClient.Status().Update(ctx, connector); err != nil {
+		t.Fatal(err)
+	}
 	if err := reconcileConnector(ctx, projectClient, classClient, connector); err != nil {
 		t.Fatal(err)
 	}
 	if got := meta.FindStatusCondition(connector.Status.Conditions, "Accepted").Status; got != metav1.ConditionTrue {
 		t.Fatalf("accepted=%q, want True", got)
 	}
-	if got := meta.FindStatusCondition(connector.Status.Conditions, "Ready").Reason; got != "AgentOffline" {
-		t.Fatalf("ready reason=%q, want AgentOffline until the agent renews its Lease", got)
-	}
-	if got, want := connector.Status.LeaseRef, connectorLeaseName(connector.Name); got != want {
-		t.Fatalf("leaseRef=%q, want Connect-specific Lease %q", got, want)
-	}
-	var lease coordinationv1.Lease
-	if err := projectClient.Get(ctx, types.NamespacedName{Name: connectorLeaseName(connector.Name)}, &lease); err != nil {
+	var persisted connectv1alpha1.Connector
+	if err := projectClient.Get(ctx, client.ObjectKeyFromObject(connector), &persisted); err != nil {
 		t.Fatal(err)
 	}
-	now := metav1.NewMicroTime(time.Now())
-	lease.Spec.RenewTime = &now
-	if err := projectClient.Update(ctx, &lease); err != nil {
-		t.Fatal(err)
+	ready := meta.FindStatusCondition(persisted.Status.Conditions, "Ready")
+	if ready == nil || ready.Status != metav1.ConditionTrue || ready.Reason != "Configured" || meta.FindStatusCondition(persisted.Status.Conditions, "Connected") != nil {
+		t.Fatalf("configured Connector conditions: %v", persisted.Status.Conditions)
 	}
-	if err := reconcileConnector(ctx, projectClient, classClient, connector); err != nil {
-		t.Fatal(err)
-	}
-	if got := meta.FindStatusCondition(connector.Status.Conditions, "Ready").Status; got != metav1.ConditionTrue {
-		t.Fatalf("ready=%q after Lease renewal, want True", got)
+	if key, reason, _ := connectorKey(&persisted); key != connector.Spec.PublicKey || reason != "" {
+		t.Fatalf("join eligibility after migration: key=%q reason=%q", key, reason)
 	}
 }
 
