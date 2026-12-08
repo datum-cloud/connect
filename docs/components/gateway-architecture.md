@@ -126,8 +126,8 @@ Binding creation, deletion, and readiness changes alter the effective grant
 configuration. The controller waits for the assigned gateway service to report
 that configuration applied before reporting the binding Ready.
 
-Temporary Connector Lease expiry prevents new readiness but does not
-automatically restart gateway capacity and disrupt every established peer.
+Connector readiness does not prove the gateway has an active session. A device
+disconnect does not itself withdraw the binding or restart gateway capacity.
 Deleting a binding removes its grant during reconciliation. A client whose
 local helper approval no longer matches new binding status must receive explicit
 administrator approval before reconnecting.

@@ -132,8 +132,6 @@ spec:
                   - type
                   type: object
                 type: array
-              leaseRef:
-                type: string
               observedGeneration:
                 format: int64
                 type: integer

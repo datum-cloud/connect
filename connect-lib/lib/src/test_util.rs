@@ -6,7 +6,6 @@
 
 use crate::ExternalTokenSource;
 use base64::Engine;
-use kube::core::ErrorResponse;
 
 /// A temporary directory that cleans up on drop.
 ///
@@ -88,19 +87,4 @@ pub fn setup_plugin_env() -> (TempDir, ExternalTokenSource) {
 
     let source = ExternalTokenSource::from_token_for_test(jwt);
     (dir, source)
-}
-
-/// Create a [`kube::Error::Api`] with the given HTTP status code and reason.
-///
-/// The `message` field is set to `"test"` — this is suitable for tests that
-/// only check the error code and reason (e.g. `classify_lease_error`).
-/// For tests that inspect the message content, use the module-local
-/// `api_error` in `tunnels.rs` instead.
-pub fn api_error(code: u16, reason: &str) -> kube::Error {
-    kube::Error::Api(ErrorResponse {
-        status: "Failure".into(),
-        message: "test".into(),
-        reason: reason.into(),
-        code,
-    })
 }

@@ -31,8 +31,6 @@ pub struct ConnectorStatus {
     pub conditions: Vec<metav1::Condition>,
     #[serde(default)]
     pub assigned_addresses: Vec<String>,
-    #[serde(default)]
-    pub lease_ref: String,
 }
 
 pub const CONNECTOR_CONDITION_READY: &str = "Ready";

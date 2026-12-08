@@ -88,10 +88,10 @@ A running project owns:
 - one iroh endpoint and Connector identity;
 - an atomic service destination policy;
 - live services, local dials, and CONNECT-IP attachments;
-- Lease/liveness and policy-refresh tasks;
+- endpoint publication and policy-refresh tasks;
 - a cancellation tree for fail-closed shutdown.
 
-The runtime renews the Connector Lease every 10 seconds and refreshes cloud
+The runtime publishes changes to peer connection details and refreshes cloud
 authorization, resources, and policy every 30 seconds. If refresh fails, it
 marks authorization unavailable, empties service policy, cancels dials and
 network attachments, and records the error stage.

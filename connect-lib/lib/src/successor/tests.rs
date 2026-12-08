@@ -165,7 +165,7 @@ async fn joining_managed_network_waits_for_transient_connector_not_ready() {
     let connect_connector = json!({
         "metadata":{"name":format!("connect-{}", &peer[..40]),"uid":"connect-uid","generation":1},
         "spec":{"publicKey":peer},
-        "status":{"leaseRef":"connect-lease","conditions":[{"type":"Ready","status":"True","observedGeneration":1}]}
+        "status":{"conditions":[{"type":"Ready","status":"True","observedGeneration":1}]}
     });
     let gateway = json!({
         "metadata":{"name":"vpc-gateway","generation":2},
@@ -181,15 +181,12 @@ async fn joining_managed_network_waits_for_transient_connector_not_ready() {
     let mut accepted_binding = created_binding.clone();
     accepted_binding["status"]["conditions"][0]["status"] = json!("True");
     accepted_binding["status"]["conditions"][0]["reason"] = json!("Approved");
-    let lease = json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"connect-lease","resourceVersion":"4"},"spec":{"leaseDurationSeconds":30}});
     let (base, task) = server(vec![
         token(),
         Reply::Json(200, json!({"items":[gateway]})),
         Reply::Json(200, json!({"metadata":{"name":"staging-vpc"}})),
         edge_location(),
         Reply::Json(200, connect_connector),
-        Reply::Json(200, lease),
-        Reply::EchoCreated,
         Reply::Json(404, json!({})),
         Reply::Json(201, created_binding.clone()),
         Reply::Json(200, accepted_binding),
@@ -212,11 +209,11 @@ async fn joining_managed_network_waits_for_transient_connector_not_ready() {
             && body["spec"]["gatewayRef"] == "vpc-gateway"
             && body["spec"]["connectorRef"] == cloud.name()
     }));
-    assert!(requests.iter().any(|(line, body)| {
-        line.starts_with("PUT ")
-            && line.contains("/leases/connect-lease")
-            && body["metadata"]["resourceVersion"] == "4"
-    }));
+    assert!(
+        requests
+            .iter()
+            .all(|(line, _)| !line.contains("coordination.k8s.io"))
+    );
 }
 
 #[tokio::test]
@@ -524,91 +521,6 @@ async fn joining_a_missing_network_stops_before_edge_lookup_or_gateway_creation(
 }
 
 #[tokio::test]
-async fn liveness_renewal_updates_only_the_connect_connector_lease() {
-    let public = iroh::SecretKey::from_bytes(&[7; 32]).public().to_string();
-    let connector = json!({
-        "metadata":{"name":format!("connect-{}", &public[..40])},
-        "spec":{"publicKey":public},
-        "status":{"leaseRef":"connect-lease"}
-    });
-    let lease = json!({
-        "apiVersion":"coordination.k8s.io/v1",
-        "kind":"Lease",
-        "metadata":{"name":"connect-lease","resourceVersion":"4"},
-        "spec":{"leaseDurationSeconds":30}
-    });
-    let (base, task) = server(vec![
-        token(),
-        Reply::Json(200, connector),
-        Reply::Json(200, lease),
-        Reply::EchoCreated,
-    ])
-    .await;
-
-    let cloud = client(&base);
-    cloud.renew_connect_connector_liveness().await.unwrap();
-
-    let requests = task.await.unwrap();
-    assert!(
-        requests[1]
-            .0
-            .contains("connect.datumapis.com/v1alpha1/namespaces/default/connectors/")
-    );
-    assert!(
-        requests[2]
-            .0
-            .contains("/apis/coordination.k8s.io/v1/namespaces/default/leases/connect-lease ")
-    );
-    assert!(
-        requests[3]
-            .0
-            .contains("/apis/coordination.k8s.io/v1/namespaces/default/leases/connect-lease ")
-    );
-    assert!(requests[3].0.starts_with("PUT "));
-    assert_eq!(requests[3].1["metadata"]["resourceVersion"], "4");
-    assert!(requests[3].1["spec"]["renewTime"].as_str().is_some());
-}
-
-#[tokio::test]
-async fn lease_renewal_retries_resource_version_conflicts() {
-    let public = iroh::SecretKey::from_bytes(&[7; 32]).public().to_string();
-    let connector = json!({
-        "metadata":{"name":format!("connect-{}", &public[..40])},
-        "spec":{"publicKey":public},
-        "status":{"leaseRef":"connect-lease"}
-    });
-    let lease = |resource_version| {
-        json!({
-            "apiVersion":"coordination.k8s.io/v1",
-            "kind":"Lease",
-            "metadata":{"name":"connect-lease","resourceVersion":resource_version},
-            "spec":{"leaseDurationSeconds":30}
-        })
-    };
-    let (base, task) = server(vec![
-        token(),
-        Reply::Json(200, connector),
-        Reply::Json(200, lease("4")),
-        Reply::Json(409, json!({"message":"resourceVersion conflict"})),
-        Reply::Json(200, lease("5")),
-        Reply::EchoCreated,
-    ])
-    .await;
-
-    let cloud = client(&base);
-    cloud.renew_connect_connector_liveness().await.unwrap();
-
-    let requests = task.await.unwrap();
-    let lease_writes: Vec<_> = requests
-        .iter()
-        .filter(|(line, _)| line.starts_with("PUT ") && line.contains("/leases/connect-lease"))
-        .collect();
-    assert_eq!(lease_writes.len(), 2);
-    assert_eq!(lease_writes[0].1["metadata"]["resourceVersion"], "4");
-    assert_eq!(lease_writes[1].1["metadata"]["resourceVersion"], "5");
-}
-
-#[tokio::test]
 async fn joining_managed_network_binds_while_gateway_is_provisioning() {
     let peer = iroh::SecretKey::from_bytes(&[7; 32]).public().to_string();
     let connect_connector = json!({
@@ -631,15 +543,12 @@ async fn joining_managed_network_binds_while_gateway_is_provisioning() {
         "spec":{"gatewayRef":"vpc-gateway","connectorRef":format!("connect-{}", &peer[..40])},
         "status":{"endpointID":endpoint_id,"assignedAddress":"fd79::1/128","peerAddress":"fd79::2/128","routes":["fd20:0:27::/48"],"relayURLs":["https://relay.example/"],"conditions":[{"type":"Accepted","status":"True","observedGeneration":1}]}
     });
-    let lease = json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"connect-lease","resourceVersion":"4"},"spec":{"leaseDurationSeconds":30}});
     let (base, task) = server(vec![
         token(),
         Reply::Json(200, json!({"items":[provisioning]})),
         Reply::Json(200, json!({"metadata":{"name":"staging-vpc"}})),
         edge_location(),
         Reply::Json(200, connect_connector),
-        Reply::Json(200, lease),
-        Reply::EchoCreated,
         Reply::Json(404, json!({})),
         Reply::Json(201, created_binding),
     ])
@@ -653,7 +562,7 @@ async fn joining_managed_network_binds_while_gateway_is_provisioning() {
         .unwrap();
     assert_eq!(result["gateway"], "vpc-gateway");
     assert_eq!(result["assignedAddress"], "fd79::1/128");
-    assert_eq!(task.await.unwrap().len(), 9);
+    assert_eq!(task.await.unwrap().len(), 7);
 }
 
 #[tokio::test]
@@ -697,6 +606,30 @@ async fn connect_enrollment_uses_only_the_connect_api() {
             .iter()
             .all(|(line, _)| !line.contains("networking.datumapis.com"))
     );
+}
+
+#[tokio::test]
+async fn legacy_offline_connector_waits_for_readiness_and_rechecks_ownership() {
+    let mut offline = connect_connector();
+    offline["status"]["leaseRef"] = json!("legacy-lease");
+    offline["status"]["conditions"][0]["status"] = json!("False");
+    offline["status"]["conditions"][0]["reason"] = json!("AgentOffline");
+    let mut replacement = connect_connector();
+    replacement["spec"]["publicKey"] =
+        json!(iroh::SecretKey::from_bytes(&[9; 32]).public().to_string());
+    let (base, task) = server(vec![
+        token(),
+        Reply::Json(200, offline),
+        Reply::Json(200, replacement),
+    ])
+    .await;
+    let result = client(&base)
+        .refresh_connect_connector(&ConnectionDetails::default())
+        .await;
+    assert!(matches!(result, Err(Error::Ownership(_))));
+    let requests = task.await.unwrap();
+    assert_eq!(requests[1].0, requests[2].0);
+    assert!(requests[1].0.starts_with("GET ") && requests[1].0.contains("/connectors/"));
 }
 
 #[tokio::test]

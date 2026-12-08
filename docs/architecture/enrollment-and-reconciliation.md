@@ -29,7 +29,7 @@ sequenceDiagram
     Daemon->>Auth: obtain or refresh access token
     Daemon->>Daemon: load or create project key
     Daemon->>API: create or update Connector
-    Controller->>API: validate class and maintain Lease
+    Controller->>API: validate identity and class, report eligibility
     API-->>Daemon: Connector status and identity
     Daemon->>Daemon: persist connector and running state
     Daemon-->>CLI: enrolled status
@@ -48,11 +48,18 @@ an explicit alternative; Connect does not adopt another device's identity.
 ## Readiness
 
 The controller accepts a Connector only when its public key is a valid 32-byte
-hex value and the referenced ConnectorClass permits `masque-v1`. It creates a
-30-second project Lease and reports the Connector Ready only while the agent
-renews that Lease. Ready therefore means that the enrolled agent is live enough
-to renew its control-plane presence, not that every advertised service or
-packet path has been tested.
+hex value and the referenced ConnectorClass permits `masque-v1`. Connector
+readiness describes eligibility, not whether the device is online. An enrolled
+device can be ready before its first join and remain ready after disconnect.
+Binding authorization and gateway authentication still apply to each join.
+
+Coordinate the controller and client upgrades. An old client may wait for
+`status.leaseRef`, which the new controller no longer publishes. Conversely,
+an old controller will mark a new client offline because it never renews a
+Lease. In a maintenance window, stop the old clients, upgrade the controller,
+then start matching clients. Roll back both versions together if necessary.
+Existing Connector-owned Leases are ignored; deleting them is not required.
+Provider and controller leader-election Leases are separate and must be kept.
 
 ## Durable State
 
