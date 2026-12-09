@@ -1,5 +1,5 @@
 {
-  description = "Datum Connect — Rust daemon and flat datumctl plugin";
+  description = "Datum Connect — Go and Rust daemons and flat datumctl plugin";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -65,6 +65,36 @@
           };
         };
 
+        # ── Packaged Go daemon ────────────────────────────────────────────
+        # `nix build .#connectd` produces the Go daemon and its network
+        # helper under the names a macOS or Linux release ships them as:
+        # datum-connectd and datum-connect-network-helper.
+        packages.connectd = pkgs.buildGoModule {
+          pname = "datum-connectd";
+          version = "0.1.0";
+          src = ./connect-daemon;
+
+          # Update when connect-daemon/go.sum changes: set it to
+          # pkgs.lib.fakeHash, build, and copy the hash nix reports.
+          vendorHash = "sha256-M7SPQLwDva8MafGVIa2r/Ufl52Di5kQEiBVhsPMsoOY=";
+
+          subPackages = [ "cmd/connectd" "cmd/connect-network-helper" ];
+          env.CGO_ENABLED = 0;
+          ldflags = [ "-s" "-w" "-X main.version=v0.1.0" ];
+
+          postInstall = ''
+            mv $out/bin/connectd $out/bin/datum-connectd
+            mv $out/bin/connect-network-helper $out/bin/datum-connect-network-helper
+          '';
+
+          meta = with pkgs.lib; {
+            description = "Datum Connect daemon and network helper (Go)";
+            homepage = "https://github.com/datum-cloud/connect";
+            license = licenses.agpl3Only;
+            mainProgram = "datum-connectd";
+          };
+        };
+
         # ── Development shell ─────────────────────────────────────────────
         # Use via `nix develop` from this directory (or `nix develop
         # path:./connect` from the workspace root). Provides Rust + Go +
@@ -75,9 +105,9 @@
             # Rust toolchain (stable, with clippy + rustfmt + rust-analyzer)
             rustToolchain
 
-            # Go toolchain for the datumctl-connect plugin shell.
-            # Pinned to match the directive in go.mod (currently 1.25.x);
-            # nixpkgs unstable's `go` is the active stable Go release.
+            # Go toolchain for the datumctl-connect plugin and the Go daemon
+            # (connect-daemon). nixpkgs unstable's `go` is the active stable
+            # Go release; connect-daemon/go.mod names the minimum.
             go
 
             # Task runner — Taskfile.yaml at connect root is the canonical
