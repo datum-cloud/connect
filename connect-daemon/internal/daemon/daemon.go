@@ -618,7 +618,8 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 	enrolled := saved.Connector != "" && saved.ConnectorUID != ""
 	switch {
 	case enrolled:
-	case saved.Connector == "" && rustName != "":
+	case rustName != "" && (saved.Connector == "" || saved.Connector == rustName):
+		// Unset, or imported from the Rust state (ImportRustState).
 		enrolled = true
 		saved.Connector = rustName
 	}

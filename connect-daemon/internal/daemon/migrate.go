@@ -51,6 +51,7 @@ type rustProject struct {
 	ManagedNetworks map[string]rustManagedNetwork `json:"managed_networks"`
 	Connector       *struct {
 		Name string `json:"name"`
+		UID  string `json:"uid"`
 	} `json:"connector"`
 	// Features of the Rust daemon this daemon does not have.
 	Services     map[string]json.RawMessage `json:"services"`
@@ -201,7 +202,9 @@ func (s *store) importProject(id string, rust rustProject, existing *projectStat
 	}
 	next.DesiredUp = rust.DesiredUp
 	if rust.Connector != nil && rust.Connector.Name != "" {
-		next.Connector = rust.Connector.Name
+		// The Rust daemon enrolled the device: keep its Connector, so up
+		// re-reads it and never creates one.
+		next.Connector, next.ConnectorUID = rust.Connector.Name, rust.Connector.UID
 	}
 	session, notice := s.rustSession(id)
 	if session != nil {

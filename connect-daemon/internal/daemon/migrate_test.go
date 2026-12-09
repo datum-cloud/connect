@@ -11,9 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
+	"go.datum.net/connect-daemon/internal/binding"
+	"go.datum.net/connect-daemon/internal/helper"
 	"go.datum.net/connect-daemon/internal/localapi"
 )
 
@@ -91,11 +94,11 @@ func TestImportRustStateCarriesIntentOver(t *testing.T) {
 	}
 	want := map[string]*projectState{
 		"proj": {
-			DesiredUp: true, Connector: "laptop",
+			DesiredUp: true, Connector: "laptop", ConnectorUID: "00000000-0000-4000-8000-000000000001",
 			Session:  &sessionState{HelperPath: "/usr/bin/datumctl", Session: "me@example.com", APIEndpoint: "https://api.example.com"},
 			Networks: []string{"net-a", "net-c"}, // net-b was left
 		},
-		"headless": {DesiredUp: true, Connector: "server", Networks: []string{"net-d"}},
+		"headless": {DesiredUp: true, Connector: "server", ConnectorUID: "00000000-0000-4000-8000-000000000002", Networks: []string{"net-d"}},
 		"idle":     {Networks: []string{}},
 	}
 	if got := f.own(t); got.Version != stateVersion || !reflect.DeepEqual(got.Projects, want) {
@@ -265,7 +268,7 @@ func TestUpgradedDaemonReattachesImportedNetworks(t *testing.T) {
 	if _, err := ImportRustState(f.dir, quietLog()); err != nil {
 		t.Fatal(err)
 	}
-	e := &env{t: t, dir: f.dir, resolver: newFakeResolver(), helper: newFakeHelper(), tunnels: newFakeTunnels()}
+	e := &env{t: t, dir: f.dir, resolver: newFakeResolver(), control: newFakeControl(), helper: newFakeHelper(), tunnels: newFakeTunnels()}
 	a := e.network(testPlan("net-a", 1))
 	c := e.network(testPlan("net-c", 3))
 	e.start()
@@ -296,5 +299,67 @@ func TestUpgradedDaemonReattachesImportedNetworks(t *testing.T) {
 	// Another start, as after a reboot, imports nothing again.
 	if report, err := ImportRustState(f.dir, quietLog()); err != nil || report.Imported {
 		t.Errorf("import on the next start: %+v, %v", report, err)
+	}
+}
+
+// TestUpgradedDaemonReattachesUnderPolicy is the upgrade on a host whose Go
+// helper holds only the administrator's policy, as the first approval
+// through the plugin leaves it: the imported networks are opened by the
+// policy, not by exact approvals the import never had. Until the helper
+// holds anything, they wait for an approval and the helper refuses to open them.
+func TestUpgradedDaemonReattachesUnderPolicy(t *testing.T) {
+	f := newRustFixture(t)
+	if _, err := ImportRustState(f.dir, quietLog()); err != nil {
+		t.Fatal(err)
+	}
+	e := &env{t: t, dir: f.dir, resolver: newFakeResolver(), control: newFakeControl(), helper: newFakeHelper(), tunnels: newFakeTunnels()}
+	e.resolver.set(testPlan("net-a", 1))
+	e.resolver.set(testPlan("net-c", 3))
+	e.start()
+	e.waitState("net-a", localapi.StateApprovalRequired)
+	if s := e.helper.session(InterfaceName(testProject, "net-a")); s != nil {
+		t.Fatal("a session was opened with nothing approved")
+	}
+	e.d.Close()
+
+	policy := helper.DefaultPolicy(nil)
+	e.helper.mu.Lock()
+	e.helper.policy = &policy
+	e.helper.mu.Unlock()
+	e.start()
+	for _, network := range []string{"net-a", "net-c"} {
+		e.waitState(network, localapi.StateConnected)
+		if !slices.Contains(e.helper.calls(), "open "+InterfaceName(testProject, network)+" by policy") {
+			t.Errorf("%s: not opened by the policy: %q", network, e.helper.calls())
+		}
+	}
+}
+
+// TestMigratedUpRereadsConnector: the Rust daemon enrolled the device, so
+// the first up after the import only reads the Connector the import named.
+// It never creates one, which would bring back a Connector an administrator
+// deleted.
+func TestMigratedUpRereadsConnector(t *testing.T) {
+	f := newRustFixture(t)
+	if _, err := ImportRustState(f.dir, quietLog()); err != nil {
+		t.Fatal(err)
+	}
+	e := &env{t: t, dir: f.dir, resolver: newFakeResolver(), control: newFakeControl(), helper: newFakeHelper(), tunnels: newFakeTunnels()}
+	e.start()
+	e.up()
+	calls := e.control.calls()
+	if !slices.Contains(calls, "refresh-connector laptop") || slices.ContainsFunc(calls, func(c string) bool { return strings.HasPrefix(c, "ensure-connector") }) {
+		t.Errorf("up after the import: %q, want only a refresh of laptop", calls)
+	}
+
+	// A Connector the control plane no longer has is reported, not recreated.
+	e.control.mu.Lock()
+	e.control.refreshErr = binding.ErrConnectorNotFound
+	e.control.mu.Unlock()
+	if _, err := e.d.Up(context.Background(), localapi.UpRequest{Project: testProject, Auth: "auto", Session: testSession}); err == nil {
+		t.Error("up succeeded without the Connector")
+	}
+	if slices.ContainsFunc(e.control.calls(), func(c string) bool { return strings.HasPrefix(c, "ensure-connector") }) {
+		t.Errorf("a missing Connector was created: %q", e.control.calls())
 	}
 }
