@@ -1,0 +1,49 @@
+# Datum Connect daemon, as a user service.
+#
+# Install it under /usr/lib/systemd/user/ and enable it for the user:
+#
+#   systemctl --user enable --now connectd.service
+#
+# connectd runs as the user and holds the Connector key. It has no
+# capabilities and needs none: the root helper,
+# datum-connect-network-helper@<uid>.service, creates the TUN interface and
+# installs the address and routes, and passes connectd the interface's file
+# descriptor over /var/lib/datum-connect-network-<uid>/connectd.sock.
+#
+# ExecStart takes its flags from CONNECTD_ARGS in the environment file until
+# connectd reads its own configuration.
+
+[Unit]
+Description=Datum Connect daemon
+Documentation=https://github.com/datum-cloud/connect
+
+[Service]
+Type=exec
+EnvironmentFile=-%E/datum-connect/connectd.env
+ExecStart=/usr/bin/connectd $CONNECTD_ARGS
+Restart=on-failure
+RestartSec=5
+# Exit codes a restart cannot fix: bad flags, a refused key, another session
+# that took over the Connector, and an incompatible gateway.
+RestartPreventExitStatus=2 3 4 5
+
+UMask=0077
+
+# A user manager cannot drop capabilities or build mount namespaces without
+# unprivileged user namespaces, so this unit keeps to the settings that work
+# everywhere once NoNewPrivileges is on. ProtectSystem, ProtectHome and
+# PrivateTmp are left out for that reason, not because they are unwanted.
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# AF_UNIX reaches the helper, AF_INET and AF_INET6 reach the gateway, and
+# AF_NETLINK lets the Go runtime list interfaces and routes.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=default.target

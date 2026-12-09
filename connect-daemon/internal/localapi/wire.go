@@ -1,0 +1,216 @@
+package localapi
+
+import (
+	"encoding/json"
+	"net/netip"
+)
+
+// The types in this file are the JSON the Rust daemon sends. Rust structs
+// serialize in declaration order, and its json! objects serialize with their
+// keys sorted, so the field order here follows whichever the Rust side uses.
+
+// wireError is ApiError's body: json!({"error", "code"}).
+type wireError struct {
+	Code  *string `json:"code"`
+	Error string  `json:"error"`
+}
+
+// wireStatus is ProjectStatus in api.rs. Services and dials are always empty:
+// this daemon publishes no services and opens no dials.
+type wireStatus struct {
+	Networking           wireNetworking  `json:"networking"`
+	Transport            json.RawMessage `json:"transport"`
+	Project              string          `json:"project"`
+	DesiredUp            bool            `json:"desired_up"`
+	Running              bool            `json:"running"`
+	Enrolled             bool            `json:"enrolled"`
+	CredentialConfigured bool            `json:"credential_configured"`
+	Authentication       *Authentication `json:"authentication"`
+	Connector            *Connector      `json:"connector"`
+	Services             []struct{}      `json:"services"`
+	Dials                []struct{}      `json:"dials"`
+	Networks             []wireNetwork   `json:"networks"`
+	LastError            *string         `json:"last_error"`
+	LastErrorStage       *string         `json:"last_error_stage"`
+}
+
+// wireNetworking is the helper summary for saved direct-peer attachments. A
+// project without any reports "not_required", which is every project here.
+type wireNetworking struct {
+	State string `json:"state"`
+}
+
+// wireNetwork is a managed attachment's status, a json! object.
+type wireNetwork struct {
+	AssignedAddress    string    `json:"assigned_address"`
+	AttachmentResolver *Resolver `json:"attachment_resolver"`
+	Authority          string    `json:"authority"`
+	BindingName        string    `json:"binding_name"`
+	Connected          bool      `json:"connected"`
+	DesiredAttached    bool      `json:"desired_attached"`
+	Ephemeral          bool      `json:"ephemeral"`
+	GatewayLocation    string    `json:"gateway_location,omitempty"`
+	GatewayResource    string    `json:"gateway_resource,omitempty"`
+	InterfaceName      string    `json:"interface_name"`
+	LastError          *string   `json:"last_error"`
+	LastErrorStage     string    `json:"last_error_stage,omitempty"`
+	ManagedGateway     bool      `json:"managed_gateway"`
+	Mode               string    `json:"mode"`
+	MTU                uint16    `json:"mtu"`
+	Network            string    `json:"network"`
+	PacketsReceived    uint64    `json:"packets_received"`
+	PacketsSent        uint64    `json:"packets_sent"`
+	Persistent         bool      `json:"persistent"`
+	Project            string    `json:"project"`
+	Routes             []string  `json:"routes"`
+	Running            bool      `json:"running"`
+	State              string    `json:"state"`
+	Transport          string    `json:"transport"`
+	TransportType      string    `json:"transport_type"`
+}
+
+// wirePlan is the managed setup plan of managed_network_setup in runtime.rs,
+// with the approval_action and approval_changes api.rs adds to it.
+type wirePlan struct {
+	ApprovalAction  string            `json:"approval_action"`
+	ApprovalChanges []string          `json:"approval_changes"`
+	Binding         wireBinding       `json:"binding"`
+	GatewayLocation *string           `json:"gateway_location"`
+	GatewayResource *string           `json:"gateway_resource"`
+	HelperConfig    wireHelperConfig  `json:"helper_config"`
+	HelperSocket    string            `json:"helper_socket"`
+	ManagedApproval InterfaceApproval `json:"managed_approval"`
+	ManagedGateway  bool              `json:"managed_gateway"`
+	Network         string            `json:"network"`
+	SiteApproval    *struct{}         `json:"site_approval"`
+}
+
+type wireBinding struct {
+	AdvertiseRoutes []netip.Prefix `json:"advertise_routes"`
+	AssignedAddress netip.Prefix   `json:"assigned_address"`
+	InterfaceName   string         `json:"interface_name"`
+	MTU             uint16         `json:"mtu"`
+	PeerAddress     netip.Prefix   `json:"peer_address"`
+	Routes          []netip.Prefix `json:"routes"`
+}
+
+// wireHelperConfig is helper::Config in connect-lib/ip-adapter.
+type wireHelperConfig struct {
+	AllowedUID    uint32              `json:"allowed_uid"`
+	Approvals     []InterfaceApproval `json:"approvals"`
+	ManagedPolicy ManagedPolicy       `json:"managed_policy"`
+}
+
+type wireLeave struct {
+	ControlPlaneBindingRemoved bool   `json:"control_plane_binding_removed"`
+	Left                       bool   `json:"left"`
+	Network                    string `json:"network"`
+	PersistentIntentCleared    bool   `json:"persistent_intent_cleared,omitempty"`
+}
+
+func optional(value string) *string {
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+func prefixes(values []netip.Prefix) []netip.Prefix {
+	if values == nil {
+		return []netip.Prefix{}
+	}
+	return values
+}
+
+func statusBody(project string, status ProjectStatus) wireStatus {
+	networks := make([]wireNetwork, 0, len(status.Networks))
+	for _, network := range status.Networks {
+		networks = append(networks, networkBody(network))
+	}
+	return wireStatus{
+		Networking:           wireNetworking{State: "not_required"},
+		Transport:            status.Transport,
+		Project:              project,
+		DesiredUp:            status.DesiredUp,
+		Running:              status.Running,
+		Enrolled:             status.Enrolled,
+		CredentialConfigured: status.CredentialConfigured,
+		Authentication:       status.Authentication,
+		Connector:            status.Connector,
+		Services:             []struct{}{},
+		Dials:                []struct{}{},
+		Networks:             networks,
+		LastError:            optional(status.LastError),
+		LastErrorStage:       optional(status.LastErrorStage),
+	}
+}
+
+func networkBody(network Network) wireNetwork {
+	routes := network.Routes
+	if routes == nil {
+		routes = []string{}
+	}
+	return wireNetwork{
+		AssignedAddress:    network.AssignedAddress,
+		AttachmentResolver: network.Resolver,
+		Authority:          network.Authority,
+		BindingName:        network.BindingName,
+		Connected:          network.Connected,
+		DesiredAttached:    network.DesiredAttached,
+		Ephemeral:          false,
+		GatewayLocation:    network.GatewayLocation,
+		GatewayResource:    network.GatewayResource,
+		InterfaceName:      network.InterfaceName,
+		LastError:          optional(network.LastError),
+		LastErrorStage:     network.LastErrorStage,
+		ManagedGateway:     true,
+		Mode:               "gateway",
+		MTU:                network.MTU,
+		Network:            network.Network,
+		PacketsReceived:    network.PacketsReceived,
+		PacketsSent:        network.PacketsSent,
+		Persistent:         true,
+		Project:            network.Project,
+		Routes:             routes,
+		Running:            network.Running,
+		State:              network.State,
+		Transport:          network.Transport,
+		TransportType:      TransportType,
+	}
+}
+
+func planBody(plan SetupPlan) wirePlan {
+	approval := plan.Approval
+	approval.Routes = prefixes(approval.Routes)
+	approval.AdvertiseRoutes = prefixes(approval.AdvertiseRoutes)
+	policy := plan.HelperConfig.ManagedPolicy
+	policy.AddressRanges = prefixes(policy.AddressRanges)
+	policy.RouteRanges = prefixes(policy.RouteRanges)
+	changes := plan.ApprovalChanges
+	if changes == nil {
+		changes = []string{}
+	}
+	return wirePlan{
+		ApprovalAction:  plan.ApprovalAction,
+		ApprovalChanges: changes,
+		Binding: wireBinding{
+			AdvertiseRoutes: approval.AdvertiseRoutes,
+			AssignedAddress: approval.AssignedAddress,
+			InterfaceName:   approval.InterfaceName,
+			MTU:             approval.MTU,
+			PeerAddress:     approval.PeerAddress,
+			Routes:          approval.Routes,
+		},
+		GatewayLocation: optional(plan.GatewayLocation),
+		GatewayResource: optional(plan.GatewayResource),
+		HelperConfig: wireHelperConfig{
+			AllowedUID:    plan.HelperConfig.AllowedUID,
+			Approvals:     []InterfaceApproval{},
+			ManagedPolicy: policy,
+		},
+		HelperSocket:    plan.HelperSocket,
+		ManagedApproval: approval,
+		ManagedGateway:  true,
+		Network:         plan.Network,
+	}
+}

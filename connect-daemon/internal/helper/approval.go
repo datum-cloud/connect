@@ -1,0 +1,330 @@
+package helper
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/netip"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+
+	"go.datum.net/connect-go"
+	"go.datum.net/connect-go/netconfig"
+)
+
+// ConfigVersion is the approval file's format version.
+const ConfigVersion = 1
+
+// Limits on an approval file and on a network applied under it.
+const (
+	// MaxNetworks is the most approvals one file holds.
+	MaxNetworks = 16
+	// MaxAddressPrefixes is the most address prefixes one approval holds.
+	MaxAddressPrefixes = 8
+	// MaxRoutes is the most route prefixes one approval holds, and the most
+	// routes one applied network may carry.
+	MaxRoutes = 32
+	// MinRouteBits is the shortest route prefix. Nothing wider is approved
+	// or installed, which rules out a default route twice over.
+	MinRouteBits = 16
+	// MinMTU and MaxMTU bound an interface's MTU. IPv6 needs 1280.
+	MinMTU = 1280
+	MaxMTU = 1500
+	// MaxConfigSize is the largest approval file, in bytes.
+	MaxConfigSize = 64 << 10
+)
+
+// Config is the approval file: the one local user the helper serves and the
+// networks an administrator approved for that user. Root writes it and the
+// daemon cannot.
+//
+// The file is decoded strictly, so a helper refuses a file with a field it
+// does not know rather than ignore a setting. A later optional field, such
+// as DNS or site routing on an Approval, is added as an omitted-when-empty
+// member and needs a helper that knows it.
+type Config struct {
+	Version    int        `json:"version"`
+	AllowedUID uint32     `json:"allowed_uid"`
+	Networks   []Approval `json:"networks"`
+}
+
+// Approval is one approved network. A session may only create the named
+// interface, give it an address inside AddressPrefixes, and route prefixes
+// that fall inside Routes.
+type Approval struct {
+	// Interface is the TUN interface's name and the approval's identity.
+	// It starts with "dc", the namespace reserved for Connect interfaces.
+	Interface string `json:"interface_name"`
+	// AddressPrefixes must cover the whole assignment the gateway makes.
+	AddressPrefixes []netip.Prefix `json:"address_prefixes"`
+	// Routes must contain every route in full. An empty list approves no
+	// routes.
+	Routes []netip.Prefix `json:"routes"`
+	// MTU is the largest MTU the interface may be given.
+	MTU int `json:"mtu"`
+}
+
+var (
+	interfaceName = regexp.MustCompile(`^dc[a-z0-9_-]{1,13}$`)
+	uniqueLocal   = netip.MustParsePrefix("fc00::/7")
+)
+
+// Validate reports whether the file is one the helper will serve.
+func (c Config) Validate() error {
+	if c.Version != ConfigVersion {
+		return fmt.Errorf("helper: approval file version %d is not supported; this helper reads version %d", c.Version, ConfigVersion)
+	}
+	if c.AllowedUID == 0 || c.AllowedUID == math.MaxUint32 {
+		return errors.New("helper: allowed_uid must name a user other than root")
+	}
+	if len(c.Networks) > MaxNetworks {
+		return fmt.Errorf("helper: at most %d networks may be approved", MaxNetworks)
+	}
+	seen := make(map[string]bool, len(c.Networks))
+	for _, a := range c.Networks {
+		if err := a.Validate(); err != nil {
+			return err
+		}
+		if seen[a.Interface] {
+			return fmt.Errorf("helper: interface %q is approved twice", a.Interface)
+		}
+		seen[a.Interface] = true
+	}
+	return nil
+}
+
+// Lookup returns the approval for an interface name.
+func (c Config) Lookup(name string) (Approval, bool) {
+	for _, a := range c.Networks {
+		if a.Interface == name {
+			return a, true
+		}
+	}
+	return Approval{}, false
+}
+
+// Validate reports whether the approval is one an administrator may grant:
+// a Connect interface name, canonical IPv6 unique local prefixes, no route
+// wider than MinRouteBits and an MTU IPv6 can use.
+func (a Approval) Validate() error {
+	if !interfaceName.MatchString(a.Interface) {
+		return fmt.Errorf("helper: interface name %q must be \"dc\" followed by 1 to 13 lowercase letters, digits, underscores or hyphens", clip(a.Interface))
+	}
+	if len(a.AddressPrefixes) == 0 || len(a.AddressPrefixes) > MaxAddressPrefixes {
+		return fmt.Errorf("helper: %s: approve between 1 and %d address prefixes", a.Interface, MaxAddressPrefixes)
+	}
+	if len(a.Routes) > MaxRoutes {
+		return fmt.Errorf("helper: %s: approve at most %d route prefixes", a.Interface, MaxRoutes)
+	}
+	for _, p := range a.AddressPrefixes {
+		if err := approvablePrefix(p); err != nil {
+			return fmt.Errorf("helper: %s: address prefix %s: %w", a.Interface, p, err)
+		}
+	}
+	for _, p := range a.Routes {
+		if err := approvablePrefix(p); err != nil {
+			return fmt.Errorf("helper: %s: route %s: %w", a.Interface, p, err)
+		}
+		if p.Bits() < MinRouteBits {
+			return fmt.Errorf("helper: %s: route %s is wider than /%d", a.Interface, p, MinRouteBits)
+		}
+	}
+	if a.MTU < MinMTU || a.MTU > MaxMTU {
+		return fmt.Errorf("helper: %s: MTU %d is outside %d to %d", a.Interface, a.MTU, MinMTU, MaxMTU)
+	}
+	return nil
+}
+
+// approvablePrefix accepts a canonical IPv6 prefix inside fc00::/7.
+func approvablePrefix(p netip.Prefix) error {
+	if !ipv6(p) {
+		return errors.New("not an IPv6 prefix")
+	}
+	if p != p.Masked() {
+		return errors.New("has host bits set")
+	}
+	if !covers(uniqueLocal, p) {
+		return errors.New("is outside the unique local range fc00::/7")
+	}
+	return nil
+}
+
+// Check reports whether nw is inside the approval. It is the gate between a
+// request from the daemon and the kernel: a network that fails it changes
+// nothing on the host.
+func (a Approval) Check(nw connect.Network) error {
+	addr := nw.Address
+	if !addr.IsValid() {
+		return errors.New("the network has no address")
+	}
+	if !addr.Is6() || addr.Is4In6() || addr.Zone() != "" || !addr.IsGlobalUnicast() {
+		return fmt.Errorf("address %s is not an unscoped IPv6 unicast address", addr)
+	}
+	assignment := nw.Prefix
+	if assignment == (netip.Prefix{}) {
+		assignment = netip.PrefixFrom(addr, 128)
+	}
+	if !ipv6(assignment) || assignment != assignment.Masked() {
+		return errors.New("the assigned prefix is not a canonical IPv6 prefix")
+	}
+	if !assignment.Contains(addr) {
+		return fmt.Errorf("address %s is outside its assigned prefix %s", addr, assignment)
+	}
+	if !slices.ContainsFunc(a.AddressPrefixes, func(p netip.Prefix) bool { return covers(p, assignment) }) {
+		return fmt.Errorf("assigned prefix %s is outside the approved address prefixes", assignment)
+	}
+	if len(nw.Routes) > MaxRoutes {
+		return fmt.Errorf("%d routes exceed the limit of %d", len(nw.Routes), MaxRoutes)
+	}
+	for _, r := range nw.Routes {
+		if !ipv6(r) || r != r.Masked() {
+			return errors.New("a route is not a canonical IPv6 prefix")
+		}
+		if r.Bits() == 0 {
+			return errors.New("a default route is never installed")
+		}
+		if r.Bits() < MinRouteBits {
+			return fmt.Errorf("route %s is wider than /%d", r, MinRouteBits)
+		}
+		if !slices.ContainsFunc(a.Routes, func(p netip.Prefix) bool { return covers(p, r) }) {
+			return fmt.Errorf("route %s is outside the approved routes", r)
+		}
+	}
+	// Zero leaves the interface at the MTU it was created with.
+	if nw.MTU != 0 && (nw.MTU < MinMTU || nw.MTU > a.MTU) {
+		return fmt.Errorf("MTU %d is outside %d to the approved %d", nw.MTU, MinMTU, a.MTU)
+	}
+	return nil
+}
+
+// Policy is the approval as the bounds netconfig enforces a second time. It
+// never allows a default route.
+func (a Approval) Policy() netconfig.RoutePolicy {
+	return netconfig.RoutePolicy{
+		AllowedAddressPrefixes: slices.Clone(a.AddressPrefixes),
+		AllowedPrefixes:        slices.Clone(a.Routes),
+	}
+}
+
+func (a Approval) equal(b Approval) bool {
+	return a.Interface == b.Interface && a.MTU == b.MTU &&
+		slices.Equal(a.AddressPrefixes, b.AddressPrefixes) && slices.Equal(a.Routes, b.Routes)
+}
+
+// Merge adds the requested approvals to the existing file and returns the
+// result and whether it differs from existing. An existing file with no
+// user is taken as absent. An approval that differs from the existing one
+// for the same interface is an error unless replace is set, so an
+// administrator never widens an approval without being told.
+func Merge(existing, requested Config, replace bool) (Config, bool, error) {
+	if err := requested.Validate(); err != nil {
+		return Config{}, false, err
+	}
+	if existing.AllowedUID != 0 {
+		if err := existing.Validate(); err != nil {
+			return Config{}, false, fmt.Errorf("existing approvals: %w", err)
+		}
+		if existing.AllowedUID != requested.AllowedUID {
+			return Config{}, false, errors.New("helper: the existing approvals belong to another user")
+		}
+	}
+	merged := Config{
+		Version:    ConfigVersion,
+		AllowedUID: requested.AllowedUID,
+		Networks:   slices.Clone(existing.Networks),
+	}
+	changed := existing.AllowedUID == 0
+	for _, incoming := range requested.Networks {
+		i := slices.IndexFunc(merged.Networks, func(a Approval) bool { return a.Interface == incoming.Interface })
+		switch {
+		case i < 0:
+			merged.Networks = append(merged.Networks, incoming)
+			changed = true
+		case !merged.Networks[i].equal(incoming):
+			if !replace {
+				return Config{}, false, fmt.Errorf("helper: the existing approval for %s differs; review it and approve again with -replace", incoming.Interface)
+			}
+			merged.Networks[i] = incoming
+			changed = true
+		}
+	}
+	if err := merged.Validate(); err != nil {
+		return Config{}, false, err
+	}
+	return merged, changed, nil
+}
+
+// Revoke removes the approval for an interface and reports whether there
+// was one.
+func (c Config) Revoke(name string) (Config, bool) {
+	kept := slices.DeleteFunc(slices.Clone(c.Networks), func(a Approval) bool { return a.Interface == name })
+	removed := len(kept) != len(c.Networks)
+	c.Networks = kept
+	return c, removed
+}
+
+// ParseConfig decodes and validates an approval file's contents. It refuses
+// a field it does not know.
+func ParseConfig(data []byte) (Config, error) {
+	var cfg Config
+	if err := decodeStrict(data, &cfg); err != nil {
+		return Config{}, fmt.Errorf("helper: approvals: %w", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// marshalConfig renders the approval file.
+func marshalConfig(cfg Config) ([]byte, error) {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("helper: encode approvals: %w", err)
+	}
+	return append(data, '\n'), nil
+}
+
+// StateDir is the root-owned directory that holds one user's approval file
+// and socket.
+func StateDir(uid uint32) string {
+	return "/var/lib/datum-connect-network-" + strconv.FormatUint(uint64(uid), 10)
+}
+
+// ConfigPath is the approval file for a user.
+func ConfigPath(uid uint32) string { return filepath.Join(StateDir(uid), "networks.json") }
+
+// SocketPath is the socket the helper serves a user on.
+func SocketPath(uid uint32) string { return filepath.Join(StateDir(uid), "connectd.sock") }
+
+func ipv6(p netip.Prefix) bool {
+	return p.IsValid() && p.Addr().Is6() && !p.Addr().Is4In6() && p.Addr().Zone() == ""
+}
+
+// covers reports whether inner lies wholly inside outer.
+func covers(outer, inner netip.Prefix) bool {
+	return outer.Bits() <= inner.Bits() && outer.Contains(inner.Addr())
+}
+
+// overlaps reports whether two networks claim any of the same destinations:
+// a route of one that overlaps a route or the address of the other.
+func overlaps(a, b connect.Network) bool {
+	for _, r := range a.Routes {
+		if r.Contains(b.Address) || slices.ContainsFunc(b.Routes, r.Overlaps) {
+			return true
+		}
+	}
+	return a.Address == b.Address ||
+		slices.ContainsFunc(b.Routes, func(r netip.Prefix) bool { return r.Contains(a.Address) })
+}
+
+// clip bounds a hostile string before it reaches an error message.
+func clip(s string) string {
+	if len(s) > 32 {
+		return s[:32] + "..."
+	}
+	return s
+}

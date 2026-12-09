@@ -1,0 +1,88 @@
+# Datum Connect network helper, one instance per local user.
+#
+# The instance name is the numeric user ID whose connectd the helper serves:
+#
+#   systemctl enable --now datum-connect-network-helper@1000.service
+#
+# The helper runs as root with two capabilities and no network access of its
+# own. It holds no cloud credentials. It reads its approvals from
+# /var/lib/datum-connect-network-<uid>/networks.json, which an administrator
+# writes with "connect-network-helper approve -uid <uid>", and serves
+# connectd.sock in the same directory to that user alone.
+
+[Unit]
+Description=Datum Connect network helper for user %i
+Documentation=https://github.com/datum-cloud/connect
+# Without approvals there is nothing to serve. "approve" creates the file.
+ConditionPathExists=/var/lib/datum-connect-network-%i/networks.json
+After=local-fs.target
+
+[Service]
+Type=exec
+ExecStart=/usr/libexec/datum-connect/connect-network-helper serve -uid %i
+# A restarted helper deletes the interfaces its predecessor left behind
+# before it serves anyone, so a crash does not strand routes for long.
+Restart=always
+RestartSec=2
+
+# Root-owned state: the approval file, the socket and its lock. 0711 lets
+# the user reach the socket by name without listing the directory.
+StateDirectory=datum-connect-network-%i
+StateDirectoryMode=0711
+UMask=0077
+
+# CAP_NET_ADMIN creates the TUN interface, changes addresses and routes over
+# netlink, and writes the interface's net sysctls. CAP_CHOWN gives the
+# socket to the user. Root needs nothing else here: it owns the files it
+# reads and writes.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_CHOWN
+AmbientCapabilities=
+NoNewPrivileges=yes
+
+# The helper must act on the host's network namespace, so PrivateNetwork is
+# off. It still opens no IP sockets for traffic: AF_INET is here only for
+# the interface ioctls the TUN library makes, and IPAddressDeny blocks any
+# packet the process itself would send or receive. Packets on the TUN
+# interface are not affected.
+PrivateNetwork=no
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET
+IPAddressDeny=any
+
+# /dev/net/tun and nothing else. PrivateDevices would hide it.
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+
+# The file system is read-only apart from the state directory.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateMounts=yes
+ProtectProc=invisible
+
+# ProtectKernelTunables and ProcSubset=pid are left off on purpose: both
+# make /proc/sys read-only or hidden, and the helper writes
+# /proc/sys/net/ipv{4,6}/conf/<interface>/ for the interface it creates.
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# The helper is small. These bound a bug, not normal use.
+TasksMax=64
+MemoryMax=128M
+LimitNOFILE=256
+
+[Install]
+WantedBy=multi-user.target

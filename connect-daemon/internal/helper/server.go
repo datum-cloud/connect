@@ -1,0 +1,407 @@
+package helper
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"net"
+	"os"
+	"sync"
+	"time"
+
+	"go.datum.net/connect-go"
+	"go.datum.net/connect-go/netconfig"
+)
+
+// Backend is the kernel side of the helper: the calls that need root. The
+// server decides what is allowed and the backend only carries it out, so a
+// test can serve with a fake.
+type Backend interface {
+	// Create makes a new TUN interface with the given name and MTU. It
+	// never adopts an interface that already exists.
+	Create(name string, mtu int) (Interface, error)
+	// Remove deletes a TUN interface an earlier helper process left
+	// behind. It succeeds when there is none.
+	Remove(name string) error
+	// Apply configures the interface with a network inside policy.
+	Apply(name string, nw connect.Network, policy netconfig.RoutePolicy) error
+	// Clear removes what Apply installed for the network.
+	Clear(name string, nw connect.Network) error
+}
+
+// Interface is a TUN interface the helper created.
+type Interface interface {
+	// Name is the interface's name in the kernel.
+	Name() string
+	// File is the interface's open TUN descriptor, the one passed to the
+	// daemon. The server does not close it.
+	File() *os.File
+	// Close deletes the interface, whoever else still holds a descriptor
+	// for it.
+	Close() error
+}
+
+const (
+	// maxConnections bounds the connections served at once.
+	maxConnections = 32
+	// idleTimeout is how long a connection with no session may wait
+	// between requests, and how long any reply may take to write.
+	idleTimeout = 10 * time.Second
+)
+
+// Server is the root side of the helper.
+type Server struct {
+	// UID is the one local user the server answers. It must match the
+	// approval file's allowed_uid.
+	UID uint32
+	// Approvals reads the approval file. The server calls it for every
+	// request that depends on an approval, so a change an administrator
+	// makes takes effect without a restart.
+	Approvals func() (Config, error)
+	// Backend carries out the changes.
+	Backend Backend
+	// Logger receives the server's logs. Nil means slog.Default.
+	Logger *slog.Logger
+
+	// peerUID identifies a connection's user. Nil means the kernel's peer
+	// credentials; tests replace it.
+	peerUID func(*net.UnixConn) (uint32, error)
+
+	mu     sync.Mutex
+	active map[string]*session
+	conns  map[*net.UnixConn]struct{}
+}
+
+// session is one open network. applied is guarded by Server.mu.
+type session struct {
+	approval Approval
+	iface    Interface
+	applied  *connect.Network
+}
+
+// Serve answers connections on l until ctx ends, then closes every
+// connection and waits for each session's network to be cleared and its
+// interface deleted. It returns nil when ctx ended it.
+func (s *Server) Serve(ctx context.Context, l net.Listener) error {
+	if s.UID == 0 || s.UID == math.MaxUint32 {
+		return errors.New("helper: the server needs a user other than root to serve")
+	}
+	if s.Approvals == nil || s.Backend == nil {
+		return errors.New("helper: the server needs approvals and a backend")
+	}
+	cfg, err := s.approvals()
+	if err != nil {
+		return err
+	}
+	// An interface in an approved name with no session behind it is left
+	// over from a helper that died. Its routes are still installed.
+	for _, a := range cfg.Networks {
+		if err := s.Backend.Remove(a.Interface); err != nil {
+			s.log().Warn("remove leftover interface", "interface", a.Interface, "err", err)
+		}
+	}
+
+	s.mu.Lock()
+	s.active = make(map[string]*session)
+	s.conns = make(map[*net.UnixConn]struct{})
+	s.mu.Unlock()
+
+	var wg sync.WaitGroup
+	stopped := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-stopped:
+		}
+		l.Close()
+		s.mu.Lock()
+		for conn := range s.conns {
+			conn.Close()
+		}
+		s.mu.Unlock()
+	}()
+	defer func() {
+		close(stopped)
+		wg.Wait()
+	}()
+
+	s.log().Info("helper ready", "uid", s.UID, "networks", len(cfg.Networks))
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("helper: accept: %w", err)
+		}
+		conn, ok := c.(*net.UnixConn)
+		if !ok {
+			c.Close()
+			return errors.New("helper: the listener must be a unix socket")
+		}
+		s.mu.Lock()
+		full := len(s.conns) >= maxConnections || ctx.Err() != nil
+		if !full {
+			s.conns[conn] = struct{}{}
+		}
+		s.mu.Unlock()
+		if full {
+			s.log().Warn("connection refused: too many connections")
+			conn.Close()
+			continue
+		}
+		wg.Go(func() {
+			s.handle(conn)
+			s.mu.Lock()
+			delete(s.conns, conn)
+			s.mu.Unlock()
+		})
+	}
+}
+
+func (s *Server) log() *slog.Logger {
+	if s.Logger != nil {
+		return s.Logger
+	}
+	return slog.Default()
+}
+
+// approvals reads the approval file and refuses one written for another
+// user.
+func (s *Server) approvals() (Config, error) {
+	cfg, err := s.Approvals()
+	if err != nil {
+		return Config{}, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	if cfg.AllowedUID != s.UID {
+		return Config{}, fmt.Errorf("helper: the approvals are for user %d, not user %d", cfg.AllowedUID, s.UID)
+	}
+	return cfg, nil
+}
+
+// handle serves one connection. Whatever the connection's session created
+// is removed when handle returns, however the connection ended.
+func (s *Server) handle(conn *net.UnixConn) {
+	defer conn.Close()
+	peer := s.peerUID
+	if peer == nil {
+		peer = peerUID
+	}
+	uid, err := peer(conn)
+	if err != nil || uid != s.UID {
+		// Say nothing to a user the helper does not serve.
+		s.log().Warn("connection refused: not the approved user", "uid", uid, "err", err)
+		return
+	}
+
+	var sess *session
+	defer func() {
+		if sess != nil {
+			s.end(sess)
+		}
+	}()
+	for {
+		deadline := time.Time{}
+		if sess == nil {
+			deadline = time.Now().Add(idleTimeout)
+		}
+		conn.SetReadDeadline(deadline)
+		var req Request
+		if err := readFrame(conn, &req); err != nil {
+			var malformed *malformedError
+			if errors.As(err, &malformed) {
+				s.reply(conn, Response{Error: errorf(CodeInvalid, "malformed request")})
+			}
+			return
+		}
+		if rerr := req.check(); rerr != nil {
+			// The two sides disagree about the protocol. Nothing later on
+			// this connection can be trusted to mean what it says.
+			s.reply(conn, Response{Error: rerr})
+			return
+		}
+
+		var resp Response
+		switch req.Op {
+		case OpInspect:
+			resp = s.inspect()
+		case OpOpen:
+			if sess != nil {
+				resp.Error = errorf(CodeInvalid, "this connection already has a session")
+				break
+			}
+			var rerr *Error
+			if sess, rerr = s.open(req.Interface); rerr != nil {
+				resp.Error = rerr
+				break
+			}
+			resp.Session = &SessionInfo{Interface: sess.iface.Name(), MTU: sess.approval.MTU}
+			resp.Version = Version
+			conn.SetWriteDeadline(time.Now().Add(idleTimeout))
+			if err := writeFrameFD(conn, resp, sess.iface.File()); err != nil {
+				s.log().Warn("pass interface", "interface", sess.iface.Name(), "err", err)
+				return
+			}
+			s.log().Info("session opened", "interface", sess.iface.Name())
+			continue
+		case OpApply:
+			if sess == nil {
+				resp.Error = errorf(CodeInvalid, "open a network before applying one")
+				break
+			}
+			resp.Error = s.apply(sess, req.Network.network())
+		case OpClear:
+			if sess == nil {
+				resp.Error = errorf(CodeInvalid, "open a network before clearing one")
+				break
+			}
+			resp.Error = s.clear(sess)
+		}
+		if err := s.reply(conn, resp); err != nil {
+			return
+		}
+	}
+}
+
+func (s *Server) reply(conn *net.UnixConn, resp Response) error {
+	resp.Version = Version
+	conn.SetWriteDeadline(time.Now().Add(idleTimeout))
+	return writeFrame(conn, resp)
+}
+
+func (s *Server) inspect() Response {
+	cfg, err := s.approvals()
+	if err != nil {
+		s.log().Error("read approvals", "err", err)
+		return Response{Error: errorf(CodeFailed, "the approvals cannot be read; an administrator must repair them")}
+	}
+	status := &Status{AllowedUID: cfg.AllowedUID, Networks: cfg.Networks, Active: []ActiveSession{}}
+	if status.Networks == nil {
+		status.Networks = []Approval{}
+	}
+	s.mu.Lock()
+	for name, sess := range s.active {
+		a := ActiveSession{Interface: name}
+		if sess != nil && sess.applied != nil {
+			a.Network = wireNetwork(*sess.applied)
+		}
+		status.Active = append(status.Active, a)
+	}
+	s.mu.Unlock()
+	return Response{Status: status}
+}
+
+// open creates the interface of an approved network. The name is reserved
+// before the interface exists, so two connections cannot race for it.
+func (s *Server) open(name string) (*session, *Error) {
+	cfg, err := s.approvals()
+	if err != nil {
+		s.log().Error("read approvals", "err", err)
+		return nil, errorf(CodeNotApproved, "the approvals cannot be read; an administrator must repair them")
+	}
+	approval, ok := cfg.Lookup(name)
+	if !ok {
+		return nil, errorf(CodeNotApproved, "no administrator approval names interface %q", clip(name))
+	}
+	s.mu.Lock()
+	if _, busy := s.active[name]; busy {
+		s.mu.Unlock()
+		return nil, errorf(CodeBusy, "interface %s already has a session", name)
+	}
+	s.active[name] = nil
+	s.mu.Unlock()
+
+	// A new interface starts at the smallest MTU. Apply raises it, inside
+	// the approval, once the gateway says what the path carries.
+	iface, err := s.Backend.Create(name, MinMTU)
+	if err == nil && iface.Name() != name {
+		iface.Close()
+		err = fmt.Errorf("the kernel named the interface %q", iface.Name())
+	}
+	if err != nil {
+		s.mu.Lock()
+		delete(s.active, name)
+		s.mu.Unlock()
+		s.log().Error("create interface", "interface", name, "err", err)
+		return nil, errorf(CodeFailed, "create interface %s: %v", name, err)
+	}
+	sess := &session{approval: approval, iface: iface}
+	s.mu.Lock()
+	s.active[name] = sess
+	s.mu.Unlock()
+	return sess, nil
+}
+
+// apply checks a network against the approval, as it stands on disk now,
+// and against every other session, then hands it to the backend.
+func (s *Server) apply(sess *session, nw connect.Network) *Error {
+	name := sess.approval.Interface
+	cfg, err := s.approvals()
+	if err != nil {
+		s.log().Error("read approvals", "err", err)
+		return errorf(CodeNotApproved, "the approvals cannot be read; an administrator must repair them")
+	}
+	if current, ok := cfg.Lookup(name); !ok || !current.equal(sess.approval) {
+		return errorf(CodeNotApproved, "the approval for %s changed; open the network again", name)
+	}
+	if err := sess.approval.Check(nw); err != nil {
+		s.log().Warn("network refused", "interface", name, "err", err)
+		return errorf(CodeRefused, "%s: %v", name, err)
+	}
+
+	s.mu.Lock()
+	for other, o := range s.active {
+		if other != name && o != nil && o.applied != nil && overlaps(nw, *o.applied) {
+			s.mu.Unlock()
+			return errorf(CodeBusy, "%s: the network overlaps the one applied to %s", name, other)
+		}
+	}
+	// Record the network before the attempt, so that the end of the
+	// session clears whatever a failed attempt left behind.
+	sess.applied = &nw
+	s.mu.Unlock()
+
+	if err := s.Backend.Apply(name, nw, sess.approval.Policy()); err != nil {
+		s.log().Error("apply network", "interface", name, "err", err)
+		return errorf(CodeFailed, "apply network to %s: %v", name, err)
+	}
+	s.log().Info("network applied", "interface", name, "address", nw.Address, "routes", nw.Routes, "mtu", nw.MTU)
+	return nil
+}
+
+// clear removes the network the session last applied. The helper clears
+// what it recorded, never what the daemon names.
+func (s *Server) clear(sess *session) *Error {
+	s.mu.Lock()
+	applied := sess.applied
+	sess.applied = nil
+	s.mu.Unlock()
+	if applied == nil {
+		return nil
+	}
+	name := sess.approval.Interface
+	if err := s.Backend.Clear(name, *applied); err != nil {
+		s.log().Error("clear network", "interface", name, "err", err)
+		return errorf(CodeFailed, "clear network on %s: %v", name, err)
+	}
+	s.log().Info("network cleared", "interface", name)
+	return nil
+}
+
+// end clears the session's network and deletes its interface.
+func (s *Server) end(sess *session) {
+	name := sess.approval.Interface
+	s.clear(sess)
+	if err := sess.iface.Close(); err != nil {
+		s.log().Error("delete interface", "interface", name, "err", err)
+	}
+	s.mu.Lock()
+	delete(s.active, name)
+	s.mu.Unlock()
+	s.log().Info("session closed", "interface", name)
+}
