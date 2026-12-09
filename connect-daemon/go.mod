@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/vishvananda/netlink v1.3.1
-	go.datum.net/connect-go v0.0.0-20261209231012-2baf2c31d43f
+	go.datum.net/connect-go v0.0.0-20261209233805-64d6b3d76d2a
 	golang.org/x/sys v0.50.0
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
 )
