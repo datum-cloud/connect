@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strings"
 
 	"go.datum.net/connect-daemon/internal/binding"
 	"go.datum.net/connect-daemon/internal/helper"
@@ -238,12 +239,12 @@ func resolveError(project, network, connector string, err error) error {
 	var ambiguous *binding.AmbiguousGatewayError
 	switch {
 	case errors.As(err, &ambiguous):
-		return localapi.NewError(http.StatusNotFound, localapi.CodeNetworkNotFound,
-			fmt.Sprintf("Connector %s has no ConnectNetworkBinding for network %s, and this daemon does not create one. %v", connector, network, err))
+		return localapi.NewError(http.StatusNotImplemented, "", strings.TrimPrefix(ambiguous.Error(), "binding: "))
 	case errors.Is(err, binding.ErrBindingNotFound):
+		// The binding was made Ready a moment ago, so it was deleted since.
 		return localapi.NewError(http.StatusNotFound, localapi.CodeNetworkNotFound,
-			fmt.Sprintf("Connector %s has no ConnectNetworkBinding for network %s in project %s. This daemon does not create bindings: the ConnectNetworkBinding %s, with connectorRef %s and networkRef %s, must exist before the join.",
-				connector, network, project, binding.Name(network, connector), connector, network))
+			fmt.Sprintf("Connector %s has no ConnectNetworkBinding %s for network %s in project %s any more; it was deleted during the join. Join again to create it.",
+				connector, binding.Name(network, connector), network, project))
 	case errors.As(err, &notReady), errors.Is(err, binding.ErrNotOwned),
 		errors.Is(err, binding.ErrUnsupported), errors.Is(err, binding.ErrInvalidStatus):
 		return localapi.NewError(http.StatusConflict, "", err.Error())
@@ -252,4 +253,66 @@ func resolveError(project, network, connector string, err error) error {
 			"The Datum API refused the saved datumctl login session. Run `datumctl login`, then `datumctl connect up`.")
 	}
 	return localapi.NewError(http.StatusBadGateway, "", fmt.Sprintf("Could not read the network's binding from the Datum API: %v", err))
+}
+
+// upError turns a failure to enroll or re-read the device's Connector into
+// the API error the plugin shows. The texts of a name conflict are the Rust
+// daemon's.
+func upError(project, connector string, enrolled bool, err error) error {
+	var owned *binding.OwnershipError
+	switch {
+	case errors.As(err, &owned) && !enrolled:
+		return localapi.NewError(http.StatusConflict, "",
+			fmt.Sprintf("Device name %s is already owned by another Connector. Nothing was adopted. Choose a different name with datumctl connect up --name YOUR-DEVICE --project %s.", connector, project))
+	case errors.As(err, &owned):
+		return localapi.NewError(http.StatusConflict, "", "persisted Connector identity no longer matches the control plane")
+	case errors.Is(err, binding.ErrConnectorNotFound):
+		return localapi.NewError(http.StatusBadGateway, "",
+			fmt.Sprintf("Connector %s of this device no longer exists in project %s. Deleting a Connector revokes the device, so it is not created again.", connector, project))
+	}
+	return controlError(project, "", connector, err)
+}
+
+// controlError turns a failure to create or delete the device's objects into
+// the API error the plugin shows. The status codes are the Rust daemon's
+// (cloud_error in connect-lib/daemon/src/runtime.rs): 403 quota_exceeded for
+// a quota denial, 404 network_not_found for a missing Network, 409 for an
+// object that is not this device's, 501 for a project that cannot serve the
+// request as it is set up, and 502 for any other refusal or failure.
+func controlError(project, network, connector string, err error) error {
+	var (
+		quota       *binding.QuotaError
+		owned       *binding.OwnershipError
+		unavailable *binding.UnavailableError
+		ambiguous   *binding.AmbiguousGatewayError
+		invalid     *binding.ValidationError
+		api         *binding.APIError
+	)
+	switch {
+	case errors.As(err, &quota):
+		return localapi.NewError(http.StatusForbidden, localapi.CodeQuotaExceeded, quota.Error())
+	case errors.Is(err, binding.ErrNetworkNotFound):
+		return localapi.NewError(http.StatusNotFound, localapi.CodeNetworkNotFound,
+			fmt.Sprintf("Network %q was not found in this project.", network))
+	case errors.As(err, &owned):
+		return localapi.NewError(http.StatusConflict, "", strings.TrimPrefix(owned.Error(), "binding: "))
+	case errors.As(err, &ambiguous):
+		return localapi.NewError(http.StatusNotImplemented, "", strings.TrimPrefix(ambiguous.Error(), "binding: "))
+	case errors.As(err, &unavailable):
+		return localapi.NewError(http.StatusNotImplemented, "", unavailable.Message)
+	case errors.Is(err, binding.ErrBindingChanged):
+		return localapi.NewError(http.StatusBadGateway, "",
+			fmt.Sprintf("The ConnectNetworkBinding %s changed while it was being deleted, so it was not deleted. Run leave again.", binding.Name(network, connector)))
+	case errors.As(err, &invalid):
+		return localapi.NewError(http.StatusBadGateway, "", invalid.Error())
+	case errors.As(err, &api) && api.Status == http.StatusUnauthorized:
+		return localapi.NewError(http.StatusForbidden, localapi.CodeCredentialsRequired,
+			"The Datum API refused the saved datumctl login session. Run `datumctl login`, then `datumctl connect up`.")
+	case errors.As(err, &api) && api.Status == http.StatusForbidden:
+		return localapi.NewError(http.StatusBadGateway, "",
+			fmt.Sprintf("The Datum API denied the request for %s (HTTP 403): the datumctl login session lacks permission for it in project %s.", api.Resource, project))
+	case errors.As(err, &api):
+		return localapi.NewError(http.StatusBadGateway, "", fmt.Sprintf("control plane rejected the request for %s (HTTP %d)", api.Resource, api.Status))
+	}
+	return localapi.NewError(http.StatusBadGateway, "", fmt.Sprintf("Could not update the project's control plane: %v", err))
 }

@@ -317,6 +317,9 @@ func TestBackendErrors(t *testing.T) {
 		"project down": {ProjectDown(), 409, `{"code":"project_down","error":"Project must be connected before joining a network"}`},
 		// api.rs:1337-1340.
 		"project not configured": {ProjectNotConfigured(), 404, `{"code":"project_not_configured","error":"Connect is not set up for this project"}`},
+		// cloud_error in runtime.rs: a quota denial keeps its code.
+		"quota": {NewError(http.StatusForbidden, CodeQuotaExceeded, "project quota exceeded for /x; delete unused resources or request a higher limit"), 403,
+			`{"code":"quota_exceeded","error":"project quota exceeded for /x; delete unused resources or request a higher limit"}`},
 		// An error without a code has a null one, error.rs:44-51.
 		"no code": {NewError(http.StatusServiceUnavailable, "", "try later"), 503, `{"code":null,"error":"try later"}`},
 		// A wrapped *Error keeps its place in the contract.

@@ -6,8 +6,11 @@
 // connect except a credential. Resolve reads that status into a Plan, and
 // Watch re-reads it and reports when the Plan changes or is withdrawn.
 //
-// The package only reads. It never creates a Connector, a gateway or a
-// binding, and it never asks the credential broker for a credential.
+// A Resolver only reads. A Writer creates this device's Connector and its
+// bindings, and deletes a binding on leave, the way the Rust daemon does for
+// a managed gateway. Neither creates a gateway, allocates an address or asks
+// the credential broker for a credential: the control plane assigns
+// addresses, and the device signs its own key token.
 package binding
 
 import (
@@ -314,8 +317,10 @@ func ConnectorName(key ed25519.PublicKey) string {
 // reads. Other members are ignored so the control plane can add to them.
 
 type objectMeta struct {
-	Name       string `json:"name"`
-	Generation int64  `json:"generation"`
+	Name            string `json:"name"`
+	UID             string `json:"uid,omitempty"`
+	ResourceVersion string `json:"resourceVersion,omitempty"`
+	Generation      int64  `json:"generation,omitempty"`
 }
 
 type condition struct {
@@ -367,13 +372,15 @@ type resolverIntent struct {
 }
 
 type gatewayList struct {
-	Items []struct {
-		Metadata objectMeta `json:"metadata"`
-		Spec     struct {
-			ContractVersion string `json:"contractVersion"`
-			NetworkRef      string `json:"networkRef"`
-		} `json:"spec"`
-	} `json:"items"`
+	Items []gatewayItem `json:"items"`
+}
+
+type gatewayItem struct {
+	Metadata objectMeta `json:"metadata"`
+	Spec     struct {
+		ContractVersion string `json:"contractVersion"`
+		NetworkRef      string `json:"networkRef"`
+	} `json:"spec"`
 }
 
 type advertisementList struct {

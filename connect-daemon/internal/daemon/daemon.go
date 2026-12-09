@@ -9,8 +9,10 @@
 // approved, and it runs a connect-go client on the interface the helper
 // passes back.
 //
-// It only reads the control plane. It never creates a Connector, a gateway
-// or a ConnectNetworkBinding, and it never deletes one.
+// It writes to the control plane what the Rust daemon writes for a managed
+// gateway: `up` creates the device's Connector, `join` its
+// ConnectNetworkBinding, and `leave` deletes that binding. It never creates
+// a gateway or assigns an address.
 package daemon
 
 import (
@@ -82,12 +84,33 @@ type Session interface {
 	Close() error
 }
 
-// ResolverConfig is what a Resolver is built from at `up`.
+// ControlPlane creates and removes the device's objects in one project. A
+// *binding.Writer is one.
+type ControlPlane interface {
+	// EnsureConnector creates the Connector when it does not exist and
+	// waits until it is Ready.
+	EnsureConnector(ctx context.Context) (binding.ConnectorIdentity, error)
+	// RefreshConnector waits until the existing Connector is Ready and
+	// does not create it.
+	RefreshConnector(ctx context.Context) (binding.ConnectorIdentity, error)
+	// EnsureBinding creates the network's binding when it does not exist
+	// and waits until it is Ready.
+	EnsureBinding(ctx context.Context, network string) (binding.Joined, error)
+	// RemoveBinding deletes the network's binding and reports whether there
+	// was one.
+	RemoveBinding(ctx context.Context, network string) (bool, error)
+}
+
+// ResolverConfig is what a Resolver and a ControlPlane are built from at
+// `up`.
 type ResolverConfig struct {
 	// Project is the project ID.
 	Project string
 	// Connector is the Connector's resource name.
 	Connector string
+	// PublicKey is the Connector's public key, the one its device key
+	// tokens are signed for.
+	PublicKey ed25519.PublicKey
 	// HelperPath, Session and APIEndpoint are the datumctl login session
 	// the plugin sent: the datumctl binary, the session's name and the
 	// Datum API's URL.
@@ -116,6 +139,9 @@ type Options struct {
 	// NewResolver replaces the resolver that reads the Datum API with a
 	// datumctl login session.
 	NewResolver func(ResolverConfig) (Resolver, error)
+	// NewControlPlane replaces the writer that creates and deletes the
+	// device's objects with a datumctl login session.
+	NewControlPlane func(ResolverConfig) (ControlPlane, error)
 	// RunTunnel replaces tunnel.Run.
 	RunTunnel func(context.Context, tunnel.Config) error
 	// UID is the user the helper's approvals are for. Zero means this
@@ -152,6 +178,7 @@ type Daemon struct {
 	helper        Helper
 	helperSocket  string
 	newResolver   func(ResolverConfig) (Resolver, error)
+	newControl    func(ResolverConfig) (ControlPlane, error)
 	runTunnel     func(context.Context, tunnel.Config) error
 	uid           uint32
 	backoff       Backoff
@@ -182,6 +209,7 @@ type Daemon struct {
 type project struct {
 	key      ed25519.PrivateKey
 	resolver Resolver // nil while the project is down
+	control  ControlPlane
 	// attachments are the running attachments by network.
 	attachments map[string]*attachment
 	lastError   string
@@ -208,6 +236,7 @@ func New(options Options) (*Daemon, error) {
 		helper:        options.Helper,
 		helperSocket:  options.HelperSocket,
 		newResolver:   options.NewResolver,
+		newControl:    options.NewControlPlane,
 		runTunnel:     options.RunTunnel,
 		uid:           options.UID,
 		backoff:       options.Backoff,
@@ -235,6 +264,9 @@ func New(options Options) (*Daemon, error) {
 	}
 	if d.newResolver == nil {
 		d.newResolver = datumctlResolver
+	}
+	if d.newControl == nil {
+		d.newControl = datumctlControlPlane
 	}
 	if d.runTunnel == nil {
 		d.runTunnel = tunnel.Run
@@ -303,6 +335,37 @@ func datumctlResolver(cfg ResolverConfig) (Resolver, error) {
 		Tokens:    tokens,
 		Logger:    cfg.Logger,
 	})
+}
+
+// datumctlControlPlane builds the writer that creates and deletes the
+// device's objects with tokens from a datumctl login session. It makes no
+// request.
+func datumctlControlPlane(cfg ResolverConfig) (ControlPlane, error) {
+	tokens, err := binding.NewHelperTokenSource(cfg.HelperPath, cfg.Session)
+	if err != nil {
+		return nil, err
+	}
+	return binding.NewWriter(binding.WriterConfig{
+		APIURL:    cfg.APIEndpoint,
+		Project:   cfg.Project,
+		Connector: cfg.Connector,
+		PublicKey: cfg.PublicKey,
+		Tokens:    tokens,
+		Logger:    cfg.Logger,
+	})
+}
+
+// clients builds a project's Resolver and ControlPlane.
+func (d *Daemon) clients(cfg ResolverConfig) (Resolver, ControlPlane, error) {
+	resolver, err := d.newResolver(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	control, err := d.newControl(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	return resolver, control, nil
 }
 
 // Start brings back what was up when the daemon last stopped: every project
@@ -432,8 +495,11 @@ func (d *Daemon) resume(id string) error {
 	if err != nil {
 		return err
 	}
-	resolver, err := d.newResolver(ResolverConfig{
-		Project: id, Connector: saved.Connector,
+	// The Rust daemon re-reads the Connector here. This one does not: a
+	// restart without the network still reattaches, and each attachment's
+	// watch withdraws a network whose binding the control plane removed.
+	resolver, control, err := d.clients(ResolverConfig{
+		Project: id, Connector: saved.Connector, PublicKey: key.Public().(ed25519.PublicKey),
 		HelperPath: saved.Session.HelperPath, Session: saved.Session.Session, APIEndpoint: saved.Session.APIEndpoint,
 		Logger: d.log.With("project", id),
 	})
@@ -443,7 +509,7 @@ func (d *Daemon) resume(id string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	p := d.project(id)
-	p.key, p.resolver = key, resolver
+	p.key, p.resolver, p.control = key, resolver, control
 	p.lastError, p.lastStage = "", ""
 	for _, network := range saved.Networks {
 		if p.attachments[network] == nil {
@@ -500,8 +566,13 @@ func (d *Daemon) stopProject(id string) {
 // It mirrors the Rust daemon's up handler where a managed gateway is
 // concerned. "oidc" binds the caller's session, "stored" reuses the saved
 // one, and "auto" reuses the saved one or else binds the caller's. Importing
-// a credentials file is not supported. Up enrolls nothing: the Connector
-// must already exist in the project with this device's public key.
+// a credentials file is not supported.
+//
+// A device that is not enrolled yet is enrolled: the Connector is created
+// with this device's public key unless it exists with that key already, and
+// Up waits until it is Ready. An enrolled device's Connector is only read,
+// so a Connector an administrator deleted stays deleted. A Connector of the
+// name with another key is a conflict, and nothing is adopted.
 func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.ProjectStatus, error) {
 	d.mutation.Lock()
 	defer d.mutation.Unlock()
@@ -538,21 +609,36 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 	if err != nil {
 		return localapi.ProjectStatus{}, d.projectError(id, "enrollment", err)
 	}
+	// A device is enrolled once this daemon or the Rust daemon has seen its
+	// Connector Ready. It keeps that name: the Rust daemon refuses to rename
+	// an enrolled Connector.
+	rustName := d.store.rustConnectorName(id)
+	enrolled := saved.Connector != "" && saved.ConnectorUID != ""
+	switch {
+	case enrolled:
+	case saved.Connector == "" && rustName != "":
+		enrolled = true
+		saved.Connector = rustName
+	}
+	if enrolled && request.Name != "" && request.Name != saved.Connector {
+		return localapi.ProjectStatus{}, localapi.NewError(http.StatusConflict, "",
+			fmt.Sprintf("This device is already enrolled as %s. Renaming an enrolled Connector is not supported; omit --name to reconnect.", saved.Connector))
+	}
 	// The name the user gives wins. Otherwise the device keeps the name it
-	// has: the one saved here, or the one the Rust daemon enrolled it
-	// under. A device that never had one gets the name its key derives.
+	// has. A device that never had one takes the plugin's hint, a name made
+	// from the hostname, and else the name its key derives.
 	connector := request.Name
 	if connector == "" {
 		connector = saved.Connector
 	}
 	if connector == "" {
-		connector = d.store.rustConnectorName(id)
+		connector = request.NameHint
 	}
 	if connector == "" {
 		connector = binding.ConnectorName(key.Public().(ed25519.PublicKey))
 	}
-	resolver, err := d.newResolver(ResolverConfig{
-		Project: id, Connector: connector,
+	resolver, control, err := d.clients(ResolverConfig{
+		Project: id, Connector: connector, PublicKey: key.Public().(ed25519.PublicKey),
 		HelperPath: session.HelperPath, Session: session.Session, APIEndpoint: session.APIEndpoint,
 		Logger: d.log.With("project", id),
 	})
@@ -561,11 +647,26 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 		return localapi.ProjectStatus{}, localapi.NewError(http.StatusBadRequest, "", err.Error())
 	}
 
+	var identity binding.ConnectorIdentity
+	if enrolled {
+		identity, err = control.RefreshConnector(ctx)
+	} else {
+		identity, err = control.EnsureConnector(ctx)
+	}
+	if err != nil {
+		d.projectError(id, "enrollment", err)
+		return localapi.ProjectStatus{}, upError(id, connector, enrolled, err)
+	}
+	if identity.Name != connector {
+		err := localapi.NewError(http.StatusConflict, "", "persisted Connector identity no longer matches the control plane")
+		return localapi.ProjectStatus{}, d.projectError(id, "enrollment", err)
+	}
+
 	d.mu.Lock()
 	p := d.project(id)
 	unchanged := p.resolver != nil && saved.Connector == connector && saved.Session != nil && *saved.Session == *session
 	next := saved.clone()
-	next.DesiredUp, next.Connector, next.Session = true, connector, session
+	next.DesiredUp, next.Connector, next.ConnectorUID, next.Session = true, connector, identity.UID, session
 	err = d.commit(id, next)
 	d.mu.Unlock()
 	if err != nil {
@@ -578,7 +679,7 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 	d.mu.Lock()
 	p.key = key
 	if !unchanged {
-		p.resolver = resolver
+		p.resolver, p.control = resolver, control
 	}
 	p.lastError, p.lastStage = "", ""
 	for _, network := range next.Networks {
@@ -627,45 +728,74 @@ func (d *Daemon) Down(ctx context.Context, id string) (localapi.ProjectStatus, e
 	return d.Status(ctx, id)
 }
 
+// connection is what a request needs from a connected project.
+type connection struct {
+	resolver  Resolver
+	control   ControlPlane
+	connector string
+}
+
 // connected returns what a request needs from a connected project, or the
 // API error that says why the project is not usable.
-func (d *Daemon) connected(id string) (Resolver, string, error) {
+func (d *Daemon) connected(id string) (connection, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	saved := d.state.Projects[id]
 	if saved == nil {
-		return nil, "", localapi.ProjectNotConfigured()
+		return connection{}, localapi.ProjectNotConfigured()
 	}
 	p := d.project(id)
-	if p.resolver == nil {
-		return nil, "", localapi.ProjectDown()
+	if p.resolver == nil || p.control == nil {
+		return connection{}, localapi.ProjectDown()
 	}
-	return p.resolver, saved.Connector, nil
+	return connection{resolver: p.resolver, control: p.control, connector: saved.Connector}, nil
+}
+
+// ensureBinding creates the network's binding when it does not exist and
+// waits until it is Ready, as the Rust daemon does before it reads a
+// managed network's plan.
+func (d *Daemon) ensureBinding(ctx context.Context, id, network string, c connection) error {
+	joined, err := c.control.EnsureBinding(ctx, network)
+	if err != nil {
+		return controlError(id, network, c.connector, err)
+	}
+	if joined.Created {
+		d.log.Info("created the network's binding", "project", id, "network", network, "binding", joined.Binding, "gateway", joined.Gateway)
+	}
+	return nil
 }
 
 // Setup reports what joining the network installs and what approval the
 // root helper needs for it: the interface name, the assigned prefix, the
 // routes, the MTU and the private DNS. The plan's HelperApproval is that
 // approval as the document `connect-network-helper approve` reads, and its
-// ApprovalAction says whether the helper already holds it. Setup changes
-// nothing.
+// ApprovalAction says whether the helper already holds it.
+//
+// Like the Rust daemon's setup, it first makes sure the network's binding
+// exists and is Ready, because the plan is read from the binding's status.
+// It changes nothing on the host.
 func (d *Daemon) Setup(ctx context.Context, id, network string) (localapi.SetupPlan, error) {
-	resolver, connector, err := d.connected(id)
+	c, err := d.connected(id)
 	if err != nil {
 		return localapi.SetupPlan{}, err
 	}
-	plan, err := resolver.Resolve(ctx, network)
+	if err := d.ensureBinding(ctx, id, network, c); err != nil {
+		return localapi.SetupPlan{}, err
+	}
+	plan, err := c.resolver.Resolve(ctx, network)
 	if err != nil {
-		return localapi.SetupPlan{}, resolveError(id, network, connector, err)
+		return localapi.SetupPlan{}, resolveError(id, network, c.connector, err)
 	}
 	status, inspectErr := d.helper.Inspect(ctx)
 	return setupPlan(InterfaceName(id, network), plan, d.forwardNetworks, d.siteNetworks, d.uid, d.helperSocket, status, inspectErr)
 }
 
-// Join attaches the device to a network. The binding must already exist:
-// the daemon reads the control plane and creates nothing in it. When the
-// helper holds no approval that covers the network, Join returns
-// localapi.SetupRequired and changes nothing.
+// Join attaches the device to a network. It first creates the network's
+// binding through the project's managed gateway, unless it exists, and waits
+// until the control plane makes it Ready. When the helper holds no approval
+// that covers the network, Join then returns localapi.SetupRequired and
+// changes nothing on the host. The binding stays, as the Rust daemon leaves
+// it, so the join after the approval finds it.
 //
 // Otherwise it saves the intent to stay attached, starts the attachment and
 // waits for it to come up. An attachment that fails its first attempt is
@@ -674,7 +804,7 @@ func (d *Daemon) Setup(ctx context.Context, id, network string) (localapi.SetupP
 func (d *Daemon) Join(ctx context.Context, id, network string, interactive bool) (localapi.Network, error) {
 	d.mutation.Lock()
 	defer d.mutation.Unlock()
-	resolver, connector, err := d.connected(id)
+	c, err := d.connected(id)
 	if err != nil {
 		return localapi.Network{}, err
 	}
@@ -685,9 +815,12 @@ func (d *Daemon) Join(ctx context.Context, id, network string, interactive bool)
 		return running.status(), nil
 	}
 
-	plan, err := resolver.Resolve(ctx, network)
+	if err := d.ensureBinding(ctx, id, network, c); err != nil {
+		return localapi.Network{}, err
+	}
+	plan, err := c.resolver.Resolve(ctx, network)
 	if err != nil {
-		return localapi.Network{}, resolveError(id, network, connector, err)
+		return localapi.Network{}, resolveError(id, network, c.connector, err)
 	}
 	iface := InterfaceName(id, network)
 	want, err := approvalFor(iface, plan, d.forwardNetworks, d.siteNetworks)
@@ -765,9 +898,11 @@ func (d *Daemon) Join(ctx context.Context, id, network string, interactive bool)
 
 // Leave detaches the device from a network: the intent is forgotten first,
 // so a restart cannot attach again, and then the attachment is stopped and
-// its interface, routes and DNS are removed. The ConnectNetworkBinding is
-// left alone.
-func (d *Daemon) Leave(_ context.Context, id, network string) (localapi.LeaveResult, error) {
+// its interface, routes and DNS are removed. Last, while the project is
+// connected, the network's ConnectNetworkBinding is deleted, preconditioned
+// on the UID and resourceVersion it was read with. That order is the Rust
+// daemon's: a failed delete never leaves traffic flowing.
+func (d *Daemon) Leave(ctx context.Context, id, network string) (localapi.LeaveResult, error) {
 	d.mutation.Lock()
 	defer d.mutation.Unlock()
 	d.mu.Lock()
@@ -779,10 +914,18 @@ func (d *Daemon) Leave(_ context.Context, id, network string) (localapi.LeaveRes
 		err = d.commit(id, saved)
 	}
 	var a *attachment
+	var control ControlPlane
+	connector := ""
 	if err == nil {
 		if p := d.projects[id]; p != nil {
 			a = p.attachments[network]
 			delete(p.attachments, network)
+			if p.resolver != nil {
+				control = p.control
+			}
+		}
+		if saved != nil {
+			connector = saved.Connector
 		}
 	}
 	d.mu.Unlock()
@@ -792,7 +935,13 @@ func (d *Daemon) Leave(_ context.Context, id, network string) (localapi.LeaveRes
 	if a != nil {
 		a.stop()
 	}
-	return localapi.LeaveResult{BindingRemoved: false, IntentCleared: had}, nil
+	removed := false
+	if control != nil {
+		if removed, err = control.RemoveBinding(ctx, network); err != nil {
+			return localapi.LeaveResult{}, controlError(id, network, connector, err)
+		}
+	}
+	return localapi.LeaveResult{BindingRemoved: removed, IntentCleared: had}, nil
 }
 
 // Status reports a project: whether it is connected, how it authenticates,
@@ -808,7 +957,7 @@ func (d *Daemon) Status(_ context.Context, id string) (localapi.ProjectStatus, e
 	status := localapi.ProjectStatus{
 		DesiredUp:            saved.DesiredUp,
 		Running:              p.resolver != nil,
-		Enrolled:             saved.Connector != "",
+		Enrolled:             saved.Connector != "" && saved.ConnectorUID != "",
 		CredentialConfigured: saved.Session != nil,
 		LastError:            p.lastError,
 		LastErrorStage:       p.lastStage,
@@ -817,10 +966,9 @@ func (d *Daemon) Status(_ context.Context, id string) (localapi.ProjectStatus, e
 		status.Authentication = &localapi.Authentication{Kind: "oidc", Session: saved.Session.Session}
 	}
 	if saved.Connector != "" && p.key != nil {
-		// The daemon does not read the Connector object, so it has no UID
-		// to report.
 		status.Connector = &localapi.Connector{
 			Name:      saved.Connector,
+			UID:       saved.ConnectorUID,
 			PublicKey: hex.EncodeToString(p.key.Public().(ed25519.PublicKey)),
 		}
 	}

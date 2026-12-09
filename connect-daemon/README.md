@@ -18,8 +18,11 @@ never runs as root.
   and the join setup plan
 - holds the Connector's device key and signs a key token (`dck1.…`) for every
   connection attempt
+- creates the device's `Connector` on `up` and a network's
+  `ConnectNetworkBinding` on `join`, and deletes the binding on `leave`,
+  with the user's `datumctl` login session
 - reads each network's `ConnectNetworkBinding` from the Datum API with the
-  user's `datumctl` login session, and re-reads it every 30 seconds
+  same session, and re-reads it every 30 seconds
 - keeps one CONNECT-IP tunnel per joined network up, over HTTP/3 with a
   fallback to HTTP/2
 - remembers the project and the joined networks, and attaches them again
@@ -33,8 +36,10 @@ creates the IPv4 interface a site router needs. It does only what a
 root-owned approval file allows, and it holds no key and no cloud
 credential.
 
-The daemon reads the control plane and never writes to it. It does not
-create a Connector, a gateway or a binding, and `leave` does not delete one.
+The daemon writes to the control plane what the Rust daemon writes for a
+managed gateway, described under "Up, join and leave" below. It never creates
+a gateway and never assigns an address: the control plane assigns each
+Connector's addresses.
 
 ## How an attachment behaves
 
@@ -154,12 +159,55 @@ curl -s -X POST -H "$auth" "$api/v1/down?project=$project"
 
 `name` is the Connector's resource name. Leave it out and the daemon uses
 the name it saved earlier, then the name the Rust daemon enrolled the device
-under, then `connect-` and the first 40 hex digits of the device's public
-key. `up` enrolls nothing: the Connector must exist in the project with this
-device's public key, which `status` prints as `connector.public_key`.
+under, then the plugin's `name_hint`, then `connect-` and the first 40 hex
+digits of the device's public key.
 
-`join` needs the network's `ConnectNetworkBinding` to exist already. Without
-one it answers `network_not_found` and names the binding it looked for.
+## Up, join and leave
+
+These follow the Rust daemon's managed gateway path.
+
+`up` enrolls a new device. Unless the project has a `Connector` of the name
+already, it creates one whose `spec.publicKey` is the device's public key in
+lowercase hex, which `status` prints as `connector.public_key`, and whose
+`spec.classRef` is the one Ready `ConnectorClass` that lists `masque-v1`. It
+then waits up to 60 seconds for the Connector to be Ready. A Connector of the
+name with another key is a conflict, and nothing is adopted. Once enrolled,
+`up` only re-reads the Connector: a Connector an administrator deleted is not
+created again, and the name cannot change.
+
+`join` and the setup plan then make sure of the network's binding:
+
+1. The project must have the `Network`, or the answer is
+   `network_not_found`.
+2. The gateway is the project's one `ConnectGateway` with
+   `contractVersion: managed-network-v1` that serves the network, or the one
+   an existing binding names. With none or with several, the join fails and
+   names them.
+3. The Connector is created if it is missing, as on `up`.
+4. The binding `binding-…` (see `binding.Name`) is created with
+   `gatewayRef`, `connectorRef` and `networkRef`, or the existing one is
+   used when those match. A binding that names anything else is a conflict
+   and is not changed.
+5. The join waits up to 4 minutes for the binding's `Ready` condition at its
+   current generation. A binding whose `Accepted` condition is `False` for
+   any reason but `ConnectorNotReady` fails at once with that reason.
+
+Running `up` or `join` again changes nothing when the objects exist. A
+create that project quota refuses answers 403 with `quota_exceeded`.
+
+`leave` forgets the network, removes it from the host, and then, while the
+project is up, deletes the binding with its `uid` and `resourceVersion` as
+preconditions, so a binding replaced or changed in the meantime is left
+alone and the leave says to run it again. `control_plane_binding_removed`
+says whether a binding was deleted. While the project is down nothing is
+deleted.
+
+Unlike the Rust daemon, `join` never creates a gateway. When the project has
+no managed gateway the Rust daemon creates a `legacy-v1` one in the nearest
+location, but the control plane publishes no transport for a binding to a
+legacy gateway, so this daemon could not attach through it. An administrator
+creates the managed gateway and the connection policy that lets the
+Connector use it.
 
 ## Approve a network
 
@@ -427,7 +475,9 @@ version.
   approve networks by hand as shown above. The plugin's other managed
   commands use API shapes this daemon serves, but none has been run against
   it end to end.
-- Enrollment. The daemon does not create the Connector or the binding.
+- Re-reading the Connector when the daemon restarts, as the Rust daemon
+  does. A restarted daemon reattaches from its saved state, and each
+  attachment's watch withdraws a network whose binding was removed.
 - Credentials files and service accounts. Only a datumctl login session
   works, so the daemon cannot run as root or as a system service.
 - Site routing has not run against a real gateway or a real LAN. The

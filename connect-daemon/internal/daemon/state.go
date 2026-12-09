@@ -57,6 +57,10 @@ type projectState struct {
 	DesiredUp bool `json:"desired_up"`
 	// Connector is the Connector's resource name.
 	Connector string `json:"connector,omitempty"`
+	// ConnectorUID is the Connector's UID once the device is enrolled: the
+	// control plane has the Connector with this device's key and has made it
+	// Ready. Empty means the device is not enrolled yet.
+	ConnectorUID string `json:"connector_uid,omitempty"`
 	// Session names the datumctl login the daemon reads the API with. It
 	// is a reference: datumctl keeps the tokens.
 	Session *sessionState `json:"session,omitempty"`

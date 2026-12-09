@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -511,11 +512,86 @@ func (f *fakeTunnels) run(ctx context.Context, cfg tunnel.Config) error {
 	return err
 }
 
+// fakeControl is a project's control plane as the writer sees it: it
+// records what was asked and answers with the errors a test sets.
+type fakeControl struct {
+	mu        sync.Mutex
+	connector string
+	uid       string
+	// ensureErr and refreshErr fail EnsureConnector and RefreshConnector.
+	ensureErr, refreshErr error
+	// bindErrs fails EnsureBinding per network.
+	bindErrs map[string]error
+	// bindings are the networks with a binding. RemoveBinding deletes one.
+	bindings  map[string]bool
+	removeErr error
+	log       []string
+}
+
+func newFakeControl() *fakeControl {
+	return &fakeControl{uid: "uid-1", bindErrs: map[string]error{}, bindings: map[string]bool{}}
+}
+
+func (c *fakeControl) record(call string) {
+	c.log = append(c.log, call)
+}
+
+func (c *fakeControl) calls() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.log)
+}
+
+func (c *fakeControl) EnsureConnector(context.Context) (binding.ConnectorIdentity, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.record("ensure-connector " + c.connector)
+	if c.ensureErr != nil {
+		return binding.ConnectorIdentity{}, c.ensureErr
+	}
+	return binding.ConnectorIdentity{Name: c.connector, UID: c.uid}, nil
+}
+
+func (c *fakeControl) RefreshConnector(context.Context) (binding.ConnectorIdentity, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.record("refresh-connector " + c.connector)
+	if c.refreshErr != nil {
+		return binding.ConnectorIdentity{}, c.refreshErr
+	}
+	return binding.ConnectorIdentity{Name: c.connector, UID: c.uid}, nil
+}
+
+func (c *fakeControl) EnsureBinding(_ context.Context, network string) (binding.Joined, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.record("ensure-binding " + network)
+	if err := c.bindErrs[network]; err != nil {
+		return binding.Joined{}, err
+	}
+	created := !c.bindings[network]
+	c.bindings[network] = true
+	return binding.Joined{Binding: binding.Name(network, c.connector), Gateway: "gw", Created: created}, nil
+}
+
+func (c *fakeControl) RemoveBinding(_ context.Context, network string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.record("remove-binding " + network)
+	if c.removeErr != nil {
+		return false, c.removeErr
+	}
+	had := c.bindings[network]
+	delete(c.bindings, network)
+	return had, nil
+}
+
 // env is a daemon over fakes.
 type env struct {
 	t        *testing.T
 	dir      string
 	resolver *fakeResolver
+	control  *fakeControl
 	helper   *fakeHelper
 	tunnels  *fakeTunnels
 	d        *Daemon
@@ -530,7 +606,7 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	e := &env{t: t, dir: t.TempDir(), resolver: newFakeResolver(), helper: newFakeHelper(), tunnels: newFakeTunnels()}
+	e := &env{t: t, dir: t.TempDir(), resolver: newFakeResolver(), control: newFakeControl(), helper: newFakeHelper(), tunnels: newFakeTunnels()}
 	e.start()
 	return e
 }
@@ -540,7 +616,7 @@ func newEnv(t *testing.T) *env {
 func newSiteEnv(t *testing.T, forward, sites []netip.Prefix) *env {
 	t.Helper()
 	e := &env{
-		t: t, dir: t.TempDir(), resolver: newFakeResolver(), helper: newFakeHelper(), tunnels: newFakeTunnels(),
+		t: t, dir: t.TempDir(), resolver: newFakeResolver(), control: newFakeControl(), helper: newFakeHelper(), tunnels: newFakeTunnels(),
 		forward: forward, sites: sites, siteInterval: 5 * time.Millisecond,
 	}
 	e.start()
@@ -563,6 +639,15 @@ func (e *env) start() {
 				return nil, errors.New("binding: the datumctl helper must have an absolute path")
 			}
 			return e.resolver, nil
+		},
+		NewControlPlane: func(cfg ResolverConfig) (ControlPlane, error) {
+			if len(cfg.PublicKey) != ed25519.PublicKeySize {
+				return nil, errors.New("binding: the Connector public key must be an Ed25519 public key")
+			}
+			e.control.mu.Lock()
+			e.control.connector = cfg.Connector
+			e.control.mu.Unlock()
+			return e.control, nil
 		},
 		RunTunnel: e.tunnels.run,
 		UID:       testUID,

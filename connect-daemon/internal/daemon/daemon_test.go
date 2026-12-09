@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"os"
@@ -106,12 +107,46 @@ func TestJoinErrors(t *testing.T) {
 	}
 	e.up()
 
-	// No binding: the daemon creates none and says the binding must exist.
+	// The binding is created, then gone before it could be read.
 	_, err := e.d.Join(ctx, testProject, "net-a", false)
 	var api *localapi.Error
 	if !errors.As(err, &api) || api.Code != localapi.CodeNetworkNotFound || api.Status != http.StatusNotFound ||
-		!strings.Contains(api.Message, "does not create bindings") || !strings.Contains(api.Message, binding.Name("net-a", "laptop")+", with connectorRef laptop") {
-		t.Errorf("Join without a binding: %v", err)
+		!strings.Contains(api.Message, binding.Name("net-a", "laptop")) {
+		t.Errorf("Join of a binding that vanished: %v", err)
+	}
+	if calls := e.control.calls(); calls[len(calls)-1] != "ensure-binding net-a" {
+		t.Errorf("Join did not ensure the binding: %q", calls)
+	}
+
+	// What the control plane refuses, in the Rust daemon's codes.
+	refusals := []struct {
+		name   string
+		err    error
+		status int
+		code   string
+		text   string
+	}{
+		{"no such network", fmt.Errorf("%w: net-b", binding.ErrNetworkNotFound), http.StatusNotFound, localapi.CodeNetworkNotFound, `Network "net-b" was not found in this project.`},
+		{"quota", &binding.QuotaError{Resource: "/apis/x/connectnetworkbindings"}, http.StatusForbidden, localapi.CodeQuotaExceeded, "project quota exceeded"},
+		{"binding of another gateway", &binding.OwnershipError{Resource: "connectnetworkbindings/b", Reason: "it already targets another Connector or gateway"}, http.StatusConflict, "", "already targets another"},
+		{"no managed gateway", &binding.UnavailableError{Message: "the project has no managed ConnectGateway"}, http.StatusNotImplemented, "", "no managed ConnectGateway"},
+		{"two managed gateways", &binding.AmbiguousGatewayError{Network: "net-a", Gateways: []string{"g1", "g2"}}, http.StatusNotImplemented, "", "g1, g2"},
+		{"not ready in time", &binding.UnavailableError{Message: "timed out waiting for ConnectNetworkBinding b approval"}, http.StatusNotImplemented, "", "timed out"},
+		{"permission denied", &binding.APIError{Status: http.StatusForbidden, Resource: "/apis/x/connectnetworkbindings"}, http.StatusBadGateway, "", "lacks permission"},
+		{"validation", &binding.ValidationError{Method: "POST", Resource: "/x", Reason: "Invalid", Fields: []string{"spec.gatewayRef"}}, http.StatusBadGateway, "", "spec.gatewayRef"},
+	}
+	for _, tt := range refusals {
+		e.control.bindErrs["net-b"] = tt.err
+		_, err := e.d.Join(ctx, testProject, "net-b", false)
+		if !errors.As(err, &api) || api.Status != tt.status || api.Code != tt.code || !strings.Contains(api.Message, tt.text) {
+			t.Errorf("Join, %s: %v (%+v)", tt.name, err, api)
+		}
+		if _, err := e.d.Setup(ctx, testProject, "net-b"); !errors.As(err, &api) || api.Status != tt.status || api.Code != tt.code {
+			t.Errorf("Setup, %s: %v", tt.name, err)
+		}
+		if got := e.status("net-b"); got.Network != "" {
+			t.Errorf("Join, %s: a refused join left %+v", tt.name, got)
+		}
 	}
 
 	e.resolver.withdraw("net-a", &binding.NotReadyError{Binding: "binding-x", Condition: "Ready", Status: "False", Reason: "PolicyDenied"})
@@ -391,8 +426,12 @@ func TestLeaveCleansUp(t *testing.T) {
 	e.join("net-b")
 
 	result, err := e.d.Leave(context.Background(), testProject, "net-a")
-	if err != nil || result.BindingRemoved || !result.IntentCleared {
+	if err != nil || !result.BindingRemoved || !result.IntentCleared {
 		t.Fatalf("Leave: %+v, %v", result, err)
+	}
+	// The binding is deleted after the host holds nothing of the network.
+	if calls := e.control.calls(); calls[len(calls)-1] != "remove-binding net-a" {
+		t.Errorf("control plane calls %q", calls)
 	}
 	// Leave returns once the host holds nothing of the network.
 	calls := e.helper.calls()
@@ -412,6 +451,48 @@ func TestLeaveCleansUp(t *testing.T) {
 	// Leaving again, or a network never joined, is not an error.
 	if result, err := e.d.Leave(context.Background(), testProject, "net-a"); err != nil || result.IntentCleared || result.BindingRemoved {
 		t.Errorf("second Leave: %+v, %v", result, err)
+	}
+}
+
+func TestLeaveDeletesTheBinding(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	e.up()
+	e.network(testPlan("net-a", 1))
+	e.join("net-a")
+
+	// A binding that changed in between is not deleted, and leave says so.
+	// The local side is gone already, as the Rust daemon orders it.
+	e.control.removeErr = fmt.Errorf("%w: b", binding.ErrBindingChanged)
+	_, err := e.d.Leave(ctx, testProject, "net-a")
+	var api *localapi.Error
+	if !errors.As(err, &api) || api.Status != http.StatusBadGateway || !strings.Contains(api.Message, "Run leave again") {
+		t.Errorf("Leave of a changed binding: %v", err)
+	}
+	if got := e.status("net-a"); got.Network != "" {
+		t.Errorf("a failed delete kept the attachment: %+v", got)
+	}
+	e.control.removeErr = &binding.OwnershipError{Resource: "connectnetworkbindings/b", Reason: "it belongs to another Connector"}
+	if _, err := e.d.Leave(ctx, testProject, "net-a"); !errors.As(err, &api) || api.Status != http.StatusConflict {
+		t.Errorf("Leave of another Connector's binding: %v", err)
+	}
+	e.control.removeErr = nil
+	if result, err := e.d.Leave(ctx, testProject, "net-a"); err != nil || !result.BindingRemoved || result.IntentCleared {
+		t.Errorf("Leave after the conflict cleared: %+v, %v", result, err)
+	}
+
+	// While the project is down nothing is deleted, as in the Rust daemon.
+	e.network(testPlan("net-b", 2))
+	e.join("net-b")
+	if _, err := e.d.Down(ctx, testProject); err != nil {
+		t.Fatal(err)
+	}
+	before := len(e.control.calls())
+	if result, err := e.d.Leave(ctx, testProject, "net-b"); err != nil || result.BindingRemoved || !result.IntentCleared {
+		t.Errorf("Leave while down: %+v, %v", result, err)
+	}
+	if calls := e.control.calls(); len(calls) != before {
+		t.Errorf("Leave while down called the control plane: %q", calls[before:])
 	}
 }
 
@@ -642,7 +723,7 @@ func TestUp(t *testing.T) {
 
 	t.Run("default name, saved login and override", func(t *testing.T) {
 		e := newEnv(t)
-		status, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", NameHint: "hostname", Session: testSession})
+		status, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", Session: testSession})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -653,8 +734,11 @@ func TestUp(t *testing.T) {
 		if want := binding.ConnectorName(key); status.Connector.Name != want || e.lastConfig().Connector != want {
 			t.Errorf("Connector %q, resolver for %q, want the key's name %q", status.Connector.Name, e.lastConfig().Connector, want)
 		}
-		if !status.Running || !status.DesiredUp || !status.Enrolled || !status.CredentialConfigured {
-			t.Errorf("status %+v", status)
+		if !status.Running || !status.DesiredUp || !status.Enrolled || !status.CredentialConfigured || status.Connector.UID != "uid-1" {
+			t.Errorf("status %+v %+v", status, status.Connector)
+		}
+		if !slices.Equal(e.control.calls(), []string{"ensure-connector " + binding.ConnectorName(key)}) {
+			t.Errorf("first up asked the control plane %q, want the Connector created", e.control.calls())
 		}
 
 		// auto keeps the saved login even when the caller offers another.
@@ -663,14 +747,79 @@ func TestUp(t *testing.T) {
 		if err != nil || status.Authentication.Session != "me@example.com" {
 			t.Errorf("auto with a saved login: %+v, %v", status.Authentication, err)
 		}
-		// oidc replaces it, and a name replaces the derived one.
-		status, err = e.d.Up(ctx, localapi.UpRequest{Project: testProject, Name: "laptop", Auth: "oidc", Session: other})
-		if err != nil || status.Authentication.Session != "other@example.com" || status.Connector.Name != "laptop" ||
-			status.Connector.PublicKey != hex.EncodeToString(key) {
-			t.Errorf("oidc with a name: %+v %+v, %v", status.Authentication, status.Connector, err)
+		// An enrolled device is only re-read, never created again.
+		if calls := e.control.calls(); calls[len(calls)-1] != "refresh-connector "+binding.ConnectorName(key) {
+			t.Errorf("second up asked the control plane %q", calls)
 		}
-		if cfg := e.lastConfig(); cfg.Connector != "laptop" || cfg.Session != "other@example.com" {
+		// oidc replaces it. The enrolled name stays: renaming is refused, as
+		// the Rust daemon refuses it.
+		_, err = e.d.Up(ctx, localapi.UpRequest{Project: testProject, Name: "laptop", Auth: "oidc", Session: other})
+		var api *localapi.Error
+		if !errors.As(err, &api) || api.Status != http.StatusConflict || !strings.Contains(api.Message, "Renaming an enrolled Connector is not supported") {
+			t.Errorf("rename of an enrolled Connector: %v", err)
+		}
+		status, err = e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "oidc", Session: other})
+		if err != nil || status.Authentication.Session != "other@example.com" || status.Connector.Name != binding.ConnectorName(key) ||
+			status.Connector.PublicKey != hex.EncodeToString(key) {
+			t.Errorf("oidc: %+v %+v, %v", status.Authentication, status.Connector, err)
+		}
+		if cfg := e.lastConfig(); cfg.Session != "other@example.com" || !slices.Equal(cfg.PublicKey, key) {
 			t.Errorf("resolver built from %+v", cfg)
+		}
+	})
+
+	t.Run("a new device takes the name hint", func(t *testing.T) {
+		e := newEnv(t)
+		status, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", NameHint: "hostname", Session: testSession})
+		if err != nil || status.Connector.Name != "hostname" {
+			t.Fatalf("Up with a hint: %+v, %v", status.Connector, err)
+		}
+		// A chosen name wins over the hint.
+		e = newEnv(t)
+		status, err = e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", Name: "chosen", NameHint: "hostname", Session: testSession})
+		if err != nil || status.Connector.Name != "chosen" {
+			t.Fatalf("Up with a name and a hint: %+v, %v", status.Connector, err)
+		}
+	})
+
+	t.Run("enrollment failures", func(t *testing.T) {
+		tests := []struct {
+			name   string
+			err    error
+			status int
+			code   string
+			text   string
+		}{
+			{"name owned by another key", &binding.OwnershipError{Resource: "connectors/laptop", Reason: "x"}, http.StatusConflict, "", "Device name laptop is already owned by another Connector. Nothing was adopted."},
+			{"quota", &binding.QuotaError{Resource: "/apis/x/connectors"}, http.StatusForbidden, localapi.CodeQuotaExceeded, "project quota exceeded"},
+			{"no usable class", &binding.UnavailableError{Message: "expected one Ready Connect ConnectorClass advertising masque-v1; found 0"}, http.StatusNotImplemented, "", "found 0"},
+			{"permission denied", &binding.APIError{Status: http.StatusForbidden, Resource: "/apis/x/connectors"}, http.StatusBadGateway, "", "lacks permission"},
+			{"login refused", &binding.APIError{Status: http.StatusUnauthorized, Resource: "/apis/x/connectors"}, http.StatusForbidden, localapi.CodeCredentialsRequired, "datumctl login"},
+		}
+		for _, tt := range tests {
+			e := newEnv(t)
+			e.control.ensureErr = tt.err
+			_, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Name: "laptop", Auth: "auto", Session: testSession})
+			var api *localapi.Error
+			if !errors.As(err, &api) || api.Status != tt.status || api.Code != tt.code || !strings.Contains(api.Message, tt.text) {
+				t.Errorf("%s: %v (%+v)", tt.name, err, api)
+			}
+			if status, _ := e.d.Status(ctx, testProject); status.Running || status.Enrolled {
+				t.Errorf("%s: a failed enrollment connected the project: %+v", tt.name, status)
+			}
+		}
+
+		// A deleted Connector of an enrolled device is not created again.
+		e := newEnv(t)
+		e.up()
+		e.control.refreshErr = fmt.Errorf("%w: laptop", binding.ErrConnectorNotFound)
+		_, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", Session: testSession})
+		var api *localapi.Error
+		if !errors.As(err, &api) || api.Status != http.StatusBadGateway || !strings.Contains(api.Message, "no longer exists") {
+			t.Errorf("up of a revoked device: %v", err)
+		}
+		if calls := e.control.calls(); slices.Contains(calls[1:], "ensure-connector laptop") {
+			t.Errorf("a revoked device's Connector was created again: %q", calls)
 		}
 	})
 
@@ -692,7 +841,7 @@ func TestUp(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "daemon", "state.json"), []byte(rust), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		e := &env{t: t, dir: dir, resolver: newFakeResolver(), helper: newFakeHelper(), tunnels: newFakeTunnels()}
+		e := &env{t: t, dir: dir, resolver: newFakeResolver(), control: newFakeControl(), helper: newFakeHelper(), tunnels: newFakeTunnels()}
 		e.start()
 		status, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", Session: testSession})
 		if err != nil {

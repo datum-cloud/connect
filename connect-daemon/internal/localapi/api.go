@@ -39,6 +39,9 @@ const (
 	CodeCredentialsRequired = "credentials_required"
 	// CodeNetworkNotFound points the user at `datumctl get networks`.
 	CodeNetworkNotFound = "network_not_found"
+	// CodeQuotaExceeded reports that project quota refused to create the
+	// Connector or a binding. The Rust daemon backs off on it.
+	CodeQuotaExceeded = "quota_exceeded"
 	// CodeNetworkNotConfigured is the code of a setup request for a network
 	// the daemon has no plan for.
 	CodeNetworkNotConfigured = "network_not_configured"
@@ -82,19 +85,23 @@ type Backend interface {
 	// Status reports a project's state. A project the daemon does not know
 	// has the zero ProjectStatus.
 	Status(ctx context.Context, project string) (ProjectStatus, error)
-	// Up connects the device to a project and restores its attachments.
+	// Up enrolls the device in a project, creating its Connector when it is
+	// new, connects it and restores its attachments.
 	Up(ctx context.Context, request UpRequest) (ProjectStatus, error)
 	// Down disconnects the project and keeps its saved intent.
 	Down(ctx context.Context, project string) (ProjectStatus, error)
 	// Setup returns what joining the network installs on the host and what
-	// the privileged helper still has to be told to approve. It changes
-	// nothing.
+	// the privileged helper still has to be told to approve. Like Join it
+	// creates the network's binding when there is none; it changes nothing
+	// on the host.
 	Setup(ctx context.Context, project, network string) (SetupPlan, error)
-	// Join attaches the device to the network. When the helper has not
-	// approved the attachment, it returns SetupRequired. Interactive is true
-	// when the caller can walk an administrator through an approval.
+	// Join creates the network's binding when there is none, waits until it
+	// is Ready and attaches the device to the network. When the helper has
+	// not approved the attachment, it returns SetupRequired. Interactive is
+	// true when the caller can walk an administrator through an approval.
 	Join(ctx context.Context, project, network string, interactive bool) (Network, error)
-	// Leave detaches the device and clears the saved intent to attach.
+	// Leave detaches the device, clears the saved intent to attach and
+	// deletes the network's binding.
 	Leave(ctx context.Context, project, network string) (LeaveResult, error)
 }
 

@@ -1,6 +1,7 @@
 package binding
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -121,42 +122,69 @@ func resource(plural, name string) string {
 // one. The token appears only in the Authorization header: no error and no
 // log line carries it.
 func (c *client) get(ctx context.Context, path string, out any) (bool, error) {
+	status, body, err := c.send(ctx, http.MethodGet, path, nil)
+	switch {
+	case err != nil:
+		return false, err
+	case status == http.StatusNotFound:
+		return false, nil
+	case status < 200 || status > 299:
+		return false, &APIError{Status: status, Resource: path}
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		// A decode error can quote the body, so it is not wrapped.
+		return false, fmt.Errorf("binding: the response for %s is not the expected JSON", path)
+	}
+	return true, nil
+}
+
+// send makes one request to the project control plane and returns the
+// response's status and body, whatever the status. body, when not nil, is
+// sent as JSON.
+//
+// A 401 invalidates the token and the request is sent once more with a new
+// one; a second 401 is returned like any other status. The error is set only
+// when no complete response arrived.
+func (c *client) send(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
 	for attempt := range 2 {
 		token, err := c.tokens.Token(ctx)
 		if err != nil {
-			return false, fmt.Errorf("binding: get a Datum API token: %w", err)
+			return 0, nil, fmt.Errorf("binding: get a Datum API token: %w", err)
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
+		var payload io.Reader
+		if body != nil {
+			payload = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.base+path, payload)
 		if err != nil {
-			return false, fmt.Errorf("binding: build the request for %s: %w", path, err)
+			return 0, nil, fmt.Errorf("binding: build the request for %s: %w", path, err)
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Accept", "application/json")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		req.Header.Set("User-Agent", "Datum Connect Daemon ("+runtime.GOOS+"; "+runtime.GOARCH+")")
 		resp, err := c.http.Do(req)
 		if err != nil {
-			return false, fmt.Errorf("binding: request %s: %w", path, err)
+			return 0, nil, fmt.Errorf("binding: request %s: %w", path, err)
 		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 		resp.Body.Close()
 		switch {
 		case resp.StatusCode == http.StatusUnauthorized && attempt == 0:
 			c.tokens.Invalidate()
 			continue
-		case resp.StatusCode == http.StatusNotFound:
-			return false, nil
 		case resp.StatusCode < 200 || resp.StatusCode > 299:
-			return false, &APIError{Status: resp.StatusCode, Resource: path}
+			// The body of a refusal is read only for a quota or validation
+			// detail; a truncated one just has none.
+			return resp.StatusCode, data, nil
 		case err != nil:
-			return false, fmt.Errorf("binding: read the response for %s: %w", path, err)
-		case len(body) > maxResponseBytes:
-			return false, fmt.Errorf("binding: the response for %s exceeds 4 MiB", path)
+			return 0, nil, fmt.Errorf("binding: read the response for %s: %w", path, err)
+		case len(data) > maxResponseBytes:
+			return 0, nil, fmt.Errorf("binding: the response for %s exceeds 4 MiB", path)
 		}
-		if err := json.Unmarshal(body, out); err != nil {
-			// A decode error can quote the body, so it is not wrapped.
-			return false, fmt.Errorf("binding: the response for %s is not the expected JSON", path)
-		}
-		return true, nil
+		return resp.StatusCode, data, nil
 	}
 	panic("unreachable: the second attempt always returns")
 }
