@@ -503,15 +503,31 @@ func (*darwinBackend) ReadSysctl(string) (string, error) { return "", errSiteUns
 
 func (*darwinBackend) WriteSysctl(string, string) error { return errSiteUnsupported }
 
-// The records are the site router's, which macOS never has.
+// The only record on macOS is the policy's interface record (see
+// policyRecordName), which the server writes before it opens a session the
+// administrator's policy grants. The others are the site router's, which
+// macOS never has: saving one is refused and none is ever found.
 
-func (*darwinBackend) SaveRecord(string, []byte) error { return errSiteUnsupported }
-
-func (*darwinBackend) LoadRecord(name string) ([]byte, error) {
-	return nil, &os.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+func (b *darwinBackend) SaveRecord(name string, data []byte) error {
+	if name != policyRecordName {
+		return errSiteUnsupported
+	}
+	return saveRecord(b.stateDir, name, data)
 }
 
-func (*darwinBackend) DeleteRecord(string) error { return nil }
+func (b *darwinBackend) LoadRecord(name string) ([]byte, error) {
+	if name != policyRecordName {
+		return nil, &os.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+	}
+	return loadRecord(b.stateDir, name)
+}
+
+func (b *darwinBackend) DeleteRecord(name string) error {
+	if name != policyRecordName {
+		return nil
+	}
+	return deleteRecord(b.stateDir, name)
+}
 
 type darwinInterface struct {
 	b    *darwinBackend

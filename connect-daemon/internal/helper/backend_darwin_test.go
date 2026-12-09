@@ -597,6 +597,55 @@ func TestDarwinBackendWithServer(t *testing.T) {
 	waitFor(t, func() bool { _, ok := pf.anchor(anchor); return !ok && !host.exists(utun) && !pf.on() })
 }
 
+// TestDarwinPolicySession is a session the administrator's policy grants,
+// served by the darwin backend: the server records the interface in the
+// helper's state directory before it exists and removes the record when
+// the session ends, and site routing stays refused.
+func TestDarwinPolicySession(t *testing.T) {
+	var b *darwinBackend
+	var pf *fakePf
+	var host *fakeHost
+	h := startHarnessWith(t, func(h *harness) {
+		b, pf, host = newTestDarwinBackend(t)
+		h.server.Backend = b
+		h.cfg = policyConfig()
+	})
+	record := filepath.Join(b.stateDir, policyRecordName)
+
+	want := policyWant()
+	want.DNS = nil // hostdns would change this host's resolver
+	s := h.openNetwork(want)
+	data, err := os.ReadFile(record)
+	if err != nil || !strings.Contains(string(data), want.Interface) {
+		t.Fatalf("policy record %q, %v", data, err)
+	}
+	if info, err := os.Stat(record); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("policy record mode %v, %v", info.Mode(), err)
+	}
+	if err := s.Apply(testNetwork()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if _, err := s.OpenSite(prefixes("192.168.1.0/24"), nil); !errors.Is(err, ErrNotApproved) {
+		t.Fatalf("OpenSite = %v, want ErrNotApproved", err)
+	}
+	b.mu.Lock()
+	utun := b.assigned[want.Interface]
+	b.mu.Unlock()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		_, recorded := os.Stat(record)
+		_, anchored := pf.anchor(pfAnchor("u1000", utun))
+		return errors.Is(recorded, fs.ErrNotExist) && !anchored && !host.exists(utun)
+	})
+
+	// Only the policy's record is kept: the site router's are refused.
+	if err := b.SaveRecord("forwarding-ds0123456789.json", []byte("{}")); !errors.Is(err, errors.ErrUnsupported) {
+		t.Errorf("SaveRecord of a site record: %v, want ErrUnsupported", err)
+	}
+}
+
 func TestCheckPlatform(t *testing.T) {
 	a := testApproval()
 	if err := CheckPlatform(Config{Networks: []Approval{a}}); err != nil {
