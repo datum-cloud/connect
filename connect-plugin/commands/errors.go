@@ -43,7 +43,7 @@ func friendlyError(cmd *cobra.Command, opts *options, projectID string, err erro
 	case "local_ip_approval_required", "local_ip_grant_mismatch", "local_ip_gateway_approval_required", "local_ip_gateway_setup_failed", "local_ip_handshake_failed", "local_ip_datagrams_unsupported", "local_ip_datagram_mtu_insufficient":
 		return fmt.Errorf("%s\nRetry with --verbose for diagnostics", strings.TrimSpace(response.Message))
 	case "project_not_configured", "credentials_required":
-		return fmt.Errorf("Connect is not set up for project %q.\n\nConnect this device first:\n  %s\n\nIf you have not signed in, run `datumctl login`, then run the command above through datumctl.\nFor unattended servers, you can supply --credentials-file PATH.\nRun `datumctl connect up --help` for details", projectID, setupCommand(projectID))
+		return fmt.Errorf("Connect is not set up for project %q.\n\nConnect this device first:\n  %s\n\nIf you have not signed in, run `datumctl login`, then run the command above through datumctl.\nThe daemon reads the Datum API with your datumctl login session; credentials files are not supported.\nRun `datumctl connect up --help` for details", projectID, setupCommand(projectID))
 	case "project_down":
 		return fmt.Errorf("Connect is down for project %q.\nRun: %s", projectID, setupCommand(projectID))
 	}

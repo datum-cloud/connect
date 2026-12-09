@@ -20,7 +20,7 @@ import (
 // HelperCommand manages only the privileged adapter service, not the OIDC daemon.
 func HelperCommand() *cobra.Command {
 	root := &cobra.Command{Use: "helper", Short: "Manage the privileged peer-IP networking helper (macOS/Linux)", Long: "Manage the privileged networking helper for approved peer-IP interfaces.\nYour regular Connect daemon keeps your OIDC login and Connector identity.\nThe helper receives no cloud credentials. Installation requires administrator\napproval of exact interface settings for a non-root user. It does not enroll\na device or join a network. This preview supports macOS and Linux only."}
-	root.AddCommand(helperAuthorizeCommand())
+	root.AddCommand(helperAuthorizeCommand(), helperApproveCommand())
 	descriptions := map[string]string{"install": "Install and start the networking helper", "uninstall": "Stop and uninstall the networking helper", "start": "Start the networking helper", "stop": "Stop the networking helper and release its interfaces", "status": "Show networking helper service status"}
 	for _, action := range []string{"install", "uninstall", "start", "stop", "status"} {
 		var uid uint32
