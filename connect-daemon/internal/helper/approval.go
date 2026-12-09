@@ -458,9 +458,10 @@ func marshalConfig(cfg Config) ([]byte, error) {
 }
 
 // StateDir is the root-owned directory that holds one user's approval file
-// and socket.
+// and socket: /var/lib/datum-connect-network-UID, or on macOS
+// /private/var/db/datum-connect-network-UID.
 func StateDir(uid uint32) string {
-	return "/var/lib/datum-connect-network-" + strconv.FormatUint(uint64(uid), 10)
+	return stateDirPrefix + strconv.FormatUint(uint64(uid), 10)
 }
 
 // ConfigPath is the approval file for a user.

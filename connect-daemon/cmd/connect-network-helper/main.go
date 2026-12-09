@@ -86,7 +86,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "serve":
 		err = serve(user, *config, *socket, *debug, stderr)
 	case "check":
-		_, err = load(user, *config)
+		var cfg helper.Config
+		if cfg, err = load(user, *config); err == nil {
+			err = helper.CheckPlatform(cfg)
+		}
 	case "show":
 		var cfg helper.Config
 		if cfg, err = load(user, *config); err == nil {
@@ -187,6 +190,9 @@ func approve(uid uint32, config string, replace bool, stdin io.Reader, stdout io
 	}
 	if len(requested.Networks) == 0 && requested.Policy == nil {
 		return errors.New("the approvals name no network and no policy")
+	}
+	if err := helper.CheckPlatform(requested); err != nil {
+		return err
 	}
 	if err := helper.EnsureStateDir(filepath.Dir(config)); err != nil {
 		return err

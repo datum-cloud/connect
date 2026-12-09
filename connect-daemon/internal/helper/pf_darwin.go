@@ -1,0 +1,308 @@
+package helper
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// The packet filter of an attachment interface on macOS.
+//
+// macOS has pf, not nftables. The helper keeps the guarantees of the Linux
+// filter (see filter.go) with one pf anchor per utun interface, loaded with
+// pfctl:
+//
+//   - From before the descriptor is handed out until a network is applied,
+//     the anchor drops everything that arrives on the interface.
+//   - Once a network is applied, it drops everything that arrives on the
+//     interface except IPv6 from a source inside the applied routes and
+//     outside the assigned prefix, to exactly the assigned address, as TCP,
+//     UDP, or ICMPv6 destination unreachable, packet too big, time
+//     exceeded, parameter problem, echo request or echo reply, and not a
+//     fragment.
+//   - Nothing that arrives on the interface is forwarded: a forwarded
+//     packet's destination is not the assigned address, so it is dropped
+//     on the way in.
+//
+// Every rule is "block drop in quick on <utun>". The anchor has no pass
+// rule, so it never admits what the rest of the ruleset blocks, and a
+// quick block ends pf's evaluation, so nothing later in the ruleset admits
+// what the anchor drops. That is the nftables filter's "a drop in any
+// table is final" in pf terms. pf has no rule that matches anything but a
+// whole set, so "only these protocols" is written as a block of every other
+// protocol, and "only these ICMPv6 types" as a block of every other type.
+//
+// Each change loads the whole anchor with "pfctl -a <anchor> -f -", which
+// replaces its rules and its table in one transaction, so the interface is
+// never without a filter and never admits more than the newer policy.
+//
+// How pf reaches the anchor. pf evaluates only the anchors that the main
+// ruleset references. macOS's own /etc/pf.conf references every anchor
+// directly under com.apple with `anchor "com.apple/*"`, and Apple's own
+// services hang their rules there, so the helper's anchors are
+// com.apple/000.datum-connect.<user>.<utun>: the main ruleset is never
+// read, changed or reloaded, and a reload of /etc/pf.conf by anyone keeps
+// them in force. "000." sorts them first among com.apple's anchors. Before
+// each load the helper checks that pf is enabled and that the main ruleset
+// holds that reference, and refuses the session when either is missing: a
+// Mac whose administrator loaded a ruleset without `anchor "com.apple/*"`
+// cannot use the helper until it is put back.
+//
+// Enabling pf. pf is off on a new Mac. The helper turns it on with
+// "pfctl -E", which takes a reference on pf's enable count rather than
+// turning it on outright, and gives the reference back with "pfctl -X"
+// once it holds no anchor. pf stays on while anyone else holds a reference
+// or turned it on with "pfctl -e". The reference's token is kept in the
+// state directory, so a helper started after a crash gives back its
+// predecessor's.
+//
+// What pf cannot do that nftables does:
+//
+//   - pf reads past hop-by-hop, destination options and authentication
+//     headers to the protocol after them, so a rule cannot drop a packet
+//     for having one. pf itself drops packets with a routing header. The
+//     daemon's device drops the rest (see directTransportOnly).
+//   - pf checks a packet against its state table before its rules. A
+//     state that another part of the ruleset created, such as a "pass out
+//     ... keep state" rule for a connection of the host's, admits the
+//     packets that match it without reaching the anchor. macOS's default
+//     ruleset creates no state.
+//   - A "pfctl -d", or a main ruleset without the com.apple reference
+//     loaded while a session is open, turns the filter off until the next
+//     change the helper makes, which then fails and ends the network.
+
+// pfctlPath is the only pfctl the helper runs.
+const pfctlPath = "/sbin/pfctl"
+
+// pfctlTimeout bounds one pfctl call.
+const pfctlTimeout = 10 * time.Second
+
+// pfAnchorParent is the anchor whose children /etc/pf.conf evaluates.
+const pfAnchorParent = "com.apple"
+
+// pfMainReference is how "pfctl -s rules" prints the main ruleset's
+// reference to pfAnchorParent's children.
+const pfMainReference = `anchor "com.apple/*" all`
+
+// pfAnchorPrefix starts the name of every anchor of the helper.
+const pfAnchorPrefix = pfAnchorParent + "/000.datum-connect."
+
+var (
+	utunName      = regexp.MustCompile(`^utun[0-9]{1,9}$`)
+	pfNamespaceRE = regexp.MustCompile(`^[a-z0-9]{1,16}$`)
+)
+
+// pfAnchor is the anchor of a utun interface's filter. namespace keeps the
+// anchors of the helpers of different users apart.
+func pfAnchor(namespace, utun string) string {
+	return pfAnchorPrefix + namespace + "." + utun
+}
+
+// pfAnchorUtun returns the utun interface an anchor of the namespace
+// filters, or false for any other anchor.
+func pfAnchorUtun(namespace, anchor string) (string, bool) {
+	utun, ok := strings.CutPrefix(anchor, pfAnchorPrefix+namespace+".")
+	if !ok || !utunName.MatchString(utun) {
+		return "", false
+	}
+	return utun, true
+}
+
+// pfDropRules are the rules of an anchor that drops everything that
+// arrives on utun.
+func pfDropRules(utun string) string {
+	return fmt.Sprintf("block drop in quick on %s all\n", utun)
+}
+
+// admittedICMPv6Types are the ICMPv6 types the filter admits, the same
+// messages as admittedICMPv6 on Linux: destination unreachable, packet too
+// big, time exceeded, parameter problem, echo request and echo reply.
+var admittedICMPv6Types = []int{1, 2, 3, 4, 128, 129}
+
+// admittedProtocols are the IPv6 next headers the filter admits: TCP, UDP
+// and ICMPv6.
+var admittedProtocols = []int{6, 17, 58}
+
+// complement returns 0 to 255 without the values in keep, and without 0
+// when skipZero is set.
+func complement(keep []int, skipZero bool) []string {
+	var out []string
+	for v := range 256 {
+		if (v == 0 && skipZero) || slices.Contains(keep, v) {
+			continue
+		}
+		out = append(out, strconv.Itoa(v))
+	}
+	return out
+}
+
+// pfRules returns the rules of utun's anchor. A nil admit, or one with no
+// routes, drops everything that arrives on the interface. Every address
+// and prefix is formatted by netip and the interface name has matched
+// utunName, so nothing in the text comes from the daemon as text.
+func pfRules(utun string, admit *admission) string {
+	if admit == nil {
+		return pfDropRules(utun)
+	}
+	routes := outermost(admit.routes)
+	if len(routes) == 0 {
+		return pfDropRules(utun)
+	}
+	text := make([]string, len(routes))
+	for i, r := range routes {
+		text[i] = r.String()
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "table <routes> const { %s }\n", strings.Join(text, ", "))
+	rule := func(format string, args ...any) {
+		fmt.Fprintf(&b, "block drop in quick on %s ", utun)
+		fmt.Fprintf(&b, format, args...)
+		b.WriteByte('\n')
+	}
+	rule("inet all")
+	rule("inet6 all fragment")
+	rule("inet6 from any to ! %s", admit.address)
+	rule("inet6 from %s to any", admit.own.Masked())
+	rule("inet6 from ! <routes> to any")
+	// Protocol 0 would mean any protocol to pfctl. pf never reports it for
+	// a packet: it is the hop-by-hop header, which pf reads past.
+	rule("inet6 proto { %s }", strings.Join(complement(admittedProtocols, true), " "))
+	rule("inet6 proto icmp6 icmp6-type { %s }", strings.Join(complement(admittedICMPv6Types, false), " "))
+	return b.String()
+}
+
+// pfctl runs pfctl. Tests replace it.
+type pfctl interface {
+	// run runs pfctl with args and input on its standard input, and
+	// returns its standard output and standard error.
+	run(args []string, input string) (stdout, stderr string, err error)
+}
+
+// maxPfctlOutput is how much of pfctl's output an error quotes.
+const maxPfctlOutput = 512
+
+// execPfctl runs /sbin/pfctl.
+type execPfctl struct{}
+
+func (execPfctl) run(args []string, input string) (string, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), pfctlTimeout)
+	defer cancel()
+	// argv is fixed apart from anchor names the helper built and a token
+	// pfctl printed, and the rules go on stdin, so no file and no shell is
+	// involved.
+	cmd := exec.CommandContext(ctx, pfctlPath, args...)
+	cmd.Stdin = strings.NewReader(input)
+	cmd.Env = []string{"LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
+	cmd.WaitDelay = time.Second
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return stdout.String(), stderr.String(), fmt.Errorf("helper: pfctl did not finish in %v", pfctlTimeout)
+	}
+	if err != nil {
+		text := strings.TrimSpace(stderr.String())
+		if len(text) > maxPfctlOutput {
+			text = text[:maxPfctlOutput] + "..."
+		}
+		return stdout.String(), stderr.String(), fmt.Errorf("helper: pfctl %s: %w: %s", args[0], err, text)
+	}
+	return stdout.String(), stderr.String(), nil
+}
+
+var pfTokenRE = regexp.MustCompile(`(?m)^Token : ([0-9]{1,20})$`)
+
+// pfEnable takes a reference on pf's enable count and returns its token.
+func pfEnable(p pfctl) (string, error) {
+	stdout, stderr, err := p.run([]string{"-E"}, "")
+	if err != nil {
+		return "", err
+	}
+	m := pfTokenRE.FindStringSubmatch(stderr + "\n" + stdout)
+	if m == nil {
+		return "", errors.New("helper: pfctl -E printed no token")
+	}
+	return m[1], nil
+}
+
+// pfRelease gives back the reference of a token from pfEnable.
+func pfRelease(p pfctl, token string) error {
+	if _, err := strconv.ParseUint(token, 10, 64); err != nil {
+		return fmt.Errorf("helper: invalid pf token %q", clip(token))
+	}
+	_, _, err := p.run([]string{"-X", token}, "")
+	return err
+}
+
+// pfCheck fails unless pf is enabled and the main ruleset evaluates the
+// children of com.apple, where the helper's anchors are.
+func pfCheck(p pfctl) error {
+	info, _, err := p.run([]string{"-s", "info"}, "")
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(strings.TrimSpace(info), "Status: Enabled") {
+		return errors.New("helper: pf is disabled; something turned it off after the helper enabled it")
+	}
+	rules, _, err := p.run([]string{"-s", "rules"}, "")
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(rules, "\n") {
+		if strings.TrimSpace(line) == pfMainReference {
+			return nil
+		}
+	}
+	return fmt.Errorf("helper: pf's main ruleset has no %q rule, so pf would not evaluate the helper's filter; "+
+		"put the line `anchor \"com.apple/*\"` back in the ruleset (it is in macOS's /etc/pf.conf) and reload it", pfMainReference)
+}
+
+// pfLoad replaces the rules and table of one of the helper's anchors.
+func pfLoad(p pfctl, anchor, rules string) error {
+	if !strings.HasPrefix(anchor, pfAnchorPrefix) {
+		return fmt.Errorf("helper: refusing to load anchor %q", anchor)
+	}
+	_, _, err := p.run([]string{"-a", anchor, "-f", "-"}, rules)
+	return err
+}
+
+// pfFlush empties one of the helper's anchors, which pf then forgets.
+// Every flush names the anchor: a flush without one would clear the main
+// ruleset.
+func pfFlush(p pfctl, anchor string) error {
+	if !strings.HasPrefix(anchor, pfAnchorPrefix) {
+		return fmt.Errorf("helper: refusing to flush anchor %q", anchor)
+	}
+	_, _, rerr := p.run([]string{"-a", anchor, "-F", "rules"}, "")
+	_, _, terr := p.run([]string{"-a", anchor, "-F", "Tables"}, "")
+	return errors.Join(rerr, terr)
+}
+
+// pfAnchors lists the anchors under com.apple.
+func pfAnchors(p pfctl) ([]string, error) {
+	stdout, _, err := p.run([]string{"-a", pfAnchorParent, "-s", "Anchors"}, "")
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, line := range strings.Split(stdout, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		// pfctl prints each child's full path. Accept a bare name too.
+		if !strings.Contains(line, "/") {
+			line = pfAnchorParent + "/" + line
+		}
+		out = append(out, line)
+	}
+	return out, nil
+}
