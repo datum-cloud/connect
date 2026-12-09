@@ -88,6 +88,7 @@ func (p *projectState) clone() *projectState {
 //	DIR/daemon/connectd.json                   this daemon's state file
 //	DIR/daemon/projects/PROJECT/connector.key  the Connector's device key
 //	DIR/daemon/state.json                      the Rust daemon's state, read only
+//	DIR/daemon/rust-import.json                which state.json was imported; see migrate.go
 type store struct {
 	dir  string // DIR/daemon
 	lock *os.File
