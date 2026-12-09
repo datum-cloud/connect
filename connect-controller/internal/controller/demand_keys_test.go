@@ -505,14 +505,29 @@ func TestDemandResolverProjection(t *testing.T) {
 	obj.SetLabels(map[string]string{"networking.datumapis.com/network-uid": "network-uid"})
 	dns := map[string]any{"nameservers": []any{"fd53::53"}, "contextRef": map[string]any{"name": "dns"}, "accessBindingRef": map[string]any{"name": "access"}, "searches": []any{"example.internal"}}
 	obj.Object["spec"] = map[string]any{"network": map[string]any{"name": "default"}, "location": map[string]any{"name": "dfw"}, "dns": dns}
-	access := runtime.DeepCopyJSON(dns)
-	delete(access, "searches")
-	obj.Object["status"] = map[string]any{"conditions": []any{map[string]any{"type": "DNSReady", "status": "True", "observedGeneration": int64(2)}}, "dnsAccess": access}
+	condition := map[string]any{"type": "DNSReady", "status": "Unknown", "observedGeneration": int64(2)}
+	obj.Object["status"] = map[string]any{"conditions": []any{condition}}
 	if err := world.customer.Create(world.ctx, obj); err != nil {
 		t.Fatal(err)
 	}
+	assertRoutes := func(key string, want ...string) {
+		t.Helper()
+		got, _, err := unstructured.NestedStringSlice(world.keyNamed(key).Object, "spec", "routes")
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("%s routes %v, want %v: %v", key, got, want, err)
+		}
+	}
 	world.sweep(1)
+	assertRoutes(laptopKey, networkPrefixValue)
 	world.bind("laptop-default", "laptop")
+	for _, ref := range []struct{ gateway, network string }{{"gw", "other"}, {"other", "default"}} {
+		invalid := &connectv1alpha1.ConnectNetworkBinding{ObjectMeta: metav1.ObjectMeta{Name: "phone-" + ref.gateway, Namespace: "default"}, Spec: connectv1alpha1.ConnectNetworkBindingSpec{GatewayRef: ref.gateway, NetworkRef: ref.network, ConnectorRef: "phone"}}
+		if err := world.customer.Create(world.ctx, invalid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	world.sweep(1)
+	assertRoutes(phoneKey, networkPrefixValue)
 	key := world.keyNamed(laptopKey)
 	routes, _, _ := unstructured.NestedStringSlice(key.Object, "spec", "routes")
 	if !slices.Equal(routes, []string{networkPrefixValue, "fd53::53/128"}) {
@@ -532,6 +547,19 @@ func TestDemandResolverProjection(t *testing.T) {
 	if plan == nil || !equalJSON(wire, want) || !slices.Equal(plan.DestinationPrefixes, routes) {
 		t.Fatalf("client plan: %+v want %v", plan, want)
 	}
+	for _, status := range []string{"True", "Unknown", "True"} {
+		condition["status"] = status
+		obj.Object["status"] = map[string]any{"conditions": []any{condition}}
+		if err := world.customer.Update(world.ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+		world.sweep(1)
+		assertRoutes(laptopKey, networkPrefixValue, "fd53::53/128")
+		assertRoutes(phoneKey, networkPrefixValue)
+		if next := world.reconcile(binding.Name); !equalJSON(next.Status.NetworkPlan, plan) || next.Status.EffectivePolicyRevision != binding.Status.EffectivePolicyRevision {
+			t.Fatalf("%s changed plan: %+v", status, next.Status)
+		}
+	}
 	gateway := &connectv1alpha1.ConnectGateway{}
 	if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(world.gateway), gateway); err != nil {
 		t.Fatal(err)
@@ -549,6 +577,22 @@ func TestDemandResolverProjection(t *testing.T) {
 	if world.reconcile(binding.Name).Status.NetworkPlan.ResolverIntent == nil {
 		t.Fatal("DNS expired without withdrawal")
 	}
+	binding = world.reconcile(binding.Name)
+	binding.Finalizers = []string{"test.example/hold"}
+	if err := world.customer.Update(world.ctx, binding); err != nil {
+		t.Fatal(err)
+	}
+	if err := world.customer.Delete(world.ctx, binding); err != nil {
+		t.Fatal(err)
+	}
+	world.sweep(1)
+	assertRoutes(laptopKey, networkPrefixValue)
+	if next := world.reconcile(binding.Name); next.Status.NetworkPlan != nil {
+		t.Fatalf("deleting binding retained plan: %+v", next.Status)
+	}
+	world.bind("replacement", "laptop")
+	world.sweep(1)
+	assertRoutes(laptopKey, networkPrefixValue, "fd53::53/128")
 	unstructured.RemoveNestedField(obj.Object, "spec", "dns")
 	if err := world.customer.Update(world.ctx, obj); err != nil {
 		t.Fatal(err)
@@ -556,7 +600,7 @@ func TestDemandResolverProjection(t *testing.T) {
 	world.sweep(1)
 	key = world.keyNamed(laptopKey)
 	world.placeKey(key, "cell-a", galacticStatus(true, "Authorized", 4))
-	plan = world.reconcile(binding.Name).Status.NetworkPlan
+	plan = world.reconcile("replacement").Status.NetworkPlan
 	if plan == nil || plan.ResolverIntent != nil || !slices.Equal(plan.DestinationPrefixes, []string{networkPrefixValue}) {
 		t.Fatalf("withdrawn plan: %+v", plan)
 	}

@@ -95,7 +95,7 @@ func resolveDemandBinding(ctx context.Context, c client.Client, service *endpoin
 	if err != nil || reason != "" {
 		return nil, reason, message, err
 	}
-	if managedBindingNetwork(binding, gateway) != networkName {
+	if !matchesDNSBinding(binding, gateway, networkName) {
 		return nil, "NetworkNotReady", "binding must identify the gateway's network", nil
 	}
 	connector := &connectv1alpha1.Connector{}
@@ -139,7 +139,15 @@ func resolveDemandBinding(ctx context.Context, c client.Client, service *endpoin
 		return nil, "", "", err
 	}
 	if resolver != nil {
-		key.Routes = append(key.Routes, resolver.Resolver.String())
+		var connectors connectv1alpha1.ConnectorList
+		if err := c.List(ctx, &connectors); err != nil {
+			return nil, "", "", err
+		}
+		if uniqueDNSOwners(connectors.Items)[publicKey] == client.ObjectKeyFromObject(connector) {
+			key.Routes = append(key.Routes, resolver.Resolver.String())
+		} else {
+			resolver = nil
+		}
 	}
 	return &demandGrant{resolver: resolver, endpoint: endpoint, placement: placement.Name, revision: demandAccessRevision(key), key: key}, "", "", nil
 }
@@ -254,10 +262,28 @@ func demandLocations(ctx context.Context, service *endpoints.Service, gateway *c
 	return locations, nil
 }
 
+func matchesDNSBinding(binding *connectv1alpha1.ConnectNetworkBinding, gateway *connectv1alpha1.ConnectGateway, networkName string) bool {
+	return binding.DeletionTimestamp.IsZero() && binding.Namespace == gateway.Namespace && binding.Spec.GatewayRef == gateway.Name && binding.Spec.ConnectorRef != "" && managedBindingNetwork(binding, gateway) == networkName
+}
+
+func uniqueDNSOwners(connectors []connectv1alpha1.Connector) map[string]client.ObjectKey {
+	owners := make(map[string]client.ObjectKey, len(connectors))
+	for index := range connectors {
+		connector := &connectors[index]
+		key := normalizedPublicKey(connector)
+		if _, exists := owners[key]; exists {
+			owners[key] = client.ObjectKey{}
+		} else {
+			owners[key] = client.ObjectKeyFromObject(connector)
+		}
+	}
+	return owners
+}
+
 // DemandAuthorizedKeys lists the keys pushed for a demand endpoint: one for
 // each Ready Connector with a valid public key anywhere in the gateway's
 // project, on the gateway's own Network at the endpoint's Location. No
-// binding or connection policy is involved.
+// binding is needed for baseline routes; private DNS requires a binding.
 func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint) ([]endpoints.AuthorizedKey, error) {
 	gateway := &connectv1alpha1.ConnectGateway{}
 	if err := customer.Get(ctx, client.ObjectKey{Namespace: endpoint.Spec.GatewayNamespace, Name: endpoint.Spec.GatewayName}, gateway); apierrors.IsNotFound(err) {
@@ -291,6 +317,21 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 	if err != nil {
 		return nil, err
 	}
+	var dnsOwners map[string]client.ObjectKey
+	bound := map[client.ObjectKey]bool{}
+	if resolver != nil {
+		var bindings connectv1alpha1.ConnectNetworkBindingList
+		if err := customer.List(ctx, &bindings, client.InNamespace(gateway.Namespace)); err != nil {
+			return nil, err
+		}
+		for index := range bindings.Items {
+			binding := &bindings.Items[index]
+			if matchesDNSBinding(binding, gateway, networkName) {
+				bound[client.ObjectKey{Namespace: binding.Namespace, Name: binding.Spec.ConnectorRef}] = true
+			}
+		}
+		dnsOwners = uniqueDNSOwners(connectors.Items)
+	}
 	for index := range connectors.Items {
 		publicKey, reason, _ := connectorKey(&connectors.Items[index])
 		if reason != "" {
@@ -307,7 +348,7 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 			continue
 		}
 		key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}, Prefix: assigned, ClientPool: pool}
-		if resolver != nil {
+		if resolver != nil && bound[dnsOwners[publicKey]] {
 			key.Routes = append(key.Routes, resolver.Resolver.String())
 		}
 		keys[endpoints.AuthorizedKeyName(endpoint.Name, key)] = key
