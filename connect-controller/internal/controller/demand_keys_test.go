@@ -629,7 +629,6 @@ func TestDemandResolverRouteConflict(t *testing.T) {
 	}{
 		{"contained", networkPrefixValue, []string{host}},
 		{"equal", host + "/128", []string{host}},
-		{"ambiguous", networkPrefixValue, []string{"fd53::53", host}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			world := newKeyWorld(t)
@@ -696,6 +695,48 @@ func TestDemandResolverRouteConflict(t *testing.T) {
 			world.sweep(1)
 			if !coversHost(laptopKey) || !coversHost(phoneKey) {
 				t.Fatal("baseline coverage did not recover after resolver moved")
+			}
+		})
+	}
+}
+
+// A NetworkContext that grants no resolver route must not withdraw keys, even
+// when a nameserver it names lies inside the baseline prefix.
+func TestDemandResolverConflictNeedsAGrantedResolver(t *testing.T) {
+	const host = "fd20:1::53"
+	for _, test := range []struct {
+		name, network, location string
+		nameservers             []string
+	}{
+		{"another network", "other", "dfw", []string{host}},
+		{"another location", "default", "ams", []string{host}},
+		{"two nameservers", "default", "dfw", []string{"fd53::53", host}},
+		{"zoned nameserver", "default", "dfw", []string{host + "%eth0"}},
+		{"unparseable nameserver", "default", "dfw", []string{"not-an-ip"}},
+		{"IPv4 nameserver", "default", "dfw", []string{"10.0.0.53"}},
+		{"no nameserver", "default", "dfw", nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			world := newKeyWorld(t)
+			world.service.PrivateDNS = true
+			world.bind("laptop-default", "laptop")
+			obj := unstructuredObject(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "NetworkContext"}, "default", world.vpc.Name)
+			obj.SetGeneration(1)
+			obj.SetLabels(map[string]string{"networking.datumapis.com/network-uid": "network-uid"})
+			obj.Object["spec"] = map[string]any{"network": map[string]any{"name": test.network}, "location": map[string]any{"name": test.location}, "dns": map[string]any{"contextRef": map[string]any{"name": "dns"}, "accessBindingRef": map[string]any{"name": "access"}, "searches": []any{"example.internal"}}}
+			if err := unstructured.SetNestedStringSlice(obj.Object, test.nameservers, "spec", "dns", "nameservers"); err != nil {
+				t.Fatal(err)
+			}
+			if err := world.customer.Create(world.ctx, obj); err != nil {
+				t.Fatal(err)
+			}
+			binding := world.reconcile("laptop-default")
+			if ready := meta.FindStatusCondition(binding.Status.Conditions, "Ready"); ready != nil && ready.Reason == "ResolverRouteConflict" {
+				t.Fatalf("binding reported a conflict with no granted resolver: %+v", ready)
+			}
+			world.sweep(1)
+			if world.keyNamed(laptopKey) == nil || world.keyNamed(phoneKey) == nil {
+				t.Fatal("keys were withdrawn with no granted resolver")
 			}
 		})
 	}

@@ -67,10 +67,12 @@ another control plane for readiness, credentials or cleanup.
 
 With `--demand-private-dns`, configure the NetworkContext resolver outside the
 Network's allocated IPv6 prefix. Every demand key normally grants that whole
-prefix, including keys for Connectors without a binding. If a configured
-nameserver falls inside it, the endpoint sweep withdraws all keys for that
-endpoint and bindings report `ResolverRouteConflict` rather than granting the
-overlapping route. Moving the resolver outside the prefix restores normal
+prefix, including keys for Connectors without a binding. If the resolver a
+binding would be granted falls inside it, the endpoint sweep withdraws all keys
+for that endpoint and bindings report `ResolverRouteConflict` rather than
+granting the overlapping route. A NetworkContext that yields no resolver, for
+another network or location or with a nameserver Connect cannot use, changes
+nothing. Moving the resolver outside the prefix restores normal
 reconciliation. The controller checks the allocation; it does not change it.
 
 For the service Project writer, `--endpoint-project-kubeconfig` must contain one

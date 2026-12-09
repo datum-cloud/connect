@@ -172,34 +172,30 @@ func demandResolver(ctx context.Context, customer client.Client, service *endpoi
 	}
 	network, err := read("Network", networkName)
 	if err != nil || network == nil || network.GetDeletionTimestamp() != nil {
-		return nil, "Network unavailable during resolver lookup", err
+		return nil, "", err
 	}
 	observation, err := read("NetworkContext", vpc.Name)
 	if err != nil || observation == nil {
 		return nil, "", err
 	}
-	baseline, err := netip.ParsePrefix(prefix)
-	if err != nil {
-		return nil, "invalid baseline IPv6 prefix", nil
-	}
-	names, _, err := unstructured.NestedStringSlice(observation.Object, "spec", "dns", "nameservers")
-	if err != nil {
-		return nil, "cannot verify configured nameservers against the baseline IPv6 prefix", nil
-	}
-	for _, name := range names {
-		addr, err := netip.ParseAddr(name)
-		if err != nil || addr.Zone() != "" {
-			return nil, "cannot verify configured nameserver against the baseline IPv6 prefix", nil
-		}
-		if baseline.Contains(addr) {
-			return nil, fmt.Sprintf("baseline route %s includes configured resolver %s", prefix, addr), nil
-		}
-	}
 	name, _, _ := unstructured.NestedString(observation.Object, "spec", "network", "name")
 	if name != networkName {
 		return nil, "", nil
 	}
-	return networkdns.Derive(observation, string(network.GetUID()), endpoint.Spec.Metro), "", nil
+	// Only a resolver that would be granted can conflict. A context that
+	// yields none leaves the baseline route as it is.
+	candidate := networkdns.Derive(observation, string(network.GetUID()), endpoint.Spec.Metro)
+	if candidate == nil {
+		return nil, "", nil
+	}
+	baseline, err := netip.ParsePrefix(prefix)
+	if err != nil {
+		return nil, "invalid baseline IPv6 prefix", nil
+	}
+	if baseline.Contains(candidate.Resolver.Addr()) {
+		return nil, fmt.Sprintf("baseline route %s includes configured resolver %s", prefix, candidate.Resolver.Addr()), nil
+	}
+	return candidate, "", nil
 }
 
 // selectDemandPlacement keeps a binding on its previously selected placement
