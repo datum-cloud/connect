@@ -3,8 +3,8 @@
 `connectd` is the Datum Connect daemon written in Go on the
 [connect-go](https://github.com/datum-cloud/connect-go) SDK. It is the
 replacement for the Rust daemon in `connect-lib`. Today it covers one path:
-joining project networks through managed gateways on Linux, optionally as a
-site router for the LAN behind the machine.
+joining project networks through managed gateways on Linux and macOS, and
+on Linux optionally as a site router for the LAN behind the machine.
 
 ## What exists
 
@@ -75,8 +75,9 @@ go build -o connectd ./cmd/connectd
 go build -o connect-network-helper ./cmd/connect-network-helper
 ```
 
-The helper needs Linux. `connectd` builds on macOS and Windows as well, but
-there is no helper for it to use there.
+The helper runs on Linux and macOS. `connectd` builds on Windows as well,
+but there is no helper for it to use there. See [macOS](#macos) for what
+differs on a Mac.
 
 ## Run both by hand
 
@@ -104,7 +105,7 @@ Flags, all optional:
 | --- | --- |
 | `-state-dir` | `$DATUM_CONNECT_DIR`, else `$XDG_STATE_HOME/datumctl/connect/daemon`, else `~/.local/state/datumctl/connect/daemon` |
 | `-port` | `47780` |
-| `-helper-socket` | `/var/lib/datum-connect-network-<uid>/connectd.sock` |
+| `-helper-socket` | `/var/lib/datum-connect-network-<uid>/connectd.sock`, or on macOS `/private/var/db/datum-connect-network-<uid>/connectd.sock` |
 | `-log-file` | none; the log goes to standard error |
 | `-debug` | off |
 | `-forward-networks` | `$DATUM_CONNECT_FORWARD_NETWORKS`, else none; see Site routing |
@@ -116,7 +117,8 @@ daemon (`--repo`, `--port`, `--log-file`) start this daemon too.
 
 The systemd units in `packaging/systemd/` run the same two commands:
 `datum-connect-network-helper@<uid>.service` as a system service and
-`connectd.service` as a user service.
+`connectd.service` as a user service. On macOS the launchd job in
+`packaging/launchd/` runs the helper.
 
 ## Drive it with curl
 
@@ -394,10 +396,72 @@ Rust daemon enrolled keeps its key, and the two daemons cannot run on one
 state directory at once. The Rust daemon's own `daemon/state.json` is read
 for the Connector name and never written.
 
-The helper keeps `/var/lib/datum-connect-network-<uid>/networks.json`, owned
-by root, and serves `connectd.sock` in the same directory. While a site
+The helper keeps `/var/lib/datum-connect-network-<uid>/networks.json`
+(`/private/var/db/...` on macOS), owned by root, and serves `connectd.sock` in the same directory. While a site
 interface is open it also keeps `forwarding-ds<digits>.json` there, the
 forwarding settings it changed and their old values.
+
+## macOS
+
+The helper runs on macOS for attachments only. Site routing needs Linux:
+`approve` and `check` refuse an approval with a site, and the helper
+refuses any site request. Host split DNS is not set on a Mac either; the
+network's `warnings` in `status` say which domains to point at which
+resolver.
+
+Build both binaries as above, then install the helper where only root can
+change it and load the launchd job for your user:
+
+```sh
+sudo mkdir -p /Library/PrivilegedHelperTools/datum-connect
+sudo install -m 0755 connect-network-helper /Library/PrivilegedHelperTools/datum-connect/
+sed "s/UID/$(id -u)/g" packaging/launchd/net.datum.connect.network-helper.UID.plist |
+  sudo tee "/Library/LaunchDaemons/net.datum.connect.network-helper.$(id -u).plist" >/dev/null
+sudo launchctl bootstrap system "/Library/LaunchDaemons/net.datum.connect.network-helper.$(id -u).plist"
+```
+
+The job starts the helper once the approval file exists, so approve a
+network as on Linux and the helper comes up. Its state directory is
+`/private/var/db/datum-connect-network-<uid>`: the approval file, the
+socket, and `pf-token.json`, the helper's reference on pf's enable count.
+Its log is `/private/var/log/datum-connect-network-helper-<uid>.log`.
+
+What differs from Linux:
+
+- **Interface names.** macOS names a utun interface itself, `utun` and a
+  number. The helper keeps the approved `dc…` name everywhere the daemon
+  and the approval file see it, and gives each session a utun unit from
+  1000 up. `ifconfig` shows the utun name, and the anchors below list the
+  units the helper uses.
+- **The packet filter is a pf anchor**, not an nftables table, with the
+  same policy: drop everything until a network is applied, then admit only
+  what the Linux filter admits, and never forward. Each interface has the
+  anchor `com.apple/000.datum-connect.u<uid>.<utun>`. Look at the anchors
+  and their rules with:
+
+  ```sh
+  sudo pfctl -a com.apple -s Anchors
+  sudo pfctl -a com.apple/000.datum-connect.u501.utun1234 -s rules
+  ```
+
+  pf evaluates the anchor through the `anchor "com.apple/*"` line of
+  macOS's own `/etc/pf.conf`. The helper never reads, changes or reloads
+  the main ruleset, and never runs `pfctl -d`, `-F all` or `-f
+  /etc/pf.conf`. It turns pf on with `pfctl -E`, a reference that it gives
+  back with `pfctl -X` when its last anchor goes, so pf stays as it was for
+  everyone else. If pf cannot be turned on, or the loaded main ruleset
+  lacks `anchor "com.apple/*"`, no session opens.
+- **Limits of the pf filter.** pf reads past hop-by-hop, destination
+  options and authentication headers, so the anchor cannot drop a packet
+  for carrying one; the daemon drops those before they reach the utun
+  instead. Another rule's `keep state` can admit a packet that matches its
+  state before the anchor sees it; macOS's default ruleset keeps no state.
+  `pfctl -d`, or loading a main ruleset without the `com.apple` reference,
+  turns the filter off until the helper's next change, which then fails
+  and ends the network.
+- **After a crash** the restarted helper gives back its predecessor's pf
+  reference, removes the anchors of utun interfaces that are gone, and sets
+  those still open to drop everything until they close.
 
 ## Debugging one tunnel without the control plane
 
@@ -435,6 +499,9 @@ version.
 - Sharing services, dialing Connectors, ping, scoped daemon tokens and the
   audit log. The API answers these with `not_supported`.
 - Direct peer tunnels over iroh.
-- A helper for macOS and Windows.
+- A helper for Windows.
+- The plugin does not install the macOS helper's launchd job yet. The
+  pieces it needs are in `connect-plugin/internal/daemonservice`, unwired.
+- Site routing and host split DNS on macOS.
 - Reacting to the host changing networks. A tunnel on a dead path is found
   by its own timeouts.
