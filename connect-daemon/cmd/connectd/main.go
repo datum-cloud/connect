@@ -53,6 +53,7 @@ import (
 	"go.datum.net/connect-go/masque"
 
 	"go.datum.net/connect-daemon/internal/daemon"
+	"go.datum.net/connect-daemon/internal/helper"
 	"go.datum.net/connect-daemon/internal/localapi"
 	"go.datum.net/connect-daemon/internal/site"
 	"go.datum.net/connect-daemon/internal/tunnel"
@@ -109,7 +110,7 @@ func runServe(args []string) int {
 	// The plugin's service definition passes the Rust daemon's flag names.
 	fs.StringVar(&stateDir, "repo", stateDir, "alias of -state-dir")
 	port := fs.Uint("port", localapi.DefaultPort, "loopback TCP port of the local API")
-	helperSocket := fs.String("helper-socket", "", "the root network helper's socket (default: connectd.sock in /var/lib/datum-connect-network-UID)")
+	helperSocket := fs.String("helper-socket", "", "the root network helper's socket (default: connectd.sock in "+helper.StateDirTemplate()+")")
 	logFile := fs.String("log-file", "", "also append the log to this file")
 	debug := fs.Bool("debug", false, "log at debug level")
 	forwardFlag := fs.String("forward-networks", os.Getenv("DATUM_CONNECT_FORWARD_NETWORKS"),

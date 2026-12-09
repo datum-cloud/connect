@@ -464,6 +464,10 @@ func StateDir(uid uint32) string {
 	return stateDirPrefix + strconv.FormatUint(uint64(uid), 10)
 }
 
+// StateDirTemplate is StateDir with UID in place of the user ID, as help
+// text shows it.
+func StateDirTemplate() string { return stateDirPrefix + "UID" }
+
 // ConfigPath is the approval file for a user.
 func ConfigPath(uid uint32) string { return filepath.Join(StateDir(uid), "networks.json") }
 
