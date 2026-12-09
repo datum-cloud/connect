@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -105,8 +106,18 @@ func runGoJoin(t *testing.T, guided bool, plan string, manual string) goJoinRun 
 	return run
 }
 
+// goTestUID is the user the Go helper would serve. The Go helper runs
+// only on Linux; Windows has no uid to approve.
+func goTestUID(t *testing.T) int {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the Go network helper does not run on Windows")
+	}
+	return os.Geteuid()
+}
+
 func TestGoDaemonFirstJoinApprovesThePolicyOnce(t *testing.T) {
-	uid := os.Geteuid()
+	uid := goTestUID(t)
 	document := goPolicyDocument(uid)
 	run := runGoJoin(t, true, goPlan(uid, "install", document), "")
 	if run.err != nil {
@@ -127,7 +138,7 @@ func TestGoDaemonFirstJoinApprovesThePolicyOnce(t *testing.T) {
 }
 
 func TestGoDaemonSiteApprovalSaysWhatConnectDoes(t *testing.T) {
-	uid := os.Geteuid()
+	uid := goTestUID(t)
 	run := runGoJoin(t, true, goPlan(uid, "add", goSiteDocument(uid, "dcf94d11d731")), "")
 	if run.err != nil || run.goCalls != 1 {
 		t.Fatalf("join: %v, %d setups", run.err, run.goCalls)
@@ -141,7 +152,7 @@ func TestGoDaemonSiteApprovalSaysWhatConnectDoes(t *testing.T) {
 }
 
 func TestGoDaemonPlanRefusalsElevateNothing(t *testing.T) {
-	uid := os.Geteuid()
+	uid := goTestUID(t)
 	for name, plan := range map[string]string{
 		"another user":       goPlan(uid, "add", goPolicyDocument(uid+1)),
 		"another interface":  goPlan(uid, "add", goSiteDocument(uid, "dc0000000000")),
@@ -163,7 +174,7 @@ func TestGoDaemonPlanRefusalsElevateNothing(t *testing.T) {
 }
 
 func TestGoDaemonScriptedJoinPrintsTheCommand(t *testing.T) {
-	uid := os.Geteuid()
+	uid := goTestUID(t)
 	document := goPolicyDocument(uid)
 	command := "sudo /usr/libexec/datum-connect/1000/connect-network-helper-abc approve -uid 1000 <<'EOF'\n" + document + "\nEOF"
 	run := runGoJoin(t, false, goPlan(uid, "add", document), command)
