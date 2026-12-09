@@ -141,3 +141,61 @@ func isReason(t *testing.T, err error, want Reason) {
 		t.Fatalf("got %v, want %q", err, want)
 	}
 }
+
+// echo6Packet builds an ICMPv6 echo request or reply.
+func echo6Packet(source, destination netip.Addr, kind byte, id, sequence uint16, payload []byte) []byte {
+	body := append([]byte{kind, 0, 0, 0, byte(id >> 8), byte(id), byte(sequence >> 8), byte(sequence)}, payload...)
+	return packet6(source, destination, protoICMPv6, body, 2)
+}
+
+// icmp4Packet builds an IPv4 packet around an ICMP message, with both
+// checksums right.
+func icmp4Packet(source, destination netip.Addr, message []byte) []byte {
+	message = append([]byte{}, message...)
+	message[2], message[3] = 0, 0
+	c := ^fold(sum(message))
+	message[2], message[3] = byte(c>>8), byte(c)
+	return packet4(source, destination, protoICMP, message)
+}
+
+func echo4Packet(source, destination netip.Addr, kind byte, id, sequence uint16, payload []byte) []byte {
+	return icmp4Packet(source, destination, append([]byte{kind, 0, 0, 0, byte(id >> 8), byte(id), byte(sequence >> 8), byte(sequence)}, payload...))
+}
+
+// whole4 reports what is wrong with an IPv4 packet, computing every
+// checksum from scratch: "" when its header and its TCP, UDP or ICMP
+// checksum are right.
+func whole4(packet []byte) string {
+	if len(packet) < 20 || packet[0] != 0x45 || int(packet[2])<<8|int(packet[3]) != len(packet) {
+		return "bad IPv4 header"
+	}
+	if fold(sum(packet[:20])) != 0xffff {
+		return "wrong IPv4 header checksum"
+	}
+	body := packet[20:]
+	var c uint16
+	switch packet[9] {
+	case protoICMP:
+		c = ^fold(sum(body))
+	default:
+		c = checksumOver(pseudo4(netip.AddrFrom4([4]byte(packet[12:16])), netip.AddrFrom4([4]byte(packet[16:20])), packet[9], len(body)), body)
+	}
+	if c != 0 {
+		return "wrong transport checksum"
+	}
+	return ""
+}
+
+// whole6 is whole4 for an IPv6 packet.
+func whole6(packet []byte) string {
+	if len(packet) < 40 || packet[0]>>4 != 6 || int(packet[4])<<8|int(packet[5]) != len(packet)-40 {
+		return "bad IPv6 header"
+	}
+	if checksumOver(pseudo6(packet), packet[40:]) != 0 {
+		return "wrong transport checksum"
+	}
+	return ""
+}
+
+// testMTU is the largest IPv6 packet the test sessions carry.
+const testMTU = 1280

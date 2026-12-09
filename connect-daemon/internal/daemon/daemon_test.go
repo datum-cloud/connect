@@ -1,0 +1,749 @@
+package daemon
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+
+	"go.datum.net/connect-go"
+
+	"go.datum.net/connect-daemon/internal/binding"
+	"go.datum.net/connect-daemon/internal/helper"
+	"go.datum.net/connect-daemon/internal/localapi"
+)
+
+func TestInterfaceName(t *testing.T) {
+	// "dc" and the first five bytes of SHA-256("proj" 0x00 "net-a"), the
+	// Rust daemon's derivation.
+	if got := InterfaceName("proj", "net-a"); got != "dcf94d11d731" {
+		t.Errorf("InterfaceName = %q, want dcf94d11d731", got)
+	}
+	if InterfaceName("proj", "net-a") == InterfaceName("proj", "net-b") || InterfaceName("proj", "net-a") == InterfaceName("other", "net-a") {
+		t.Error("two networks share an interface name")
+	}
+	approval := helper.Approval{Interface: InterfaceName("proj", "net-a"), AddressPrefixes: prefixes("fd00::/96"), MTU: 1280}
+	if err := approval.Validate(); err != nil {
+		t.Errorf("the helper refuses the derived name: %v", err)
+	}
+}
+
+func TestJoinWithAndWithoutApproval(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	plan := testPlan("net-a", 1)
+	e.resolver.set(plan)
+	iface := InterfaceName(testProject, "net-a")
+
+	// No approval: the join is refused and nothing is kept or started.
+	_, err := e.d.Join(context.Background(), testProject, "net-a", false)
+	if apiCode(err) != localapi.CodeNetworkSetupRequired {
+		t.Fatalf("Join without approval: %v, want %s", err, localapi.CodeNetworkSetupRequired)
+	}
+	if e.helper.opened(iface) != 0 || e.tunnels.started(iface) != 0 || len(e.status("net-a").Network) != 0 {
+		t.Error("a refused join left something behind")
+	}
+
+	// An approval that does not cover the routes is no better.
+	narrow, _ := approvalFor(iface, plan)
+	narrow.Routes = prefixes("fd20:0:1:1::/64")
+	e.helper.approve(narrow)
+	if _, err := e.d.Join(context.Background(), testProject, "net-a", false); apiCode(err) != localapi.CodeNetworkSetupRequired {
+		t.Fatalf("Join with a narrow approval: %v", err)
+	}
+
+	// A helper that cannot be reached needs setting up as well.
+	e.network(plan)
+	e.helper.inspectErr = errors.New("connect: no such file or directory")
+	if _, err := e.d.Join(context.Background(), testProject, "net-a", false); apiCode(err) != localapi.CodeNetworkSetupRequired {
+		t.Fatalf("Join without a helper: %v", err)
+	}
+	e.helper.inspectErr = nil
+
+	joined := e.join("net-a")
+	want := localapi.Network{
+		Network: "net-a", Project: testProject, BindingName: plan.Binding, GatewayResource: "gw-1",
+		Authority: "gw-1.connect.example.com", Transport: "h3", AssignedAddress: "fd20:0:1::6:0:1",
+		Routes: []string{"fd20:0:1::/48"}, InterfaceName: iface, MTU: 1280,
+		DesiredAttached: true, Running: true, Connected: true, State: localapi.StateConnected,
+		PacketsSent: 7, PacketsReceived: 9,
+	}
+	if !sameNetwork(joined, want) {
+		t.Errorf("join response\n got %+v\nwant %+v", joined, want)
+	}
+	cfg := e.tunnels.config(iface)
+	if cfg.Authority != plan.Authority || cfg.VPC != plan.VPC || cfg.Interface != iface || cfg.HTTP != "auto" ||
+		!slices.Equal(cfg.AllowedAddresses, []netip.Prefix{plan.AllowedAddress}) || !slices.Equal(cfg.AllowedRoutes, plan.AllowedRoutes) ||
+		len(cfg.Key) != ed25519.PrivateKeySize {
+		t.Errorf("tunnel config %+v", cfg)
+	}
+	// A second join of an attached network answers with what is there.
+	if again := e.join("net-a"); !sameNetwork(again, want) || e.tunnels.started(iface) != 1 {
+		t.Errorf("second join: %+v, %d tunnels", again, e.tunnels.started(iface))
+	}
+}
+
+// sameNetwork compares two networks apart from the resolver.
+func sameNetwork(a, b localapi.Network) bool {
+	a.Resolver, b.Resolver = nil, nil
+	return reflect.DeepEqual(a, b)
+}
+
+func TestJoinErrors(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	if _, err := e.d.Join(ctx, testProject, "net-a", false); apiCode(err) != localapi.CodeProjectNotConfigured {
+		t.Errorf("Join before up: %v", err)
+	}
+	e.up()
+
+	// No binding: the daemon creates none and says the binding must exist.
+	_, err := e.d.Join(ctx, testProject, "net-a", false)
+	var api *localapi.Error
+	if !errors.As(err, &api) || api.Code != localapi.CodeNetworkNotFound || api.Status != http.StatusNotFound ||
+		!strings.Contains(api.Message, "does not create bindings") || !strings.Contains(api.Message, binding.Name("net-a", "laptop")+", with connectorRef laptop") {
+		t.Errorf("Join without a binding: %v", err)
+	}
+
+	e.resolver.withdraw("net-a", &binding.NotReadyError{Binding: "binding-x", Condition: "Ready", Status: "False", Reason: "PolicyDenied"})
+	if _, err := e.d.Join(ctx, testProject, "net-a", false); !errors.As(err, &api) || api.Status != http.StatusConflict || !strings.Contains(api.Message, "PolicyDenied") {
+		t.Errorf("Join of a binding that is not ready: %v", err)
+	}
+	e.resolver.withdraw("net-a", &binding.APIError{Status: http.StatusForbidden, Resource: "/x"})
+	if _, err := e.d.Join(ctx, testProject, "net-a", false); apiCode(err) != localapi.CodeCredentialsRequired {
+		t.Errorf("Join with a refused login: %v", err)
+	}
+
+	if _, err := e.d.Down(ctx, testProject); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.d.Join(ctx, testProject, "net-a", false); apiCode(err) != localapi.CodeProjectDown {
+		t.Errorf("Join while down: %v", err)
+	}
+}
+
+func TestJoinThatFailsIsTakenBack(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	iface := e.network(testPlan("net-a", 1))
+	// The gateway advertises a route the plan, and so the approval, lacks.
+	e.tunnels.advertise(iface, netip.MustParsePrefix("fd99::/64"))
+	_, err := e.d.Join(context.Background(), testProject, "net-a", false)
+	var api *localapi.Error
+	if !errors.As(err, &api) || api.Status != http.StatusBadGateway || !strings.Contains(api.Message, "fd99::/64 is outside the approved routes") {
+		t.Fatalf("Join: %v", err)
+	}
+	if got := e.status("net-a"); got.Network != "" {
+		t.Errorf("the failed join kept its intent: %+v", got)
+	}
+	if e.helper.session(iface) != nil {
+		t.Error("the failed join left a helper session open")
+	}
+}
+
+func TestTwoNetworksFailIndependently(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	a, b := e.network(testPlan("net-a", 1)), e.network(testPlan("net-b", 2))
+	e.join("net-a")
+	e.join("net-b")
+	if a == b || e.helper.session(a) == nil || e.helper.session(b) == nil {
+		t.Fatal("each network needs its own helper session")
+	}
+	sessionB := e.helper.session(b)
+
+	// net-a's gateway starts advertising a route outside the approval, and
+	// its session ends. Every retry is refused by the helper.
+	e.tunnels.advertise(a, netip.MustParsePrefix("fd99::/64"))
+	e.tunnels.fail(a, connect.ErrReplaced)
+	eventually(t, "net-a to be refused", func() bool {
+		return e.status("net-a").LastErrorStage == stageApply
+	})
+	eventually(t, "net-a to retry", func() bool { return e.tunnels.started(a) >= 4 })
+	got := e.status("net-a")
+	if got.State != localapi.StateReconnecting || got.Connected || !got.Running || !got.DesiredAttached ||
+		!strings.Contains(got.LastError, "outside the approved routes") || got.AssignedAddress != "" {
+		t.Errorf("net-a status %+v", got)
+	}
+	// The refused network left nothing applied.
+	if s := e.helper.session(a); s != nil && s.isApplied() {
+		t.Error("a refused network is applied")
+	}
+
+	// The daemon and net-b carry on untouched.
+	if other := e.status("net-b"); other.State != localapi.StateConnected || !other.Connected || e.tunnels.started(b) != 1 || e.helper.session(b) != sessionB {
+		t.Errorf("net-b was disturbed: %+v, %d tunnels", other, e.tunnels.started(b))
+	}
+	if e.resolver.refreshed() == 0 {
+		t.Error("a failed attachment did not ask the watch to re-read the binding")
+	}
+
+	// Once the gateway behaves, net-a comes back by itself.
+	e.tunnels.advertise(a)
+	e.waitState("net-a", localapi.StateConnected)
+	if got := e.status("net-a"); got.LastError != "" || got.LastErrorStage != "" {
+		t.Errorf("a recovered network still reports an error: %+v", got)
+	}
+}
+
+func TestPlanChangeRestartsOnlyThatNetwork(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	planA := testPlan("net-a", 1)
+	a, b := e.network(planA), e.network(testPlan("net-b", 2))
+	e.join("net-a")
+	e.join("net-b")
+
+	// A change that leaves the session alone, such as DNS, restarts nothing.
+	withDNS := planA
+	withDNS.Placement = "placement-2"
+	e.resolver.set(withDNS)
+	eventually(t, "the informational change to arrive", func() bool {
+		e.d.mu.Lock()
+		a := e.d.projects[testProject].attachments["net-a"]
+		e.d.mu.Unlock()
+		return a.snapshot().plan.Placement == "placement-2"
+	})
+	if e.tunnels.started(a) != 1 {
+		t.Fatalf("an informational change restarted the tunnel %d times", e.tunnels.started(a)-1)
+	}
+
+	// New routes are a new attachment: a new helper session and tunnel.
+	changed := withDNS
+	changed.AllowedRoutes = prefixes("fd20:0:1::/48", "fd20:0:1f::/48")
+	approval, _ := approvalFor(a, changed)
+	e.helper.approve(approval)
+	e.resolver.set(changed)
+	eventually(t, "net-a to restart with the new routes", func() bool {
+		got := e.status("net-a")
+		return e.tunnels.started(a) == 2 && got.State == localapi.StateConnected && len(got.Routes) == 2
+	})
+	if got := e.tunnels.config(a).AllowedRoutes; !slices.Equal(got, changed.AllowedRoutes) {
+		t.Errorf("restarted with routes %v", got)
+	}
+	if e.helper.opened(a) != 2 || e.tunnels.started(b) != 1 || e.helper.opened(b) != 1 {
+		t.Errorf("sessions opened: net-a %d (want 2), net-b %d (want 1)", e.helper.opened(a), e.helper.opened(b))
+	}
+	// The old session was cleared and closed before the new one opened.
+	calls := e.helper.calls()
+	if clear, reopen := slices.Index(calls, "close "+a), lastIndex(calls, "open "+a); clear < 0 || reopen < clear {
+		t.Errorf("helper calls %q", calls)
+	}
+}
+
+func lastIndex(values []string, want string) int {
+	for i := len(values) - 1; i >= 0; i-- {
+		if values[i] == want {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestWithdrawalTearsDownAndReattaches(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	plan := testPlan("net-a", 1)
+	a := e.network(plan)
+	b := e.network(testPlan("net-b", 2))
+	e.join("net-a")
+	e.join("net-b")
+
+	e.resolver.withdraw("net-a", &binding.NotReadyError{Binding: plan.Binding, Condition: "Ready", Status: "False", Reason: "PolicyDenied", Message: "no longer allowed"})
+	got := e.waitState("net-a", localapi.StateInactive)
+	if got.Running || got.Connected || !got.DesiredAttached || got.LastErrorStage != stageBinding ||
+		!strings.Contains(got.LastError, "PolicyDenied: no longer allowed") || got.AssignedAddress != "" {
+		t.Errorf("withdrawn status %+v", got)
+	}
+	eventually(t, "the withdrawn network to leave the host", func() bool { return e.helper.session(a) == nil })
+	if calls := e.helper.calls(); !slices.Contains(calls, "clear "+a) || !slices.Contains(calls, "close "+a) {
+		t.Errorf("helper calls %q", calls)
+	}
+	if e.tunnels.started(a) != 1 || e.status("net-b").State != localapi.StateConnected || e.tunnels.started(b) != 1 {
+		t.Error("a withdrawal retried the tunnel or disturbed the other network")
+	}
+
+	// The binding returns, and the network with it.
+	e.resolver.set(plan)
+	back := e.waitState("net-a", localapi.StateConnected)
+	if back.LastError != "" || !back.Running || e.tunnels.started(a) != 2 {
+		t.Errorf("reattached status %+v after %d tunnels", back, e.tunnels.started(a))
+	}
+}
+
+func TestHelperSessionLoss(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	a := e.network(testPlan("net-a", 1))
+	e.join("net-a")
+	first := e.helper.session(a)
+
+	first.end() // the helper restarted
+	eventually(t, "a new helper session", func() bool {
+		s := e.helper.session(a)
+		return s != nil && s != first && e.status("net-a").State == localapi.StateConnected
+	})
+	if e.tunnels.started(a) != 2 {
+		t.Errorf("%d tunnels ran, want 2: the old one must stop with its session", e.tunnels.started(a))
+	}
+
+	// While the helper stays away the attachment reports why and retries.
+	e.helper.revoke(a)
+	e.helper.session(a).end()
+	got := e.waitState("net-a", localapi.StateApprovalRequired)
+	if got.LastErrorStage != stageApproval || !got.Running || got.Connected {
+		t.Errorf("status without an approval %+v", got)
+	}
+	approval, _ := approvalFor(a, testPlan("net-a", 1))
+	e.helper.approve(approval)
+	e.waitState("net-a", localapi.StateConnected)
+}
+
+func TestRestartReattachesPersistedNetworks(t *testing.T) {
+	e := newEnv(t)
+	up := e.up()
+	a := e.network(testPlan("net-a", 1))
+	e.network(testPlan("net-b", 2))
+	e.join("net-a")
+	e.join("net-b")
+	if _, err := e.d.Leave(context.Background(), testProject, "net-b"); err != nil {
+		t.Fatal(err)
+	}
+	e.d.Close()
+	if e.helper.session(a) != nil {
+		t.Fatal("stopping the daemon left a helper session open")
+	}
+
+	e.start()
+	got := e.waitState("net-a", localapi.StateConnected)
+	if got.InterfaceName != a || e.tunnels.started(a) != 2 {
+		t.Errorf("restored %+v after %d tunnels", got, e.tunnels.started(a))
+	}
+	status, _ := e.d.Status(context.Background(), testProject)
+	if len(status.Networks) != 1 || !status.Running || !status.DesiredUp || !status.Enrolled || !status.CredentialConfigured ||
+		status.Connector == nil || *status.Connector != *up.Connector ||
+		status.Authentication == nil || *status.Authentication != (localapi.Authentication{Kind: "oidc", Session: "me@example.com"}) {
+		t.Errorf("restored project %+v", status)
+	}
+	if cfg := e.lastConfig(); cfg.Connector != "laptop" || cfg.Session != "me@example.com" || cfg.HelperPath != "/usr/bin/datumctl" || cfg.APIEndpoint != "https://api.example.com" {
+		t.Errorf("resolver rebuilt from %+v", cfg)
+	}
+
+	// A project left down stays down across a restart and keeps its
+	// networks.
+	if _, err := e.d.Down(context.Background(), testProject); err != nil {
+		t.Fatal(err)
+	}
+	e.d.Close()
+	e.start()
+	status, _ = e.d.Status(context.Background(), testProject)
+	want := localapi.Network{Network: "net-a", Project: testProject, InterfaceName: a, DesiredAttached: true, State: localapi.StateInactive}
+	if status.Running || status.DesiredUp || len(status.Networks) != 1 || !sameNetwork(status.Networks[0], want) || status.Connector == nil {
+		t.Errorf("down project after restart %+v", status)
+	}
+	if e.tunnels.started(a) != 2 {
+		t.Error("a project that is down attached a network")
+	}
+	// Up brings the saved networks back with the saved login.
+	if _, err := e.d.Up(context.Background(), localapi.UpRequest{Project: testProject, Auth: "stored"}); err != nil {
+		t.Fatal(err)
+	}
+	e.waitState("net-a", localapi.StateConnected)
+}
+
+func TestDownStopsEverythingAndKeepsTheNetworks(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	a, b := e.network(testPlan("net-a", 1)), e.network(testPlan("net-b", 2))
+	e.join("net-a")
+	e.join("net-b")
+	status, err := e.d.Down(context.Background(), testProject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Running || status.DesiredUp || len(status.Networks) != 2 {
+		t.Fatalf("status after down %+v", status)
+	}
+	for _, n := range status.Networks {
+		if n.Running || n.Connected || !n.DesiredAttached || n.State != localapi.StateInactive {
+			t.Errorf("network after down %+v", n)
+		}
+	}
+	if e.helper.session(a) != nil || e.helper.session(b) != nil {
+		t.Error("down left a helper session open")
+	}
+}
+
+func TestLeaveCleansUp(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	a, b := e.network(testPlan("net-a", 1)), e.network(testPlan("net-b", 2))
+	e.join("net-a")
+	e.join("net-b")
+
+	result, err := e.d.Leave(context.Background(), testProject, "net-a")
+	if err != nil || result.BindingRemoved || !result.IntentCleared {
+		t.Fatalf("Leave: %+v, %v", result, err)
+	}
+	// Leave returns once the host holds nothing of the network.
+	calls := e.helper.calls()
+	if clear, closed := slices.Index(calls, "clear "+a), slices.Index(calls, "close "+a); clear < 0 || closed < clear || e.helper.session(a) != nil {
+		t.Errorf("helper calls %q", calls)
+	}
+	if got := e.status("net-a"); got.Network != "" {
+		t.Errorf("a left network is still in the status: %+v", got)
+	}
+	if e.status("net-b").State != localapi.StateConnected || e.helper.session(b) == nil {
+		t.Error("leaving one network disturbed the other")
+	}
+	saved, err := os.ReadFile(filepath.Join(e.dir, "daemon", "connectd.json"))
+	if err != nil || strings.Contains(string(saved), "net-a") || !strings.Contains(string(saved), "net-b") {
+		t.Errorf("state file after leave: %s (%v)", saved, err)
+	}
+	// Leaving again, or a network never joined, is not an error.
+	if result, err := e.d.Leave(context.Background(), testProject, "net-a"); err != nil || result.IntentCleared || result.BindingRemoved {
+		t.Errorf("second Leave: %+v, %v", result, err)
+	}
+}
+
+func TestStatusShapes(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	if status, err := e.d.Status(ctx, "unknown"); err != nil || status.Networks != nil || status.Running || status.Connector != nil {
+		t.Errorf("unknown project %+v, %v", status, err)
+	}
+	e.up()
+	plan := testPlan("net-a", 1)
+	plan.AllowedRoutes = prefixes("fd20:0:1::/48", "fd53::53/128")
+	plan.DNS = &binding.DNS{Resolver: netip.MustParseAddr("fd53::53"), Domains: []string{"datum.internal"}}
+	a := e.network(plan)
+
+	// Attaching: the tunnel has not come up yet.
+	hold := make(chan struct{})
+	e.tunnels.setHold(a, hold)
+	e.d.joinWait = 1 // answer at once with the attachment still connecting
+	attaching := e.join("net-a")
+	want := localapi.Network{
+		Network: "net-a", Project: testProject, BindingName: plan.Binding, GatewayResource: "gw-1",
+		Authority: plan.Authority, InterfaceName: a, MTU: 1280,
+		DesiredAttached: true, Running: true, State: localapi.StateReconnecting,
+	}
+	if !sameNetwork(attaching, want) || attaching.Resolver != nil {
+		t.Errorf("attaching\n got %+v\nwant %+v", attaching, want)
+	}
+
+	// Attached, with the helper's warning about DNS it could not set up.
+	e.helper.mu.Lock()
+	e.helper.warning = "hostdns: host DNS setup is not supported on this machine: no resolvectl; to use private DNS, configure the host's resolver by hand to send queries for datum.internal to [fd53::53]:53"
+	e.helper.mu.Unlock()
+	close(hold)
+	attached := e.waitState("net-a", localapi.StateConnected)
+	if !attached.Connected || attached.AssignedAddress != "fd20:0:1::6:0:1" || attached.Transport != "h3" ||
+		!slices.Equal(attached.Routes, []string{"fd20:0:1::/48", "fd53::53/128"}) ||
+		attached.Resolver == nil || *attached.Resolver != (localapi.Resolver{Host: "fd53::53/128", Suffix: "datum.internal"}) ||
+		len(attached.Warnings) != 1 || !strings.Contains(attached.Warnings[0], "configure the host's resolver by hand") ||
+		attached.LastError != "" {
+		t.Errorf("attached %+v", attached)
+	}
+
+	// Down with the last error: the tunnel ended and the retries fail.
+	e.tunnels.setHold(a, nil)
+	e.tunnels.advertise(a, netip.MustParsePrefix("fd99::/64"))
+	e.tunnels.fail(a, connect.ErrRevoked)
+	eventually(t, "the failure to show", func() bool { return e.status("net-a").LastErrorStage == stageApply })
+	down := e.status("net-a")
+	if down.State != localapi.StateReconnecting || down.Connected || !down.Running || down.AssignedAddress != "" ||
+		down.Routes != nil || down.Warnings != nil || down.Resolver != nil || down.LastError == "" {
+		t.Errorf("down %+v", down)
+	}
+
+	// Setup required: the approval is gone.
+	e.helper.revoke(a)
+	needs := e.waitState("net-a", localapi.StateApprovalRequired)
+	if needs.LastErrorStage != stageApproval || !strings.Contains(needs.LastError, "no administrator approval") || needs.Connected {
+		t.Errorf("setup required %+v", needs)
+	}
+
+	// Withdrawn, with the reason.
+	e.resolver.withdraw("net-a", binding.ErrStale)
+	withdrawn := e.waitState("net-a", localapi.StateInactive)
+	if withdrawn.Running || withdrawn.LastErrorStage != stageBinding || !strings.Contains(withdrawn.LastError, "could not be re-read") {
+		t.Errorf("withdrawn %+v", withdrawn)
+	}
+}
+
+func TestSetup(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	if _, err := e.d.Setup(ctx, testProject, "net-a"); apiCode(err) != localapi.CodeProjectNotConfigured {
+		t.Errorf("Setup before up: %v", err)
+	}
+	e.up()
+	if _, err := e.d.Setup(ctx, testProject, "net-a"); apiCode(err) != localapi.CodeNetworkNotFound {
+		t.Errorf("Setup without a binding: %v", err)
+	}
+	plan := testPlan("net-a", 1)
+	plan.AllowedRoutes = prefixes("fd20:0:1::/48", "fd53::53/128")
+	plan.DNS = &binding.DNS{Resolver: netip.MustParseAddr("fd53::53"), Domains: []string{"datum.internal"}}
+	e.resolver.set(plan)
+	iface := InterfaceName(testProject, "net-a")
+
+	got, err := e.d.Setup(ctx, testProject, "net-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Network != "net-a" || got.GatewayResource != "gw-1" || got.ApprovalAction != localapi.ActionAdd ||
+		got.HelperSocket != "/var/lib/datum-connect-network-1000/connectd.sock" || got.HelperConfig.AllowedUID != testUID ||
+		!got.HelperConfig.ManagedPolicy.ClientOnly || got.HelperConfig.ManagedPolicy.InterfacePrefix != "dc" {
+		t.Errorf("plan %+v", got)
+	}
+	display := localapi.InterfaceApproval{
+		InterfaceName: iface, AssignedAddress: plan.AllowedAddress, PeerAddress: netip.MustParsePrefix("fc00::1/128"),
+		MTU: 1280, Routes: plan.AllowedRoutes,
+	}
+	if got.Approval.InterfaceName != display.InterfaceName || got.Approval.AssignedAddress != display.AssignedAddress ||
+		got.Approval.PeerAddress != display.PeerAddress || got.Approval.MTU != display.MTU ||
+		!slices.Equal(got.Approval.Routes, display.Routes) || len(got.Approval.AdvertiseRoutes) != 0 {
+		t.Errorf("displayed approval %+v", got.Approval)
+	}
+
+	// The helper approval is a document `connect-network-helper approve`
+	// accepts, and it states exactly the plan.
+	const document = `{"version":1,"allowed_uid":1000,"networks":[{"interface_name":"dcf94d11d731",` +
+		`"address_prefixes":["fd20:0:1::6:0:0/96"],"routes":["fd20:0:1::/48","fd53::53/128"],"mtu":1280,` +
+		`"dns":{"resolver":"fd53::53","domains":["datum.internal"]}}]}`
+	if string(got.HelperApproval) != document {
+		t.Errorf("helper approval\n got %s\nwant %s", got.HelperApproval, document)
+	}
+	approved, err := helper.ParseConfig(got.HelperApproval)
+	if err != nil {
+		t.Fatalf("the helper refuses the approval document: %v", err)
+	}
+
+	tests := []struct {
+		name    string
+		held    func(a helper.Approval) *helper.Approval
+		inspect error
+		action  string
+		changes []string
+	}{
+		{name: "helper unreachable", inspect: errors.New("no such file"), action: localapi.ActionInstall},
+		{name: "helper of another protocol", inspect: helper.ErrVersion, action: localapi.ActionUpgrade},
+		{name: "exactly this approval", held: func(a helper.Approval) *helper.Approval { return &a }, action: localapi.ActionUnchanged},
+		{name: "a wider approval", held: func(a helper.Approval) *helper.Approval {
+			a.AddressPrefixes, a.Routes, a.MTU = prefixes("fd20::/32"), prefixes("fd20::/32", "fd53::/64"), 1400
+			return &a
+		}, action: localapi.ActionUnchanged},
+		{name: "no DNS approved", held: func(a helper.Approval) *helper.Approval { a.DNS = nil; return &a },
+			action: localapi.ActionReplace, changes: []string{"private DNS"}},
+		{name: "other routes and address", held: func(a helper.Approval) *helper.Approval {
+			a.AddressPrefixes, a.Routes, a.DNS = prefixes("fd20:0:2::6:0:0/96"), prefixes("fd20:0:1::/48"), nil
+			return &a
+		}, action: localapi.ActionReplace, changes: []string{"local address", "routes", "private DNS"}},
+	}
+	for _, tt := range tests {
+		e.helper.revoke(iface)
+		e.helper.inspectErr = tt.inspect
+		if tt.held != nil {
+			e.helper.approve(*tt.held(approved.Networks[0]))
+		}
+		got, err := e.d.Setup(ctx, testProject, "net-a")
+		if err != nil || got.ApprovalAction != tt.action || !slices.Equal(got.ApprovalChanges, tt.changes) {
+			t.Errorf("%s: action %q changes %q (%v), want %q %q", tt.name, got.ApprovalAction, got.ApprovalChanges, err, tt.action, tt.changes)
+		}
+	}
+	e.helper.inspectErr = nil
+
+	// An interactive join asks for the approved DNS to match the plan's. A
+	// script joins without it.
+	e.helper.revoke(iface)
+	without := approved.Networks[0]
+	without.DNS = nil
+	e.helper.approve(without)
+	if _, err := e.d.Join(ctx, testProject, "net-a", true); apiCode(err) != localapi.CodeNetworkSetupRequired {
+		t.Errorf("interactive join without the DNS approval: %v", err)
+	}
+	if joined, err := e.d.Join(ctx, testProject, "net-a", false); err != nil || joined.State != localapi.StateConnected {
+		t.Errorf("scripted join without the DNS approval: %+v, %v", joined, err)
+	}
+
+	// A plan the helper could never approve says so instead of a plan.
+	public := testPlan("net-c", 3)
+	public.AllowedRoutes = prefixes("2001:db8::/32")
+	e.resolver.set(public)
+	var api *localapi.Error
+	if _, err := e.d.Setup(ctx, testProject, "net-c"); !errors.As(err, &api) || api.Status != http.StatusBadRequest || !strings.Contains(api.Message, "unique local") {
+		t.Errorf("Setup of a plan with a public route: %v", err)
+	}
+}
+
+func TestOneSessionPerGateway(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	a := e.network(testPlan("net-a", 1))
+	shared := testPlan("net-b", 2)
+	shared.Authority = "gw-1.connect.example.com"
+	b := e.network(shared)
+	e.join("net-a")
+
+	_, err := e.d.Join(context.Background(), testProject, "net-b", false)
+	var api *localapi.Error
+	if !errors.As(err, &api) || !strings.Contains(api.Message, "one session per Connector") || !strings.Contains(api.Message, "proj/net-a") {
+		t.Fatalf("Join on a gateway already in use: %v", err)
+	}
+	if e.helper.opened(b) != 0 || e.tunnels.started(b) != 0 || e.status("net-a").State != localapi.StateConnected {
+		t.Error("the second network reached the helper or disturbed the first")
+	}
+	// Leaving the first frees the gateway for the second.
+	if _, err := e.d.Leave(context.Background(), testProject, "net-a"); err != nil {
+		t.Fatal(err)
+	}
+	if joined := e.join("net-b"); joined.State != localapi.StateConnected || e.helper.session(a) != nil {
+		t.Errorf("join after the gateway was freed: %+v", joined)
+	}
+}
+
+func TestUp(t *testing.T) {
+	ctx := context.Background()
+	t.Run("request fields", func(t *testing.T) {
+		e := newEnv(t)
+		tests := []struct {
+			name    string
+			request localapi.UpRequest
+			code    string
+			status  int
+		}{
+			{"no login at all", localapi.UpRequest{Project: testProject, Auth: "auto"}, localapi.CodeCredentialsRequired, http.StatusBadRequest},
+			{"stored without a saved login", localapi.UpRequest{Project: testProject, Auth: "stored", Session: testSession}, localapi.CodeCredentialsRequired, http.StatusBadRequest},
+			{"oidc without a session", localapi.UpRequest{Project: testProject, Auth: "oidc"}, localapi.CodeCredentialsRequired, http.StatusBadRequest},
+			{"credentials file", localapi.UpRequest{Project: testProject, Auth: "auto", CredentialsFile: "/etc/sa.json"}, localapi.CodeNotSupported, http.StatusNotImplemented},
+			{"session the resolver refuses", localapi.UpRequest{Project: testProject, Auth: "auto", Session: &localapi.DatumctlSession{Session: "s", APIEndpoint: "https://api.example.com"}}, "", http.StatusBadRequest},
+		}
+		for _, tt := range tests {
+			_, err := e.d.Up(ctx, tt.request)
+			var api *localapi.Error
+			if !errors.As(err, &api) || api.Code != tt.code || api.Status != tt.status {
+				t.Errorf("%s: %v, want code %q status %d", tt.name, err, tt.code, tt.status)
+			}
+		}
+		if status, _ := e.d.Status(ctx, testProject); status.Running || status.DesiredUp {
+			t.Errorf("a refused up connected the project: %+v", status)
+		}
+	})
+
+	t.Run("default name, saved login and override", func(t *testing.T) {
+		e := newEnv(t)
+		status, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", NameHint: "hostname", Session: testSession})
+		if err != nil {
+			t.Fatal(err)
+		}
+		key, err := hex.DecodeString(status.Connector.PublicKey)
+		if err != nil || len(key) != ed25519.PublicKeySize {
+			t.Fatalf("public key %q", status.Connector.PublicKey)
+		}
+		if want := binding.ConnectorName(key); status.Connector.Name != want || e.lastConfig().Connector != want {
+			t.Errorf("Connector %q, resolver for %q, want the key's name %q", status.Connector.Name, e.lastConfig().Connector, want)
+		}
+		if !status.Running || !status.DesiredUp || !status.Enrolled || !status.CredentialConfigured {
+			t.Errorf("status %+v", status)
+		}
+
+		// auto keeps the saved login even when the caller offers another.
+		other := &localapi.DatumctlSession{HelperPath: "/usr/bin/datumctl", Session: "other@example.com", APIEndpoint: "https://api.example.com"}
+		status, err = e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", Session: other})
+		if err != nil || status.Authentication.Session != "me@example.com" {
+			t.Errorf("auto with a saved login: %+v, %v", status.Authentication, err)
+		}
+		// oidc replaces it, and a name replaces the derived one.
+		status, err = e.d.Up(ctx, localapi.UpRequest{Project: testProject, Name: "laptop", Auth: "oidc", Session: other})
+		if err != nil || status.Authentication.Session != "other@example.com" || status.Connector.Name != "laptop" ||
+			status.Connector.PublicKey != hex.EncodeToString(key) {
+			t.Errorf("oidc with a name: %+v %+v, %v", status.Authentication, status.Connector, err)
+		}
+		if cfg := e.lastConfig(); cfg.Connector != "laptop" || cfg.Session != "other@example.com" {
+			t.Errorf("resolver built from %+v", cfg)
+		}
+	})
+
+	t.Run("a device the Rust daemon enrolled keeps its identity", func(t *testing.T) {
+		dir := t.TempDir()
+		seed := make([]byte, ed25519.SeedSize)
+		for i := range seed {
+			seed[i] = byte(i)
+		}
+		projectDir := filepath.Join(dir, "daemon", "projects", testProject)
+		if err := os.MkdirAll(projectDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		keyFile := filepath.Join(projectDir, "connector.key")
+		if err := os.WriteFile(keyFile, seed, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rust := `{"version":1,"projects":{"proj":{"desired_up":true,"connector":{"name":"scot-laptop","uid":"u","public_key":"k"},"managed_networks":{}}},"tokens":[],"audit":[]}`
+		if err := os.WriteFile(filepath.Join(dir, "daemon", "state.json"), []byte(rust), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		e := &env{t: t, dir: dir, resolver: newFakeResolver(), helper: newFakeHelper(), tunnels: newFakeTunnels()}
+		e.start()
+		status, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", Session: testSession})
+		if err != nil {
+			t.Fatal(err)
+		}
+		public := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+		if status.Connector.Name != "scot-laptop" || status.Connector.PublicKey != hex.EncodeToString(public) {
+			t.Errorf("Connector %+v", status.Connector)
+		}
+		if got, _ := os.ReadFile(filepath.Join(dir, "daemon", "state.json")); string(got) != rust {
+			t.Error("the Rust daemon's state file was changed")
+		}
+		if runtime.GOOS != "windows" {
+			if info, _ := os.Stat(keyFile); info.Mode().Perm() != 0o600 {
+				t.Errorf("key file mode %v, want 0600", info.Mode().Perm())
+			}
+		}
+	})
+}
+
+func TestStateIsPrivateAndLocked(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	e.network(testPlan("net-a", 1))
+	e.join("net-a")
+	if runtime.GOOS == "windows" {
+		t.Skip("modes and advisory locks are Unix's")
+	}
+	for path, want := range map[string]os.FileMode{
+		"daemon":                             0o700,
+		"daemon/connectd.json":               0o600,
+		"daemon/.lock":                       0o600,
+		"daemon/projects/proj":               0o700,
+		"daemon/projects/proj/connector.key": 0o600,
+	} {
+		info, err := os.Stat(filepath.Join(e.dir, path))
+		if err != nil || info.Mode().Perm() != want {
+			t.Errorf("%s: mode %v, want %v (%v)", path, info.Mode().Perm(), want, err)
+		}
+	}
+	// The state file names the login session and holds no secret.
+	saved, _ := os.ReadFile(filepath.Join(e.dir, "daemon", "connectd.json"))
+	key, _ := os.ReadFile(filepath.Join(e.dir, "daemon", "projects", "proj", "connector.key"))
+	if len(key) != ed25519.SeedSize || strings.Contains(string(saved), hex.EncodeToString(key)) || !strings.Contains(string(saved), `"session": "me@example.com"`) {
+		t.Errorf("state file: %s", saved)
+	}
+	// A second daemon on the same directory is refused.
+	if _, err := New(Options{StateDir: e.dir, Helper: e.helper}); err == nil || !strings.Contains(err.Error(), "another daemon") {
+		t.Errorf("second daemon on the state directory: %v", err)
+	}
+	if _, err := New(Options{StateDir: "relative"}); err == nil {
+		t.Error("a relative state directory was accepted")
+	}
+}

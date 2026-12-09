@@ -1,12 +1,24 @@
 // Connectd is the Datum Connect daemon, built on the connect-go SDK. It
-// joins a project network through a managed gateway: it signs in with the
-// Connector's device key, keeps a CONNECT-IP tunnel up, and applies the
-// address and routes the gateway assigns to a TUN interface.
+// joins project networks through managed gateways.
 //
-// It needs Linux, root (or CAP_NET_ADMIN) and /dev/net/tun. The values come
-// from the ConnectNetworkBinding's status:
+//	connectd serve [flags]    run the daemon (the default)
+//	connectd tunnel [flags]   run one tunnel as root from flags, for debugging
 //
-//	connectd -key-file connector.key \
+// serve runs as an ordinary user. It serves the local API the `datumctl
+// connect` plugin drives, holds the Connector key, reads the project's
+// bindings from the Datum API with the user's datumctl login session, and
+// keeps every joined network attached. It changes nothing on the host
+// itself: the root helper, connect-network-helper, creates each TUN
+// interface and applies the address, routes and DNS an administrator
+// approved.
+//
+//	connectd serve -state-dir ~/.local/state/datumctl/connect/daemon -port 47780
+//
+// tunnel is the daemon's first form, kept for debugging a gateway without
+// the control plane or the helper. It needs Linux, root (or CAP_NET_ADMIN)
+// and /dev/net/tun, and takes everything from flags:
+//
+//	connectd tunnel -key-file connector.key \
 //	  -authority gw-example.connect.datum.net -vpc ns-example/default-us-central-1 \
 //	  -allow-address fd20:0:4c::6:0:0/96 -allow-route fd20:0:4c::/48
 package main
@@ -19,6 +31,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -29,22 +42,122 @@ import (
 	"go.datum.net/connect-go"
 	"go.datum.net/connect-go/masque"
 
+	"go.datum.net/connect-daemon/internal/daemon"
+	"go.datum.net/connect-daemon/internal/localapi"
 	"go.datum.net/connect-daemon/internal/tunnel"
 )
 
 // Exit codes.
 const (
-	exitRun          = 1 // the tunnel or the network setup failed
+	exitRun          = 1 // the daemon, the tunnel or the network setup failed
 	exitConfig       = 2 // bad flags or configuration
-	exitRevoked      = 3 // the gateway keeps refusing the Connector key
-	exitReplaced     = 4 // another session took over the Connector
-	exitIncompatible = 5 // the gateway does not support the SDK's contract version
+	exitRevoked      = 3 // tunnel: the gateway keeps refusing the Connector key
+	exitReplaced     = 4 // tunnel: another session took over the Connector
+	exitIncompatible = 5 // tunnel: the gateway does not support the SDK's contract version
 )
 
 func main() { os.Exit(run(os.Args[1:])) }
 
+// run picks the mode. No subcommand means serve, so the flags a service
+// manager passes work with or without the word.
 func run(args []string) int {
-	fs := flag.NewFlagSet("connectd", flag.ContinueOnError)
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		switch args[0] {
+		case "serve":
+			return runServe(args[1:])
+		case "tunnel":
+			return runTunnel(args[1:])
+		}
+		fmt.Fprintf(os.Stderr, "connectd: unknown command %q; the commands are serve and tunnel\n", args[0])
+		return exitConfig
+	}
+	return runServe(args)
+}
+
+// runServe is the daemon: the local API over the daemon core.
+func runServe(args []string) int {
+	fs := flag.NewFlagSet("connectd serve", flag.ContinueOnError)
+	var stateDir string
+	fs.StringVar(&stateDir, "state-dir", os.Getenv("DATUM_CONNECT_DIR"),
+		"private state directory (default: datumctl/connect/daemon under the user's state directory)")
+	// The plugin's service definition passes the Rust daemon's flag names.
+	fs.StringVar(&stateDir, "repo", stateDir, "alias of -state-dir")
+	port := fs.Uint("port", localapi.DefaultPort, "loopback TCP port of the local API")
+	helperSocket := fs.String("helper-socket", "", "the root network helper's socket (default: connectd.sock in /var/lib/datum-connect-network-UID)")
+	logFile := fs.String("log-file", "", "also append the log to this file")
+	debug := fs.Bool("debug", false, "log at debug level")
+	if err := fs.Parse(args); err != nil {
+		return exitConfig
+	}
+	if fs.NArg() != 0 {
+		return usage(fs, fmt.Errorf("unexpected argument %q", fs.Arg(0)))
+	}
+	if *port == 0 || *port > 65535 {
+		return usage(fs, errors.New("-port must be between 1 and 65535"))
+	}
+	if os.Geteuid() == 0 {
+		return usage(fs, errors.New("serve must run as the user whose datumctl login it uses, not as root; the root half is connect-network-helper"))
+	}
+	if stateDir == "" {
+		var err error
+		if stateDir, err = daemon.DefaultStateDir(); err != nil {
+			return usage(fs, err)
+		}
+	}
+
+	var out io.Writer = os.Stderr
+	if *logFile != "" {
+		file, err := os.OpenFile(*logFile, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+		if err != nil {
+			return usage(fs, fmt.Errorf("open -log-file: %w", err))
+		}
+		defer file.Close()
+		out = io.MultiWriter(os.Stderr, file)
+	}
+	level := slog.LevelInfo
+	if *debug {
+		level = slog.LevelDebug
+	}
+	log := slog.New(slog.NewJSONHandler(out, &slog.HandlerOptions{Level: level}))
+
+	core, err := daemon.New(daemon.Options{StateDir: stateDir, HelperSocket: *helperSocket, Logger: log})
+	if err != nil {
+		log.Error("cannot open the state directory", "err", err)
+		return exitRun
+	}
+	defer core.Close()
+	token, err := localapi.LoadOrCreateSetupToken(stateDir)
+	if err != nil {
+		log.Error("cannot prepare the setup token", "err", err)
+		return exitRun
+	}
+	handler, err := localapi.NewHandler(core, localapi.Options{Token: token, Logger: log})
+	if err != nil {
+		log.Error("cannot build the local API", "err", err)
+		return exitRun
+	}
+	listener, err := localapi.Listen(uint16(*port))
+	if err != nil {
+		log.Error("cannot bind the local API", "err", err)
+		return exitRun
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	core.Start(ctx)
+	log.Info("daemon ready", "api", listener.Addr().String(), "state_dir", stateDir,
+		"setup_token_file", localapi.SetupTokenPath(stateDir))
+	if err := localapi.Serve(ctx, listener, handler); err != nil {
+		log.Error("stopped", "err", err)
+		return exitRun
+	}
+	log.Info("stopping; removing every attached network")
+	return 0
+}
+
+// runTunnel runs one tunnel as root from flags alone.
+func runTunnel(args []string) int {
+	fs := flag.NewFlagSet("connectd tunnel", flag.ContinueOnError)
 	keyFile := fs.String("key-file", "", "file holding the Connector's Ed25519 device key: 32 raw bytes or 64 hex digits")
 	authority := fs.String("authority", "", "gateway authority, from the binding's status")
 	endpoint := fs.String("endpoint", "", "host:port to dial (default: the authority on port 443)")
@@ -92,7 +205,7 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	err = tunnel.Run(ctx, cfg)
+	err = tunnel.RunRoot(ctx, cfg)
 	switch {
 	case err == nil:
 		return 0

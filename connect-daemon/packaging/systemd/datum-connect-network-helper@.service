@@ -48,6 +48,12 @@ PrivateNetwork=no
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET
 IPAddressDeny=any
 
+# When an approval has DNS, the helper runs resolvectl to set split DNS on
+# the interface. resolvectl reaches systemd-resolved over the system D-Bus
+# socket, which is AF_UNIX and so allowed above, and reads /etc/resolv.conf.
+# On a host without systemd-resolved the helper changes no DNS and the
+# daemon's status says what to configure by hand.
+
 # /dev/net/tun and nothing else. PrivateDevices would hide it.
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw

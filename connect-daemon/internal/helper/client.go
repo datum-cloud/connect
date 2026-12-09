@@ -169,6 +169,10 @@ type Session struct {
 	done    chan struct{} // closed when read returns
 	err     error         // why read stopped; set before done closes
 
+	// warning is what the helper said beside the last successful Apply.
+	warnMu  sync.Mutex
+	warning string
+
 	hangUpOnce sync.Once
 	closeOnce  sync.Once
 	closeErr   error
@@ -189,17 +193,35 @@ func (s *Session) MTU() int { return s.mtu }
 func (s *Session) Done() <-chan struct{} { return s.done }
 
 // Apply asks the helper to give the interface the network's address, routes
-// and MTU. The error wraps ErrRefused when the network is outside the
-// approval.
+// and MTU, and to set up the private DNS the approval allows. The error
+// wraps ErrRefused when the network is outside the approval. A network that
+// is applied without its DNS is a success; Warning then says why.
 func (s *Session) Apply(nw connect.Network) error {
-	return s.request(Request{Op: OpApply, Network: wireNetwork(nw)})
+	warning, err := s.request(Request{Op: OpApply, Network: wireNetwork(nw)})
+	s.warnMu.Lock()
+	s.warning = warning
+	s.warnMu.Unlock()
+	return err
+}
+
+// Warning is what the helper reported beside the last Apply that succeeded:
+// why the approved private DNS is not set up, with what to configure by
+// hand. It is empty when there was nothing to report, and after Clear.
+func (s *Session) Warning() string {
+	s.warnMu.Lock()
+	defer s.warnMu.Unlock()
+	return s.warning
 }
 
 // Clear asks the helper to remove the network last applied. The helper
 // clears what it recorded and ignores the argument, which is there to fit
 // the tunnel supervisor's host.
 func (s *Session) Clear(connect.Network) error {
-	return s.request(Request{Op: OpClear})
+	_, err := s.request(Request{Op: OpClear})
+	s.warnMu.Lock()
+	s.warning = ""
+	s.warnMu.Unlock()
+	return err
 }
 
 // Close ends the session. The helper clears the network and deletes the
@@ -243,25 +265,30 @@ func (s *Session) read() {
 	}
 }
 
-func (s *Session) request(req Request) error {
+// request sends one request and returns the warning and the error of its
+// reply.
+func (s *Session) request(req Request) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	req.Version = Version
 	s.conn.SetWriteDeadline(time.Now().Add(requestTimeout))
 	if err := writeFrame(s.conn, req); err != nil {
 		s.hangUp()
-		return err
+		return "", err
 	}
 	timeout := time.NewTimer(requestTimeout)
 	defer timeout.Stop()
 	select {
 	case resp := <-s.replies:
-		return resp.err()
+		if err := resp.err(); err != nil {
+			return "", err
+		}
+		return resp.Warning, nil
 	case <-s.done:
-		return fmt.Errorf("helper: the network helper closed the session: %w", s.err)
+		return "", fmt.Errorf("helper: the network helper closed the session: %w", s.err)
 	case <-timeout.C:
 		// The reply may still come, and would answer the wrong request.
 		s.hangUp()
-		return errors.New("helper: the network helper did not answer")
+		return "", errors.New("helper: the network helper did not answer")
 	}
 }

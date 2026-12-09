@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ type fakeBackend struct {
 	ifaces   map[string]*fakeInterface
 	policies []netconfig.RoutePolicy
 	applyErr error
+	dnsErr   error
 	events   chan string
 }
 
@@ -88,6 +90,19 @@ func (b *fakeBackend) Apply(name string, nw connect.Network, policy netconfig.Ro
 
 func (b *fakeBackend) Clear(name string, nw connect.Network) error {
 	b.record("clear %s %s", name, nw.Address)
+	return nil
+}
+
+func (b *fakeBackend) ApplyDNS(_ context.Context, name string, dns DNS) error {
+	b.mu.Lock()
+	err := b.dnsErr
+	b.mu.Unlock()
+	b.record("dns %s %s %s", name, dns.Resolver, strings.Join(dns.Domains, ","))
+	return err
+}
+
+func (b *fakeBackend) ClearDNS(_ context.Context, name string) error {
+	b.record("cleardns %s", name)
 	return nil
 }
 
@@ -664,13 +679,13 @@ func TestSessionsMayNotOverlap(t *testing.T) {
 func TestMalformedRequestEndsTheSession(t *testing.T) {
 	bad := map[string][]byte{
 		"not JSON":         frame("delete everything"),
-		"unknown field":    frame(`{"version":1,"op":"clear","approve":{"interface_name":"eth0"}}`),
-		"unknown op":       frame(`{"version":1,"op":"approve"}`),
-		"wrong version":    frame(`{"version":2,"op":"clear"}`),
+		"unknown field":    frame(`{"version":2,"op":"clear","approve":{"interface_name":"eth0"}}`),
+		"unknown op":       frame(`{"version":2,"op":"approve"}`),
+		"wrong version":    frame(`{"version":1,"op":"clear"}`),
 		"oversized":        {0x7f, 0xff, 0xff, 0xff},
-		"apply and an fd":  frame(`{"version":1,"op":"apply","interface":"eth0","network":{"address":"fd20:0:4c::6:0:1"}}`),
-		"two JSON values":  frame(`{"version":1,"op":"clear"}{"version":1,"op":"clear"}`),
-		"route as garbage": frame(`{"version":1,"op":"apply","network":{"address":"fd20:0:4c::6:0:1","routes":["::/0;rm"]}}`),
+		"apply and an fd":  frame(`{"version":2,"op":"apply","interface":"eth0","network":{"address":"fd20:0:4c::6:0:1"}}`),
+		"two JSON values":  frame(`{"version":2,"op":"clear"}{"version":2,"op":"clear"}`),
+		"route as garbage": frame(`{"version":2,"op":"apply","network":{"address":"fd20:0:4c::6:0:1","routes":["::/0;rm"]}}`),
 	}
 	for name, in := range bad {
 		t.Run(name, func(t *testing.T) {

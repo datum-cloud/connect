@@ -37,22 +37,28 @@ const (
 var managedInterface = regexp.MustCompile(`^dc[0-9a-f]{10}$`)
 
 // Interface is the IPv4 interface of a site router: what the daemon asks
-// the root helper to open, and so what an administrator approves.
+// the root helper to open, and so what an administrator approves. Both
+// features use it. Connections from the project network to hosts behind
+// the Connector leave it from the peer address toward Local. Connections
+// from hosts in Local to other sites enter it toward Routes.
 type Interface struct {
 	// Name is the attachment's interface name with ds in place of dc, so
 	// the two are easy to pair.
 	Name string
 	// Address and Peer are the tunnel endpoints, always InterfaceAddress
-	// and InterfacePeer.
+	// and InterfacePeer. The kernel holds Address. The daemon sends from
+	// Peer.
 	Address netip.Prefix
 	Peer    netip.Prefix
 	// MTU is the attachment's MTU less 20 bytes.
 	MTU int
 	// Routes are the other sites' networks, which the interface carries.
 	// They are every network the operator permits sending to. Packets go
-	// only to those another Connector advertises.
+	// only to those another Connector advertises. It is empty when the
+	// machine only forwards to its own networks.
 	Routes []netip.Prefix
-	// Local are this site's networks, whose hosts send through it.
+	// Local are this site's networks: the hosts the project network may
+	// reach, and the hosts that may send to other sites.
 	Local []netip.Prefix
 }
 
@@ -89,11 +95,12 @@ func lastAddress(network netip.Prefix) netip.Addr {
 
 // Validate accepts only the IPv4 interface of a site router that belongs to
 // the attachment interface named attachment, whose MTU is mtu: its name, the
-// tunnel addresses, an MTU that fits the attachment's, and IPv4 networks on
-// both sides that are masked, unicast, forwardable, no wider than a /8, at
-// most 32 together, and overlap neither each other nor the tunnel
-// addresses. These are the plugin's and the helper's rules together, so an
-// Interface that passes is one the helper opens.
+// tunnel addresses, an MTU that fits the attachment's, at least one network
+// of this site, and IPv4 networks that are masked, unicast, forwardable, no
+// wider than a /8, at most 32 together, and overlap neither each other nor
+// the tunnel addresses. These are the Rust plugin's and helper's rules
+// together, except that the other sites' list may be empty: forwarding to
+// this site's own networks needs the interface too.
 func (i Interface) Validate(attachment string, mtu int) error {
 	if !managedInterface.MatchString(attachment) {
 		return fmt.Errorf("site: attachment interface %q is not dc and ten hex digits", attachment)
@@ -107,8 +114,8 @@ func (i Interface) Validate(attachment string, mtu int) error {
 	if mtu < minAttachmentMTU || mtu > maxAttachmentMTU || i.MTU != InterfaceMTU(mtu) {
 		return fmt.Errorf("site: interface MTU %d does not fit an attachment MTU of %d (1280 to 1500, less 20)", i.MTU, mtu)
 	}
-	if len(i.Routes) == 0 || len(i.Local) == 0 {
-		return errors.New("site: the interface needs a network on each side")
+	if len(i.Local) == 0 {
+		return errors.New("site: the interface needs a network of this site")
 	}
 	if len(i.Routes)+len(i.Local) > MaxInterfaceNetworks {
 		return fmt.Errorf("site: the interface names more than %d networks", MaxInterfaceNetworks)
@@ -133,32 +140,64 @@ func (i Interface) Validate(attachment string, mtu int) error {
 // Permits reports whether an IPv4 packet may cross the interface: read from
 // it (sending true) or written to it (sending false). It is the helper's
 // anti-spoofing rule. The packet must be whole, without options or
-// fragments, with time to live left, and TCP, UDP or an ICMP echo. Its end
-// on this site must be inside Local, and its other end inside Routes and not
-// the interface's own address.
+// fragments, with time to live left. Exactly these shapes pass:
+//
+//   - Written: from Peer to a host in Local, as TCP, UDP, an ICMP echo
+//     request, or an ICMP destination unreachable or time exceeded error.
+//     These are the project network's connections to this site.
+//   - Read: to Peer, as TCP, UDP or an ICMP echo reply from a host in
+//     Local, or as one of those ICMP errors from any unicast address,
+//     since a router on the way may report it. These are the answers.
+//   - Read: from a host in Local to a host in Routes, as TCP, UDP or an
+//     ICMP echo. Written: the reverse. These are this site's connections
+//     to other sites.
 func (i Interface) Permits(packet []byte, sending bool) bool {
 	if len(packet) < ipv4Header || packet[0] != 0x45 ||
-		int(packet[2])<<8|int(packet[3]) != len(packet) ||
-		(uint16(packet[6])<<8|uint16(packet[7]))&0xbfff != 0 ||
+		int(word(packet[2:])) != len(packet) ||
+		word(packet[6:])&0xbfff != 0 ||
 		packet[8] == 0 {
 		return false
 	}
+	echo, request, failure := false, false, false
 	switch packet[9] {
 	case protoTCP, protoUDP:
 	case protoICMP:
-		if len(packet) < 28 || (packet[20] != 0 && packet[20] != 8) {
+		if len(packet) < ipv4Header+8 {
+			return false
+		}
+		switch packet[ipv4Header] {
+		case icmp4EchoRequest:
+			echo, request = true, true
+		case icmp4EchoReply:
+			echo = true
+		case icmp4Unreachable, icmp4TimeExceeded:
+			failure = true
+		default:
 			return false
 		}
 	default:
 		return false
 	}
-	local := netip.AddrFrom4([4]byte(packet[12:16]))
-	remote := netip.AddrFrom4([4]byte(packet[16:20]))
-	if !sending {
-		local, remote = remote, local
-	}
+	source := netip.AddrFrom4([4]byte(packet[12:16]))
+	destination := netip.AddrFrom4([4]byte(packet[16:20]))
 	contains := func(networks []netip.Prefix, address netip.Addr) bool {
 		return slices.ContainsFunc(networks, func(network netip.Prefix) bool { return network.Contains(address) })
+	}
+	peer := i.Peer.Addr()
+	switch {
+	case !sending && source == peer:
+		return contains(i.Local, destination) && (!echo || request)
+	case sending && destination == peer:
+		if failure {
+			return unicastIPv4(source) && source != peer
+		}
+		return contains(i.Local, source) && (!echo || !request)
+	case source == peer || destination == peer || failure:
+		return false
+	}
+	local, remote := source, destination
+	if !sending {
+		local, remote = destination, source
 	}
 	return contains(i.Local, local) && contains(i.Routes, remote) && remote != i.Address.Addr()
 }
@@ -172,12 +211,33 @@ type Setup struct {
 	// Addresses are assigned to the link.
 	Addresses []netip.Prefix
 	// Routes are installed in the main table through the link, with no
-	// gateway.
+	// gateway. They are the other sites' networks and the peer address,
+	// which the kernel must route back into the link once it has undone
+	// its masquerade on an answer.
 	Routes []netip.Prefix
-	// Requires are kernel settings the site router depends on and Connect
-	// never changes. The machine's administrator sets them. A helper may
-	// read them to report what is missing.
-	Requires []Sysctl
+	// Sysctls are set on the link the setup creates, after it exists.
+	// They go away with the link, so there is nothing to restore.
+	Sysctls []Sysctl
+	// ForwardingFor are this site's networks. Every interface the main
+	// table routes one of them through must have
+	// net.ipv4.conf.<interface>.forwarding set to 1. The kernel decides
+	// by the interface a packet arrives on, so the link's own setting in
+	// Sysctls covers packets from the daemon toward the LAN, and these
+	// cover packets from the LAN: answers on their way back to the link
+	// after the masquerade is undone, and connections to other sites. A
+	// helper that sets one must put the old value back when it removes
+	// the setup. Setting net.ipv4.ip_forward to 1 instead covers every
+	// interface, and is wider than needed.
+	ForwardingFor []netip.Prefix
+	// Table is the name of the nftables table, of family ip, that holds
+	// every rule of the setup and nothing else.
+	Table string
+	// Ruleset is nftables text that creates Table. Load it in one
+	// transaction, as nft -f does. It fails if the table exists.
+	Ruleset string
+	// RulesetRemoval is nftables text that removes Table and so every
+	// rule of the setup at once.
+	RulesetRemoval string
 	// Filter is the Interface whose Permits rule every packet crossing the
 	// link must pass. A helper that relays packets applies it in both
 	// directions, and drops and counts a packet that fails rather than
@@ -199,19 +259,51 @@ type Sysctl struct {
 	Value string
 }
 
-// Setup returns the kernel state for the interface. Call Validate first.
+// Setup returns the kernel state for the interface. Call Validate first:
+// the names and networks go into the ruleset text as they are.
 //
-// The Rust helper installs no firewall or NAT rules and sets no sysctl, and
-// neither does this description: letting forwarded traffic through the
-// machine's firewall, turning on IPv4 forwarding, and routing the other
-// sites' networks to this machine from the LAN stay with the administrator.
+// The ruleset has three rules, and each matches only packets that arrived
+// on the link:
+//
+//   - Masquerade what the daemon sends from the peer address to this
+//     site's networks, so hosts answer the machine's own LAN address.
+//   - Drop what arrived on the link for the machine itself. Without it the
+//     project network could reach the machine's own services through its
+//     LAN address, past a firewall that trusts the LAN.
+//   - Drop what arrived on the link for anywhere but this site's networks,
+//     so the peer address never leaves the machine unmasqueraded and the
+//     link reaches nothing the administrator did not approve.
+//
+// It does not accept anything: a firewall that drops forwarded traffic
+// still has to let these packets through, which stays with the
+// administrator, as does routing the other sites' networks to this machine
+// from the LAN.
 func (i Interface) Setup() Setup {
+	table := "datum_connect_" + i.Name
+	local := make([]string, len(i.Local))
+	for n, network := range i.Local {
+		local[n] = network.String()
+	}
+	set := "{ " + strings.Join(local, ", ") + " }"
+	peer := i.Peer.Addr().String()
+	ruleset := fmt.Sprintf(`create table ip %[1]s
+add chain ip %[1]s postrouting { type nat hook postrouting priority 100; policy accept; }
+add rule ip %[1]s postrouting iifname "%[2]s" oifname != "%[2]s" ip saddr %[3]s ip daddr %[4]s masquerade
+add chain ip %[1]s input { type filter hook input priority 0; policy accept; }
+add rule ip %[1]s input iifname "%[2]s" drop
+add chain ip %[1]s forward { type filter hook forward priority 0; policy accept; }
+add rule ip %[1]s forward iifname "%[2]s" ip daddr != %[4]s drop
+`, table, i.Name, peer, set)
 	return Setup{
-		Link:      Link{Name: i.Name, MTU: i.MTU},
-		Addresses: []netip.Prefix{i.Address},
-		Routes:    slices.Clone(i.Routes),
-		Requires:  []Sysctl{{Key: "net.ipv4.ip_forward", Value: "1"}},
-		Filter:    i,
+		Link:           Link{Name: i.Name, MTU: i.MTU},
+		Addresses:      []netip.Prefix{i.Address},
+		Routes:         append(slices.Clone(i.Routes), i.Peer),
+		Sysctls:        []Sysctl{{Key: "net.ipv4.conf." + i.Name + ".forwarding", Value: "1"}},
+		ForwardingFor:  slices.Clone(i.Local),
+		Table:          table,
+		Ruleset:        ruleset,
+		RulesetRemoval: "delete table ip " + table + "\n",
+		Filter:         i,
 	}
 }
 

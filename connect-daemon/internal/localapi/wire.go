@@ -67,6 +67,7 @@ type wireNetwork struct {
 	State              string    `json:"state"`
 	Transport          string    `json:"transport"`
 	TransportType      string    `json:"transport_type"`
+	Warnings           []string  `json:"warnings,omitempty"`
 }
 
 // wirePlan is the managed setup plan of managed_network_setup in runtime.rs,
@@ -77,6 +78,7 @@ type wirePlan struct {
 	Binding         wireBinding       `json:"binding"`
 	GatewayLocation *string           `json:"gateway_location"`
 	GatewayResource *string           `json:"gateway_resource"`
+	HelperApproval  json.RawMessage   `json:"helper_approval,omitempty"`
 	HelperConfig    wireHelperConfig  `json:"helper_config"`
 	HelperSocket    string            `json:"helper_socket"`
 	ManagedApproval InterfaceApproval `json:"managed_approval"`
@@ -176,6 +178,7 @@ func networkBody(network Network) wireNetwork {
 		State:              network.State,
 		Transport:          network.Transport,
 		TransportType:      TransportType,
+		Warnings:           network.Warnings,
 	}
 }
 
@@ -203,6 +206,7 @@ func planBody(plan SetupPlan) wirePlan {
 		},
 		GatewayLocation: optional(plan.GatewayLocation),
 		GatewayResource: optional(plan.GatewayResource),
+		HelperApproval:  plan.HelperApproval,
 		HelperConfig: wireHelperConfig{
 			AllowedUID:    plan.HelperConfig.AllowedUID,
 			Approvals:     []InterfaceApproval{},

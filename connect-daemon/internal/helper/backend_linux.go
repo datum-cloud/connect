@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,11 +12,14 @@ import (
 	"go.datum.net/connect-go"
 	"go.datum.net/connect-go/netconfig"
 	"go.datum.net/connect-go/tun"
+
+	"go.datum.net/connect-daemon/internal/hostdns"
 )
 
 // NewKernelBackend returns the backend that changes the host: it creates
-// TUN interfaces through /dev/net/tun and configures them over netlink. It
-// needs CAP_NET_ADMIN.
+// TUN interfaces through /dev/net/tun, configures them over netlink, and
+// sets split DNS on them through systemd-resolved. It needs root with
+// CAP_NET_ADMIN.
 func NewKernelBackend() (Backend, error) { return kernelBackend{}, nil }
 
 type kernelBackend struct{}
@@ -75,6 +79,14 @@ func (kernelBackend) Apply(name string, nw connect.Network, policy netconfig.Rou
 
 func (kernelBackend) Clear(name string, nw connect.Network) error {
 	return netconfig.Clear(name, nw)
+}
+
+func (kernelBackend) ApplyDNS(ctx context.Context, name string, dns DNS) error {
+	return hostdns.Apply(ctx, hostdns.Config{Interface: name, Resolver: dns.Resolver, Domains: dns.Domains})
+}
+
+func (kernelBackend) ClearDNS(ctx context.Context, name string) error {
+	return hostdns.Clear(ctx, name)
 }
 
 type kernelInterface struct {

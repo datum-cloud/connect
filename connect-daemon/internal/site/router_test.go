@@ -50,8 +50,6 @@ func newRig(t *testing.T, change func(*Config)) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Tests reach listeners on loopback, which production refuses.
-	router.startLAN = func(ctx context.Context, cfg LANConfig) (*LAN, error) { return newLAN(ctx, cfg, false) }
 	r.router = router
 	ctx, cancel := context.WithCancel(context.Background())
 	r.cancel = cancel
@@ -174,7 +172,7 @@ func TestNothingFromTheTunnelPassesBeforeANetworkIsAttached(t *testing.T) {
 }
 
 func TestAPacketForAMappedAddressNeverReachesTheKernelInterface(t *testing.T) {
-	// No LAN forwarder and no open flow: packets for the rest of the /96,
+	// No networks to forward to and no open flow: packets for the rest of the /96,
 	// for addresses outside it, and packets that are not IPv6 are dropped.
 	r := newRig(t, nil)
 	nw := testNetwork()
@@ -230,42 +228,115 @@ func TestAHostOfThisSiteReachesAnotherSiteAndIsAnswered(t *testing.T) {
 	}
 }
 
-func TestHostsBehindTheConnectorAreReachedThroughTheForwarder(t *testing.T) {
-	port, _ := echoServer(t, "echo:")
-	r := newRig(t, func(cfg *Config) { cfg.Networks = networksOf("127.0.0.0/8") })
+func TestHostsBehindTheConnectorAreReachedThroughTheSiteInterface(t *testing.T) {
+	r := newRig(t, func(cfg *Config) { cfg.Networks = networksOf("192.168.1.0/24") })
 	if err := r.router.Attach(testNetwork()); err != nil {
 		t.Fatal(err)
 	}
-	peer, target := ap(ip("fd20:0:4c::9:0:1"), 4000), ap(Mapped(sitePrefix, loopback), port)
-	r.write(udp6Packet(peer, target, []byte("hello")))
-	reply := r.read()
-	if source, destination, _ := addresses(reply); source != target.Addr() || destination != peer.Addr() {
-		t.Errorf("reply from %v to %v", source, destination)
+	peer, mapped := ip("fd20:0:4c::9:0:1"), Mapped(sitePrefix, siteHost)
+	site4 := InterfacePeer.Addr()
+	tests := []struct {
+		name    string
+		request []byte
+		reply   func(sent []byte) []byte
+	}{
+		{"TCP", tcp6Packet(ap(peer, 4000), ap(mapped, 80), 1000, 0, flagSYN, nil), func(sent []byte) []byte {
+			return packet4(siteHost, site4, protoTCP, tcpBody(80, word(sent[20:]), 500, 1001, flagSYN|flagACK, nil))
+		}},
+		{"UDP", udp6Packet(ap(peer, 4000), ap(mapped, 53), []byte("ask")), func(sent []byte) []byte {
+			return packet4(siteHost, site4, protoUDP, udpBody(53, word(sent[20:]), []byte("told")))
+		}},
+		{"echo", echo6Packet(peer, mapped, icmp6EchoRequest, 77, 1, []byte("ping")), func(sent []byte) []byte {
+			return echo4Packet(siteHost, site4, icmp4EchoReply, word(sent[24:]), 1, []byte("ping"))
+		}},
 	}
-	if got := string(reply[48:]); got != "echo:hello" {
-		t.Errorf("reply payload %q", got)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r.write(tt.request)
+			sent := receive(t, r.site)
+			if problem := whole4(sent); problem != "" {
+				t.Fatalf("%s in % x", problem, sent)
+			}
+			if addr4(sent[12:16]) != site4 || addr4(sent[16:20]) != siteHost {
+				t.Errorf("the site interface was given a packet from %v to %v", addr4(sent[12:16]), addr4(sent[16:20]))
+			}
+			send(t, r.site, tt.reply(sent))
+			back := r.read()
+			if problem := whole6(back); problem != "" {
+				t.Fatalf("%s in % x", problem, back)
+			}
+			if source, destination, _ := addresses(back); source != mapped || destination != peer {
+				t.Errorf("the tunnel was given a packet from %v to %v", source, destination)
+			}
+		})
 	}
 	nothing(t, r.host, "a packet for a host behind the Connector")
-
-	// TCP has no forwarder here, and a host outside the networks none
-	// either. Both are counted.
-	r.write(
-		tcp6Packet(peer, target, 1000, 0, flagSYN, nil),
-		udp6Packet(peer, ap(Mapped(sitePrefix, ip("192.168.1.5")), 53), []byte("x")),
-	)
-	if s := r.router.Stats(); s.ToLAN != 1 || s.LANDropped != 2 || s.Dropped != 0 {
+	if s := r.router.Stats(); s.ToLAN != 3 || s.FromLAN != 3 || s.Dropped != 0 || s.SiteDropped != 0 {
 		t.Errorf("stats %+v", s)
 	}
-	// The count outlives the attachment.
-	r.router.Detach()
-	if s := r.router.Stats(); s.LANDropped != 2 {
-		t.Errorf("stats after Detach %+v", s)
+
+	// What is refused is counted and reaches neither interface: a host
+	// outside the networks, a source inside the Connector's own range,
+	// and an answer to no open flow.
+	r.write(
+		udp6Packet(ap(peer, 4000), ap(Mapped(sitePrefix, ip("192.168.2.5")), 53), []byte("x")),
+		udp6Packet(ap(Mapped(sitePrefix, ip("192.168.1.9")), 4000), ap(mapped, 53), []byte("x")),
+	)
+	send(t, r.site, packet4(siteHost, site4, protoUDP, udpBody(53, 9, []byte("unasked"))))
+	eventually(t, "the answer to no flow is dropped", func() bool { return r.router.Stats().SiteDropped == 1 })
+	nothing(t, r.site, "a refused packet")
+	nothing(t, r.host, "a refused packet")
+	if s := r.router.Stats(); s.Dropped != 2 || s.ToLAN != 3 || s.FromLAN != 3 {
+		t.Errorf("stats %+v", s)
+	}
+}
+
+func TestICMPErrorsCrossTheRouterBothWays(t *testing.T) {
+	r := newRig(t, func(cfg *Config) { cfg.Networks = networksOf("192.168.1.0/24") })
+	if err := r.router.Attach(testNetwork()); err != nil {
+		t.Fatal(err)
+	}
+	peer, mapped := ip("fd20:0:4c::9:0:1"), Mapped(sitePrefix, siteHost)
+	request := udp6Packet(ap(peer, 4000), ap(mapped, 53), []byte("ask"))
+	r.write(request)
+	sent := receive(t, r.site)
+
+	// The LAN's router cannot reach the host.
+	lanRouter := ip("192.168.1.1")
+	failure := icmp4Packet(lanRouter, InterfacePeer.Addr(), append([]byte{3, 1, 0, 0, 0, 0, 0, 0}, sent...))
+	send(t, r.site, failure)
+	got := r.read()
+	if problem := whole6(got); problem != "" {
+		t.Fatalf("%s in % x", problem, got)
+	}
+	if source, destination, _ := addresses(got); source != Mapped(sitePrefix, lanRouter) || destination != peer {
+		t.Errorf("the error went from %v to %v", source, destination)
+	}
+	if got[40] != icmp6Unreachable || !bytes.Equal(got[48:], request) {
+		t.Errorf("ICMPv6 type %d quoting % x", got[40], got[48:])
+	}
+
+	// The host answers, and the answer is too big for a link in the VPC.
+	send(t, r.site, packet4(siteHost, InterfacePeer.Addr(), protoUDP, udpBody(53, word(sent[20:]), []byte("told"))))
+	answer := r.read()
+	tooBig := append([]byte{icmp6PacketTooBig, 0, 0, 0, 0, 0, 0x05, 0x00}, answer...)
+	r.write(packet6(ip("fd20:0:4c::1"), mapped, protoICMPv6, tooBig, 2))
+	back := receive(t, r.site)
+	if problem := whole4(back); problem != "" {
+		t.Fatalf("%s in % x", problem, back)
+	}
+	if back[20] != icmp4Unreachable || back[21] != icmp4FragNeeded || word(back[26:]) != 1260 {
+		t.Errorf("ICMP type %d code %d MTU %d, want fragmentation needed with 1260", back[20], back[21], word(back[26:]))
+	}
+	if addr4(back[28+12:28+16]) != siteHost || addr4(back[28+16:28+20]) != InterfacePeer.Addr() || word(back[48+2:]) != word(sent[20:]) {
+		t.Errorf("the quote is not the host's own packet: % x", back[28:])
 	}
 }
 
 func TestAnAnswerToASiteFlowIsNotMistakenForLANTraffic(t *testing.T) {
 	// The same mapped address is where peers send to reach a host here and
-	// where another site answers it. An answer goes to the host.
+	// where another site answers it. An answer goes to the host as it is,
+	// from the other site's own address, and opens no flow in the NAT.
 	r := newRig(t, func(cfg *Config) { cfg.Networks = networksOf("192.168.1.0/24") })
 	if err := r.router.Attach(testNetwork()); err != nil {
 		t.Fatal(err)
@@ -273,14 +344,24 @@ func TestAnAnswerToASiteFlowIsNotMistakenForLANTraffic(t *testing.T) {
 	send(t, r.site, packet4(siteHost, farHost, protoUDP, udpBody(4000, 53, []byte("ask"))))
 	sent := r.read()
 	r.write(answer6(sent, udpBody(53, 4000, []byte("told"))))
-	receive(t, r.site)
-	if s := r.router.Stats(); s.ToSite != 1 || s.ToLAN != 0 || s.LANDropped != 0 {
+	back := receive(t, r.site)
+	if addr4(back[12:16]) != farHost || word(back[22:]) != 4000 {
+		t.Errorf("the answer came from %v to port %d", addr4(back[12:16]), word(back[22:]))
+	}
+	// The other site's host opens a flow of its own to the same host: that
+	// one is translated.
+	r.write(udp6Packet(ap(Mapped(otherPrefix, farHost), 5000), ap(Mapped(sitePrefix, siteHost), 53), []byte("ask")))
+	forwarded := receive(t, r.site)
+	if addr4(forwarded[12:16]) != InterfacePeer.Addr() {
+		t.Errorf("a new flow came from %v, want the peer address", addr4(forwarded[12:16]))
+	}
+	if s := r.router.Stats(); s.ToSite != 1 || s.FromSite != 1 || s.ToLAN != 1 || s.Dropped != 0 {
 		t.Errorf("stats %+v", s)
 	}
 }
 
 func TestLosingTheSiteInterfaceEndsSiteRoutingAndNothingElse(t *testing.T) {
-	r := newRig(t, nil)
+	r := newRig(t, func(cfg *Config) { cfg.Networks = networksOf("192.168.1.0/24") })
 	nw := testNetwork()
 	if err := r.router.Attach(nw); err != nil {
 		t.Fatal(err)
@@ -299,12 +380,20 @@ func TestLosingTheSiteInterfaceEndsSiteRoutingAndNothingElse(t *testing.T) {
 	if got := receive(t, r.host); !bytes.Equal(got, in) {
 		t.Errorf("the interface was given % x", got)
 	}
-	// A later network does not bring site routing back.
+	// Packets for hosts behind the Connector have nowhere to go.
+	request := udp6Packet(peer, ap(Mapped(sitePrefix, siteHost), 53), []byte("x"))
+	r.write(request)
+	// A later network does not bring the interface back.
 	if err := r.router.Attach(nw); err != nil {
 		t.Fatal(err)
 	}
-	if r.router.state.Load().translator != nil || r.router.SiteErr() == nil {
+	state := r.router.state.Load()
+	if state.translator != nil || state.nat != nil || r.router.SiteErr() == nil {
 		t.Error("site routing came back without its interface")
+	}
+	r.write(request)
+	if s := r.router.Stats(); s.Dropped != 2 || s.ToLAN != 0 {
+		t.Errorf("stats %+v", s)
 	}
 }
 
@@ -398,8 +487,11 @@ func TestNewRouterAndAttachRefuseWhatTheyCannotUse(t *testing.T) {
 	if _, err := NewRouter(Config{}); err == nil {
 		t.Error("a router without a device was made")
 	}
-	if _, err := NewRouter(Config{Host: packetio.New(), Site: packetio.New()}); err == nil {
-		t.Error("a router with a site device and no sites was made")
+	if _, err := NewRouter(Config{Host: packetio.New(), Networks: &Networks{}}); err == nil {
+		t.Error("a router that forwards to the LAN without a site device was made")
+	}
+	if _, err := NewRouter(Config{Host: packetio.New(), Site: packetio.New()}); err != nil {
+		t.Errorf("a router with no other sites: %v", err)
 	}
 	r := newRig(t, nil)
 	for name, change := range map[string]func(*connect.Network){

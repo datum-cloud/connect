@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -31,11 +32,22 @@ func TestASiteInterfaceAsksForAnApprovalTheHelperAccepts(t *testing.T) {
 	}
 	setup := got.Setup()
 	wantSetup := Setup{
-		Link:      Link{Name: "ds0123456789", MTU: 1260},
-		Addresses: pfxs("192.0.0.2/32"),
-		Routes:    pfxs("10.0.5.0/24", "10.0.6.0/24"),
-		Requires:  []Sysctl{{Key: "net.ipv4.ip_forward", Value: "1"}},
-		Filter:    want,
+		Link:          Link{Name: "ds0123456789", MTU: 1260},
+		Addresses:     pfxs("192.0.0.2/32"),
+		Routes:        pfxs("10.0.5.0/24", "10.0.6.0/24", "192.0.0.1/32"),
+		Sysctls:       []Sysctl{{Key: "net.ipv4.conf.ds0123456789.forwarding", Value: "1"}},
+		ForwardingFor: pfxs("192.168.1.0/24"),
+		Table:         "datum_connect_ds0123456789",
+		Ruleset: `create table ip datum_connect_ds0123456789
+add chain ip datum_connect_ds0123456789 postrouting { type nat hook postrouting priority 100; policy accept; }
+add rule ip datum_connect_ds0123456789 postrouting iifname "ds0123456789" oifname != "ds0123456789" ip saddr 192.0.0.1 ip daddr { 192.168.1.0/24 } masquerade
+add chain ip datum_connect_ds0123456789 input { type filter hook input priority 0; policy accept; }
+add rule ip datum_connect_ds0123456789 input iifname "ds0123456789" drop
+add chain ip datum_connect_ds0123456789 forward { type filter hook forward priority 0; policy accept; }
+add rule ip datum_connect_ds0123456789 forward iifname "ds0123456789" ip daddr != { 192.168.1.0/24 } drop
+`,
+		RulesetRemoval: "delete table ip datum_connect_ds0123456789\n",
+		Filter:         want,
 	}
 	if !reflect.DeepEqual(setup, wantSetup) {
 		t.Errorf("Setup = %+v, want %+v", setup, wantSetup)
@@ -68,7 +80,8 @@ func TestValidateRefusesWhatTheHelperAndThePluginRefuse(t *testing.T) {
 		{name: "another address", change: func(i *Interface) { i.Address = pfx("192.168.1.1/32") }},
 		{name: "another peer address", change: func(i *Interface) { i.Peer = pfx("10.0.5.1/32") }},
 		{name: "an MTU the VPC cannot fit", change: func(i *Interface) { i.MTU = 1280 }},
-		{name: "no remote network", change: func(i *Interface) { i.Routes = nil }},
+		// Unlike the plugin: forwarding to this site alone needs the interface.
+		{name: "no remote network", change: func(i *Interface) { i.Routes = nil }, ok: true},
 		{name: "no local network", change: func(i *Interface) { i.Local = nil }},
 		{name: "an IPv6 route", change: func(i *Interface) { i.Routes = pfxs("fd20:27::/48") }},
 		{name: "a default route", change: func(i *Interface) { i.Routes = pfxs("0.0.0.0/0") }},
@@ -133,58 +146,104 @@ func TestLastAddress(t *testing.T) {
 	}
 }
 
+func TestEveryRuleOfTheSetupMatchesOnlyTheSiteInterface(t *testing.T) {
+	iface := NewInterface(testAttachment, 1280, pfxs("192.168.1.0/24", "172.16.0.0/12"), nil)
+	setup := iface.Setup()
+	rules := 0
+	for line := range strings.SplitSeq(strings.TrimSpace(setup.Ruleset), "\n") {
+		if !strings.Contains(line, setup.Table) {
+			t.Errorf("a line outside the setup's own table: %s", line)
+		}
+		if strings.HasPrefix(line, "add rule ") {
+			rules++
+			if !strings.Contains(line, `iifname "ds0123456789"`) {
+				t.Errorf("a rule that matches packets from other interfaces: %s", line)
+			}
+		}
+		if strings.Contains(line, "masquerade") && !strings.Contains(line, "ip saddr 192.0.0.1 ip daddr { 192.168.1.0/24, 172.16.0.0/12 } masquerade") {
+			t.Errorf("the masquerade is wider than the peer address toward this site: %s", line)
+		}
+	}
+	if rules != 3 {
+		t.Errorf("%d rules, want 3", rules)
+	}
+	if got := setup.Routes; len(got) != 1 || got[0] != InterfacePeer {
+		t.Errorf("routes %v, want the peer address alone", got)
+	}
+}
+
 func TestASiteInterfaceCarriesOnlyItsOwnHostsToTheOtherSites(t *testing.T) {
 	iface := NewInterface(testAttachment, 1280, pfxs("192.168.1.0/24"), pfxs("10.0.5.0/24"))
-	// The helper's test vector: a 40 byte TCP packet with no checksums.
-	base := func() []byte {
-		packet := make([]byte, 40)
-		packet[0], packet[3], packet[8], packet[9] = 0x45, 40, 64, protoTCP
-		copy(packet[12:16], []byte{192, 168, 1, 10})
-		copy(packet[16:20], []byte{10, 0, 5, 20})
-		return packet
+	host, far, peer, router := ip("192.168.1.10"), ip("10.0.5.20"), ip("192.0.0.1"), ip("192.168.1.1")
+	tcp := func(source, destination netip.Addr) []byte {
+		return packet4(source, destination, protoTCP, synBody(4000, 80, nil))
 	}
-	edit := func(change func([]byte)) []byte {
-		packet := base()
+	udp := func(source, destination netip.Addr) []byte {
+		return packet4(source, destination, protoUDP, udpBody(4000, 53, nil))
+	}
+	failure := func(source, destination netip.Addr, kind byte) []byte {
+		return icmp4Packet(source, destination, append([]byte{kind, 1, 0, 0, 0, 0, 0, 0}, tcp(peer, host)[:28]...))
+	}
+	edit := func(packet []byte, change func([]byte)) []byte {
+		packet = append([]byte{}, packet...)
 		change(packet)
 		return packet
 	}
-	answer := edit(func(p []byte) {
-		copy(p[12:16], []byte{10, 0, 5, 20})
-		copy(p[16:20], []byte{192, 168, 1, 10})
-	})
-	echo := make([]byte, 28)
-	echo[0], echo[3], echo[8], echo[9], echo[20] = 0x45, 28, 64, protoICMP, 8
-	copy(echo[12:16], []byte{192, 168, 1, 10})
-	copy(echo[16:20], []byte{10, 0, 5, 20})
-	unreachable := append([]byte{}, echo...)
-	unreachable[20] = 3
-
+	const read, written = true, false
 	tests := []struct {
 		name    string
 		packet  []byte
 		sending bool
 		want    bool
 	}{
-		{"a host of this site to another site", base(), true, true},
-		{"the same packet arriving", base(), false, false},
-		{"the answer arriving", answer, false, true},
-		{"the answer leaving", answer, true, false},
-		{"a host outside the site", edit(func(p []byte) { p[14] = 2 }), true, false},
-		{"a destination outside the other sites", edit(func(p []byte) { p[18] = 6 }), true, false},
-		{"UDP", edit(func(p []byte) { p[9] = protoUDP }), true, true},
-		{"an ICMP echo", echo, true, true},
-		{"another ICMP type", unreachable, true, false},
-		{"another protocol", edit(func(p []byte) { p[9] = 47 }), true, false},
-		{"IPv4 options", edit(func(p []byte) { p[0] = 0x46 }), true, false},
-		{"a wrong length", edit(func(p []byte) { p[3] = 41 }), true, false},
-		{"a fragment", edit(func(p []byte) { p[6] = 0x20 }), true, false},
-		{"a later fragment", edit(func(p []byte) { p[7] = 1 }), true, false},
-		{"the reserved flag", edit(func(p []byte) { p[6] = 0x80 }), true, false},
-		{"don't fragment", edit(func(p []byte) { p[6] = 0x40 }), true, true},
-		{"time to live ran out", edit(func(p []byte) { p[8] = 0 }), true, false},
-		{"too short", base()[:19], true, false},
-		{"IPv6", make([]byte, 40), true, false},
-		{"empty", nil, true, false},
+		// This site's connections to other sites.
+		{"a host of this site to another site", tcp(host, far), read, true},
+		{"the same packet written", tcp(host, far), written, false},
+		{"the answer written", tcp(far, host), written, true},
+		{"the answer read", tcp(far, host), read, false},
+		{"a host outside the site", tcp(ip("192.168.2.10"), far), read, false},
+		{"a destination outside the other sites", tcp(host, ip("10.0.6.20")), read, false},
+		{"UDP to another site", udp(host, far), read, true},
+		{"an echo to another site", echo4Packet(host, far, 8, 1, 1, nil), read, true},
+		{"an ICMP error to another site", failure(host, far, 3), read, false},
+		{"to the interface's own address", tcp(host, ip("192.0.0.2")), read, false},
+
+		// The project network's connections to this site.
+		{"from the peer to a host", tcp(peer, host), written, true},
+		{"UDP from the peer to a host", udp(peer, host), written, true},
+		{"an echo request from the peer", echo4Packet(peer, host, 8, 1, 1, nil), written, true},
+		{"an echo reply from the peer", echo4Packet(peer, host, 0, 1, 1, nil), written, false},
+		{"an unreachable error from the peer", failure(peer, host, 3), written, true},
+		{"a time exceeded error from the peer", failure(peer, host, 11), written, true},
+		{"from the peer to another site", tcp(peer, far), written, false},
+		{"from the peer to anywhere else", tcp(peer, ip("8.8.8.8")), written, false},
+		{"from the peer, read", tcp(peer, host), read, false},
+		{"a host answering the peer", tcp(host, peer), read, true},
+		{"a host answering the peer over UDP", udp(host, peer), read, true},
+		{"an echo reply to the peer", echo4Packet(host, peer, 0, 1, 1, nil), read, true},
+		{"an echo request to the peer", echo4Packet(host, peer, 8, 1, 1, nil), read, false},
+		{"another site sending to the peer", tcp(far, peer), read, false},
+		{"a stranger sending to the peer", tcp(ip("8.8.8.8"), peer), read, false},
+		{"to the peer, written", tcp(host, peer), written, false},
+		{"an error to the peer from a router", failure(router, peer, 3), read, true},
+		{"an error to the peer from outside the site", failure(ip("203.0.113.1"), peer, 11), read, true},
+		{"an error to the peer from the peer", failure(peer, peer, 3), read, false},
+		{"an error to the peer from a multicast address", failure(ip("224.0.0.1"), peer, 3), read, false},
+		{"a redirect to the peer", failure(host, peer, 5), read, false},
+
+		// Shapes nothing carries.
+		{"another protocol", edit(tcp(host, far), func(p []byte) { p[9] = 47 }), read, false},
+		{"IPv4 options", edit(tcp(host, far), func(p []byte) { p[0] = 0x46 }), read, false},
+		{"a wrong length", edit(tcp(host, far), func(p []byte) { p[3]++ }), read, false},
+		{"a fragment", edit(tcp(host, far), func(p []byte) { p[6] = 0x20 }), read, false},
+		{"a later fragment", edit(tcp(host, far), func(p []byte) { p[6], p[7] = 0, 1 }), read, false},
+		{"the reserved flag", edit(tcp(host, far), func(p []byte) { p[6] = 0x80 }), read, false},
+		{"no flags", edit(tcp(host, far), func(p []byte) { p[6] = 0 }), read, true},
+		{"time to live ran out", edit(tcp(host, far), func(p []byte) { p[8] = 0 }), read, false},
+		{"a short ICMP message", packet4(host, far, protoICMP, []byte{8, 0, 0, 0}), read, false},
+		{"too short", tcp(host, far)[:19], read, false},
+		{"IPv6", make([]byte, 40), read, false},
+		{"empty", nil, read, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

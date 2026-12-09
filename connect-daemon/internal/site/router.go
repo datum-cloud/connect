@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"slices"
 	"sync"
@@ -30,38 +31,42 @@ type Config struct {
 	// Connector's own address go to it, and its packets go to the tunnel.
 	Host connect.Device
 	// Site is the IPv4 interface of the site router, as a Helper opened
-	// it. Nil means hosts of this site do not reach other sites.
+	// it. Nil means the machine is no site router: nothing is forwarded
+	// to hosts behind it, and its hosts reach no other site.
 	Site connect.Device
-	// Interface describes Site. Its Local networks are the hosts that may
-	// send, and every packet crossing Site must pass its Permits rule.
+	// Interface describes Site. Every packet crossing Site must pass its
+	// Permits rule, and its Local networks are the hosts that may send to
+	// other sites.
 	Interface Interface
-	// Remotes are the other sites. Required with Site.
+	// Remotes are the other sites. Nil means hosts of this site reach
+	// none.
 	Remotes *Remotes
 	// Networks are the networks behind this Connector that the project
-	// network may reach. Nil means nothing is forwarded to them.
+	// network may reach. Nil means nothing is forwarded to them. It needs
+	// Site.
 	Networks *Networks
-	// TCP takes the TCP segments admitted for hosts behind the Connector.
-	// Nil drops them.
-	TCP SegmentHandler
 	// Logger receives the router's warnings. Nil means slog.Default.
 	Logger *slog.Logger
 }
 
 // Stats counts what a Router did with packets.
 type Stats struct {
-	// ToHost, ToSite and ToLAN count packets from the tunnel handed to the
-	// kernel interface, rewritten for a host of this site, and offered to
-	// the LAN forwarder.
-	ToHost, ToSite, ToLAN uint64
-	// FromSite counts packets from hosts of this site rewritten for the
-	// tunnel.
-	FromSite uint64
+	// ToHost counts packets from the tunnel handed to the kernel
+	// interface.
+	ToHost uint64
+	// ToLAN counts packets from the tunnel translated for a host behind
+	// the Connector, and FromLAN the answers translated back.
+	ToLAN, FromLAN uint64
+	// ToSite counts answers from other sites rewritten for a host of this
+	// site, and FromSite that host's packets rewritten for the tunnel.
+	ToSite, FromSite uint64
 	// Dropped counts packets from the tunnel that nothing claimed,
-	// including every packet that arrives while no network is attached.
+	// including every packet that arrives while no network is attached,
+	// and packets for hosts behind the Connector that were refused.
 	Dropped uint64
-	// SiteDropped counts packets from hosts of this site that were not
-	// sent, and LANDropped packets the LAN forwarder refused.
-	SiteDropped, LANDropped uint64
+	// SiteDropped counts packets read from the site interface that were
+	// not sent, and packets the Permits rule kept from it.
+	SiteDropped uint64
 }
 
 // Router sits between a tunnel and the kernel. It is a connect.Device: pass
@@ -70,9 +75,14 @@ type Stats struct {
 // A packet from the tunnel for the Connector's own address goes to the Host
 // device. A packet that answers a flow a host of this site opened is
 // rewritten to IPv4 and goes to the Site device. A packet for any other
-// address in the Connector's /96 goes to the LAN forwarder. Everything else
-// is dropped and counted, so a packet for a mapped address never reaches
-// the kernel interface. Until Attach is called the router knows no
+// address in the Connector's /96 is translated by a NAT and goes to the
+// Site device too, from where the kernel forwards it to the LAN. Everything
+// else is dropped and counted, so a packet for a mapped address never
+// reaches the kernel interface as it is.
+//
+// A packet read from the Site device for the site peer address is an
+// answer from a host behind the Connector, and the NAT translates it back.
+// Any other is a host of this site sending to another site. Until Attach is called the router knows no
 // addresses and drops every packet from the tunnel.
 //
 // The Host and Site devices belong to the caller. Losing the Site device
@@ -80,8 +90,6 @@ type Stats struct {
 type Router struct {
 	cfg Config
 	log *slog.Logger
-	// startLAN is NewLAN, except in tests.
-	startLAN func(context.Context, LANConfig) (*LAN, error)
 
 	out     chan []byte
 	failed  chan struct{} // closed once hostErr is set
@@ -94,14 +102,14 @@ type Router struct {
 	siteMu   sync.Mutex
 	siteErr  error
 
-	toHost, toSite, toLAN, fromSite, dropped, siteDropped, lanDropped atomic.Uint64
+	toHost, toSite, toLAN, fromSite, fromLAN, dropped, siteDropped atomic.Uint64
 }
 
 // attachment is what a Router knows while a network is attached.
 type attachment struct {
 	plan       Plan
-	translator *Translator // nil without site routing
-	lan        *LAN        // nil without LAN forwarding
+	translator *Translator // nil without the site interface
+	nat        *NAT        // nil without networks to forward to
 }
 
 var _ connect.Device = (*Router)(nil)
@@ -113,20 +121,22 @@ func NewRouter(cfg Config) (*Router, error) {
 	if cfg.Host == nil {
 		return nil, errors.New("site: a router needs the attachment's device")
 	}
-	if cfg.Site != nil && cfg.Remotes == nil {
-		return nil, errors.New("site: a site device needs the list of other sites")
+	if cfg.Networks != nil && cfg.Site == nil {
+		return nil, errors.New("site: forwarding to hosts behind the Connector needs the site device")
+	}
+	if cfg.Remotes == nil {
+		cfg.Remotes = &Remotes{}
 	}
 	log := cfg.Logger
 	if log == nil {
 		log = slog.Default()
 	}
 	return &Router{
-		cfg:      cfg,
-		log:      log,
-		startLAN: NewLAN,
-		out:      make(chan []byte, outQueue),
-		failed:   make(chan struct{}),
-		closed:   make(chan struct{}),
+		cfg:    cfg,
+		log:    log,
+		out:    make(chan []byte, outQueue),
+		failed: make(chan struct{}),
+		closed: make(chan struct{}),
 	}, nil
 }
 
@@ -232,19 +242,35 @@ func (r *Router) queue(ctx context.Context, packet []byte) error {
 	}
 }
 
-// fromSiteDevice takes an IPv4 packet a host of this site sent.
+// fromSiteDevice takes an IPv4 packet the kernel sent into the site
+// interface: an answer from a host behind the Connector, or a host of this
+// site sending to another site.
 func (r *Router) fromSiteDevice(ctx context.Context, packet []byte) error {
 	state := r.state.Load()
 	if state == nil || state.translator == nil || r.siteDown.Load() || !r.cfg.Interface.Permits(packet, true) {
 		r.siteDropped.Add(1)
 		return nil
 	}
-	rewritten, err := state.translator.Outbound(packet)
+	var rewritten []byte
+	var err error
+	answer := len(packet) >= ipv4Header && netip.AddrFrom4([4]byte(packet[16:20])) == r.cfg.Interface.Peer.Addr()
+	switch {
+	case !answer:
+		rewritten, err = state.translator.Outbound(packet)
+	case state.nat != nil:
+		rewritten, err = state.nat.FromLAN(packet)
+	default:
+		err = ReasonNoFlow
+	}
 	if err != nil {
 		r.siteDropped.Add(1)
 		return nil
 	}
-	r.fromSite.Add(1)
+	if answer {
+		r.fromLAN.Add(1)
+	} else {
+		r.fromSite.Add(1)
+	}
 	return r.queue(ctx, rewritten)
 }
 
@@ -259,7 +285,7 @@ func (r *Router) failSite(err error) {
 	r.log.Warn("site interface failed; site routing stopped", "err", err)
 }
 
-// SiteErr returns why site routing is not working, or nil. It is set when
+// SiteErr returns why nothing crosses the site interface, or nil. It is set when
 // the Site device fails, and by Attach when the Interface does not fit the
 // attached network.
 func (r *Router) SiteErr() error {
@@ -272,8 +298,9 @@ func (r *Router) SiteErr() error {
 // the session comes up, before or after the kernel interface is configured.
 // It replaces what an earlier Attach set, and with it every open flow.
 //
-// Site routing needs the Interface to fit the network's MTU. When it does
-// not, the rest of the router still works and SiteErr says why.
+// The site interface must fit the network's MTU. When it does not, packets
+// for the Connector itself still pass, nothing crosses the site interface,
+// and SiteErr says why.
 func (r *Router) Attach(nw connect.Network) error {
 	plan := Plan{Prefix: nw.Prefix, Host: nw.Address, Routes: slices.Clone(nw.Routes)}
 	if err := plan.Validate(); err != nil {
@@ -281,77 +308,48 @@ func (r *Router) Attach(nw connect.Network) error {
 	}
 	next := &attachment{plan: plan}
 	if r.cfg.Site != nil && !r.siteDown.Load() {
+		var siteErr error
 		if r.cfg.Interface.MTU != InterfaceMTU(nw.MTU) {
-			r.siteMu.Lock()
-			r.siteErr = fmt.Errorf("site: interface MTU %d does not fit the network's MTU of %d", r.cfg.Interface.MTU, nw.MTU)
-			r.siteMu.Unlock()
+			siteErr = fmt.Errorf("site: interface MTU %d does not fit the network's MTU of %d", r.cfg.Interface.MTU, nw.MTU)
 		} else {
-			r.siteMu.Lock()
-			r.siteErr = nil
-			r.siteMu.Unlock()
 			next.translator = NewTranslator(plan.Prefix, r.cfg.Interface.Local, r.cfg.Remotes, nw.MTU)
+			if r.cfg.Networks != nil {
+				nat, err := NewNAT(NATConfig{Plan: plan, Networks: r.cfg.Networks, MTU: nw.MTU})
+				if err != nil {
+					return err
+				}
+				next.nat = nat
+			}
 		}
+		r.siteMu.Lock()
+		r.siteErr = siteErr
+		r.siteMu.Unlock()
 	}
-	if r.cfg.Networks != nil {
-		lan, err := r.startLAN(context.Background(), r.lanConfig(plan, nw.MTU))
-		if err != nil {
-			return err
-		}
-		next.lan = lan
-	}
-	r.replace(next)
+	r.state.Store(next)
 	select {
 	case <-r.closed:
-		r.replace(nil)
+		r.state.Store(nil)
 		return errRouterClosed
 	default:
 		return nil
 	}
 }
 
-func (r *Router) lanConfig(plan Plan, mtu int) LANConfig {
-	return LANConfig{
-		Plan:     plan,
-		Networks: r.cfg.Networks,
-		MTU:      mtu,
-		TCP:      r.cfg.TCP,
-		Emit: func(packet []byte) bool {
-			select {
-			case r.out <- packet:
-				return true
-			default:
-				return false
-			}
-		},
-	}
-}
-
 // Detach forgets the attached network. Call it when the session goes down.
 // Until the next Attach every packet from the tunnel is dropped.
-func (r *Router) Detach() { r.replace(nil) }
-
-func (r *Router) replace(next *attachment) {
-	if old := r.state.Swap(next); old != nil && old.lan != nil {
-		r.lanDropped.Add(old.lan.Dropped())
-		old.lan.Close()
-	}
-}
+func (r *Router) Detach() { r.state.Store(nil) }
 
 // Stats returns the router's counters.
 func (r *Router) Stats() Stats {
-	s := Stats{
+	return Stats{
 		ToHost:      r.toHost.Load(),
-		ToSite:      r.toSite.Load(),
 		ToLAN:       r.toLAN.Load(),
+		FromLAN:     r.fromLAN.Load(),
+		ToSite:      r.toSite.Load(),
 		FromSite:    r.fromSite.Load(),
 		Dropped:     r.dropped.Load(),
 		SiteDropped: r.siteDropped.Load(),
-		LANDropped:  r.lanDropped.Load(),
 	}
-	if state := r.state.Load(); state != nil && state.lan != nil {
-		s.LANDropped += state.lan.Dropped()
-	}
-	return s
 }
 
 // Read implements connect.Device: it returns packets for the tunnel.
@@ -419,12 +417,8 @@ func (r *Router) Write(bufs [][]byte, offset int) (int, error) {
 		switch {
 		case state.plan.ForHost(packet):
 			host = append(host, buf)
-		case r.toSiteDevice(state, packet):
-		case state.lan != nil && state.lan.Wants(packet):
-			// The forwarder keeps the packet, and the caller reuses buf.
-			if state.lan.Offer(append([]byte(nil), packet...)) == nil {
-				r.toLAN.Add(1)
-			}
+		case r.answerToSite(state, packet):
+		case r.forwardToLAN(state, packet):
 		default:
 			r.dropped.Add(1)
 		}
@@ -438,9 +432,9 @@ func (r *Router) Write(bufs [][]byte, offset int) (int, error) {
 	return len(bufs), nil
 }
 
-// toSiteDevice writes packet to the Site device when it answers a flow a
+// answerToSite writes packet to the Site device when it answers a flow a
 // host of this site opened, and reports whether the packet was that.
-func (r *Router) toSiteDevice(state *attachment, packet []byte) bool {
+func (r *Router) answerToSite(state *attachment, packet []byte) bool {
 	if state.translator == nil || r.siteDown.Load() {
 		return false
 	}
@@ -448,15 +442,39 @@ func (r *Router) toSiteDevice(state *attachment, packet []byte) bool {
 	if !ok {
 		return false
 	}
-	if !r.cfg.Interface.Permits(answer[deviceOffset:], false) {
+	if r.writeSite(answer) {
+		r.toSite.Add(1)
+	}
+	return true
+}
+
+// forwardToLAN translates packet for a host behind the Connector and
+// writes it to the Site device, and reports whether it did.
+func (r *Router) forwardToLAN(state *attachment, packet []byte) bool {
+	if state.nat == nil || r.siteDown.Load() {
+		return false
+	}
+	translated, err := state.nat.toLAN(packet, deviceOffset)
+	if err != nil {
+		return false
+	}
+	if r.writeSite(translated) {
+		r.toLAN.Add(1)
+	}
+	return true
+}
+
+// writeSite writes an IPv4 packet, which sits after deviceOffset bytes of
+// room, to the Site device when the Permits rule lets it.
+func (r *Router) writeSite(buffer []byte) bool {
+	if !r.cfg.Interface.Permits(buffer[deviceOffset:], false) {
 		r.siteDropped.Add(1)
-		return true
+		return false
 	}
-	if _, err := r.cfg.Site.Write([][]byte{answer}, deviceOffset); err != nil {
+	if _, err := r.cfg.Site.Write([][]byte{buffer}, deviceOffset); err != nil {
 		r.failSite(fmt.Errorf("write to site interface: %w", err))
-		return true
+		return false
 	}
-	r.toSite.Add(1)
 	return true
 }
 
@@ -476,13 +494,13 @@ func (r *Router) File() *os.File { return nil }
 // Events implements connect.Device with the Host device's events.
 func (r *Router) Events() <-chan wgtun.Event { return r.cfg.Host.Events() }
 
-// Close stops the router and its LAN forwarder. Blocked and later reads
+// Close stops the router. Blocked and later reads
 // return an error wrapping os.ErrClosed. It does not close the Host and
 // Site devices, which belong to the caller. Close is idempotent.
 func (r *Router) Close() error {
 	r.once.Do(func() {
 		close(r.closed)
-		r.replace(nil)
+		r.state.Store(nil)
 	})
 	return nil
 }

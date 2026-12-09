@@ -8,11 +8,15 @@ import (
 	"math"
 	"net"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"go.datum.net/connect-go"
 	"go.datum.net/connect-go/netconfig"
+
+	"go.datum.net/connect-daemon/internal/hostdns"
 )
 
 // Backend is the kernel side of the helper: the calls that need root. The
@@ -29,6 +33,14 @@ type Backend interface {
 	Apply(name string, nw connect.Network, policy netconfig.RoutePolicy) error
 	// Clear removes what Apply installed for the network.
 	Clear(name string, nw connect.Network) error
+	// ApplyDNS sends the host's queries for the domains to the resolver
+	// over the interface and leaves all other DNS alone. Its error matches
+	// hostdns.ErrUnsupported when the host has no resolver it can
+	// configure.
+	ApplyDNS(ctx context.Context, name string, dns DNS) error
+	// ClearDNS removes what ApplyDNS set on the interface. It succeeds when
+	// there is nothing to remove.
+	ClearDNS(ctx context.Context, name string) error
 }
 
 // Interface is a TUN interface the helper created.
@@ -74,11 +86,14 @@ type Server struct {
 	conns  map[*net.UnixConn]struct{}
 }
 
-// session is one open network. applied is guarded by Server.mu.
+// session is one open network. applied and dns are guarded by Server.mu.
 type session struct {
 	approval Approval
 	iface    Interface
 	applied  *connect.Network
+	// dns is set while the host's resolver may hold settings for the
+	// interface: from before ApplyDNS is called until ClearDNS succeeds.
+	dns bool
 }
 
 // Serve answers connections on l until ctx ends, then closes every
@@ -254,7 +269,7 @@ func (s *Server) handle(conn *net.UnixConn) {
 				resp.Error = errorf(CodeInvalid, "open a network before applying one")
 				break
 			}
-			resp.Error = s.apply(sess, req.Network.network())
+			resp.Warning, resp.Error = s.apply(sess, req.Network.network())
 		case OpClear:
 			if sess == nil {
 				resp.Error = errorf(CodeInvalid, "open a network before clearing one")
@@ -338,27 +353,29 @@ func (s *Server) open(name string) (*session, *Error) {
 }
 
 // apply checks a network against the approval, as it stands on disk now,
-// and against every other session, then hands it to the backend.
-func (s *Server) apply(sess *session, nw connect.Network) *Error {
+// and against every other session, then hands it to the backend. When the
+// approval has DNS it then sets up host DNS, which never fails the apply:
+// what went wrong comes back as the warning.
+func (s *Server) apply(sess *session, nw connect.Network) (warning string, rerr *Error) {
 	name := sess.approval.Interface
 	cfg, err := s.approvals()
 	if err != nil {
 		s.log().Error("read approvals", "err", err)
-		return errorf(CodeNotApproved, "the approvals cannot be read; an administrator must repair them")
+		return "", errorf(CodeNotApproved, "the approvals cannot be read; an administrator must repair them")
 	}
 	if current, ok := cfg.Lookup(name); !ok || !current.equal(sess.approval) {
-		return errorf(CodeNotApproved, "the approval for %s changed; open the network again", name)
+		return "", errorf(CodeNotApproved, "the approval for %s changed; open the network again", name)
 	}
 	if err := sess.approval.Check(nw); err != nil {
 		s.log().Warn("network refused", "interface", name, "err", err)
-		return errorf(CodeRefused, "%s: %v", name, err)
+		return "", errorf(CodeRefused, "%s: %v", name, err)
 	}
 
 	s.mu.Lock()
 	for other, o := range s.active {
 		if other != name && o != nil && o.applied != nil && overlaps(nw, *o.applied) {
 			s.mu.Unlock()
-			return errorf(CodeBusy, "%s: the network overlaps the one applied to %s", name, other)
+			return "", errorf(CodeBusy, "%s: the network overlaps the one applied to %s", name, other)
 		}
 	}
 	// Record the network before the attempt, so that the end of the
@@ -368,15 +385,83 @@ func (s *Server) apply(sess *session, nw connect.Network) *Error {
 
 	if err := s.Backend.Apply(name, nw, sess.approval.Policy()); err != nil {
 		s.log().Error("apply network", "interface", name, "err", err)
-		return errorf(CodeFailed, "apply network to %s: %v", name, err)
+		return "", errorf(CodeFailed, "apply network to %s: %v", name, err)
 	}
 	s.log().Info("network applied", "interface", name, "address", nw.Address, "routes", nw.Routes, "mtu", nw.MTU)
-	return nil
+	return s.applyDNS(sess, nw), nil
 }
 
-// clear removes the network the session last applied. The helper clears
-// what it recorded, never what the daemon names.
+// dnsTimeout bounds the host DNS changes of one request.
+const dnsTimeout = 20 * time.Second
+
+// applyDNS sets up the approved private DNS for a network that was just
+// applied, and returns a warning when it could not. DNS is applied only
+// when the approval has it and the network routes the resolver; otherwise
+// anything an earlier apply set is removed.
+func (s *Server) applyDNS(sess *session, nw connect.Network) string {
+	dns := sess.approval.DNS
+	if dns == nil {
+		return ""
+	}
+	name := sess.approval.Interface
+	ctx, cancel := context.WithTimeout(context.Background(), dnsTimeout)
+	defer cancel()
+	if !dns.routedBy(nw.Routes) {
+		s.clearDNS(ctx, sess)
+		s.log().Warn("private DNS not applied: the resolver is not routed", "interface", name, "resolver", dns.Resolver)
+		return fmt.Sprintf("private DNS is not set up: the gateway does not route the approved resolver %s", dns.Resolver)
+	}
+	s.mu.Lock()
+	sess.dns = true
+	s.mu.Unlock()
+	err := s.Backend.ApplyDNS(ctx, name, DNS{Resolver: dns.Resolver, Domains: slices.Clone(dns.Domains)})
+	switch {
+	case err == nil:
+		s.log().Info("private DNS applied", "interface", name, "resolver", dns.Resolver, "domains", dns.Domains)
+		return ""
+	case errors.Is(err, hostdns.ErrUnsupported):
+		// Nothing was changed, and the error says what to set up by hand.
+		s.mu.Lock()
+		sess.dns = false
+		s.mu.Unlock()
+		s.log().Warn("private DNS not applied", "interface", name, "err", err)
+		return err.Error()
+	}
+	s.log().Error("apply private DNS", "interface", name, "err", err)
+	s.clearDNS(ctx, sess)
+	return fmt.Sprintf("private DNS is not set up: %v; to use it, configure the host's resolver by hand to send queries for %s to [%s]:53",
+		err, strings.Join(dns.Domains, ", "), dns.Resolver)
+}
+
+// clearDNS removes the host DNS settings of the session's interface, if it
+// may hold any.
+func (s *Server) clearDNS(ctx context.Context, sess *session) {
+	s.mu.Lock()
+	held := sess.dns
+	s.mu.Unlock()
+	if !held {
+		return
+	}
+	name := sess.approval.Interface
+	if err := s.Backend.ClearDNS(ctx, name); err != nil {
+		// Deleting the interface drops its resolver settings as well, so
+		// the end of the session still removes them.
+		s.log().Error("clear private DNS", "interface", name, "err", err)
+		return
+	}
+	s.mu.Lock()
+	sess.dns = false
+	s.mu.Unlock()
+	s.log().Info("private DNS cleared", "interface", name)
+}
+
+// clear removes the network the session last applied, and before it the
+// host DNS settings that point into it. The helper clears what it recorded,
+// never what the daemon names.
 func (s *Server) clear(sess *session) *Error {
+	ctx, cancel := context.WithTimeout(context.Background(), dnsTimeout)
+	defer cancel()
+	s.clearDNS(ctx, sess)
 	s.mu.Lock()
 	applied := sess.applied
 	sess.applied = nil
@@ -393,7 +478,7 @@ func (s *Server) clear(sess *session) *Error {
 	return nil
 }
 
-// end clears the session's network and deletes its interface.
+// end clears the session's network and host DNS and deletes its interface.
 func (s *Server) end(sess *session) {
 	name := sess.approval.Interface
 	s.clear(sess)

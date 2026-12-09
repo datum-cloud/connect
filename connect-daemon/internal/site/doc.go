@@ -7,21 +7,25 @@
 // features are built on that mapping.
 //
 // LAN forwarding lets the project network reach hosts behind this Connector.
-// A packet for a mapped address never reaches the kernel. A [Plan] checks it,
-// and a [LAN] forwarder opens the flow again from an ordinary socket, so the
-// host sees the Connector machine's own LAN address and needs no route back.
-// It needs no privilege. This package forwards UDP itself. TCP needs a
-// userspace TCP stack and is left behind the [SegmentHandler] seam.
+// A packet for a mapped address never reaches the kernel as it is. A [Plan]
+// checks it, and a [NAT] translates it to IPv4, from the site peer address
+// 192.0.0.1 and a port of its own, and writes it to a second, IPv4
+// interface described by [Interface]. The kernel forwards it to the LAN and
+// masquerades it, so the host sees the Connector machine's own LAN address
+// and needs no route back. The answer comes back the same way. It carries
+// TCP, UDP, ICMP echo and the ICMP errors about them.
 //
 // Site-to-site routing lets hosts behind this Connector open connections to
 // hosts behind another one. The LAN routes the other site's IPv4 network to
-// this machine, the kernel forwards the packet into a second, IPv4 interface
-// described by [Interface], and a [Translator] rewrites it into IPv6 between
+// this machine, the kernel forwards the packet into the same IPv4
+// interface, and a [Translator] rewrites it into IPv6 between
 // the two mapped addresses. Answers are rewritten back only when they belong
 // to a flow a LAN host opened.
 //
 // A [Router] is a connect.Device that puts these between the tunnel and the
-// kernel interfaces. The privileged part, opening the IPv4 interface with its
-// address and routes, is described as data by [Setup] and performed by a
-// [Helper], which this package does not implement.
+// kernel interfaces. The privileged part is described as data by [Setup]:
+// the IPv4 interface with its address and routes, the forwarding settings,
+// and one nftables table. A [Helper] performs it, and this package does not
+// implement one. The site router role is for Linux. The package makes no
+// system calls and builds everywhere.
 package site

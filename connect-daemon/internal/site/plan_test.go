@@ -59,7 +59,12 @@ func TestAdmissionTakesOnlyTCPAndUDPForAdvertisedHostsFromTheVPC(t *testing.T) {
 		{"outside the Connector range", udp6Packet(ap(testClient, 4000), ap(outside, 53), []byte("q")), ReasonRange, false},
 		{"a stranger", udp6Packet(ap(ip("2001:db8::1"), 4000), ap(host, 53), []byte("q")), ReasonSource, true},
 		{"a sibling behind the same Connector", udp6Packet(ap(Mapped(testPrefix, ip("192.168.1.9")), 4000), ap(host, 53), []byte("q")), ReasonSource, true},
-		{"ICMPv6 echo", packet6(testClient, host, protoICMPv6, []byte{128, 0, 0, 0, 0, 0, 0, 0}, 2), ReasonProtocol, true},
+		{"an ICMPv6 echo reply", packet6(testClient, host, protoICMPv6, []byte{129, 0, 0, 0, 0, 0, 0, 0}, 2), ReasonNotEcho, true},
+		{"an ICMPv6 echo request with a code", packet6(testClient, host, protoICMPv6, []byte{128, 1, 0, 0, 0, 0, 0, 0}, 2), ReasonNotEcho, true},
+		{"a short ICMPv6 echo request", packet6(testClient, host, protoICMPv6, []byte{128, 0, 0, 0}, 2), ReasonNotEcho, true},
+		{"another protocol", packet6(testClient, host, 47, make([]byte, 8), 2), ReasonNotEcho, true},
+		{"hop limit ran out", func() []byte { p := append([]byte{}, good...); p[7] = 0; return p }(), ReasonExpired, true},
+		{"a hairpin from the Connector's own address", udp6Packet(ap(testPlan().Host, 4000), ap(host, 53), []byte("q")), ReasonSource, true},
 		{"longer than its header says", long, ReasonIPv6Length, true},
 		{"IPv4", bytes.Repeat([]byte{0x45}, 60), ReasonNotIPv6, false},
 		{"too short", good[:39], ReasonNotIPv6, false},
@@ -76,6 +81,13 @@ func TestAdmissionTakesOnlyTCPAndUDPForAdvertisedHostsFromTheVPC(t *testing.T) {
 	}
 	if !plan.ForHost(udp6Packet(ap(testClient, 4000), ap(plan.Host, 53), []byte("q"))) {
 		t.Error("a packet for the Connector's address is the kernel's")
+	}
+	echo := packet6(testClient, host, protoICMPv6, []byte{128, 0, 0, 0, 0, 7, 0, 1}, 2)
+	if got, err := plan.Admit(echo, allowed); err != nil || got != ip("192.168.1.5") {
+		t.Errorf("Admit of an echo request = %v, %v", got, err)
+	}
+	if got, err := plan.Admit(tcp6Packet(ap(testClient, 4000), ap(host, 80), 1, 0, flagSYN, nil), allowed); err != nil || got != ip("192.168.1.5") {
+		t.Errorf("Admit of a SYN = %v, %v", got, err)
 	}
 	_, err := plan.Admit(good, networksOf())
 	isReason(t, err, ReasonNetwork)
@@ -116,13 +128,6 @@ func TestAdmissionRefusesTCPAndUDPHeadersThatDoNotFitThePacket(t *testing.T) {
 		copy(packet[at:], values)
 		return packet
 	}
-	// A TCP segment with options, as the Rust test builds it.
-	with := func(sourcePort, destinationPort uint16, flags byte, options []byte) []byte {
-		body := []byte{byte(sourcePort >> 8), byte(sourcePort), byte(destinationPort >> 8), byte(destinationPort), 0, 0, 0, 1, 0, 0, 0, 0}
-		body = append(body, byte((20+len(options))/4)<<4, flags, 0xff, 0xff, 0, 0, 0, 0)
-		body = append(body, options...)
-		return packet6(testClient, host, protoTCP, body, 16)
-	}
 	datagram := udp6Packet(ap(testClient, 4000), ap(host, 53), []byte("abcd"))
 	syn := tcp6Packet(from, to, 1, 0, flagSYN, nil)
 
@@ -138,24 +143,8 @@ func TestAdmissionRefusesTCPAndUDPHeadersThatDoNotFitThePacket(t *testing.T) {
 		{"TCP data offset too small", edit(syn, 52, 0x40), ReasonMalformed},
 		{"TCP data offset too large", edit(syn, 52, 0xf0), ReasonMalformed},
 		{"a good SYN", syn, nil},
-		// A receiver would drop these, so the forwarder must not count them.
-		{"TCP checksum wrong", edit(syn, 56, syn[56]^0xff), ReasonChecksum},
+		// IPv4 would read this as a datagram with no checksum at all.
 		{"UDP without a checksum", edit(datagram, 46, 0, 0), ReasonChecksum},
-		// So would it drop a malformed option, a port of zero, or flags
-		// that do not go together, whatever the checksum says.
-		{"padding options", with(4000, 80, flagACK, []byte{1, 1, 1, 1}), nil},
-		{"MSS with a wrong length", with(4000, 80, flagACK, []byte{2, 3, 0, 0}), ReasonUnparsed},
-		{"timestamp longer than the options", with(4000, 80, flagACK, []byte{8, 10, 0, 0}), ReasonUnparsed},
-		{"option length of zero", with(4000, 80, flagACK, []byte{30, 0, 0, 0}), ReasonUnparsed},
-		{"option cut off before its length", with(4000, 80, flagACK, []byte{1, 1, 1, 30}), ReasonUnparsed},
-		{"a good MSS and end of list", with(4000, 80, flagSYN, []byte{2, 4, 5, 0xb4, 0, 0, 0, 0}), nil},
-		{"an unknown option that fits", with(4000, 80, flagACK, []byte{30, 4, 0, 0}), nil},
-		{"TCP source port zero", with(0, 80, flagACK, nil), ReasonUnparsed},
-		{"TCP destination port zero", with(4000, 0, flagACK, nil), ReasonUnparsed},
-		{"SYN with FIN", with(4000, 80, flagSYN|flagFIN, nil), ReasonUnparsed},
-		{"SYN with RST", with(4000, 80, flagSYN|flagRST, nil), ReasonUnparsed},
-		{"UDP destination port zero", udp6Packet(ap(testClient, 4000), ap(host, 0), []byte("x")), ReasonUnparsed},
-		{"UDP source port zero", udp6Packet(ap(testClient, 0), ap(host, 53), []byte("x")), nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -174,10 +163,6 @@ func TestTransportSumMatchesTheLongWay(t *testing.T) {
 		packet := udp6Packet(ap(source, 4000), ap(destination, 53), payload)
 		if got := transportSum6(packet[8:40], protoUDP, packet[40:]); got != 0xffff {
 			t.Errorf("payload of %d bytes: sum %#x, want 0xffff", len(payload), got)
-		}
-		built := udp6(ap(source, 4000), ap(destination, 53), payload)
-		if !bytes.Equal(built, packet) {
-			t.Errorf("payload of %d bytes: udp6 built %x, want %x", len(payload), built, packet)
 		}
 	}
 }

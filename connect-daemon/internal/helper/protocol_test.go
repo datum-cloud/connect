@@ -58,10 +58,10 @@ func TestFrameRoundTrip(t *testing.T) {
 
 func TestWireFormat(t *testing.T) {
 	var buf bytes.Buffer
-	if err := writeFrame(&buf, Request{Version: 1, Op: OpOpen, Interface: "dca"}); err != nil {
+	if err := writeFrame(&buf, Request{Version: Version, Op: OpOpen, Interface: "dca"}); err != nil {
 		t.Fatal(err)
 	}
-	want := frame(`{"version":1,"op":"open","interface":"dca"}`)
+	want := frame(`{"version":2,"op":"open","interface":"dca"}`)
 	if !bytes.Equal(buf.Bytes(), want) {
 		t.Errorf("frame = %q, want %q", buf.Bytes(), want)
 	}
@@ -80,14 +80,14 @@ func TestReadFrameRefuses(t *testing.T) {
 		{"zero length", frame(""), true},
 		{"oversized length", huge, true},
 		{"length of 4 GiB", []byte{0xff, 0xff, 0xff, 0xff}, true},
-		{"truncated body", frame(`{"version":1}`)[:8], false},
+		{"truncated body", frame(`{"version":2}`)[:8], false},
 		{"not JSON", frame("hello"), true},
-		{"unknown field", frame(`{"version":1,"op":"inspect","approve":true}`), true},
-		{"approval smuggled in", frame(`{"version":1,"op":"open","interface":"dca","networks":[]}`), true},
+		{"unknown field", frame(`{"version":2,"op":"inspect","approve":true}`), true},
+		{"approval smuggled in", frame(`{"version":2,"op":"open","interface":"dca","networks":[]}`), true},
 		{"wrong type", frame(`{"version":"1"}`), true},
-		{"trailing value", frame(`{"version":1,"op":"inspect"}{"op":"open"}`), true},
-		{"bad address", frame(`{"version":1,"op":"apply","network":{"address":"fd00::1/64"}}`), true},
-		{"bad route", frame(`{"version":1,"op":"apply","network":{"address":"fd00::1","routes":["default"]}}`), true},
+		{"trailing value", frame(`{"version":2,"op":"inspect"}{"op":"open"}`), true},
+		{"bad address", frame(`{"version":2,"op":"apply","network":{"address":"fd00::1/64"}}`), true},
+		{"bad route", frame(`{"version":2,"op":"apply","network":{"address":"fd00::1","routes":["default"]}}`), true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -120,22 +120,22 @@ func TestRequestCheck(t *testing.T) {
 		req  Request
 		code string
 	}{
-		{Request{Version: 1, Op: OpInspect}, ""},
-		{Request{Version: 1, Op: OpClear}, ""},
-		{Request{Version: 1, Op: OpOpen, Interface: "dca"}, ""},
-		{Request{Version: 1, Op: OpApply, Network: nw}, ""},
+		{Request{Version: Version, Op: OpInspect}, ""},
+		{Request{Version: Version, Op: OpClear}, ""},
+		{Request{Version: Version, Op: OpOpen, Interface: "dca"}, ""},
+		{Request{Version: Version, Op: OpApply, Network: nw}, ""},
 		{Request{Version: 0, Op: OpInspect}, CodeVersion},
-		{Request{Version: 2, Op: OpInspect}, CodeVersion},
-		{Request{Version: 1}, CodeInvalid},
-		{Request{Version: 1, Op: "approve"}, CodeInvalid},
-		{Request{Version: 1, Op: "shell"}, CodeInvalid},
-		{Request{Version: 1, Op: OpInspect, Interface: "dca"}, CodeInvalid},
-		{Request{Version: 1, Op: OpInspect, Network: nw}, CodeInvalid},
-		{Request{Version: 1, Op: OpClear, Network: nw}, CodeInvalid},
-		{Request{Version: 1, Op: OpOpen}, CodeInvalid},
-		{Request{Version: 1, Op: OpOpen, Interface: "dca", Network: nw}, CodeInvalid},
-		{Request{Version: 1, Op: OpApply}, CodeInvalid},
-		{Request{Version: 1, Op: OpApply, Interface: "dca", Network: nw}, CodeInvalid},
+		{Request{Version: 1, Op: OpInspect}, CodeVersion},
+		{Request{Version: Version}, CodeInvalid},
+		{Request{Version: Version, Op: "approve"}, CodeInvalid},
+		{Request{Version: Version, Op: "shell"}, CodeInvalid},
+		{Request{Version: Version, Op: OpInspect, Interface: "dca"}, CodeInvalid},
+		{Request{Version: Version, Op: OpInspect, Network: nw}, CodeInvalid},
+		{Request{Version: Version, Op: OpClear, Network: nw}, CodeInvalid},
+		{Request{Version: Version, Op: OpOpen}, CodeInvalid},
+		{Request{Version: Version, Op: OpOpen, Interface: "dca", Network: nw}, CodeInvalid},
+		{Request{Version: Version, Op: OpApply}, CodeInvalid},
+		{Request{Version: Version, Op: OpApply, Interface: "dca", Network: nw}, CodeInvalid},
 	}
 	for _, tt := range tests {
 		got := ""

@@ -218,6 +218,11 @@ type Network struct {
 	LastError string
 	// LastErrorStage names the step that failed. Empty leaves the field out.
 	LastErrorStage string
+	// Warnings say what is not set up although the attachment works, such
+	// as private DNS on a host the helper cannot configure, with what to do
+	// by hand. Empty leaves the field out. The Rust daemon has no such
+	// field.
+	Warnings []string
 }
 
 // Resolver is a private DNS resolver an attachment authorizes.
@@ -277,6 +282,11 @@ type SetupPlan struct {
 	// ApprovalChanges names what differs from the approval the helper holds,
 	// in words for the user.
 	ApprovalChanges []string
+	// HelperApproval is the approval this daemon's own root helper needs for
+	// the network, as the JSON document `connect-network-helper approve`
+	// reads on its standard input. Nil leaves the field out. The Rust daemon
+	// has no such field: its helper is configured from HelperConfig.
+	HelperApproval json.RawMessage
 }
 
 // InterfaceApproval is one interface the helper may create, in the helper's

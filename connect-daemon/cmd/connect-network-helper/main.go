@@ -1,7 +1,8 @@
 // Command connect-network-helper is the root half of the Datum Connect
-// daemon. It creates the TUN interface and installs the address and routes
-// for one local user's connectd, and only inside what an administrator
-// approved. It holds no cloud credentials and no Connector key.
+// daemon. It creates the TUN interface, installs the address and routes and
+// sets up split DNS for one local user's connectd, and only inside what an
+// administrator approved. It holds no cloud credentials and no Connector
+// key.
 //
 //	connect-network-helper serve   -uid UID   serve that user's daemon
 //	connect-network-helper check   -uid UID   validate the approval file
@@ -191,8 +192,12 @@ func approve(uid uint32, config string, replace bool, stdin io.Reader, stdout io
 		}
 	}
 	for _, a := range requested.Networks {
-		fmt.Fprintf(stdout, "approved %s for user %d: addresses in %v, routes in %v, MTU up to %d\n",
-			a.Interface, uid, a.AddressPrefixes, a.Routes, a.MTU)
+		dns := "no host DNS"
+		if a.DNS != nil {
+			dns = fmt.Sprintf("DNS for %v through %s", a.DNS.Domains, a.DNS.Resolver)
+		}
+		fmt.Fprintf(stdout, "approved %s for user %d: addresses in %v, routes in %v, MTU up to %d, %s\n",
+			a.Interface, uid, a.AddressPrefixes, a.Routes, a.MTU, dns)
 	}
 	return nil
 }

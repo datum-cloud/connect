@@ -1,0 +1,444 @@
+package daemon
+
+import (
+	"context"
+	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"sync"
+	"time"
+
+	"go.datum.net/connect-go"
+	"go.datum.net/connect-go/masque"
+
+	"go.datum.net/connect-daemon/internal/binding"
+	"go.datum.net/connect-daemon/internal/helper"
+	"go.datum.net/connect-daemon/internal/localapi"
+	"go.datum.net/connect-daemon/internal/tunnel"
+)
+
+// phase is where an attachment is in its life.
+type phase int
+
+const (
+	// phaseAttaching: no session has come up yet under the current plan.
+	phaseAttaching phase = iota
+	// phaseAttached: the session is up and its network is on the host.
+	phaseAttached
+	// phaseDown: the last attempt failed and another follows.
+	phaseDown
+	// phaseWithdrawn: the control plane took the plan away. The attachment
+	// keeps watching and comes back when the binding does.
+	phaseWithdrawn
+	// phaseSetupRequired: the helper holds no approval that covers the
+	// network. An administrator has to approve it.
+	phaseSetupRequired
+)
+
+// Stages an attachment reports in last_error_stage.
+const (
+	stageBinding  = "binding"
+	stageHelper   = "helper"
+	stageApproval = "helper_approval"
+	stageApply    = "apply"
+	stageTunnel   = "tunnel"
+	stageGateway  = "gateway_session"
+)
+
+// snapshot is an attachment's state at one moment.
+type snapshot struct {
+	phase phase
+	// plan is the plan in use, or the last one before a withdrawal.
+	plan *binding.Plan
+	// network, transport and stats describe the session while attached.
+	network   connect.Network
+	transport string
+	stats     func() connect.Stats
+	// err and stage describe the last failure or the withdrawal.
+	err   string
+	stage string
+	// warnings came with the last applied network.
+	warnings []string
+}
+
+// stageError is a failed attempt and the step that failed.
+type stageError struct {
+	stage string
+	err   error
+}
+
+func (e *stageError) Error() string { return e.err.Error() }
+func (e *stageError) Unwrap() error { return e.err }
+
+// attachment keeps one network attached. It owns one goroutine tree: run,
+// the binding watch beside it, and under run one tunnel at a time, each with
+// its own helper session, TUN device and connect-go client.
+type attachment struct {
+	d        *Daemon
+	project  string
+	network  string
+	iface    string
+	key      ed25519.PrivateKey
+	resolver Resolver
+	log      *slog.Logger
+
+	cancel context.CancelFunc
+	// done is closed when run has returned and the host holds nothing of
+	// the attachment.
+	done chan struct{}
+	// first is closed at the first outcome: attached, a failed attempt or
+	// a withdrawal. firstState is the state at that moment.
+	first      chan struct{}
+	firstOnce  sync.Once
+	firstState snapshot
+
+	mu sync.Mutex
+	st snapshot
+}
+
+func (a *attachment) id() string { return a.project + "/" + a.network }
+
+func (a *attachment) snapshot() snapshot {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.st
+}
+
+func (a *attachment) update(change func(*snapshot)) {
+	a.mu.Lock()
+	change(&a.st)
+	a.mu.Unlock()
+}
+
+func (a *attachment) outcome() {
+	a.firstOnce.Do(func() {
+		a.firstState = a.snapshot()
+		close(a.first)
+	})
+}
+
+// stop ends the attachment and waits until its network, DNS and interface
+// are gone from the host.
+func (a *attachment) stop() {
+	a.cancel()
+	<-a.done
+}
+
+// run keeps the network attached until ctx ends. initial is the plan a join
+// just resolved, or nil to wait for the watch's first read.
+func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
+	defer close(a.done)
+
+	// The watch reports into a one-slot mailbox that keeps the newest
+	// event: an attachment only ever needs the current answer.
+	events := make(chan binding.Event, 1)
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		err := a.resolver.Watch(ctx, a.network, func(ev binding.Event) {
+			select {
+			case <-events:
+			default:
+			}
+			events <- ev
+		})
+		if err != nil && ctx.Err() == nil {
+			a.log.Error("the binding watch stopped", "err", err)
+		}
+	}()
+	defer func() { <-watched }()
+
+	plan := initial
+	delay := a.d.backoff.Initial
+	for ctx.Err() == nil {
+		if plan == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case ev := <-events:
+				plan = a.accept(ev)
+			}
+			continue
+		}
+		a.update(func(s *snapshot) { s.plan = plan })
+
+		changed, attached, err := a.session(ctx, *plan, events)
+		a.update(func(s *snapshot) {
+			s.network, s.transport, s.warnings = connect.Network{}, "", nil
+		})
+		switch {
+		case changed != nil:
+			// The control plane changed the plan or withdrew it. Start
+			// over at once with whatever it says now.
+			a.log.Info("the binding's plan changed; restarting the attachment", "withdrawn", changed.Withdrawn())
+			plan = a.accept(*changed)
+			delay = a.d.backoff.Initial
+			continue
+		case err == nil:
+			return // ctx ended it
+		}
+		a.fail(err)
+		if attached {
+			delay = a.d.backoff.Initial
+		}
+		// The gateway refusing the key may be the binding's doing. Ask the
+		// watch to look now rather than at its next interval.
+		a.resolver.Refresh()
+		a.log.Warn("attachment failed; retrying", "retry_in", delay, "err", err)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		case ev := <-events:
+			timer.Stop()
+			plan = a.accept(ev)
+		}
+		delay = min(2*delay, a.d.backoff.Max)
+	}
+}
+
+// accept takes a watch event and returns the plan to attach with, or nil
+// when the event withdraws it.
+func (a *attachment) accept(ev binding.Event) *binding.Plan {
+	if ev.Withdrawn() {
+		a.log.Warn("the binding was withdrawn; waiting for it to return", "err", ev.Err)
+		a.update(func(s *snapshot) {
+			s.phase, s.err, s.stage = phaseWithdrawn, ev.Err.Error(), stageBinding
+		})
+		a.outcome()
+		return nil
+	}
+	plan := ev.Plan
+	a.update(func(s *snapshot) { s.phase, s.plan, s.err, s.stage = phaseAttaching, &plan, "", "" })
+	return &plan
+}
+
+// fail records a failed attempt in the status.
+func (a *attachment) fail(err error) {
+	stage := stageTunnel
+	var staged *stageError
+	if errors.As(err, &staged) {
+		stage = staged.stage
+	}
+	next := phaseDown
+	switch {
+	case errors.Is(err, helper.ErrNotApproved):
+		next, stage = phaseSetupRequired, stageApproval
+	case errors.Is(err, helper.ErrRefused), errors.Is(err, tunnel.ErrRouteNotAllowed):
+		stage = stageApply
+	}
+	a.update(func(s *snapshot) { s.phase, s.err, s.stage = next, err.Error(), stage })
+	a.outcome()
+}
+
+// errHelperLost reports that the helper's connection ended under a running
+// attachment. The helper removes the interface when that happens.
+var errHelperLost = errors.New("the network helper closed the session; the interface is gone")
+
+// session runs one tunnel under plan: it opens a helper session, runs the
+// tunnel on the session's device with the session as its host, and tears
+// both down before it returns.
+//
+// It returns the event that ended it when the control plane changed the
+// plan, an error when the attempt failed, and neither when ctx ended it.
+// attached reports whether the session came up at all.
+func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-chan binding.Event) (changed *binding.Event, attached bool, err error) {
+	// The gateway keeps one session per Connector. A second network of this
+	// device on the same gateway would take the first one's session, and
+	// the two would then replace each other forever.
+	if holder, ok := a.d.claim(plan.Authority, a.id()); !ok {
+		return nil, false, &stageError{stageGateway, fmt.Errorf(
+			"gateway %s already carries this device's session for %s; a gateway keeps one session per Connector, so leave that network first",
+			plan.Authority, holder)}
+	}
+	defer a.d.release(plan.Authority, a.id())
+
+	openCtx, cancelOpen := context.WithTimeout(ctx, a.d.helperTimeout)
+	sess, err := a.d.helper.Open(openCtx, a.iface)
+	cancelOpen()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, nil
+		}
+		return nil, false, &stageError{stageHelper, fmt.Errorf("open the network through the helper: %w", err)}
+	}
+	// Closing the session is what removes the interface, so it comes last,
+	// after the tunnel has stopped and cleared its network.
+	defer func() {
+		if cerr := sess.Close(); cerr != nil {
+			a.log.Debug("close the helper session", "err", cerr)
+		}
+	}()
+
+	var mu sync.Mutex
+	up := false
+	tunnelCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	cfg := tunnel.Config{
+		Authority:        plan.Authority,
+		VPC:              plan.VPC,
+		Key:              a.key,
+		Device:           sess.Device(),
+		Interface:        a.iface,
+		Host:             &sessionHost{Session: sess, a: a},
+		AllowedAddresses: []netip.Prefix{plan.AllowedAddress},
+		AllowedRoutes:    plan.AllowedRoutes,
+		HTTP:             httpFor(plan.Transports),
+		Logger:           a.log,
+		Notify: func(u tunnel.Update) {
+			if !u.Attached {
+				a.update(func(s *snapshot) {
+					s.phase, s.stage = phaseDown, stageTunnel
+					s.err = "the session to the gateway went down; reconnecting"
+					if u.Err != nil {
+						s.err = u.Err.Error()
+					}
+					s.network, s.transport = connect.Network{}, ""
+				})
+				return
+			}
+			mu.Lock()
+			up = true
+			mu.Unlock()
+			a.update(func(s *snapshot) {
+				s.phase, s.err, s.stage = phaseAttached, "", ""
+				s.network, s.transport, s.stats = u.Network, u.Transport, u.Stats
+			})
+			a.outcome()
+		},
+	}
+	result := make(chan error, 1)
+	go func() { result <- a.d.runTunnel(tunnelCtx, cfg) }()
+	wasUp := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return up
+	}
+	// halt stops the tunnel and waits for it, so its network is cleared
+	// while the helper session is still open.
+	halt := func() {
+		stop()
+		<-result
+	}
+	for {
+		select {
+		case err := <-result:
+			switch {
+			case ctx.Err() != nil:
+				return nil, wasUp(), nil
+			case err == nil:
+				err = errors.New("the tunnel stopped without a reason")
+			}
+			return nil, wasUp(), err
+		case <-sess.Done():
+			halt()
+			if ctx.Err() != nil {
+				return nil, wasUp(), nil
+			}
+			return nil, wasUp(), &stageError{stageHelper, errHelperLost}
+		case ev := <-events:
+			if !ev.Withdrawn() && ev.Plan.SameAttachment(plan) {
+				// Only DNS, site or informational fields changed. The
+				// session, its address and its routes stay as they are.
+				next := ev.Plan
+				plan = next
+				a.update(func(s *snapshot) { s.plan = &next })
+				continue
+			}
+			halt()
+			return &ev, wasUp(), nil
+		case <-ctx.Done():
+			halt()
+			return nil, wasUp(), nil
+		}
+	}
+}
+
+// sessionHost is the helper session as the tunnel's host. It carries the
+// helper's warning about an applied network into the attachment's status.
+type sessionHost struct {
+	Session
+	a *attachment
+}
+
+func (h *sessionHost) Apply(nw connect.Network) error {
+	if err := h.Session.Apply(nw); err != nil {
+		return err
+	}
+	var warnings []string
+	if warning := h.Session.Warning(); warning != "" {
+		warnings = []string{warning}
+	}
+	h.a.update(func(s *snapshot) { s.warnings = warnings })
+	return nil
+}
+
+func (h *sessionHost) Clear(nw connect.Network) error {
+	h.a.update(func(s *snapshot) { s.warnings = nil })
+	return h.Session.Clear(nw)
+}
+
+// httpFor maps the transports a binding publishes to the HTTP versions the
+// tunnel may use: HTTP/3 alone, or HTTP/3 with a fallback to HTTP/2.
+func httpFor(transports []string) masque.HTTP {
+	for _, transport := range transports {
+		if transport == "h2" {
+			return masque.HTTPAuto
+		}
+	}
+	return masque.HTTPH3
+}
+
+// status renders the attachment as an entry of the API's "networks".
+func (a *attachment) status() localapi.Network {
+	s := a.snapshot()
+	n := localapi.Network{
+		Network:         a.network,
+		Project:         a.project,
+		InterfaceName:   a.iface,
+		DesiredAttached: true,
+		Running:         true,
+		State:           localapi.StateReconnecting,
+		LastError:       s.err,
+		LastErrorStage:  s.stage,
+		Warnings:        s.warnings,
+	}
+	if s.plan != nil {
+		n.BindingName = s.plan.Binding
+		n.GatewayResource = s.plan.Gateway
+		n.Authority = s.plan.Authority
+		n.MTU = uint16(s.plan.MTU)
+	}
+	switch s.phase {
+	case phaseAttached:
+		n.State, n.Connected = localapi.StateConnected, true
+		n.AssignedAddress = s.network.Address.String()
+		n.Transport = s.transport
+		for _, route := range s.network.Routes {
+			n.Routes = append(n.Routes, route.String())
+		}
+		if s.network.MTU != 0 {
+			n.MTU = uint16(s.network.MTU)
+		}
+		if s.stats != nil {
+			stats := s.stats()
+			n.PacketsSent, n.PacketsReceived = stats.PacketsOut, stats.PacketsIn
+		}
+		if s.plan != nil && s.plan.DNS != nil && len(s.plan.DNS.Domains) > 0 {
+			n.Resolver = &localapi.Resolver{
+				Host:   netip.PrefixFrom(s.plan.DNS.Resolver, 128).String(),
+				Suffix: s.plan.DNS.Domains[0],
+			}
+		}
+	case phaseWithdrawn:
+		// Nothing of the network is on the host while it is withdrawn.
+		n.State, n.Running = localapi.StateInactive, false
+	case phaseSetupRequired:
+		n.State = localapi.StateApprovalRequired
+	}
+	return n
+}

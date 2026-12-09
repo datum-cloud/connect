@@ -45,12 +45,31 @@ func transportSum6(addrs []byte, protocol byte, body []byte) uint16 {
 	return fold(sum(addrs) + uint32(len(body)>>16) + uint32(len(body)&0xffff) + uint32(protocol) + sum(body))
 }
 
+// replace returns a checksum after words that summed to removed were taken
+// out of what it covers and words that sum to added were put in. Adjusting
+// the checksum, rather than computing a new one, keeps a packet that was
+// damaged on the way here damaged.
+func replace(checksum uint16, removed, added uint32) uint16 {
+	return ^fold(uint32(^checksum) + uint32(^fold(removed)) + added)
+}
+
 // readdress returns a TCP or UDP checksum after the addresses it covers
 // changed from old to updated. The rest of the pseudo header sums to the
-// same in IPv4 and IPv6. Adjusting the checksum, rather than computing a new
-// one, keeps a packet that was damaged on the way here damaged.
+// same in IPv4 and IPv6.
 func readdress(checksum uint16, old, updated []byte) uint16 {
-	return ^fold(uint32(^checksum) + uint32(^fold(sum(old))) + sum(updated))
+	return replace(checksum, sum(old), sum(updated))
+}
+
+// word reads the big-endian 16-bit word at b.
+func word(b []byte) uint16 { return uint16(b[0])<<8 | uint16(b[1]) }
+
+// put writes v at b as a big-endian 16-bit word.
+func put(b []byte, v uint16) { b[0], b[1] = byte(v>>8), byte(v) }
+
+// pseudo6 sums the IPv6 pseudo header: the 32 address bytes in addrs, the
+// upper-layer length and the next header.
+func pseudo6Sum(addrs []byte, protocol byte, length int) uint32 {
+	return sum(addrs) + uint32(length>>16) + uint32(length&0xffff) + uint32(protocol)
 }
 
 // checksumOffset is where the checksum sits in a TCP or UDP header.
@@ -69,26 +88,30 @@ func (r Reason) Error() string { return string(r) }
 
 // The reasons a packet is refused.
 const (
-	ReasonNotIPv6        Reason = "not an IPv6 packet"
-	ReasonIPv6Length     Reason = "length differs from the IPv6 header"
-	ReasonMalformed      Reason = "malformed TCP or UDP header"
-	ReasonProtocol       Reason = "neither TCP nor UDP"
-	ReasonChecksum       Reason = "wrong TCP or UDP checksum"
-	ReasonUnparsed       Reason = "a TCP/IP stack would not take the packet"
-	ReasonSource         Reason = "source outside the VPC routes"
-	ReasonConnector      Reason = "addressed to the Connector"
-	ReasonRange          Reason = "destination outside the Connector range"
-	ReasonNetwork        Reason = "host outside the advertised networks"
-	ReasonNotIPv4        Reason = "not an IPv4 packet without options"
-	ReasonIPv4Length     Reason = "length differs from the IPv4 header"
-	ReasonFragment       Reason = "fragment"
-	ReasonExpired        Reason = "time to live ran out"
-	ReasonTooLarge       Reason = "too large for the VPC"
-	ReasonNotLocal       Reason = "source is not a host of this site"
-	ReasonNoRemote       Reason = "destination is not behind another Connector"
-	ReasonFlowsFull      Reason = "every flow slot is in use"
-	ReasonHostFlowsFull  Reason = "the host holds its share of flow slots"
-	ReasonNoTCPForwarder Reason = "no TCP forwarder is configured"
+	ReasonNotIPv6       Reason = "not an IPv6 packet"
+	ReasonIPv6Length    Reason = "length differs from the IPv6 header"
+	ReasonMalformed     Reason = "malformed TCP or UDP header"
+	ReasonProtocol      Reason = "neither TCP nor UDP"
+	ReasonNotEcho       Reason = "neither TCP, UDP nor an echo"
+	ReasonChecksum      Reason = "UDP over IPv6 without a checksum"
+	ReasonSource        Reason = "source outside the VPC routes"
+	ReasonConnector     Reason = "addressed to the Connector"
+	ReasonRange         Reason = "destination outside the Connector range"
+	ReasonNetwork       Reason = "host outside the advertised networks"
+	ReasonNotIPv4       Reason = "not an IPv4 packet without options"
+	ReasonIPv4Length    Reason = "length differs from the IPv4 header"
+	ReasonFragment      Reason = "fragment"
+	ReasonExpired       Reason = "time to live ran out"
+	ReasonTooLarge      Reason = "too large for the VPC"
+	ReasonNotLocal      Reason = "source is not a host of this site"
+	ReasonNoRemote      Reason = "destination is not behind another Connector"
+	ReasonFlowsFull     Reason = "every flow slot is in use"
+	ReasonHostFlowsFull Reason = "the host holds its share of flow slots"
+	ReasonSourceFull    Reason = "the source holds its share of flow slots"
+	ReasonPortsFull     Reason = "every port is in use"
+	ReasonNoFlow        Reason = "answers no open flow"
+	ReasonNotPeer       Reason = "not addressed to the site peer address"
+	ReasonICMP          Reason = "an ICMP message that is not translated"
 )
 
 // ports returns the source and destination ports of a TCP or UDP header that
@@ -111,3 +134,18 @@ func ports(protocol byte, body []byte) (source, destination uint16, err error) {
 	}
 	return uint16(body[0])<<8 | uint16(body[1]), uint16(body[2])<<8 | uint16(body[3]), nil
 }
+
+// ICMP types and codes the translation uses.
+const (
+	icmp4EchoReply        = 0
+	icmp4Unreachable      = 3
+	icmp4EchoRequest      = 8
+	icmp4TimeExceeded     = 11
+	icmp4FragNeeded       = 4 // a code of icmp4Unreachable
+	icmp6Unreachable      = 1
+	icmp6PacketTooBig     = 2
+	icmp6TimeExceeded     = 3
+	icmp6EchoRequest      = 128
+	icmp6EchoReply        = 129
+	icmp6FirstInformation = 128 // types below it are errors
+)

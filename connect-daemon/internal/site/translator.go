@@ -19,7 +19,9 @@ const (
 	tcpEstablished = 2*time.Hour + 4*time.Minute
 	tcpClosed      = 10 * time.Second
 	udpIdle        = 60 * time.Second
-	sweepInterval  = time.Second
+	// echoIdle is how long an ICMP echo flow waits for its reply.
+	echoIdle      = 30 * time.Second
+	sweepInterval = time.Second
 )
 
 // flow is a flow a LAN host opened: protocol, the host and its port, the
@@ -46,6 +48,8 @@ type flowState struct {
 
 func (s *flowState) idle(protocol byte) time.Duration {
 	switch {
+	case protocol == protoICMP:
+		return echoIdle
 	case protocol != protoTCP:
 		return udpIdle
 	case s.reset || (s.finishedOut && s.finishedIn):

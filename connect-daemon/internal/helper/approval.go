@@ -13,6 +13,8 @@ import (
 
 	"go.datum.net/connect-go"
 	"go.datum.net/connect-go/netconfig"
+
+	"go.datum.net/connect-daemon/internal/hostdns"
 )
 
 // ConfigVersion is the approval file's format version.
@@ -43,8 +45,10 @@ const (
 //
 // The file is decoded strictly, so a helper refuses a file with a field it
 // does not know rather than ignore a setting. A later optional field, such
-// as DNS or site routing on an Approval, is added as an omitted-when-empty
-// member and needs a helper that knows it.
+// as site routing on an Approval, is added as an omitted-when-empty member
+// and needs a helper that knows it. Approval.DNS was added that way, so the
+// version is still 1: a file without DNS reads the same as before, and a
+// helper built before DNS refuses a file that has it.
 type Config struct {
 	Version    int        `json:"version"`
 	AllowedUID uint32     `json:"allowed_uid"`
@@ -65,6 +69,34 @@ type Approval struct {
 	Routes []netip.Prefix `json:"routes"`
 	// MTU is the largest MTU the interface may be given.
 	MTU int `json:"mtu"`
+	// DNS, when set, lets the helper point the host's resolver at the
+	// network's private DNS for the listed domains. Nil approves no change
+	// to host DNS.
+	DNS *DNS `json:"dns,omitempty"`
+}
+
+// DNS is the split DNS an administrator approved for a network: queries for
+// Domains, and no others, go to Resolver over the network's interface.
+type DNS struct {
+	// Resolver is the private resolver's address. It must lie inside one of
+	// the approval's Routes, and DNS is applied only while an applied
+	// network routes it.
+	Resolver netip.Addr `json:"resolver"`
+	// Domains are the DNS suffixes sent to Resolver, under the rules of
+	// hostdns.Config.
+	Domains []string `json:"domains"`
+}
+
+func (d *DNS) equal(other *DNS) bool {
+	if d == nil || other == nil {
+		return d == other
+	}
+	return d.Resolver == other.Resolver && slices.Equal(d.Domains, other.Domains)
+}
+
+// routedBy reports whether one of the routes carries the resolver.
+func (d *DNS) routedBy(routes []netip.Prefix) bool {
+	return slices.ContainsFunc(routes, func(r netip.Prefix) bool { return r.Contains(d.Resolver) })
 }
 
 var (
@@ -108,7 +140,8 @@ func (c Config) Lookup(name string) (Approval, bool) {
 
 // Validate reports whether the approval is one an administrator may grant:
 // a Connect interface name, canonical IPv6 unique local prefixes, no route
-// wider than MinRouteBits and an MTU IPv6 can use.
+// wider than MinRouteBits, an MTU IPv6 can use, and, when DNS is set, a
+// resolver inside the approved routes and domains hostdns accepts.
 func (a Approval) Validate() error {
 	if !interfaceName.MatchString(a.Interface) {
 		return fmt.Errorf("helper: interface name %q must be \"dc\" followed by 1 to 13 lowercase letters, digits, underscores or hyphens", clip(a.Interface))
@@ -134,6 +167,15 @@ func (a Approval) Validate() error {
 	}
 	if a.MTU < MinMTU || a.MTU > MaxMTU {
 		return fmt.Errorf("helper: %s: MTU %d is outside %d to %d", a.Interface, a.MTU, MinMTU, MaxMTU)
+	}
+	if a.DNS != nil {
+		cfg := hostdns.Config{Interface: a.Interface, Resolver: a.DNS.Resolver, Domains: a.DNS.Domains}
+		if err := cfg.Validate(); err != nil {
+			return fmt.Errorf("helper: %s: dns: %w", a.Interface, err)
+		}
+		if !a.DNS.routedBy(a.Routes) {
+			return fmt.Errorf("helper: %s: dns: resolver %s is outside the approved routes", a.Interface, a.DNS.Resolver)
+		}
 	}
 	return nil
 }
@@ -211,7 +253,8 @@ func (a Approval) Policy() netconfig.RoutePolicy {
 
 func (a Approval) equal(b Approval) bool {
 	return a.Interface == b.Interface && a.MTU == b.MTU &&
-		slices.Equal(a.AddressPrefixes, b.AddressPrefixes) && slices.Equal(a.Routes, b.Routes)
+		slices.Equal(a.AddressPrefixes, b.AddressPrefixes) && slices.Equal(a.Routes, b.Routes) &&
+		a.DNS.equal(b.DNS)
 }
 
 // Merge adds the requested approvals to the existing file and returns the

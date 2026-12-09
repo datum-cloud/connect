@@ -786,3 +786,29 @@ func TestMutationsAreSerialized(t *testing.T) {
 		t.Error("two joins ran in the backend at once")
 	}
 }
+
+// The Go daemon adds two members the Rust daemon does not send. Both are
+// left out when empty, so the Rust shapes above are unchanged, and the
+// plugin ignores members it does not know.
+func TestGoDaemonAdditions(t *testing.T) {
+	const approval = `{"version":1,"allowed_uid":1000,"networks":[{"interface_name":"dc0102030405","address_prefixes":["fd20:0:4c::6:0:0/96"],"routes":["fd20:0:4c::/48"],"mtu":1280}]}`
+	plan := managedPlan()
+	plan.HelperApproval = json.RawMessage(approval)
+	recorder := do(newTestHandler(t, &fakeBackend{plan: plan}), request{method: "POST", target: "/v1/networks/staging-vpc/setup?project=p1", token: testToken})
+	var body struct {
+		HelperApproval json.RawMessage `json:"helper_approval"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil || string(body.HelperApproval) != approval {
+		t.Errorf("helper_approval = %s (%v), want %s", body.HelperApproval, err, approval)
+	}
+
+	joined := connectedNetwork()
+	joined.Warnings = []string{"private DNS is not set up"}
+	recorder = do(newTestHandler(t, &fakeBackend{joined: joined}), request{
+		method: "POST", target: "/v1/networks?project=p1", token: testToken,
+		body: `{"network":"staging-vpc"}`, contentType: "application/json",
+	})
+	if recorder.Code != http.StatusOK || !strings.HasSuffix(recorder.Body.String(), `,"warnings":["private DNS is not set up"]}`) {
+		t.Errorf("join with a warning: %d %s", recorder.Code, recorder.Body)
+	}
+}

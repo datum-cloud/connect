@@ -29,7 +29,11 @@ import (
 )
 
 // Version is the wire protocol version. Both sides refuse any other.
-const Version = 1
+//
+// Version 2 added Response.Warning and the DNS member of the approvals an
+// inspect returns. Messages are decoded strictly, so a version 1 peer could
+// not read either.
+const Version = 2
 
 // MaxFrame is the largest message body either side accepts, in bytes.
 const MaxFrame = 256 << 10
@@ -62,9 +66,14 @@ type Request struct {
 // Status answers OpInspect and Session answers OpOpen. The message that
 // carries Session also carries the TUN file descriptor as SCM_RIGHTS
 // ancillary data.
+//
+// Warning can accompany a successful OpApply: the network is applied, and
+// something optional beside it, the approved private DNS, is not. The text
+// is for the user and says what to do.
 type Response struct {
 	Version int          `json:"version"`
 	Error   *Error       `json:"error,omitempty"`
+	Warning string       `json:"warning,omitempty"`
 	Status  *Status      `json:"status,omitempty"`
 	Session *SessionInfo `json:"session,omitempty"`
 }
