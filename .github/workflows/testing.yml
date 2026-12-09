@@ -96,6 +96,8 @@ jobs:
       # files, which only the Rust daemon has, so the Go daemon has its own
       # process check: taking over a Rust daemon's state directory.
       - name: Verify the Go daemon takes over a Rust state directory
+        # Independent of the unit tests, so it reports even when they fail.
+        if: ${{ !cancelled() }}
         run: |
           CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=v0.0.0-ci" -o "$RUNNER_TEMP/datum-connectd" ./cmd/connectd
           python3 ../scripts/go-daemon-upgrade-e2e.py --daemon "$RUNNER_TEMP/datum-connectd"
