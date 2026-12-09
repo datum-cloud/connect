@@ -14,6 +14,10 @@ func TestRunPicksTheMode(t *testing.T) {
 		"flags alone mean serve":    {[]string{"-port", "0"}, exitConfig},
 		"serve with a stray word":   {[]string{"serve", "extra"}, exitConfig},
 		"serve with a port too big": {[]string{"serve", "--port", "70000"}, exitConfig},
+		"forward to a public range": {[]string{"serve", "-forward-networks", "0.0.0.0/0"}, exitConfig},
+		"forward to garbage":        {[]string{"serve", "-forward-networks", "192.168.1.0/24;rm"}, exitConfig},
+		"forward to IPv6":           {[]string{"serve", "-forward-networks", "fd00::/64"}, exitConfig},
+		"sites without forwarding":  {[]string{"serve", "-site-networks", "10.0.5.0/24"}, exitConfig},
 	} {
 		if got := run(test.args); got != test.code {
 			t.Errorf("%s: exit %d, want %d", name, got, test.code)

@@ -14,6 +14,11 @@
 //
 //	connectd serve -state-dir ~/.local/state/datumctl/connect/daemon -port 47780
 //
+// With -forward-networks the machine is a site router on Linux: the project
+// network may reach those of its LAN networks the project advertises for
+// this Connector, and with -site-networks its hosts may reach the networks
+// behind other Connectors. The helper's approval must cover both.
+//
 // tunnel is the daemon's first form, kept for debugging a gateway without
 // the control plane or the helper. It needs Linux, root (or CAP_NET_ADMIN)
 // and /dev/net/tun, and takes everything from flags:
@@ -44,6 +49,7 @@ import (
 
 	"go.datum.net/connect-daemon/internal/daemon"
 	"go.datum.net/connect-daemon/internal/localapi"
+	"go.datum.net/connect-daemon/internal/site"
 	"go.datum.net/connect-daemon/internal/tunnel"
 )
 
@@ -86,8 +92,23 @@ func runServe(args []string) int {
 	helperSocket := fs.String("helper-socket", "", "the root network helper's socket (default: connectd.sock in /var/lib/datum-connect-network-UID)")
 	logFile := fs.String("log-file", "", "also append the log to this file")
 	debug := fs.Bool("debug", false, "log at debug level")
+	forwardFlag := fs.String("forward-networks", os.Getenv("DATUM_CONNECT_FORWARD_NETWORKS"),
+		"comma-separated IPv4 networks behind this machine the project network may reach, such as 192.168.1.0/24, when the project advertises them for this Connector (Linux; needs a site approval)")
+	siteFlag := fs.String("site-networks", os.Getenv("DATUM_CONNECT_SITE_NETWORKS"),
+		"comma-separated IPv4 networks behind other Connectors that hosts in -forward-networks may reach, such as 10.0.5.0/24, while another Connector advertises them")
 	if err := fs.Parse(args); err != nil {
 		return exitConfig
+	}
+	forward, err := site.ParsePermitted(*forwardFlag)
+	if err != nil {
+		return usage(fs, fmt.Errorf("-forward-networks: %w", err))
+	}
+	sites, err := site.ParsePermitted(*siteFlag)
+	if err != nil {
+		return usage(fs, fmt.Errorf("-site-networks: %w", err))
+	}
+	if len(sites) > 0 && len(forward) == 0 {
+		return usage(fs, errors.New("-site-networks takes effect with -forward-networks, which names the networks whose hosts may send"))
 	}
 	if fs.NArg() != 0 {
 		return usage(fs, fmt.Errorf("unexpected argument %q", fs.Arg(0)))
@@ -99,7 +120,6 @@ func runServe(args []string) int {
 		return usage(fs, errors.New("serve must run as the user whose datumctl login it uses, not as root; the root half is connect-network-helper"))
 	}
 	if stateDir == "" {
-		var err error
 		if stateDir, err = daemon.DefaultStateDir(); err != nil {
 			return usage(fs, err)
 		}
@@ -120,7 +140,10 @@ func runServe(args []string) int {
 	}
 	log := slog.New(slog.NewJSONHandler(out, &slog.HandlerOptions{Level: level}))
 
-	core, err := daemon.New(daemon.Options{StateDir: stateDir, HelperSocket: *helperSocket, Logger: log})
+	core, err := daemon.New(daemon.Options{
+		StateDir: stateDir, HelperSocket: *helperSocket, Logger: log,
+		ForwardNetworks: forward, SiteNetworks: sites,
+	})
 	if err != nil {
 		log.Error("cannot open the state directory", "err", err)
 		return exitRun

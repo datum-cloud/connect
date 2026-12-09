@@ -17,12 +17,20 @@ import (
 )
 
 // NewKernelBackend returns the backend that changes the host: it creates
-// TUN interfaces through /dev/net/tun, configures them over netlink, and
-// sets split DNS on them through systemd-resolved. It needs root with
-// CAP_NET_ADMIN.
-func NewKernelBackend() (Backend, error) { return kernelBackend{}, nil }
+// TUN interfaces through /dev/net/tun, configures them over netlink, loads
+// their packet filters with nft, and sets split DNS on them through
+// systemd-resolved. It keeps its records in stateDir, a root-owned
+// directory. It needs root with CAP_NET_ADMIN.
+func NewKernelBackend(stateDir string) (Backend, error) {
+	if stateDir == "" {
+		return nil, errors.New("helper: the kernel backend needs a state directory")
+	}
+	return kernelBackend{stateDir: stateDir}, nil
+}
 
-type kernelBackend struct{}
+type kernelBackend struct {
+	stateDir string
+}
 
 func (b kernelBackend) Create(name string, mtu int) (Interface, error) {
 	// A TUN interface of this name with no session behind it is left over

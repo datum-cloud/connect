@@ -132,7 +132,7 @@ func TestDNSAppliedOnlyWhenApprovedAndRouted(t *testing.T) {
 			}
 			var got []string
 			for _, call := range h.backend.calls() {
-				if !strings.HasPrefix(call, "remove ") && !strings.HasPrefix(call, "create ") {
+				if !strings.HasPrefix(call, "remove ") && !strings.HasPrefix(call, "create ") && !strings.HasPrefix(call, "nft ") {
 					got = append(got, call)
 				}
 			}

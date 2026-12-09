@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"os"
 	"slices"
 	"sync"
@@ -44,6 +45,11 @@ type Resolver interface {
 	Watch(ctx context.Context, network string, handle func(binding.Event)) error
 	// Refresh asks a running Watch to read again now.
 	Refresh()
+	// Site reads the project's advertisements: the networks this
+	// Connector advertises and the routes to other Connectors' networks
+	// whose range lies inside vpc. A *binding.Resolver's error wraps
+	// binding.ErrRefused when the API refuses the credential.
+	Site(ctx context.Context, vpc []netip.Prefix) (*binding.Site, error)
 }
 
 // Helper is the root network helper as the daemon uses it.
@@ -68,6 +74,10 @@ type Session interface {
 	Warning() string
 	// Done is closed when the helper's connection ends.
 	Done() <-chan struct{}
+	// OpenSite opens the session's site router interface for the given
+	// networks of this site and of other sites, inside the helper's
+	// approval, and returns its device. Close closes the device.
+	OpenSite(local, remote []netip.Prefix) (connect.Device, error)
 	// Close ends the session. The helper then removes the interface.
 	Close() error
 }
@@ -120,6 +130,19 @@ type Options struct {
 	JoinWait time.Duration
 	// Logger receives the daemon's logs. Nil means slog.Default.
 	Logger *slog.Logger
+
+	// ForwardNetworks are the IPv4 networks behind this machine the
+	// project network may reach through it, when the project advertises
+	// them for this Connector. Empty makes the machine no site router.
+	// SiteNetworks are the networks behind other Connectors this machine's
+	// hosts in ForwardNetworks may reach. Both are the operator's, and the
+	// helper's approval must cover them. They are the Rust daemon's
+	// with_forward_networks and with_site_networks.
+	ForwardNetworks []netip.Prefix
+	SiteNetworks    []netip.Prefix
+	// SiteInterval is how often a site router re-reads the project's
+	// advertisements. Zero means 30 seconds.
+	SiteInterval time.Duration
 }
 
 // Daemon is the daemon core. It is a localapi.Backend.
@@ -134,6 +157,10 @@ type Daemon struct {
 	backoff       Backoff
 	joinWait      time.Duration
 	helperTimeout time.Duration
+
+	forwardNetworks []netip.Prefix
+	siteNetworks    []netip.Prefix
+	siteInterval    time.Duration
 
 	// mutation serializes Up, Down, Join, Leave, Start and Close.
 	mutation sync.Mutex
@@ -187,8 +214,12 @@ func New(options Options) (*Daemon, error) {
 		joinWait:      options.JoinWait,
 		helperTimeout: 30 * time.Second,
 		state:         state,
-		projects:      map[string]*project{},
-		claims:        map[string]string{},
+
+		forwardNetworks: slices.Clone(options.ForwardNetworks),
+		siteNetworks:    slices.Clone(options.SiteNetworks),
+		siteInterval:    options.SiteInterval,
+		projects:        map[string]*project{},
+		claims:          map[string]string{},
 	}
 	if d.log == nil {
 		d.log = slog.Default()
@@ -216,6 +247,9 @@ func New(options Options) (*Daemon, error) {
 	}
 	if d.joinWait <= 0 {
 		d.joinWait = 30 * time.Second
+	}
+	if d.siteInterval <= 0 {
+		d.siteInterval = siteInterval
 	}
 	// A project that was enrolled has a key. Load it so the status can name
 	// the Connector while the project is down.
@@ -245,7 +279,14 @@ func (h helperClient) Open(ctx context.Context, iface string) (Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	return session, nil
+	return helperSession{session}, nil
+}
+
+// helperSession adapts *helper.Session to Session.
+type helperSession struct{ *helper.Session }
+
+func (s helperSession) OpenSite(local, remote []netip.Prefix) (connect.Device, error) {
+	return s.Session.OpenSite(local, remote)
 }
 
 // datumctlResolver builds the resolver that reads the Datum API with tokens
@@ -618,7 +659,7 @@ func (d *Daemon) Setup(ctx context.Context, id, network string) (localapi.SetupP
 		return localapi.SetupPlan{}, resolveError(id, network, connector, err)
 	}
 	status, inspectErr := d.helper.Inspect(ctx)
-	return setupPlan(InterfaceName(id, network), plan, d.uid, d.helperSocket, status, inspectErr)
+	return setupPlan(InterfaceName(id, network), plan, d.forwardNetworks, d.siteNetworks, d.uid, d.helperSocket, status, inspectErr)
 }
 
 // Join attaches the device to a network. The binding must already exist:
@@ -649,7 +690,7 @@ func (d *Daemon) Join(ctx context.Context, id, network string, interactive bool)
 		return localapi.Network{}, resolveError(id, network, connector, err)
 	}
 	iface := InterfaceName(id, network)
-	want, err := approvalFor(iface, plan)
+	want, err := approvalFor(iface, plan, d.forwardNetworks, d.siteNetworks)
 	if err != nil {
 		return localapi.Network{}, localapi.NewError(http.StatusBadRequest, "",
 			fmt.Sprintf("Network %s cannot be approved for the network helper: %v", network, err))
@@ -661,9 +702,10 @@ func (d *Daemon) Join(ctx context.Context, id, network string, interactive bool)
 	}
 	held, ok := lookupApproval(status, iface)
 	// A caller that can walk an administrator through an approval is told
-	// when the approved DNS is not the plan's. A script joins anyway, and
-	// the host then gets whatever DNS the approval holds, or none.
-	if !ok || len(approvalGap(held, want)) > 0 || (interactive && !sameDNS(held, want)) {
+	// when the approved DNS or site routing is not the plan's. A script
+	// joins anyway, and the host then gets whatever DNS the approval holds,
+	// or none, and the attachment reports why site routing is off.
+	if !ok || len(approvalGap(held, want)) > 0 || (interactive && (!sameDNS(held, want) || !siteCovered(held, want))) {
 		return localapi.Network{}, localapi.SetupRequired()
 	}
 

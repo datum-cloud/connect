@@ -49,7 +49,7 @@ func TestKernelSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	backend, err := NewKernelBackend()
+	backend, err := NewKernelBackend(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

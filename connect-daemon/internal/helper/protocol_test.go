@@ -61,7 +61,7 @@ func TestWireFormat(t *testing.T) {
 	if err := writeFrame(&buf, Request{Version: Version, Op: OpOpen, Interface: "dca"}); err != nil {
 		t.Fatal(err)
 	}
-	want := frame(`{"version":2,"op":"open","interface":"dca"}`)
+	want := frame(`{"version":3,"op":"open","interface":"dca"}`)
 	if !bytes.Equal(buf.Bytes(), want) {
 		t.Errorf("frame = %q, want %q", buf.Bytes(), want)
 	}
@@ -80,14 +80,14 @@ func TestReadFrameRefuses(t *testing.T) {
 		{"zero length", frame(""), true},
 		{"oversized length", huge, true},
 		{"length of 4 GiB", []byte{0xff, 0xff, 0xff, 0xff}, true},
-		{"truncated body", frame(`{"version":2}`)[:8], false},
+		{"truncated body", frame(`{"version":3}`)[:8], false},
 		{"not JSON", frame("hello"), true},
-		{"unknown field", frame(`{"version":2,"op":"inspect","approve":true}`), true},
-		{"approval smuggled in", frame(`{"version":2,"op":"open","interface":"dca","networks":[]}`), true},
+		{"unknown field", frame(`{"version":3,"op":"inspect","approve":true}`), true},
+		{"approval smuggled in", frame(`{"version":3,"op":"open","interface":"dca","networks":[]}`), true},
 		{"wrong type", frame(`{"version":"1"}`), true},
-		{"trailing value", frame(`{"version":2,"op":"inspect"}{"op":"open"}`), true},
-		{"bad address", frame(`{"version":2,"op":"apply","network":{"address":"fd00::1/64"}}`), true},
-		{"bad route", frame(`{"version":2,"op":"apply","network":{"address":"fd00::1","routes":["default"]}}`), true},
+		{"trailing value", frame(`{"version":3,"op":"inspect"}{"op":"open"}`), true},
+		{"bad address", frame(`{"version":3,"op":"apply","network":{"address":"fd00::1/64"}}`), true},
+		{"bad route", frame(`{"version":3,"op":"apply","network":{"address":"fd00::1","routes":["default"]}}`), true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -116,6 +116,7 @@ func TestEncodeFrameRefusesOversized(t *testing.T) {
 
 func TestRequestCheck(t *testing.T) {
 	nw := &Network{Address: netip.MustParseAddr("fd00::1")}
+	site := &SiteRequest{Local: prefixes("192.168.1.0/24")}
 	tests := []struct {
 		req  Request
 		code string
@@ -136,6 +137,15 @@ func TestRequestCheck(t *testing.T) {
 		{Request{Version: Version, Op: OpOpen, Interface: "dca", Network: nw}, CodeInvalid},
 		{Request{Version: Version, Op: OpApply}, CodeInvalid},
 		{Request{Version: Version, Op: OpApply, Interface: "dca", Network: nw}, CodeInvalid},
+		{Request{Version: Version, Op: OpOpenSite, Site: site}, ""},
+		{Request{Version: 2, Op: OpOpenSite, Site: site}, CodeVersion},
+		{Request{Version: Version, Op: OpOpenSite}, CodeInvalid},
+		{Request{Version: Version, Op: OpOpenSite, Site: site, Interface: "ds0"}, CodeInvalid},
+		{Request{Version: Version, Op: OpOpenSite, Site: site, Network: nw}, CodeInvalid},
+		{Request{Version: Version, Op: OpApply, Network: nw, Site: site}, CodeInvalid},
+		{Request{Version: Version, Op: OpOpen, Interface: "dca", Site: site}, CodeInvalid},
+		{Request{Version: Version, Op: OpInspect, Site: site}, CodeInvalid},
+		{Request{Version: Version, Op: OpClear, Site: site}, CodeInvalid},
 	}
 	for _, tt := range tests {
 		got := ""

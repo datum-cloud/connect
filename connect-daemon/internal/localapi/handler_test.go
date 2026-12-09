@@ -812,3 +812,54 @@ func TestGoDaemonAdditions(t *testing.T) {
 		t.Errorf("join with a warning: %d %s", recorder.Code, recorder.Body)
 	}
 }
+
+func TestSiteStatusShape(t *testing.T) {
+	// A site router's attachment carries the Rust daemon's site fields of
+	// galactic_masque.rs:613-618, after the others, and site_counters.
+	network := connectedNetwork()
+	network.Site = &SiteStatus{
+		InterfaceName:     "ds0102030405",
+		ForwardedNetworks: []string{"192.168.1.0/24"},
+		Counters:          SiteCounters{ToHost: 1, ToLAN: 2, FromLAN: 3, ToSite: 4, FromSite: 5, Dropped: 6, SiteDropped: 7, NATFlows: 8},
+	}
+	recorder := do(newTestHandler(t, &fakeBackend{joined: network}), request{
+		method: "POST", target: "/v1/networks?project=p1", token: testToken,
+		body: `{"network":"staging-vpc"}`, contentType: "application/json",
+	})
+	want := strings.TrimSuffix(connectedNetworkJSON, "}") +
+		`,"forwarded_networks":["192.168.1.0/24"],"forwarder_packets_dropped":6,` +
+		`"site_counters":{"to_host":1,"to_lan":2,"from_lan":3,"to_site":4,"from_site":5,"dropped":6,"site_dropped":7,"nat_flows":8},` +
+		`"site_error":null,"site_interface_name":"ds0102030405","site_networks":[],"site_packets_dropped":7}`
+	expect(t, recorder, http.StatusOK, want)
+
+	// Site routing that failed to open has no interface and says why.
+	network.Site = &SiteStatus{Error: "no administrator approved site routing"}
+	recorder = do(newTestHandler(t, &fakeBackend{joined: network}), request{
+		method: "POST", target: "/v1/networks?project=p1", token: testToken,
+		body: `{"network":"staging-vpc"}`, contentType: "application/json",
+	})
+	if !strings.HasSuffix(recorder.Body.String(), `,"forwarded_networks":[],"forwarder_packets_dropped":0,`+
+		`"site_counters":{"to_host":0,"to_lan":0,"from_lan":0,"to_site":0,"from_site":0,"dropped":0,"site_dropped":0,"nat_flows":0},`+
+		`"site_error":"no administrator approved site routing","site_interface_name":null,"site_networks":[],"site_packets_dropped":0}`) {
+		t.Errorf("failed site: %s", recorder.Body)
+	}
+}
+
+func TestSetupPlanWithSiteApproval(t *testing.T) {
+	plan := managedPlan()
+	plan.SiteApproval = &InterfaceApproval{
+		InterfaceName:   "ds0102030405",
+		AssignedAddress: netip.MustParsePrefix("192.0.0.2/32"),
+		PeerAddress:     netip.MustParsePrefix("192.0.0.1/32"),
+		MTU:             1260,
+		Routes:          []netip.Prefix{netip.MustParsePrefix("10.0.5.0/24")},
+		AdvertiseRoutes: []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")},
+	}
+	recorder := do(newTestHandler(t, &fakeBackend{plan: plan}), request{method: "POST", target: "/v1/networks/staging-vpc/setup?project=p1", token: testToken})
+	const site = `{"interface_name":"ds0102030405","assigned_address":"192.0.0.2/32","peer_address":"192.0.0.1/32","mtu":1260,"routes":["10.0.5.0/24"],"advertise_routes":["192.168.1.0/24"]}`
+	expect(t, recorder, http.StatusOK,
+		`{"approval_action":"install","approval_changes":[],"binding":{"advertise_routes":[],"assigned_address":"fd20:0:4c::6:0:1/128","interface_name":"dc0102030405","mtu":1280,"peer_address":"fd20:0:4c::6:0:0/128","routes":["fd20:0:4c::/48","fd53::53/128"]},"gateway_location":"us-central-1","gateway_resource":"gw-1","helper_config":{"allowed_uid":1000,"approvals":[`+
+			site+`],"managed_policy":`+
+			managedPolicyJSON+`},"helper_socket":"/var/lib/datum-connect-network-1000/helper.sock","managed_approval":`+
+			managedApprovalJSON+`,"managed_gateway":true,"network":"staging-vpc","site_approval":`+site+`}`)
+}

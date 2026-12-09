@@ -41,10 +41,146 @@ type fakeBackend struct {
 	applyErr error
 	dnsErr   error
 	events   chan string
+
+	// rulesets is every ruleset loaded, in order. nftErr fails the loads
+	// whose call log entry it names.
+	rulesets []string
+	nftErr   map[string]error
+	// sysctls are the settings below /proc/sys/net; a missing one does not
+	// exist. routes maps a network to the interfaces that route it.
+	sysctls map[string]string
+	routes  map[netip.Prefix][]string
+	records map[string][]byte
+	// failOn fails the call whose log entry it names.
+	failOn map[string]error
 }
 
 func newFakeBackend() *fakeBackend {
-	return &fakeBackend{ifaces: map[string]*fakeInterface{}, events: make(chan string, 64)}
+	return &fakeBackend{
+		ifaces:  map[string]*fakeInterface{},
+		events:  make(chan string, 256),
+		nftErr:  map[string]error{},
+		sysctls: map[string]string{},
+		routes:  map[netip.Prefix][]string{},
+		records: map[string][]byte{},
+		failOn:  map[string]error{},
+	}
+}
+
+// fail records the call and returns the error failOn holds for it.
+func (b *fakeBackend) fail(format string, args ...any) error {
+	entry := fmt.Sprintf(format, args...)
+	b.mu.Lock()
+	err := b.failOn[entry]
+	b.mu.Unlock()
+	b.record("%s", entry)
+	return err
+}
+
+// nftEntry names a ruleset in the call log: "nft drop T", "nft admit T"
+// or "nft remove T" for table T without its datum_connect_ prefix.
+func nftEntry(ruleset string) string {
+	first, _, _ := strings.Cut(ruleset, "\n")
+	table := strings.TrimPrefix(strings.TrimPrefix(first, "table inet "), "datum_connect_")
+	switch {
+	case !strings.Contains(ruleset, "{"):
+		return "nft remove " + table
+	case strings.Contains(ruleset, "chain admit"):
+		return "nft admit " + table
+	}
+	return "nft drop " + table
+}
+
+func (b *fakeBackend) Nftables(ruleset string) error {
+	entry := nftEntry(ruleset)
+	b.mu.Lock()
+	b.rulesets = append(b.rulesets, ruleset)
+	err := b.nftErr[entry]
+	b.mu.Unlock()
+	b.record("%s", entry)
+	return err
+}
+
+func (b *fakeBackend) ConfigureSite(name string, addresses, routes []netip.Prefix) error {
+	return b.fail("configure %s %v %v", name, addresses, routes)
+}
+
+func (b *fakeBackend) RouteInterfaces(networks []netip.Prefix) ([]string, error) {
+	b.mu.Lock()
+	var names []string
+	for _, n := range networks {
+		for _, name := range b.routes[n] {
+			if !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
+	b.mu.Unlock()
+	slices.Sort(names)
+	return names, b.fail("routes %v", networks)
+}
+
+func (b *fakeBackend) ReadSysctl(path string) (string, error) {
+	b.mu.Lock()
+	value, ok := b.sysctls[path]
+	b.mu.Unlock()
+	if !ok {
+		return "", fmt.Errorf("read %s: %w", path, os.ErrNotExist)
+	}
+	return value, nil
+}
+
+func (b *fakeBackend) WriteSysctl(path, value string) error {
+	if err := b.fail("sysctl %s=%s", path, value); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.sysctls[path] = value
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *fakeBackend) sysctl(path string) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sysctls[path]
+}
+
+func (b *fakeBackend) SaveRecord(name string, data []byte) error {
+	if err := b.fail("save %s %s", name, data); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.records[name] = slices.Clone(data)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *fakeBackend) LoadRecord(name string) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	data, ok := b.records[name]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return slices.Clone(data), nil
+}
+
+func (b *fakeBackend) DeleteRecord(name string) error {
+	if err := b.fail("unsave %s", name); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	delete(b.records, name)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *fakeBackend) record_(name string) ([]byte, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	data, ok := b.records[name]
+	return data, ok
 }
 
 func (b *fakeBackend) record(format string, args ...any) {
@@ -62,6 +198,13 @@ func (b *fakeBackend) calls() []string {
 }
 
 func (b *fakeBackend) Create(name string, mtu int) (Interface, error) {
+	b.mu.Lock()
+	err := b.failOn[fmt.Sprintf("create %s %d", name, mtu)]
+	b.mu.Unlock()
+	if err != nil {
+		b.record("create %s %d", name, mtu)
+		return nil, err
+	}
 	r, w, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -75,8 +218,7 @@ func (b *fakeBackend) Create(name string, mtu int) (Interface, error) {
 }
 
 func (b *fakeBackend) Remove(name string) error {
-	b.record("remove %s", name)
-	return nil
+	return b.fail("remove %s", name)
 }
 
 func (b *fakeBackend) Apply(name string, nw connect.Network, policy netconfig.RoutePolicy) error {
@@ -145,8 +287,7 @@ func (i *fakeInterface) Name() string   { return i.name }
 func (i *fakeInterface) File() *os.File { return i.w }
 func (i *fakeInterface) Close() error {
 	i.w.Close()
-	i.b.record("delete %s", i.name)
-	return nil
+	return i.b.fail("delete %s", i.name)
 }
 
 // fileDevice is a connect.Device over the passed descriptor.
@@ -235,6 +376,7 @@ func startHarnessWith(t *testing.T, setup func(*harness), networks ...Approval) 
 	h.client = &Client{
 		Socket:    h.socket,
 		helperUID: uint32(os.Getuid()),
+		anyOS:     true,
 		device: func(fd, mtu int) (connect.Device, error) {
 			return fileDevice{os.NewFile(uintptr(fd), "passed")}, nil
 		},
@@ -352,15 +494,26 @@ func TestSessionLifecycle(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	h.backend.wait(t, "delete dc0123456789")
+	h.backend.wait(t, "nft remove dc0123456789")
+	// The filter drops everything before the interface exists, admits the
+	// network only after it is applied, drops everything again before it
+	// is cleared, and goes only once the interface is gone. A second Clear
+	// has nothing left to do.
 	want := []string{
 		"remove dc0123456789",
+		"nft remove dc0123456789",
+		"nft drop dc0123456789",
 		"create dc0123456789 1280",
 		"apply dc0123456789 fd20:0:4c::6:0:1",
+		"nft admit dc0123456789",
+		"nft drop dc0123456789",
 		"clear dc0123456789 fd20:0:4c::6:0:1",
 		"apply dc0123456789 fd20:0:4c::6:0:1",
+		"nft admit dc0123456789",
+		"nft drop dc0123456789",
 		"clear dc0123456789 fd20:0:4c::6:0:1",
 		"delete dc0123456789",
+		"nft remove dc0123456789",
 	}
 	if got := h.backend.calls(); !slices.Equal(got, want) {
 		t.Errorf("backend calls:\n got %q\nwant %q", got, want)
@@ -436,7 +589,8 @@ func TestServerStopEndsSessions(t *testing.T) {
 	}
 	h.served <- nil
 	calls := h.backend.calls()
-	if n := len(calls); n < 2 || calls[n-2] != "clear dc0123456789 fd20:0:4c::6:0:1" || calls[n-1] != "delete dc0123456789" {
+	if n := len(calls); n < 3 || calls[n-3] != "clear dc0123456789 fd20:0:4c::6:0:1" ||
+		calls[n-2] != "delete dc0123456789" || calls[n-1] != "nft remove dc0123456789" {
 		t.Errorf("Serve returned before cleanup: %q", calls)
 	}
 	select {
@@ -502,7 +656,7 @@ func refused(t *testing.T, h *harness) {
 	writeFrame(conn, Request{Version: Version, Op: OpInspect})
 	wantClosed(t, conn)
 	for _, call := range h.backend.calls() {
-		if call != "remove dc0123456789" {
+		if call != "remove dc0123456789" && call != "nft remove dc0123456789" {
 			t.Errorf("backend was asked to %q", call)
 		}
 	}
@@ -614,7 +768,7 @@ func TestApplyAndClearNeedASession(t *testing.T) {
 			t.Errorf("%s with no session: %+v", req.Op, resp)
 		}
 	}
-	if calls := h.backend.calls(); len(calls) != 1 {
+	if calls := h.backend.calls(); len(calls) != 2 {
 		t.Errorf("backend calls %q", calls)
 	}
 }
@@ -679,13 +833,13 @@ func TestSessionsMayNotOverlap(t *testing.T) {
 func TestMalformedRequestEndsTheSession(t *testing.T) {
 	bad := map[string][]byte{
 		"not JSON":         frame("delete everything"),
-		"unknown field":    frame(`{"version":2,"op":"clear","approve":{"interface_name":"eth0"}}`),
-		"unknown op":       frame(`{"version":2,"op":"approve"}`),
+		"unknown field":    frame(`{"version":3,"op":"clear","approve":{"interface_name":"eth0"}}`),
+		"unknown op":       frame(`{"version":3,"op":"approve"}`),
 		"wrong version":    frame(`{"version":1,"op":"clear"}`),
 		"oversized":        {0x7f, 0xff, 0xff, 0xff},
-		"apply and an fd":  frame(`{"version":2,"op":"apply","interface":"eth0","network":{"address":"fd20:0:4c::6:0:1"}}`),
-		"two JSON values":  frame(`{"version":2,"op":"clear"}{"version":2,"op":"clear"}`),
-		"route as garbage": frame(`{"version":2,"op":"apply","network":{"address":"fd20:0:4c::6:0:1","routes":["::/0;rm"]}}`),
+		"apply and an fd":  frame(`{"version":3,"op":"apply","interface":"eth0","network":{"address":"fd20:0:4c::6:0:1"}}`),
+		"two JSON values":  frame(`{"version":3,"op":"clear"}{"version":3,"op":"clear"}`),
+		"route as garbage": frame(`{"version":3,"op":"apply","network":{"address":"fd20:0:4c::6:0:1","routes":["::/0;rm"]}}`),
 	}
 	for name, in := range bad {
 		t.Run(name, func(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 	"go.datum.net/connect-go/netconfig"
 
 	"go.datum.net/connect-daemon/internal/hostdns"
+	"go.datum.net/connect-daemon/internal/site"
 )
 
 // ConfigVersion is the approval file's format version.
@@ -44,11 +45,11 @@ const (
 // daemon cannot.
 //
 // The file is decoded strictly, so a helper refuses a file with a field it
-// does not know rather than ignore a setting. A later optional field, such
-// as site routing on an Approval, is added as an omitted-when-empty member
-// and needs a helper that knows it. Approval.DNS was added that way, so the
-// version is still 1: a file without DNS reads the same as before, and a
-// helper built before DNS refuses a file that has it.
+// does not know rather than ignore a setting. A later optional field is
+// added as an omitted-when-empty member and needs a helper that knows it.
+// Approval.DNS and Approval.Site were added that way, so the version is
+// still 1: a file without them reads the same as before, and a helper built
+// before them refuses a file that has one.
 type Config struct {
 	Version    int        `json:"version"`
 	AllowedUID uint32     `json:"allowed_uid"`
@@ -73,6 +74,91 @@ type Approval struct {
 	// network's private DNS for the listed domains. Nil approves no change
 	// to host DNS.
 	DNS *DNS `json:"dns,omitempty"`
+	// Site, when set, lets a session of this network open a site router's
+	// IPv4 interface beside the attachment's. Nil approves no site routing.
+	Site *SiteApproval `json:"site,omitempty"`
+}
+
+// SiteApproval is the site routing an administrator approved for a
+// network: the IPv4 interface that forwards between the project network and
+// this machine's LAN, and between the LAN and the networks behind other
+// Connectors. A session may ask for any part of it and nothing more.
+//
+// The helper derives every route, forwarding setting and nftables rule from
+// it. Opening the interface changes host state outside it: it turns on
+// IPv4 forwarding on each interface that routes one of LocalNetworks, and
+// puts the old values back when the interface closes.
+type SiteApproval struct {
+	// Interface is the site interface's name: the attachment interface's
+	// with "ds" in place of "dc".
+	Interface string `json:"interface_name"`
+	// LocalNetworks are this machine's IPv4 networks: the hosts the project
+	// network may reach through this device, and the hosts that may send
+	// to the other sites. At least one is needed.
+	LocalNetworks []netip.Prefix `json:"local_networks"`
+	// RemoteNetworks are the IPv4 networks behind other Connectors that
+	// hosts in LocalNetworks may reach. Empty approves forwarding to the
+	// local networks alone.
+	RemoteNetworks []netip.Prefix `json:"remote_networks"`
+	// MTU is the site interface's MTU, the attachment's less 20 bytes.
+	MTU int `json:"mtu"`
+}
+
+func (s *SiteApproval) equal(other *SiteApproval) bool {
+	if s == nil || other == nil {
+		return s == other
+	}
+	return s.Interface == other.Interface && s.MTU == other.MTU &&
+		slices.Equal(s.LocalNetworks, other.LocalNetworks) && slices.Equal(s.RemoteNetworks, other.RemoteNetworks)
+}
+
+// iface is the site interface the approval allows at its widest.
+func (s *SiteApproval) iface() site.Interface {
+	return site.Interface{
+		Name:    s.Interface,
+		Address: site.InterfaceAddress,
+		Peer:    site.InterfacePeer,
+		MTU:     s.MTU,
+		Routes:  slices.Clone(s.RemoteNetworks),
+		Local:   slices.Clone(s.LocalNetworks),
+	}
+}
+
+// validate checks the site approval of the attachment interface named
+// attachment, whose MTU may go up to mtu, by the rules of
+// site.Interface.Validate: the interface's name and tunnel addresses, an MTU
+// that fits, and IPv4 networks that are masked, unicast, forwardable, no
+// wider than a /8, at most 32 together and apart from each other.
+func (s *SiteApproval) validate(attachment string, mtu int) error {
+	if len(s.LocalNetworks) == 0 {
+		return errors.New("approve at least one local network")
+	}
+	// The site interface is 20 bytes narrower than the attachment it
+	// carries IPv4 for, an IPv6 header being 20 bytes longer.
+	widest := site.InterfaceMTU(mtu)
+	if s.MTU < site.InterfaceMTU(MinMTU) || s.MTU > widest {
+		return fmt.Errorf("MTU %d is outside %d to %d, the attachment's MTU less 20 bytes", s.MTU, site.InterfaceMTU(MinMTU), widest)
+	}
+	return s.iface().Validate(attachment, mtu-(widest-s.MTU))
+}
+
+// covers reports whether the approval allows the site interface iface,
+// whose lists must each lie inside the approval's.
+func (s *SiteApproval) covers(iface site.Interface) error {
+	inside := func(approved []netip.Prefix, asked netip.Prefix) bool {
+		return slices.ContainsFunc(approved, func(p netip.Prefix) bool { return covers(p, asked) })
+	}
+	for _, network := range iface.Local {
+		if !inside(s.LocalNetworks, network) {
+			return fmt.Errorf("local network %s is outside the approved local networks", network)
+		}
+	}
+	for _, network := range iface.Routes {
+		if !inside(s.RemoteNetworks, network) {
+			return fmt.Errorf("remote network %s is outside the approved remote networks", network)
+		}
+	}
+	return nil
 }
 
 // DNS is the split DNS an administrator approved for a network: queries for
@@ -116,6 +202,7 @@ func (c Config) Validate() error {
 		return fmt.Errorf("helper: at most %d networks may be approved", MaxNetworks)
 	}
 	seen := make(map[string]bool, len(c.Networks))
+	sites := 0
 	for _, a := range c.Networks {
 		if err := a.Validate(); err != nil {
 			return err
@@ -124,6 +211,14 @@ func (c Config) Validate() error {
 			return fmt.Errorf("helper: interface %q is approved twice", a.Interface)
 		}
 		seen[a.Interface] = true
+		if a.Site != nil {
+			sites++
+		}
+	}
+	// Every site interface holds 192.0.0.2 and routes 192.0.0.1, so a
+	// machine has one at a time. A second approval could never be used.
+	if sites > 1 {
+		return errors.New("helper: site routing may be approved for one network only, because every site interface uses the same tunnel addresses")
 	}
 	return nil
 }
@@ -140,8 +235,9 @@ func (c Config) Lookup(name string) (Approval, bool) {
 
 // Validate reports whether the approval is one an administrator may grant:
 // a Connect interface name, canonical IPv6 unique local prefixes, no route
-// wider than MinRouteBits, an MTU IPv6 can use, and, when DNS is set, a
-// resolver inside the approved routes and domains hostdns accepts.
+// wider than MinRouteBits, an MTU IPv6 can use, when DNS is set, a
+// resolver inside the approved routes and domains hostdns accepts, and when
+// Site is set, a site interface site.Interface.Validate accepts.
 func (a Approval) Validate() error {
 	if !interfaceName.MatchString(a.Interface) {
 		return fmt.Errorf("helper: interface name %q must be \"dc\" followed by 1 to 13 lowercase letters, digits, underscores or hyphens", clip(a.Interface))
@@ -175,6 +271,11 @@ func (a Approval) Validate() error {
 		}
 		if !a.DNS.routedBy(a.Routes) {
 			return fmt.Errorf("helper: %s: dns: resolver %s is outside the approved routes", a.Interface, a.DNS.Resolver)
+		}
+	}
+	if a.Site != nil {
+		if err := a.Site.validate(a.Interface, a.MTU); err != nil {
+			return fmt.Errorf("helper: %s: site: %w", a.Interface, err)
 		}
 	}
 	return nil
@@ -254,7 +355,7 @@ func (a Approval) Policy() netconfig.RoutePolicy {
 func (a Approval) equal(b Approval) bool {
 	return a.Interface == b.Interface && a.MTU == b.MTU &&
 		slices.Equal(a.AddressPrefixes, b.AddressPrefixes) && slices.Equal(a.Routes, b.Routes) &&
-		a.DNS.equal(b.DNS)
+		a.DNS.equal(b.DNS) && a.Site.equal(b.Site)
 }
 
 // Merge adds the requested approvals to the existing file and returns the

@@ -3,7 +3,8 @@
 `connectd` is the Datum Connect daemon written in Go on the
 [connect-go](https://github.com/datum-cloud/connect-go) SDK. It is the
 replacement for the Rust daemon in `connect-lib`. Today it covers one path:
-joining project networks through managed gateways on Linux.
+joining project networks through managed gateways on Linux, optionally as a
+site router for the LAN behind the machine.
 
 ## What exists
 
@@ -25,10 +26,12 @@ never runs as root.
   after a restart
 
 `connect-network-helper serve` runs as root, one instance per local user. It
-creates the TUN interface for a network, passes its file descriptor to the
-daemon, and applies the address, routes, MTU and split DNS the gateway
-assigns. It does only what a root-owned approval file allows, and it holds
-no key and no cloud credential.
+creates the TUN interface for a network, puts a packet filter on it, passes
+its file descriptor to the daemon, and applies the address, routes, MTU and
+split DNS the gateway assigns. With an approved site interface it also
+creates the IPv4 interface a site router needs. It does only what a
+root-owned approval file allows, and it holds no key and no cloud
+credential.
 
 The daemon reads the control plane and never writes to it. It does not
 create a Connector, a gateway or a binding, and `leave` does not delete one.
@@ -104,6 +107,8 @@ Flags, all optional:
 | `-helper-socket` | `/var/lib/datum-connect-network-<uid>/connectd.sock` |
 | `-log-file` | none; the log goes to standard error |
 | `-debug` | off |
+| `-forward-networks` | `$DATUM_CONNECT_FORWARD_NETWORKS`, else none; see Site routing |
+| `-site-networks` | `$DATUM_CONNECT_SITE_NETWORKS`, else none; see Site routing |
 
 `serve` is the default command, and `-repo` is accepted as another name for
 `-state-dir`, so the flags the plugin's service definition passes to the Rust
@@ -203,6 +208,176 @@ which domains to point at which resolver by hand.
 Other helper commands: `show -uid UID` prints the approvals, `check -uid
 UID` validates the file, and `revoke -uid UID -interface NAME` removes one.
 
+## The packet filter on each interface
+
+The daemon holds the interface's descriptor, so it can write any packet into
+the host. The helper therefore loads one nftables table per interface, named
+`datum_connect_<interface>`, whose rules match only packets that arrived on
+that interface. The host needs the `nftables` package: the helper runs
+`/usr/sbin/nft` or `/sbin/nft` and nothing else, and without it, or without
+nf_tables in the kernel, no session opens.
+
+From the moment a session opens until a network is applied, the table drops
+everything that arrives on the interface. Once a network is applied it
+admits IPv6 whose source lies in the applied routes, and outside the
+assigned prefix, and whose destination is the assigned address, as TCP, UDP
+or ICMPv6 destination unreachable, packet too big, time exceeded, parameter
+problem, echo request and echo reply. Nothing is forwarded from the
+interface to another one. Every change replaces the table in one nft
+transaction, clearing the network sets it back to dropping everything, and
+the table is deleted only after the interface is gone. Look at it with:
+
+```sh
+sudo nft list table inet datum_connect_dcf94d11d731
+```
+
+## Site routing
+
+A machine on a LAN can be a site router. The project network then reaches
+hosts on the LAN through the machine's Connector, and with site-to-site
+routing the LAN's hosts reach networks behind other Connectors. Both need
+Linux, and both use one more interface beside the attachment's: an IPv4 TUN
+interface named `ds` and the attachment's ten hex digits, holding
+192.0.0.2 with routes to 192.0.0.1 and to the other sites' networks. Only one
+network on a machine can have site routing, because every site interface
+uses those two addresses.
+
+Tell the daemon which LAN networks the project network may reach, and which
+networks behind other Connectors those hosts may reach:
+
+```sh
+./connectd serve -forward-networks 192.168.1.0/24 -site-networks 10.0.5.0/24
+```
+
+A network in `-forward-networks` is forwarded to only while the project's
+ConnectorAdvertisement for this Connector lists it and the control plane has
+accepted it. A network in `-site-networks` is routed to only while another
+Connector advertises it with a range inside the attached VPC. The daemon
+reads the advertisements when the attachment comes up and every 30 seconds
+after. A read the Datum API refuses stops forwarding at once, and four
+failed reads in a row stop it too. Without `-site-networks` the machine
+forwards to its own LAN and routes nowhere else.
+
+The setup plan's `helper_approval` then carries a `site` member, and the
+helper must hold it:
+
+```json
+{
+  "version": 1,
+  "allowed_uid": 1000,
+  "networks": [
+    {
+      "interface_name": "dcf94d11d731",
+      "address_prefixes": ["fd20:0:4c::6:0:0/96"],
+      "routes": ["fd20:0:4c::/48"],
+      "mtu": 1280,
+      "site": {
+        "interface_name": "dsf94d11d731",
+        "local_networks": ["192.168.1.0/24"],
+        "remote_networks": ["10.0.5.0/24"],
+        "mtu": 1260
+      }
+    }
+  ]
+}
+```
+
+Approve it as any other network, with `-replace` when the helper already
+holds the network without its site. The helper refuses a `site` whose name
+is not the attachment's with `ds` for `dc`, whose MTU is not between 1260
+and the attachment's MTU less 20, without a local network, or with networks
+that are not masked unicast IPv4 of /8 or longer, that overlap each other or
+192.0.0.0/29, or that number more than 32 together. The daemon may ask for
+fewer networks than the approval lists, never more.
+
+When the session opens its site interface the helper:
+
+- loads the table `datum_connect_ds…` before the interface exists. It
+  admits into the host only IPv4 from 192.0.0.1 to the local networks as
+  TCP, UDP, ICMP echo request, destination unreachable and time exceeded,
+  and from the remote networks to the local networks as TCP, UDP and ICMP
+  echo. It drops everything that would be delivered to the machine itself,
+  and masquerades what the daemon sends from 192.0.0.1, so LAN hosts answer
+  the machine's own LAN address.
+- creates the interface, assigns 192.0.0.2/32, brings it up and routes
+  192.0.0.1/32 and the remote networks through it
+- sets `net.ipv4.conf.ds…forwarding=1` and `net.ipv6.conf.ds…disable_ipv6=1`
+- sets `net.ipv4.conf.<interface>.forwarding=1` on each interface the main
+  routing table routes a local network through, and writes the old value to
+  `forwarding-ds….json` in its state directory first
+
+It undoes all of it when the session ends, and a helper that starts after a
+crash undoes what the record lists. A forwarding setting is put back only
+when it is still 1 and `net.ipv4.conf.all.forwarding` is not 1, so a change
+the administrator made in the meantime stays.
+
+What the administrator still does:
+
+- Let the forwarded packets through the host's own firewall. A dropping
+  `FORWARD` policy, as Docker and ufw install, must accept packets in from
+  `ds…` to the local networks and back, for example
+  `iptables -I FORWARD -i dsf94d11d731 -j ACCEPT` and
+  `iptables -I FORWARD -o dsf94d11d731 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT`.
+  The helper's tables only drop; they never accept what another table
+  drops.
+- For site-to-site routing, route the remote networks to this machine on the
+  LAN: on the LAN's router, or on each host, for example
+  `ip route add 10.0.5.0/24 via 192.168.1.10`.
+- Advertise the local networks in the project's ConnectorAdvertisement for
+  this Connector. Neither the daemon nor the plugin writes it.
+
+The status of a site router's network gains the Rust daemon's fields
+`forwarded_networks`, `forwarder_packets_dropped`, `site_interface_name`,
+`site_networks`, `site_packets_dropped` and `site_error`, and
+`site_counters` with every counter of the router and the open NAT flows. A
+site interface that cannot be opened leaves the attachment working and says
+why in `site_error`.
+
+### Testing it on an Ubuntu 24.04 VM
+
+Use a throwaway VM. Everything below runs as root and changes the host's
+network.
+
+1. Install Go 1.25 or later and `nftables`, then build:
+   `sudo apt-get install -y nftables iproute2 tcpdump` and
+   `go build ./cmd/connectd ./cmd/connect-network-helper`.
+2. Run the kernel tests, which drive the helper against the real kernel and
+   nft. `TestKernelPacketFilter` writes, through the descriptor the helper
+   passes, a UDP packet from a routed source to the assigned address and
+   five that must be dropped: a source outside the routes, a source inside
+   the assigned prefix, a destination of ::1, a hop-by-hop header and an
+   IPv4 packet. Only the first may reach a socket on the host.
+   `TestKernelSite` opens a site interface beside a dummy LAN interface,
+   checks the address, MTU, route, sysctls, table and record, writes packets
+   at the host's own addresses that must not arrive, and checks that closing
+   restores forwarding and removes everything:
+   `sudo go test -count=1 -run TestKernel -v ./internal/helper`
+3. Check a helper restart cleans up. Start a session with the tests' network
+   or a real one, kill the helper with `kill -9`, check that
+   `ip link show dsf94d11d731` and `nft list tables` still show the leftovers,
+   restart the helper and check they are gone and the LAN interface's
+   `forwarding` is back to its earlier value.
+4. LAN forwarding through a real gateway. Make the VM a Connector of a
+   staging project, with a second interface on a LAN that has another host,
+   for example 192.168.1.20. Advertise 192.168.1.0/24 for the Connector,
+   start `connectd serve -forward-networks 192.168.1.0/24`, approve the plan
+   and join. From a workload in the project's VPC, reach the host through
+   the Connector's /96: the address is the /96 prefix with 192.168.1.20 in
+   its last 32 bits, for example `curl http://[fd20:0:4c::6:c0a8:114]/`.
+   On the LAN host, `tcpdump` shows the connection coming from the VM's LAN
+   address. `status` shows `forwarded_networks` and `site_counters.to_lan`
+   and `nat_flows` rising.
+5. Site to site. Repeat step 4 on a second VM as another Connector of the
+   project, on a LAN with 10.0.5.0/24, and start the first VM's daemon with
+   `-site-networks 10.0.5.0/24`. Route 10.0.5.0/24 to the first VM on its
+   LAN, then from a host there reach a host on 10.0.5.0/24. `status` shows
+   `site_networks` and `site_counters.from_site` and `to_site` rising.
+6. Spoofing through a real session. While joined, `nft list table inet
+   datum_connect_dc…` shows the admitted routes and address, and
+   `nft list table inet datum_connect_ds…` the site rules. Revoke the site
+   from the advertisement and check that `forwarded_networks` empties within
+   30 seconds and new connections from the VPC fail.
+
 ## State on disk
 
 Everything is private to the user: directories 0700 and files 0600.
@@ -220,7 +395,9 @@ state directory at once. The Rust daemon's own `daemon/state.json` is read
 for the Connector name and never written.
 
 The helper keeps `/var/lib/datum-connect-network-<uid>/networks.json`, owned
-by root, and serves `connectd.sock` in the same directory.
+by root, and serves `connectd.sock` in the same directory. While a site
+interface is open it also keeps `forwarding-ds<digits>.json` there, the
+forwarding settings it changed and their old values.
 
 ## Debugging one tunnel without the control plane
 
@@ -253,8 +430,8 @@ version.
 - Enrollment. The daemon does not create the Connector or the binding.
 - Credentials files and service accounts. Only a datumctl login session
   works, so the daemon cannot run as root or as a system service.
-- LAN forwarding and site-to-site networks. The code is in `internal/site`
-  and is not wired in.
+- Site routing has not run against a real gateway or a real LAN. The
+  kernel tests and the VM plan above are how to check it.
 - Sharing services, dialing Connectors, ping, scoped daemon tokens and the
   audit log. The API answers these with `not_supported`.
 - Direct peer tunnels over iroh.

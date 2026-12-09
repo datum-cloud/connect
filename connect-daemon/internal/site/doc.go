@@ -26,6 +26,7 @@
 // kernel interfaces. The privileged part is described as data by [Setup]:
 // the IPv4 interface with its address and routes, the forwarding settings,
 // and one nftables table. A [Helper] performs it, and this package does not
-// implement one. The site router role is for Linux. The package makes no
-// system calls and builds everywhere.
+// implement one: the root helper in internal/helper derives the Setup from
+// an approved Interface. The site router role is for Linux. The package
+// makes no system calls and builds everywhere.
 package site

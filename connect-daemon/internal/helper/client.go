@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"runtime"
+	"slices"
 	"sync"
 	"time"
 
@@ -27,6 +30,8 @@ type Client struct {
 	// device wraps the passed descriptor. Nil means wrapDevice; tests
 	// replace it. It owns the descriptor whether or not it fails.
 	device func(fd, mtu int) (connect.Device, error)
+	// anyOS lets OpenSite run off Linux, for tests with a fake device.
+	anyOS bool
 }
 
 // dial connects to the helper and checks who serves the socket.
@@ -145,7 +150,9 @@ func (c *Client) Open(ctx context.Context, network string) (*Session, error) {
 		dev:     dev,
 		name:    resp.Session.Interface,
 		mtu:     resp.Session.MTU,
-		replies: make(chan Response),
+		wrap:    wrap,
+		anyOS:   c.anyOS,
+		replies: make(chan reply),
 		closing: make(chan struct{}),
 		done:    make(chan struct{}),
 	}
@@ -157,14 +164,19 @@ func (c *Client) Open(ctx context.Context, network string) (*Session, error) {
 // helper's hold on its interface. Its Apply and Clear make it the host the
 // tunnel supervisor configures.
 type Session struct {
-	conn *net.UnixConn
-	dev  connect.Device
-	name string
-	mtu  int
+	conn  *net.UnixConn
+	dev   connect.Device
+	name  string
+	mtu   int
+	wrap  func(fd, mtu int) (connect.Device, error)
+	anyOS bool
 
 	// mu serializes requests, so each reply answers the request before it.
+	// site is the site interface's device once OpenSite succeeds; mu guards
+	// it.
 	mu      sync.Mutex
-	replies chan Response
+	site    connect.Device
+	replies chan reply
 	closing chan struct{} // closed by hangUp
 	done    chan struct{} // closed when read returns
 	err     error         // why read stopped; set before done closes
@@ -224,13 +236,49 @@ func (s *Session) Clear(connect.Network) error {
 	return err
 }
 
+// OpenSite asks the helper to open the session's site router interface,
+// carrying the given networks of this site and of the other sites, which
+// must lie inside the administrator's approval. The helper creates the IPv4
+// TUN interface with its routes, forwarding settings and packet filter, and
+// passes its descriptor back. The interface lasts as long as the session.
+// The error wraps ErrNotApproved when the approval has no site routing and
+// ErrRefused when it does not cover the networks. Site routing needs Linux;
+// elsewhere the error wraps errors.ErrUnsupported.
+func (s *Session) OpenSite(local, remote []netip.Prefix) (connect.Device, error) {
+	if runtime.GOOS != "linux" && !s.anyOS {
+		return nil, unsupportedOS("site routing")
+	}
+	resp, fds, err := s.exchange(Request{Op: OpOpenSite, Site: &SiteRequest{Local: slices.Clone(local), Remote: slices.Clone(remote)}})
+	if err != nil {
+		return nil, err
+	}
+	if resp.Site == nil || len(fds) != 1 {
+		closeFDs(fds)
+		return nil, errors.New("helper: the network helper did not pass the site interface")
+	}
+	dev, err := s.wrap(fds[0], resp.Site.MTU)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.site = dev
+	s.mu.Unlock()
+	return dev, nil
+}
+
 // Close ends the session. The helper clears the network and deletes the
-// interface, and the device is closed.
+// interface and any site interface, and the devices are closed.
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		s.hangUp()
 		<-s.done
 		s.closeErr = s.dev.Close()
+		s.mu.Lock()
+		site := s.site
+		s.mu.Unlock()
+		if site != nil {
+			s.closeErr = errors.Join(s.closeErr, site.Close())
+		}
 	})
 	return s.closeErr
 }
@@ -244,6 +292,12 @@ func (s *Session) hangUp() {
 	})
 }
 
+// reply is one response with the descriptors that came with it.
+type reply struct {
+	resp Response
+	fds  []int
+}
+
 // read delivers the helper's replies until the connection ends.
 func (s *Session) read() {
 	defer close(s.done)
@@ -251,14 +305,16 @@ func (s *Session) read() {
 	for {
 		var resp Response
 		err := readFrame(r, &resp)
-		closeFDs(r.take()) // nothing after the open reply carries one
+		fds := r.take()
 		if err != nil {
+			closeFDs(fds)
 			s.err = err
 			return
 		}
 		select {
-		case s.replies <- resp:
+		case s.replies <- reply{resp: resp, fds: fds}:
 		case <-s.closing:
+			closeFDs(fds)
 			s.err = net.ErrClosed
 			return
 		}
@@ -266,29 +322,38 @@ func (s *Session) read() {
 }
 
 // request sends one request and returns the warning and the error of its
-// reply.
+// reply. A descriptor that came with the reply is closed.
 func (s *Session) request(req Request) (string, error) {
+	resp, fds, err := s.exchange(req)
+	closeFDs(fds)
+	return resp.Warning, err
+}
+
+// exchange sends one request and returns its reply with the descriptors that
+// came with it, which the caller must close. On an error there are none.
+func (s *Session) exchange(req Request) (Response, []int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	req.Version = Version
 	s.conn.SetWriteDeadline(time.Now().Add(requestTimeout))
 	if err := writeFrame(s.conn, req); err != nil {
 		s.hangUp()
-		return "", err
+		return Response{}, nil, err
 	}
 	timeout := time.NewTimer(requestTimeout)
 	defer timeout.Stop()
 	select {
-	case resp := <-s.replies:
-		if err := resp.err(); err != nil {
-			return "", err
+	case r := <-s.replies:
+		if err := r.resp.err(); err != nil {
+			closeFDs(r.fds)
+			return Response{}, nil, err
 		}
-		return resp.Warning, nil
+		return r.resp, r.fds, nil
 	case <-s.done:
-		return "", fmt.Errorf("helper: the network helper closed the session: %w", s.err)
+		return Response{}, nil, fmt.Errorf("helper: the network helper closed the session: %w", s.err)
 	case <-timeout.C:
 		// The reply may still come, and would answer the wrong request.
 		s.hangUp()
-		return "", errors.New("helper: the network helper did not answer")
+		return Response{}, nil, errors.New("helper: the network helper did not answer")
 	}
 }

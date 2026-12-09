@@ -601,6 +601,15 @@ func dnsFromIntent(intent *resolverIntent, plan Plan) *DNS {
 	return &DNS{Resolver: addr, Domains: []string{intent.Suffix}}
 }
 
+// Site reads the project's ConnectorAdvertisements into a Site: the
+// networks this Connector advertises, and the routes to other Connectors'
+// networks whose range lies inside vpc. A site router calls it periodically
+// to keep what it forwards current. The error wraps ErrRefused when the API
+// refuses the credential.
+func (r *Resolver) Site(ctx context.Context, vpc []netip.Prefix) (*Site, error) {
+	return r.readSite(ctx, vpc)
+}
+
 // readSite reads the project's ConnectorAdvertisements. Only advertisements
 // the controller accepted at their current generation count.
 func (r *Resolver) readSite(ctx context.Context, vpc []netip.Prefix) (*Site, error) {

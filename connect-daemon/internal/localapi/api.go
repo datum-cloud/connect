@@ -223,6 +223,42 @@ type Network struct {
 	// by hand. Empty leaves the field out. The Rust daemon has no such
 	// field.
 	Warnings []string
+	// Site is the attachment's site routing. Nil, when this machine is no
+	// site router, leaves its fields out.
+	Site *SiteStatus
+}
+
+// SiteStatus is an attachment's site routing: forwarding from the project
+// network to hosts behind this Connector, and from those hosts to other
+// sites.
+type SiteStatus struct {
+	// InterfaceName is the site interface. Empty while it is not open.
+	InterfaceName string
+	// ForwardedNetworks are the networks behind this Connector the project
+	// network reaches now: advertised, and permitted on this machine.
+	ForwardedNetworks []string
+	// SiteNetworks are the networks behind other Connectors this site's
+	// hosts reach now.
+	SiteNetworks []string
+	// Error is why site routing is not working, or empty.
+	Error string
+	// Counters count what the site router did with packets.
+	Counters SiteCounters
+}
+
+// SiteCounters are the site router's packet counters. The Rust daemon has
+// only the two drop counts.
+type SiteCounters struct {
+	ToHost      uint64 `json:"to_host"`
+	ToLAN       uint64 `json:"to_lan"`
+	FromLAN     uint64 `json:"from_lan"`
+	ToSite      uint64 `json:"to_site"`
+	FromSite    uint64 `json:"from_site"`
+	Dropped     uint64 `json:"dropped"`
+	SiteDropped uint64 `json:"site_dropped"`
+	// NATFlows are the connections the project network has open to hosts
+	// behind this Connector.
+	NATFlows int `json:"nat_flows"`
 }
 
 // Resolver is a private DNS resolver an attachment authorizes.
@@ -272,6 +308,12 @@ type SetupPlan struct {
 	// Approval is the interface, address and routes the join installs.
 	// AdvertiseRoutes must be empty.
 	Approval InterfaceApproval
+	// SiteApproval is the site router's IPv4 interface, when this machine
+	// routes between its LAN and other sites: Routes are the other sites'
+	// networks and AdvertiseRoutes this site's. The handler sends it as
+	// "site_approval" and as the one entry of helper_config's "approvals",
+	// as the plugin requires. Nil is sent as null.
+	SiteApproval *InterfaceApproval
 	// HelperSocket is the path of the privileged helper's socket.
 	HelperSocket string
 	// HelperConfig is the configuration the plugin installs for the helper
@@ -302,8 +344,7 @@ type InterfaceApproval struct {
 
 // HelperConfig is the privileged helper's configuration for a managed
 // attachment: who may use it and the policy that bounds what they may ask for.
-// A managed plan carries no exact approvals, so the handler always sends an
-// empty "approvals" list.
+// Its "approvals" list holds the plan's SiteApproval, or nothing.
 type HelperConfig struct {
 	// AllowedUID is the user the helper serves.
 	AllowedUID uint32

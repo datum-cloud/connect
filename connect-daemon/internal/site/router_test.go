@@ -525,3 +525,51 @@ func TestTheRouterIsTheHostDeviceToTheClient(t *testing.T) {
 		t.Error("the router has a file or events its device does not")
 	}
 }
+
+func TestANetworkTheRouterCannotRouteForKeepsItsOwnConnectivity(t *testing.T) {
+	r := newRig(t, func(cfg *Config) { cfg.Networks = networksOf("192.168.1.0/24") })
+	nw := testNetwork()
+	nw.Prefix = pfx("fd20:0:4c::6:0:1/128") // a gateway that assigns one address
+	err := r.router.Attach(nw)
+	if err == nil {
+		t.Fatal("Attach took a network without a /96")
+	}
+	if err := r.router.AttachHost(nw.Address, err); err != nil {
+		t.Fatal(err)
+	}
+	if r.router.SiteErr() == nil {
+		t.Error("SiteErr is nil for a network the router cannot route for")
+	}
+	peer := ap(ip("fd20:0:4c::9:0:1"), 4000)
+	in := udp6Packet(peer, ap(nw.Address, 53), []byte("to the Connector"))
+	mapped := udp6Packet(peer, ap(Mapped(sitePrefix, siteHost), 53), []byte("to a host behind it"))
+	r.write(in, mapped)
+	if got := receive(t, r.host); !bytes.Equal(got, in) {
+		t.Errorf("the interface was given % x", got)
+	}
+	nothing(t, r.site, "a host behind the Connector without a /96")
+	nothing(t, r.host, "a mapped address")
+	if s := r.router.Stats(); s.ToHost != 1 || s.Dropped != 1 || s.ToLAN != 0 || r.router.Flows() != 0 {
+		t.Errorf("stats %+v, flows %d", s, r.router.Flows())
+	}
+}
+
+func TestFlowsCountsTheOpenNATFlows(t *testing.T) {
+	r := newRig(t, func(cfg *Config) { cfg.Networks = networksOf("192.168.1.0/24") })
+	if r.router.Flows() != 0 {
+		t.Fatal("flows before Attach")
+	}
+	if err := r.router.Attach(testNetwork()); err != nil {
+		t.Fatal(err)
+	}
+	peer, mapped := ip("fd20:0:4c::9:0:1"), Mapped(sitePrefix, siteHost)
+	r.write(udp6Packet(ap(peer, 4000), ap(mapped, 53), []byte("ask")))
+	receive(t, r.site)
+	if got := r.router.Flows(); got != 1 {
+		t.Errorf("Flows = %d, want 1", got)
+	}
+	r.router.Detach()
+	if got := r.router.Flows(); got != 0 {
+		t.Errorf("Flows after Detach = %d, want 0", got)
+	}
+}

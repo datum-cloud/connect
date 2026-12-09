@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -41,6 +42,30 @@ type Backend interface {
 	// ClearDNS removes what ApplyDNS set on the interface. It succeeds when
 	// there is nothing to remove.
 	ClearDNS(ctx context.Context, name string) error
+	// Nftables loads ruleset, nftables text the server generated, in one
+	// transaction as nft -f does: all of it takes effect or none of it
+	// does. Its error names what is missing when the host has no nft or
+	// its kernel no nftables.
+	Nftables(ruleset string) error
+	// ConfigureSite assigns the addresses to the site interface name,
+	// brings it up and installs the routes through it.
+	ConfigureSite(name string, addresses, routes []netip.Prefix) error
+	// RouteInterfaces returns the names of the interfaces the main routing
+	// table routes the networks through.
+	RouteInterfaces(networks []netip.Prefix) ([]string, error)
+	// ReadSysctl returns a setting below /proc/sys/net, named by its path
+	// there such as "ipv4/conf/eth0/forwarding", without the newline.
+	ReadSysctl(path string) (string, error)
+	// WriteSysctl sets a setting below /proc/sys/net.
+	WriteSysctl(path, value string) error
+	// SaveRecord keeps data under name in the helper's root-owned state
+	// directory, replacing what was there, so that a helper started after a
+	// crash can undo what the one before changed. LoadRecord returns it,
+	// with an error matching fs.ErrNotExist when there is none, and
+	// DeleteRecord removes it and succeeds when there is none.
+	SaveRecord(name string, data []byte) error
+	LoadRecord(name string) ([]byte, error)
+	DeleteRecord(name string) error
 }
 
 // Interface is a TUN interface the helper created.
@@ -86,7 +111,8 @@ type Server struct {
 	conns  map[*net.UnixConn]struct{}
 }
 
-// session is one open network. applied and dns are guarded by Server.mu.
+// session is one open network. applied, dns, admitting and site are
+// guarded by Server.mu.
 type session struct {
 	approval Approval
 	iface    Interface
@@ -94,6 +120,11 @@ type session struct {
 	// dns is set while the host's resolver may hold settings for the
 	// interface: from before ApplyDNS is called until ClearDNS succeeds.
 	dns bool
+	// admitting is set while the interface's filter admits a network's
+	// packets rather than dropping everything.
+	admitting bool
+	// site is the session's site router interface, or nil.
+	site *siteSession
 }
 
 // Serve answers connections on l until ctx ends, then closes every
@@ -111,10 +142,18 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 		return err
 	}
 	// An interface in an approved name with no session behind it is left
-	// over from a helper that died. Its routes are still installed.
+	// over from a helper that died. Its routes are still installed, and its
+	// packet filter stays until the interface is gone.
 	for _, a := range cfg.Networks {
+		if a.Site != nil {
+			s.removeLeftoverSite(a.Site.Interface)
+		}
 		if err := s.Backend.Remove(a.Interface); err != nil {
 			s.log().Warn("remove leftover interface", "interface", a.Interface, "err", err)
+			continue
+		}
+		if err := s.Backend.Nftables(attachmentRemoval(a.Interface)); err != nil {
+			s.log().Warn("remove leftover packet filter", "interface", a.Interface, "err", err)
 		}
 	}
 
@@ -276,6 +315,26 @@ func (s *Server) handle(conn *net.UnixConn) {
 				break
 			}
 			resp.Error = s.clear(sess)
+		case OpOpenSite:
+			if sess == nil {
+				resp.Error = errorf(CodeInvalid, "open a network before its site interface")
+				break
+			}
+			site, rerr := s.openSite(sess, *req.Site)
+			if rerr != nil {
+				resp.Error = rerr
+				break
+			}
+			resp.Site = &SessionInfo{Interface: site.setup.Link.Name, MTU: site.setup.Link.MTU}
+			resp.Version = Version
+			conn.SetWriteDeadline(time.Now().Add(idleTimeout))
+			if err := writeFrameFD(conn, resp, site.iface.File()); err != nil {
+				s.log().Warn("pass site interface", "interface", site.setup.Link.Name, "err", err)
+				return
+			}
+			s.log().Info("site interface opened", "interface", site.setup.Link.Name,
+				"local", site.setup.Filter.Local, "remote", site.setup.Filter.Routes)
+			continue
 		}
 		if err := s.reply(conn, resp); err != nil {
 			return
@@ -305,6 +364,9 @@ func (s *Server) inspect() Response {
 		if sess != nil && sess.applied != nil {
 			a.Network = wireNetwork(*sess.applied)
 		}
+		if sess != nil && sess.site != nil {
+			a.Site = sess.site.setup.Link.Name
+		}
 		status.Active = append(status.Active, a)
 	}
 	s.mu.Unlock()
@@ -330,6 +392,21 @@ func (s *Server) open(name string) (*session, *Error) {
 	}
 	s.active[name] = nil
 	s.mu.Unlock()
+	release := func() {
+		s.mu.Lock()
+		delete(s.active, name)
+		s.mu.Unlock()
+	}
+
+	// The filter goes in before the interface exists. It matches the
+	// interface by name, so the first packet the daemon could write meets
+	// a filter that drops it, and a descriptor is never handed out
+	// unfiltered. Without the filter there is no session.
+	if err := s.Backend.Nftables(attachmentRuleset(name, nil)); err != nil {
+		release()
+		s.log().Error("install packet filter", "interface", name, "err", err)
+		return nil, errorf(CodeFailed, "install the packet filter for %s: %v", name, err)
+	}
 
 	// A new interface starts at the smallest MTU. Apply raises it, inside
 	// the approval, once the gateway says what the path carries.
@@ -339,9 +416,10 @@ func (s *Server) open(name string) (*session, *Error) {
 		err = fmt.Errorf("the kernel named the interface %q", iface.Name())
 	}
 	if err != nil {
-		s.mu.Lock()
-		delete(s.active, name)
-		s.mu.Unlock()
+		if ferr := s.Backend.Nftables(attachmentRemoval(name)); ferr != nil {
+			s.log().Warn("remove packet filter", "interface", name, "err", ferr)
+		}
+		release()
 		s.log().Error("create interface", "interface", name, "err", err)
 		return nil, errorf(CodeFailed, "create interface %s: %v", name, err)
 	}
@@ -385,10 +463,43 @@ func (s *Server) apply(sess *session, nw connect.Network) (warning string, rerr 
 
 	if err := s.Backend.Apply(name, nw, sess.approval.Policy()); err != nil {
 		s.log().Error("apply network", "interface", name, "err", err)
+		s.dropAll(sess)
 		return "", errorf(CodeFailed, "apply network to %s: %v", name, err)
 	}
+	// The filter admits the new network in the same transaction that
+	// removes the old one's rules. Until then the old network's, which the
+	// approval also allows, stay in force.
+	admit := admissionFor(nw)
+	if err := s.Backend.Nftables(attachmentRuleset(name, &admit)); err != nil {
+		s.log().Error("install packet filter", "interface", name, "err", err)
+		s.dropAll(sess)
+		return "", errorf(CodeFailed, "apply network to %s: install the packet filter: %v", name, err)
+	}
+	s.mu.Lock()
+	sess.admitting = true
+	s.mu.Unlock()
 	s.log().Info("network applied", "interface", name, "address", nw.Address, "routes", nw.Routes, "mtu", nw.MTU)
 	return s.applyDNS(sess, nw), nil
+}
+
+// dropAll sets the session's filter back to dropping everything that
+// arrives on its interface, when it admits anything now.
+func (s *Server) dropAll(sess *session) error {
+	s.mu.Lock()
+	admitting := sess.admitting
+	s.mu.Unlock()
+	if !admitting {
+		return nil
+	}
+	name := sess.approval.Interface
+	if err := s.Backend.Nftables(attachmentRuleset(name, nil)); err != nil {
+		s.log().Error("reset packet filter", "interface", name, "err", err)
+		return err
+	}
+	s.mu.Lock()
+	sess.admitting = false
+	s.mu.Unlock()
+	return nil
 }
 
 // dnsTimeout bounds the host DNS changes of one request.
@@ -455,10 +566,14 @@ func (s *Server) clearDNS(ctx context.Context, sess *session) {
 	s.log().Info("private DNS cleared", "interface", name)
 }
 
-// clear removes the network the session last applied, and before it the
-// host DNS settings that point into it. The helper clears what it recorded,
-// never what the daemon names.
+// clear removes the network the session last applied. First the filter
+// goes back to dropping everything, so nothing is admitted for an address
+// on its way out, then the host DNS settings that point into the network
+// go, then the network. The helper clears what it recorded, never what the
+// daemon names.
 func (s *Server) clear(sess *session) *Error {
+	name := sess.approval.Interface
+	filterErr := s.dropAll(sess)
 	ctx, cancel := context.WithTimeout(context.Background(), dnsTimeout)
 	defer cancel()
 	s.clearDNS(ctx, sess)
@@ -466,24 +581,37 @@ func (s *Server) clear(sess *session) *Error {
 	applied := sess.applied
 	sess.applied = nil
 	s.mu.Unlock()
-	if applied == nil {
-		return nil
+	if applied != nil {
+		if err := s.Backend.Clear(name, *applied); err != nil {
+			s.log().Error("clear network", "interface", name, "err", err)
+			return errorf(CodeFailed, "clear network on %s: %v", name, err)
+		}
+		s.log().Info("network cleared", "interface", name)
 	}
-	name := sess.approval.Interface
-	if err := s.Backend.Clear(name, *applied); err != nil {
-		s.log().Error("clear network", "interface", name, "err", err)
-		return errorf(CodeFailed, "clear network on %s: %v", name, err)
+	if filterErr != nil {
+		return errorf(CodeFailed, "clear network on %s: reset the packet filter: %v", name, filterErr)
 	}
-	s.log().Info("network cleared", "interface", name)
 	return nil
 }
 
-// end clears the session's network and host DNS and deletes its interface.
+// end clears the session's network and host DNS, removes its site
+// interface and deletes its interface. The packet filter goes last, once
+// the interface is gone, so there is no moment when the interface exists
+// without it. When the interface cannot be deleted the filter stays.
 func (s *Server) end(sess *session) {
 	name := sess.approval.Interface
 	s.clear(sess)
+	s.mu.Lock()
+	site := sess.site
+	sess.site = nil
+	s.mu.Unlock()
+	if site != nil {
+		s.closeSite(site)
+	}
 	if err := sess.iface.Close(); err != nil {
-		s.log().Error("delete interface", "interface", name, "err", err)
+		s.log().Error("delete interface; its packet filter stays", "interface", name, "err", err)
+	} else if err := s.Backend.Nftables(attachmentRemoval(name)); err != nil {
+		s.log().Warn("remove packet filter", "interface", name, "err", err)
 	}
 	s.mu.Lock()
 	delete(s.active, name)

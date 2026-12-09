@@ -68,23 +68,38 @@ type wireNetwork struct {
 	Transport          string    `json:"transport"`
 	TransportType      string    `json:"transport_type"`
 	Warnings           []string  `json:"warnings,omitempty"`
+	// The site fields, present only for a site router. They follow the
+	// others rather than in key order.
+	*wireSite
+}
+
+// wireSite is the site routing part of a network's status: the Rust
+// daemon's fields of galactic_masque.rs, and site_counters, which it lacks.
+type wireSite struct {
+	ForwardedNetworks       []string     `json:"forwarded_networks"`
+	ForwarderPacketsDropped uint64       `json:"forwarder_packets_dropped"`
+	SiteCounters            SiteCounters `json:"site_counters"`
+	SiteError               *string      `json:"site_error"`
+	SiteInterfaceName       *string      `json:"site_interface_name"`
+	SiteNetworks            []string     `json:"site_networks"`
+	SitePacketsDropped      uint64       `json:"site_packets_dropped"`
 }
 
 // wirePlan is the managed setup plan of managed_network_setup in runtime.rs,
 // with the approval_action and approval_changes api.rs adds to it.
 type wirePlan struct {
-	ApprovalAction  string            `json:"approval_action"`
-	ApprovalChanges []string          `json:"approval_changes"`
-	Binding         wireBinding       `json:"binding"`
-	GatewayLocation *string           `json:"gateway_location"`
-	GatewayResource *string           `json:"gateway_resource"`
-	HelperApproval  json.RawMessage   `json:"helper_approval,omitempty"`
-	HelperConfig    wireHelperConfig  `json:"helper_config"`
-	HelperSocket    string            `json:"helper_socket"`
-	ManagedApproval InterfaceApproval `json:"managed_approval"`
-	ManagedGateway  bool              `json:"managed_gateway"`
-	Network         string            `json:"network"`
-	SiteApproval    *struct{}         `json:"site_approval"`
+	ApprovalAction  string             `json:"approval_action"`
+	ApprovalChanges []string           `json:"approval_changes"`
+	Binding         wireBinding        `json:"binding"`
+	GatewayLocation *string            `json:"gateway_location"`
+	GatewayResource *string            `json:"gateway_resource"`
+	HelperApproval  json.RawMessage    `json:"helper_approval,omitempty"`
+	HelperConfig    wireHelperConfig   `json:"helper_config"`
+	HelperSocket    string             `json:"helper_socket"`
+	ManagedApproval InterfaceApproval  `json:"managed_approval"`
+	ManagedGateway  bool               `json:"managed_gateway"`
+	Network         string             `json:"network"`
+	SiteApproval    *InterfaceApproval `json:"site_approval"`
 }
 
 type wireBinding struct {
@@ -179,6 +194,28 @@ func networkBody(network Network) wireNetwork {
 		Transport:          network.Transport,
 		TransportType:      TransportType,
 		Warnings:           network.Warnings,
+		wireSite:           siteBody(network.Site),
+	}
+}
+
+func siteBody(site *SiteStatus) *wireSite {
+	if site == nil {
+		return nil
+	}
+	strings := func(values []string) []string {
+		if values == nil {
+			return []string{}
+		}
+		return values
+	}
+	return &wireSite{
+		ForwardedNetworks:       strings(site.ForwardedNetworks),
+		ForwarderPacketsDropped: site.Counters.Dropped,
+		SiteCounters:            site.Counters,
+		SiteError:               optional(site.Error),
+		SiteInterfaceName:       optional(site.InterfaceName),
+		SiteNetworks:            strings(site.SiteNetworks),
+		SitePacketsDropped:      site.Counters.SiteDropped,
 	}
 }
 
@@ -192,6 +229,15 @@ func planBody(plan SetupPlan) wirePlan {
 	changes := plan.ApprovalChanges
 	if changes == nil {
 		changes = []string{}
+	}
+	approvals := []InterfaceApproval{}
+	var site *InterfaceApproval
+	if plan.SiteApproval != nil {
+		copied := *plan.SiteApproval
+		copied.Routes = prefixes(copied.Routes)
+		copied.AdvertiseRoutes = prefixes(copied.AdvertiseRoutes)
+		site = &copied
+		approvals = append(approvals, copied)
 	}
 	return wirePlan{
 		ApprovalAction:  plan.ApprovalAction,
@@ -209,12 +255,13 @@ func planBody(plan SetupPlan) wirePlan {
 		HelperApproval:  plan.HelperApproval,
 		HelperConfig: wireHelperConfig{
 			AllowedUID:    plan.HelperConfig.AllowedUID,
-			Approvals:     []InterfaceApproval{},
+			Approvals:     approvals,
 			ManagedPolicy: policy,
 		},
 		HelperSocket:    plan.HelperSocket,
 		ManagedApproval: approval,
 		ManagedGateway:  true,
 		Network:         plan.Network,
+		SiteApproval:    site,
 	}
 }

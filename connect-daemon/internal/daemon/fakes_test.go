@@ -7,12 +7,14 @@ import (
 	"io"
 	"log/slog"
 	"net/netip"
+	"os"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"go.datum.net/connect-go"
+	wgtun "golang.zx2c4.com/wireguard/tun"
 
 	"go.datum.net/connect-daemon/internal/binding"
 	"go.datum.net/connect-daemon/internal/helper"
@@ -58,6 +60,40 @@ type fakeResolver struct {
 	errs      map[string]error
 	changed   chan struct{}
 	refreshes int
+
+	// site is what Site returns, siteErr its error, and siteReads counts
+	// the calls.
+	site      binding.Site
+	siteErr   error
+	siteReads int
+}
+
+func (r *fakeResolver) Site(_ context.Context, vpc []netip.Prefix) (*binding.Site, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.siteReads++
+	if r.siteErr != nil {
+		return nil, r.siteErr
+	}
+	out := &binding.Site{Networks: slices.Clone(r.site.Networks)}
+	for _, route := range r.site.Routes {
+		if slices.ContainsFunc(vpc, func(p netip.Prefix) bool { return p.Bits() <= route.Prefix.Bits() && p.Contains(route.Prefix.Addr()) }) {
+			out.Routes = append(out.Routes, route)
+		}
+	}
+	return out, nil
+}
+
+func (r *fakeResolver) setSite(site binding.Site, err error) {
+	r.mu.Lock()
+	r.site, r.siteErr = site, err
+	r.mu.Unlock()
+}
+
+func (r *fakeResolver) siteReadCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.siteReads
 }
 
 func newFakeResolver() *fakeResolver {
@@ -210,7 +246,7 @@ func (h *fakeHelper) Open(_ context.Context, iface string) (Session, error) {
 	if h.sessions[iface] != nil {
 		return nil, &helper.Error{Code: helper.CodeBusy, Message: "interface " + iface + " already has a session"}
 	}
-	s := &fakeSession{h: h, iface: iface, approval: h.approvals[i], done: make(chan struct{})}
+	s := &fakeSession{h: h, iface: iface, approval: h.approvals[i], done: make(chan struct{}), dev: newFakeDevice(iface)}
 	h.sessions[iface] = s
 	h.log = append(h.log, "open "+iface)
 	return s, nil
@@ -222,13 +258,51 @@ type fakeSession struct {
 	approval helper.Approval
 	done     chan struct{}
 	once     sync.Once
+	dev      *fakeDevice
 
 	mu      sync.Mutex
 	applied bool
 	warning string
+	site    *fakeDevice
 }
 
-func (s *fakeSession) Device() connect.Device { return nil }
+func (s *fakeSession) Device() connect.Device { return s.dev }
+
+// OpenSite enforces the approval's Site the way the helper does.
+func (s *fakeSession) OpenSite(local, remote []netip.Prefix) (connect.Device, error) {
+	approved := s.approval.Site
+	if approved == nil {
+		s.h.record("refuse site %s", s.iface)
+		return nil, &helper.Error{Code: helper.CodeNotApproved, Message: "no administrator approved site routing for " + s.iface}
+	}
+	inside := func(outer []netip.Prefix, inner netip.Prefix) bool {
+		return slices.ContainsFunc(outer, func(p netip.Prefix) bool { return p.Bits() <= inner.Bits() && p.Contains(inner.Addr()) })
+	}
+	for _, n := range local {
+		if !inside(approved.LocalNetworks, n) {
+			return nil, &helper.Error{Code: helper.CodeRefused, Message: "local network outside the approval"}
+		}
+	}
+	for _, n := range remote {
+		if !inside(approved.RemoteNetworks, n) {
+			return nil, &helper.Error{Code: helper.CodeRefused, Message: "remote network outside the approval"}
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.site != nil {
+		return nil, &helper.Error{Code: helper.CodeBusy, Message: "already open"}
+	}
+	s.site = newFakeDevice(approved.Interface)
+	s.h.record("site %s %v %v", approved.Interface, local, remote)
+	return s.site, nil
+}
+
+func (s *fakeSession) siteDevice() *fakeDevice {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.site
+}
 
 func (s *fakeSession) Apply(nw connect.Network) error {
 	if err := s.approval.Check(nw); err != nil {
@@ -272,6 +346,10 @@ func (s *fakeSession) end() { s.once.Do(func() { close(s.done) }) }
 
 func (s *fakeSession) Close() error {
 	s.end()
+	s.dev.Close()
+	if site := s.siteDevice(); site != nil {
+		site.Close()
+	}
 	s.h.mu.Lock()
 	if s.h.sessions[s.iface] == s {
 		delete(s.h.sessions, s.iface)
@@ -280,6 +358,62 @@ func (s *fakeSession) Close() error {
 	s.h.mu.Unlock()
 	return nil
 }
+
+// fakeDevice is a TUN device whose reads block until it is closed and
+// whose writes are kept.
+type fakeDevice struct {
+	name   string
+	closed chan struct{}
+	once   sync.Once
+
+	mu      sync.Mutex
+	written [][]byte
+}
+
+func newFakeDevice(name string) *fakeDevice {
+	return &fakeDevice{name: name, closed: make(chan struct{})}
+}
+
+func (d *fakeDevice) Read([][]byte, []int, int) (int, error) {
+	<-d.closed
+	return 0, os.ErrClosed
+}
+
+func (d *fakeDevice) Write(bufs [][]byte, offset int) (int, error) {
+	select {
+	case <-d.closed:
+		return 0, os.ErrClosed
+	default:
+	}
+	d.mu.Lock()
+	for _, b := range bufs {
+		d.written = append(d.written, slices.Clone(b[offset:]))
+	}
+	d.mu.Unlock()
+	return len(bufs), nil
+}
+
+func (d *fakeDevice) packets() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.written)
+}
+
+func (d *fakeDevice) isClosed() bool {
+	select {
+	case <-d.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *fakeDevice) File() *os.File             { return nil }
+func (d *fakeDevice) MTU() (int, error)          { return 1280, nil }
+func (d *fakeDevice) Name() (string, error)      { return d.name, nil }
+func (d *fakeDevice) Events() <-chan wgtun.Event { return nil }
+func (d *fakeDevice) BatchSize() int             { return 1 }
+func (d *fakeDevice) Close() error               { d.once.Do(func() { close(d.closed) }); return nil }
 
 // fakeTunnels stands in for tunnel.Run. A tunnel comes up at once: it
 // applies the network its plan describes through the host it was given,
@@ -385,6 +519,10 @@ type env struct {
 	helper   *fakeHelper
 	tunnels  *fakeTunnels
 	d        *Daemon
+	// forward and sites are the daemon's ForwardNetworks and SiteNetworks,
+	// and siteInterval its SiteInterval.
+	forward, sites []netip.Prefix
+	siteInterval   time.Duration
 	// configs are the ResolverConfigs the daemon built resolvers from.
 	mu      sync.Mutex
 	configs []ResolverConfig
@@ -393,6 +531,18 @@ type env struct {
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	e := &env{t: t, dir: t.TempDir(), resolver: newFakeResolver(), helper: newFakeHelper(), tunnels: newFakeTunnels()}
+	e.start()
+	return e
+}
+
+// newSiteEnv is newEnv for a site router that forwards to forward and lets
+// those hosts reach sites.
+func newSiteEnv(t *testing.T, forward, sites []netip.Prefix) *env {
+	t.Helper()
+	e := &env{
+		t: t, dir: t.TempDir(), resolver: newFakeResolver(), helper: newFakeHelper(), tunnels: newFakeTunnels(),
+		forward: forward, sites: sites, siteInterval: 5 * time.Millisecond,
+	}
 	e.start()
 	return e
 }
@@ -419,6 +569,10 @@ func (e *env) start() {
 		Backoff:   Backoff{Initial: 5 * time.Millisecond, Max: 20 * time.Millisecond},
 		JoinWait:  5 * time.Second,
 		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+
+		ForwardNetworks: e.forward,
+		SiteNetworks:    e.sites,
+		SiteInterval:    e.siteInterval,
 	})
 	if err != nil {
 		e.t.Fatal(err)
@@ -451,7 +605,7 @@ func (e *env) network(plan binding.Plan) string {
 	e.t.Helper()
 	e.resolver.set(plan)
 	iface := InterfaceName(testProject, plan.Network)
-	approval, err := approvalFor(iface, plan)
+	approval, err := approvalFor(iface, plan, e.forward, e.sites)
 	if err != nil {
 		e.t.Fatal(err)
 	}

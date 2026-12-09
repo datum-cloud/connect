@@ -12,8 +12,14 @@
 // A session is one connection. The daemon opens an approved network, and the
 // helper creates the TUN interface and passes its file descriptor back with
 // SCM_RIGHTS. The daemon then asks the helper to apply and clear the network
-// the gateway assigns. When the connection ends for any reason, the helper
-// clears the network and deletes the interface.
+// the gateway assigns, and may ask it to open the approved site router
+// interface beside it. When the connection ends for any reason, the helper
+// clears the network and deletes both interfaces.
+//
+// The daemon can write any packet into an interface whose descriptor it
+// holds. The helper therefore has the kernel filter what arrives on each
+// one with an nftables table of its own, installed before the descriptor
+// is passed and removed only after the interface is gone; see filter.go.
 package helper
 
 import (
@@ -31,9 +37,10 @@ import (
 // Version is the wire protocol version. Both sides refuse any other.
 //
 // Version 2 added Response.Warning and the DNS member of the approvals an
-// inspect returns. Messages are decoded strictly, so a version 1 peer could
-// not read either.
-const Version = 2
+// inspect returns. Version 3 added OpOpenSite with Request.Site and
+// Response.Site, the Site member of approvals and ActiveSession.Site.
+// Messages are decoded strictly, so an older peer could not read them.
+const Version = 3
 
 // MaxFrame is the largest message body either side accepts, in bytes.
 const MaxFrame = 256 << 10
@@ -51,21 +58,32 @@ const (
 	OpApply Op = "apply"
 	// OpClear removes the network the session last applied.
 	OpClear Op = "clear"
+	// OpOpenSite creates the session's site router interface, inside the
+	// approval's Site, and passes its descriptor.
+	OpOpenSite Op = "open_site"
 )
 
-// Request is a message from the daemon. Interface is set for OpOpen only and
-// Network for OpApply only.
+// Request is a message from the daemon. Interface is set for OpOpen only,
+// Network for OpApply only and Site for OpOpenSite only.
 type Request struct {
-	Version   int      `json:"version"`
-	Op        Op       `json:"op"`
-	Interface string   `json:"interface,omitempty"`
-	Network   *Network `json:"network,omitempty"`
+	Version   int          `json:"version"`
+	Op        Op           `json:"op"`
+	Interface string       `json:"interface,omitempty"`
+	Network   *Network     `json:"network,omitempty"`
+	Site      *SiteRequest `json:"site,omitempty"`
+}
+
+// SiteRequest is the site router interface a session asks for: the
+// networks on each side. Each must lie inside the approval's.
+type SiteRequest struct {
+	Local  []netip.Prefix `json:"local_networks"`
+	Remote []netip.Prefix `json:"remote_networks"`
 }
 
 // Response answers one Request. Error is set when the request failed.
-// Status answers OpInspect and Session answers OpOpen. The message that
-// carries Session also carries the TUN file descriptor as SCM_RIGHTS
-// ancillary data.
+// Status answers OpInspect, Session answers OpOpen and Site answers
+// OpOpenSite. The message that carries Session or Site also carries the TUN
+// file descriptor as SCM_RIGHTS ancillary data.
 //
 // Warning can accompany a successful OpApply: the network is applied, and
 // something optional beside it, the approved private DNS, is not. The text
@@ -76,6 +94,7 @@ type Response struct {
 	Warning string       `json:"warning,omitempty"`
 	Status  *Status      `json:"status,omitempty"`
 	Session *SessionInfo `json:"session,omitempty"`
+	Site    *SessionInfo `json:"site,omitempty"`
 }
 
 // SessionInfo describes the interface a session opened.
@@ -92,10 +111,12 @@ type Status struct {
 	Active     []ActiveSession `json:"active"`
 }
 
-// ActiveSession is one open session. Network is nil until one is applied.
+// ActiveSession is one open session. Network is nil until one is applied,
+// and Site is empty unless the session opened its site interface.
 type ActiveSession struct {
 	Interface string   `json:"interface"`
 	Network   *Network `json:"network,omitempty"`
+	Site      string   `json:"site,omitempty"`
 }
 
 // Network is connect.Network on the wire.
@@ -169,16 +190,20 @@ func (r Request) check() *Error {
 	}
 	switch r.Op {
 	case OpInspect, OpClear:
-		if r.Interface != "" || r.Network != nil {
+		if r.Interface != "" || r.Network != nil || r.Site != nil {
 			return errorf(CodeInvalid, "%s takes no arguments", r.Op)
 		}
 	case OpOpen:
-		if r.Interface == "" || r.Network != nil {
+		if r.Interface == "" || r.Network != nil || r.Site != nil {
 			return errorf(CodeInvalid, "open takes an interface and nothing else")
 		}
 	case OpApply:
-		if r.Interface != "" || r.Network == nil {
+		if r.Interface != "" || r.Network == nil || r.Site != nil {
 			return errorf(CodeInvalid, "apply takes a network and nothing else")
+		}
+	case OpOpenSite:
+		if r.Interface != "" || r.Network != nil || r.Site == nil {
+			return errorf(CodeInvalid, "open_site takes the site's networks and nothing else")
 		}
 	default:
 		return errorf(CodeInvalid, "unknown operation")

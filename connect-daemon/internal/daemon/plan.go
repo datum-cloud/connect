@@ -13,6 +13,7 @@ import (
 	"go.datum.net/connect-daemon/internal/binding"
 	"go.datum.net/connect-daemon/internal/helper"
 	"go.datum.net/connect-daemon/internal/localapi"
+	"go.datum.net/connect-daemon/internal/site"
 )
 
 // InterfaceName returns the TUN interface of a project network: "dc" and
@@ -28,11 +29,14 @@ func InterfaceName(project, network string) string {
 
 // approvalFor returns the approval the root helper needs to carry the plan:
 // exactly the plan's interface, assigned prefix, routes, MTU and private
-// DNS, and nothing wider.
+// DNS, and nothing wider. With local networks it adds the site interface the
+// operator permits: local are the networks behind this machine and
+// permitted the other sites' networks.
 //
-// DNS is left out when the helper would refuse it, for example a resolver
-// suffix of a single label, so the network itself can still be approved.
-func approvalFor(iface string, plan binding.Plan) (helper.Approval, error) {
+// DNS and site routing are each left out when the helper would refuse them,
+// for example a resolver suffix of a single label or overlapping networks,
+// so the network itself can still be approved.
+func approvalFor(iface string, plan binding.Plan, local, permitted []netip.Prefix) (helper.Approval, error) {
 	approval := helper.Approval{
 		Interface:       iface,
 		AddressPrefixes: []netip.Prefix{plan.AllowedAddress},
@@ -46,10 +50,49 @@ func approvalFor(iface string, plan binding.Plan) (helper.Approval, error) {
 		withDNS := approval
 		withDNS.DNS = &helper.DNS{Resolver: plan.DNS.Resolver, Domains: slices.Clone(plan.DNS.Domains)}
 		if withDNS.Validate() == nil {
-			return withDNS, nil
+			approval = withDNS
+		}
+	}
+	if s, ok := siteInterface(iface, plan.MTU, local, permitted); ok {
+		withSite := approval
+		withSite.Site = &helper.SiteApproval{
+			Interface:      s.Name,
+			LocalNetworks:  s.Local,
+			RemoteNetworks: s.Routes,
+			MTU:            s.MTU,
+		}
+		if withSite.Validate() == nil {
+			approval = withSite
 		}
 	}
 	return approval, nil
+}
+
+// siteCovered reports whether the held approval lets the session open the
+// site interface the plan's approval asks for: the same interface and MTU,
+// and each network inside one of the held approval's. A plan without site
+// routing is satisfied by any approval.
+func siteCovered(held, want helper.Approval) bool {
+	if want.Site == nil {
+		return true
+	}
+	if held.Site == nil || held.Site.Interface != want.Site.Interface || held.Site.MTU != want.Site.MTU {
+		return false
+	}
+	inside := func(outer []netip.Prefix, inner netip.Prefix) bool {
+		return slices.ContainsFunc(outer, func(p netip.Prefix) bool { return p.Bits() <= inner.Bits() && p.Contains(inner.Addr()) })
+	}
+	for _, n := range want.Site.LocalNetworks {
+		if !inside(held.Site.LocalNetworks, n) {
+			return false
+		}
+	}
+	for _, n := range want.Site.RemoteNetworks {
+		if !inside(held.Site.RemoteNetworks, n) {
+			return false
+		}
+	}
+	return true
 }
 
 // approvalGap compares the approval the helper holds with the one a plan
@@ -126,8 +169,8 @@ func rustManagedPolicy() localapi.ManagedPolicy {
 
 // setupPlan builds the plan of a setup request from the binding's plan and
 // what the helper holds. inspectErr is why the helper could not be asked.
-func setupPlan(iface string, plan binding.Plan, uid uint32, socket string, status helper.Status, inspectErr error) (localapi.SetupPlan, error) {
-	want, err := approvalFor(iface, plan)
+func setupPlan(iface string, plan binding.Plan, local, permitted []netip.Prefix, uid uint32, socket string, status helper.Status, inspectErr error) (localapi.SetupPlan, error) {
+	want, err := approvalFor(iface, plan, local, permitted)
 	if err != nil {
 		return localapi.SetupPlan{}, localapi.NewError(http.StatusBadRequest, "",
 			fmt.Sprintf("Network %s cannot be approved for the network helper: %v", plan.Network, err))
@@ -150,6 +193,19 @@ func setupPlan(iface string, plan binding.Plan, uid uint32, socket string, statu
 		HelperConfig:   localapi.HelperConfig{AllowedUID: uid, ManagedPolicy: rustManagedPolicy()},
 		HelperApproval: document,
 	}
+	// The plugin shows a site approval only with networks on both sides,
+	// as the Rust daemon built one only then. One for this site's networks
+	// alone is in HelperApproval.
+	if s := want.Site; s != nil && len(s.LocalNetworks) > 0 && len(s.RemoteNetworks) > 0 {
+		result.SiteApproval = &localapi.InterfaceApproval{
+			InterfaceName:   s.Interface,
+			AssignedAddress: site.InterfaceAddress,
+			PeerAddress:     site.InterfacePeer,
+			MTU:             uint16(s.MTU),
+			Routes:          slices.Clone(s.RemoteNetworks),
+			AdvertiseRoutes: slices.Clone(s.LocalNetworks),
+		}
+	}
 	held, ok := lookupApproval(status, iface)
 	switch {
 	case errors.Is(inspectErr, helper.ErrVersion):
@@ -162,6 +218,9 @@ func setupPlan(iface string, plan binding.Plan, uid uint32, socket string, statu
 		changes := approvalGap(held, want)
 		if !sameDNS(held, want) {
 			changes = append(changes, "private DNS")
+		}
+		if !siteCovered(held, want) {
+			changes = append(changes, "site routing")
 		}
 		result.ApprovalAction = localapi.ActionUnchanged
 		if len(changes) > 0 {

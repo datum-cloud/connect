@@ -204,7 +204,8 @@ func (i Interface) Permits(packet []byte, sending bool) bool {
 
 // Setup is the privileged kernel state a site router needs, as plain data.
 // The root helper creates all of it together and removes all of it together.
-// Nothing here is adopted from, or replaces, state that already exists.
+// Nothing here is adopted from state that already exists: the ruleset
+// replaces a table of the same name, and the link is created new.
 type Setup struct {
 	// Link is the TUN interface to create.
 	Link Link
@@ -229,19 +230,20 @@ type Setup struct {
 	// the setup. Setting net.ipv4.ip_forward to 1 instead covers every
 	// interface, and is wider than needed.
 	ForwardingFor []netip.Prefix
-	// Table is the name of the nftables table, of family ip, that holds
+	// Table is the name of the nftables table, of family inet, that holds
 	// every rule of the setup and nothing else.
 	Table string
-	// Ruleset is nftables text that creates Table. Load it in one
-	// transaction, as nft -f does. It fails if the table exists.
+	// Ruleset is nftables text that replaces Table, in one transaction as
+	// nft -f loads it: a table of the same name left from before is
+	// deleted in the same transaction, so there is no moment without the
+	// rules.
 	Ruleset string
 	// RulesetRemoval is nftables text that removes Table and so every
-	// rule of the setup at once.
+	// rule of the setup at once. It succeeds when there is no such table.
 	RulesetRemoval string
 	// Filter is the Interface whose Permits rule every packet crossing the
-	// link must pass. A helper that relays packets applies it in both
-	// directions, and drops and counts a packet that fails rather than
-	// ending the session.
+	// link must pass. The ruleset enforces its written half in the kernel,
+	// for packets the daemon writes into the link.
 	Filter Interface
 }
 
@@ -259,50 +261,98 @@ type Sysctl struct {
 	Value string
 }
 
+// filterPriority is where the setup's filter chains run: before the
+// kernel's IPv4 defragmentation at -400, its connection tracking at -200
+// and any NAT, so a packet the link may not carry never reaches them.
+const filterPriority = -450
+
+// TableName returns the name of the nftables table of the site interface
+// named name.
+func TableName(name string) string { return "datum_connect_" + name }
+
+// RulesetRemoval returns nftables text that removes the table of the site
+// interface named name, and succeeds when there is none. A helper uses it
+// for a table an earlier process left behind.
+func RulesetRemoval(name string) string {
+	table := TableName(name)
+	return "table inet " + table + "\ndelete table inet " + table + "\n"
+}
+
 // Setup returns the kernel state for the interface. Call Validate first:
 // the names and networks go into the ruleset text as they are.
 //
-// The ruleset has three rules, and each matches only packets that arrived
-// on the link:
+// The daemon holds the link's descriptor and can write any packet into it,
+// so the ruleset holds the written half of Permits in the kernel, where the
+// Rust helper relayed every packet and checked it. Every rule of a base
+// chain matches only packets that arrived on the link, and admit is reached
+// only from those rules:
 //
-//   - Masquerade what the daemon sends from the peer address to this
-//     site's networks, so hosts answer the machine's own LAN address.
+//   - admit takes the shapes Permits lets the daemon write: IPv4 without
+//     options or fragments, from the peer address to this site's networks
+//     as TCP, UDP, an ICMP echo request or an ICMP destination unreachable
+//     or time exceeded error, and from the other sites' networks to this
+//     site's as TCP, UDP or ICMP echo. It drops everything else, IPv6
+//     included. It runs at prerouting, before connection tracking sees the
+//     packet, and again at forward, after any destination NAT another
+//     table may have applied.
 //   - Drop what arrived on the link for the machine itself. Without it the
 //     project network could reach the machine's own services through its
 //     LAN address, past a firewall that trusts the LAN.
-//   - Drop what arrived on the link for anywhere but this site's networks,
-//     so the peer address never leaves the machine unmasqueraded and the
-//     link reaches nothing the administrator did not approve.
+//   - Masquerade what the daemon sends from the peer address to this
+//     site's networks, so hosts answer the machine's own LAN address.
 //
-// It does not accept anything: a firewall that drops forwarded traffic
-// still has to let these packets through, which stays with the
-// administrator, as does routing the other sites' networks to this machine
-// from the LAN.
+// It does not accept anything another table drops: a firewall that drops
+// forwarded traffic still has to let these packets through, which stays
+// with the administrator, as does routing the other sites' networks to this
+// machine from the LAN.
 func (i Interface) Setup() Setup {
-	table := "datum_connect_" + i.Name
-	local := make([]string, len(i.Local))
-	for n, network := range i.Local {
-		local[n] = network.String()
+	table := TableName(i.Name)
+	set := func(networks []netip.Prefix) string {
+		text := make([]string, len(networks))
+		for n, network := range networks {
+			text[n] = network.String()
+		}
+		return "{ " + strings.Join(text, ", ") + " }"
 	}
-	set := "{ " + strings.Join(local, ", ") + " }"
+	local := set(i.Local)
 	peer := i.Peer.Addr().String()
-	ruleset := fmt.Sprintf(`create table ip %[1]s
-add chain ip %[1]s postrouting { type nat hook postrouting priority 100; policy accept; }
-add rule ip %[1]s postrouting iifname "%[2]s" oifname != "%[2]s" ip saddr %[3]s ip daddr %[4]s masquerade
-add chain ip %[1]s input { type filter hook input priority 0; policy accept; }
-add rule ip %[1]s input iifname "%[2]s" drop
-add chain ip %[1]s forward { type filter hook forward priority 0; policy accept; }
-add rule ip %[1]s forward iifname "%[2]s" ip daddr != %[4]s drop
-`, table, i.Name, peer, set)
+	var b strings.Builder
+	fmt.Fprintf(&b, "table inet %[1]s\ndelete table inet %[1]s\ntable inet %[1]s {\n", table)
+	b.WriteString("\tchain admit {\n")
+	b.WriteString("\t\tmeta nfproto != ipv4 drop\n")
+	b.WriteString("\t\tip hdrlength != 5 drop\n")
+	b.WriteString("\t\tip frag-off & 0xbfff != 0 drop\n")
+	fmt.Fprintf(&b, "\t\tip saddr %s ip daddr %s ip protocol { 6, 17 } accept\n", peer, local)
+	fmt.Fprintf(&b, "\t\tip saddr %s ip daddr %s icmp type { echo-request, destination-unreachable, time-exceeded } accept\n", peer, local)
+	if len(i.Routes) > 0 {
+		remote := set(i.Routes)
+		fmt.Fprintf(&b, "\t\tip saddr %s ip daddr %s ip protocol { 6, 17 } accept\n", remote, local)
+		fmt.Fprintf(&b, "\t\tip saddr %s ip daddr %s icmp type { echo-request, echo-reply } accept\n", remote, local)
+	}
+	b.WriteString("\t\tdrop\n\t}\n")
+	chain := func(name, kind string, priority int, rule string) {
+		fmt.Fprintf(&b, "\tchain %s {\n\t\ttype %s hook %s priority %d; policy accept;\n\t\tiifname %q %s\n\t}\n",
+			name, kind, name, priority, i.Name, rule)
+	}
+	chain("prerouting", "filter", filterPriority, "jump admit")
+	chain("input", "filter", filterPriority, "drop")
+	chain("forward", "filter", filterPriority, "jump admit")
+	chain("postrouting", "nat", 100, fmt.Sprintf("oifname != %q ip saddr %s ip daddr %s masquerade", i.Name, peer, local))
+	b.WriteString("}\n")
 	return Setup{
-		Link:           Link{Name: i.Name, MTU: i.MTU},
-		Addresses:      []netip.Prefix{i.Address},
-		Routes:         append(slices.Clone(i.Routes), i.Peer),
-		Sysctls:        []Sysctl{{Key: "net.ipv4.conf." + i.Name + ".forwarding", Value: "1"}},
+		Link:      Link{Name: i.Name, MTU: i.MTU},
+		Addresses: []netip.Prefix{i.Address},
+		Routes:    append(slices.Clone(i.Routes), i.Peer),
+		Sysctls: []Sysctl{
+			{Key: "net.ipv4.conf." + i.Name + ".forwarding", Value: "1"},
+			// The link carries IPv4 alone. With IPv6 off the kernel drops
+			// any IPv6 packet written into it before the ruleset would.
+			{Key: "net.ipv6.conf." + i.Name + ".disable_ipv6", Value: "1"},
+		},
 		ForwardingFor:  slices.Clone(i.Local),
 		Table:          table,
-		Ruleset:        ruleset,
-		RulesetRemoval: "delete table ip " + table + "\n",
+		Ruleset:        b.String(),
+		RulesetRemoval: RulesetRemoval(i.Name),
 		Filter:         i,
 	}
 }
@@ -310,9 +360,11 @@ add rule ip %[1]s forward iifname "%[2]s" ip daddr != %[4]s drop
 // Helper performs the privileged part of site routing. The root helper
 // implements it. This package only calls it.
 type Helper interface {
-	// OpenSite creates the link, addresses and routes of setup and returns
-	// the link's packet device, which carries whole IPv4 packets. It must
-	// refuse a setup an administrator has not approved. Closing the device
-	// removes everything OpenSite created.
-	OpenSite(ctx context.Context, setup Setup) (connect.Device, error)
+	// OpenSite creates the kernel state of iface.Setup() and returns the
+	// link's packet device, which carries whole IPv4 packets. It is given
+	// the Interface and not the Setup, so the helper derives every rule,
+	// route and setting itself from what it checked against an
+	// administrator's approval, and refuses an Interface the approval does
+	// not cover. The state is removed when the helper's session ends.
+	OpenSite(ctx context.Context, iface Interface) (connect.Device, error)
 }

@@ -1,6 +1,7 @@
 // Command connect-network-helper is the root half of the Datum Connect
-// daemon. It creates the TUN interface, installs the address and routes and
-// sets up split DNS for one local user's connectd, and only inside what an
+// daemon. It creates the TUN interface, installs the address, routes and
+// packet filter, sets up split DNS and, when approved, the site router's
+// IPv4 interface for one local user's connectd, and only inside what an
 // administrator approved. It holds no cloud credentials and no Connector
 // key.
 //
@@ -131,7 +132,7 @@ func serve(uid uint32, config, socket string, debug bool, stderr io.Writer) erro
 	if _, err := load(uid, config); err != nil {
 		return err
 	}
-	backend, err := helper.NewKernelBackend()
+	backend, err := helper.NewKernelBackend(filepath.Dir(config))
 	if err != nil {
 		return err
 	}
@@ -196,8 +197,13 @@ func approve(uid uint32, config string, replace bool, stdin io.Reader, stdout io
 		if a.DNS != nil {
 			dns = fmt.Sprintf("DNS for %v through %s", a.DNS.Domains, a.DNS.Resolver)
 		}
-		fmt.Fprintf(stdout, "approved %s for user %d: addresses in %v, routes in %v, MTU up to %d, %s\n",
-			a.Interface, uid, a.AddressPrefixes, a.Routes, a.MTU, dns)
+		site := "no site routing"
+		if a.Site != nil {
+			site = fmt.Sprintf("site routing on %s for local networks %v and remote networks %v, MTU %d",
+				a.Site.Interface, a.Site.LocalNetworks, a.Site.RemoteNetworks, a.Site.MTU)
+		}
+		fmt.Fprintf(stdout, "approved %s for user %d: addresses in %v, routes in %v, MTU up to %d, %s, %s\n",
+			a.Interface, uid, a.AddressPrefixes, a.Routes, a.MTU, dns, site)
 	}
 	return nil
 }

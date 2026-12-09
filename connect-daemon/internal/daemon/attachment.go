@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -61,6 +62,8 @@ type snapshot struct {
 	stage string
 	// warnings came with the last applied network.
 	warnings []string
+	// site is the session's site routing, or nil.
+	site *siteRouting
 }
 
 // stageError is a failed attempt and the step that failed.
@@ -166,7 +169,7 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 
 		changed, attached, err := a.session(ctx, *plan, events)
 		a.update(func(s *snapshot) {
-			s.network, s.transport, s.warnings = connect.Network{}, "", nil
+			s.network, s.transport, s.warnings, s.site = connect.Network{}, "", nil, nil
 		})
 		switch {
 		case changed != nil:
@@ -274,6 +277,37 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 		}
 	}()
 
+	// The site router sits between the interface and the tunnel. Losing it
+	// costs site routing only: the attachment runs on the interface alone
+	// and its status says why.
+	device := sess.Device()
+	host := &sessionHost{Session: sess, a: a}
+	var tunnelHost tunnel.Host = host
+	if routing := a.openSite(sess, plan); routing != nil {
+		a.update(func(s *snapshot) { s.site = routing })
+		if routing.router == nil {
+			a.log.Warn("site routing is off", "err", routing.err)
+		} else {
+			device, tunnelHost = routing.router, &siteHost{sessionHost: host, site: routing}
+			// The lists are read once before the tunnel starts, as the
+			// Rust daemon does, and then followed.
+			vpc := slices.Clone(plan.AllowedRoutes)
+			routing.first(ctx, a.resolver, vpc, a.d.siteNetworks, a.log)
+			siteCtx, stopSite := context.WithCancel(ctx)
+			siteDone := make(chan struct{})
+			go func() {
+				defer close(siteDone)
+				routing.run(siteCtx, a.resolver, vpc, a.d.siteNetworks, a.d.siteInterval, a.log)
+			}()
+			// The router stops after the tunnel and before the session
+			// closes its devices.
+			defer func() {
+				stopSite()
+				<-siteDone
+			}()
+		}
+	}
+
 	var mu sync.Mutex
 	up := false
 	tunnelCtx, stop := context.WithCancel(ctx)
@@ -282,9 +316,9 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 		Authority:        plan.Authority,
 		VPC:              plan.VPC,
 		Key:              a.key,
-		Device:           sess.Device(),
+		Device:           device,
 		Interface:        a.iface,
-		Host:             &sessionHost{Session: sess, a: a},
+		Host:             tunnelHost,
 		AllowedAddresses: []netip.Prefix{plan.AllowedAddress},
 		AllowedRoutes:    plan.AllowedRoutes,
 		HTTP:             httpFor(plan.Transports),
@@ -439,6 +473,9 @@ func (a *attachment) status() localapi.Network {
 		n.State, n.Running = localapi.StateInactive, false
 	case phaseSetupRequired:
 		n.State = localapi.StateApprovalRequired
+	}
+	if s.site != nil {
+		n.Site = s.site.status()
 	}
 	return n
 }

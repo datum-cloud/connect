@@ -335,9 +335,42 @@ func (r *Router) Attach(nw connect.Network) error {
 	}
 }
 
+// AttachHost attaches the Connector's own address alone, for a network
+// Attach refused: packets for address pass between the tunnel and the
+// kernel interface, nothing crosses the site interface, and SiteErr
+// returns reason. It keeps a network the router cannot route for from
+// losing its own connectivity.
+func (r *Router) AttachHost(address netip.Addr, reason error) error {
+	if reason == nil {
+		reason = errors.New("site: the network cannot carry the site")
+	}
+	r.siteMu.Lock()
+	r.siteErr = reason
+	r.siteMu.Unlock()
+	r.state.Store(&attachment{plan: Plan{Host: address}})
+	select {
+	case <-r.closed:
+		r.state.Store(nil)
+		return errRouterClosed
+	default:
+		return nil
+	}
+}
+
 // Detach forgets the attached network. Call it when the session goes down.
 // Until the next Attach every packet from the tunnel is dropped.
 func (r *Router) Detach() { r.state.Store(nil) }
+
+// Flows returns how many flows the NAT of the attached network holds: the
+// connections the project network has open to hosts behind the
+// Connector. It is zero while nothing is attached.
+func (r *Router) Flows() int {
+	state := r.state.Load()
+	if state == nil || state.nat == nil {
+		return 0
+	}
+	return state.nat.Flows()
+}
 
 // Stats returns the router's counters.
 func (r *Router) Stats() Stats {

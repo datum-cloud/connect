@@ -32,21 +32,47 @@ func TestASiteInterfaceAsksForAnApprovalTheHelperAccepts(t *testing.T) {
 	}
 	setup := got.Setup()
 	wantSetup := Setup{
-		Link:          Link{Name: "ds0123456789", MTU: 1260},
-		Addresses:     pfxs("192.0.0.2/32"),
-		Routes:        pfxs("10.0.5.0/24", "10.0.6.0/24", "192.0.0.1/32"),
-		Sysctls:       []Sysctl{{Key: "net.ipv4.conf.ds0123456789.forwarding", Value: "1"}},
+		Link:      Link{Name: "ds0123456789", MTU: 1260},
+		Addresses: pfxs("192.0.0.2/32"),
+		Routes:    pfxs("10.0.5.0/24", "10.0.6.0/24", "192.0.0.1/32"),
+		Sysctls: []Sysctl{
+			{Key: "net.ipv4.conf.ds0123456789.forwarding", Value: "1"},
+			{Key: "net.ipv6.conf.ds0123456789.disable_ipv6", Value: "1"},
+		},
 		ForwardingFor: pfxs("192.168.1.0/24"),
 		Table:         "datum_connect_ds0123456789",
-		Ruleset: `create table ip datum_connect_ds0123456789
-add chain ip datum_connect_ds0123456789 postrouting { type nat hook postrouting priority 100; policy accept; }
-add rule ip datum_connect_ds0123456789 postrouting iifname "ds0123456789" oifname != "ds0123456789" ip saddr 192.0.0.1 ip daddr { 192.168.1.0/24 } masquerade
-add chain ip datum_connect_ds0123456789 input { type filter hook input priority 0; policy accept; }
-add rule ip datum_connect_ds0123456789 input iifname "ds0123456789" drop
-add chain ip datum_connect_ds0123456789 forward { type filter hook forward priority 0; policy accept; }
-add rule ip datum_connect_ds0123456789 forward iifname "ds0123456789" ip daddr != { 192.168.1.0/24 } drop
+		Ruleset: `table inet datum_connect_ds0123456789
+delete table inet datum_connect_ds0123456789
+table inet datum_connect_ds0123456789 {
+	chain admit {
+		meta nfproto != ipv4 drop
+		ip hdrlength != 5 drop
+		ip frag-off & 0xbfff != 0 drop
+		ip saddr 192.0.0.1 ip daddr { 192.168.1.0/24 } ip protocol { 6, 17 } accept
+		ip saddr 192.0.0.1 ip daddr { 192.168.1.0/24 } icmp type { echo-request, destination-unreachable, time-exceeded } accept
+		ip saddr { 10.0.5.0/24, 10.0.6.0/24 } ip daddr { 192.168.1.0/24 } ip protocol { 6, 17 } accept
+		ip saddr { 10.0.5.0/24, 10.0.6.0/24 } ip daddr { 192.168.1.0/24 } icmp type { echo-request, echo-reply } accept
+		drop
+	}
+	chain prerouting {
+		type filter hook prerouting priority -450; policy accept;
+		iifname "ds0123456789" jump admit
+	}
+	chain input {
+		type filter hook input priority -450; policy accept;
+		iifname "ds0123456789" drop
+	}
+	chain forward {
+		type filter hook forward priority -450; policy accept;
+		iifname "ds0123456789" jump admit
+	}
+	chain postrouting {
+		type nat hook postrouting priority 100; policy accept;
+		iifname "ds0123456789" oifname != "ds0123456789" ip saddr 192.0.0.1 ip daddr { 192.168.1.0/24 } masquerade
+	}
+}
 `,
-		RulesetRemoval: "delete table ip datum_connect_ds0123456789\n",
+		RulesetRemoval: "table inet datum_connect_ds0123456789\ndelete table inet datum_connect_ds0123456789\n",
 		Filter:         want,
 	}
 	if !reflect.DeepEqual(setup, wantSetup) {
@@ -149,26 +175,49 @@ func TestLastAddress(t *testing.T) {
 func TestEveryRuleOfTheSetupMatchesOnlyTheSiteInterface(t *testing.T) {
 	iface := NewInterface(testAttachment, 1280, pfxs("192.168.1.0/24", "172.16.0.0/12"), nil)
 	setup := iface.Setup()
-	rules := 0
-	for line := range strings.SplitSeq(strings.TrimSpace(setup.Ruleset), "\n") {
-		if !strings.Contains(line, setup.Table) {
-			t.Errorf("a line outside the setup's own table: %s", line)
-		}
-		if strings.HasPrefix(line, "add rule ") {
+	lines := strings.Split(strings.TrimSpace(setup.Ruleset), "\n")
+	if lines[0] != "table inet "+setup.Table || lines[1] != "delete table inet "+setup.Table || lines[2] != "table inet "+setup.Table+" {" {
+		t.Errorf("the ruleset does not replace its own table in one transaction: %q", lines[:3])
+	}
+	chain, hooked, rules := "", false, 0
+	for _, line := range lines[3:] {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "chain "):
+			chain, hooked = strings.Fields(line)[1], false
+		case strings.HasPrefix(line, "type "):
+			hooked = true
+		case line == "}" || line == "":
+		case hooked:
 			rules++
-			if !strings.Contains(line, `iifname "ds0123456789"`) {
-				t.Errorf("a rule that matches packets from other interfaces: %s", line)
+			if !strings.HasPrefix(line, `iifname "ds0123456789" `) {
+				t.Errorf("chain %s has a rule that matches packets from other interfaces: %s", chain, line)
 			}
+		case chain != "admit":
+			t.Errorf("a rule outside a hooked chain and admit: %s", line)
+		}
+		if strings.Contains(line, "jump") && !strings.HasSuffix(line, "jump admit") {
+			t.Errorf("a jump to another chain: %s", line)
+		}
+		if strings.HasSuffix(line, " accept") && chain != "admit" {
+			t.Errorf("a hooked chain accepts: %s", line)
 		}
 		if strings.Contains(line, "masquerade") && !strings.Contains(line, "ip saddr 192.0.0.1 ip daddr { 192.168.1.0/24, 172.16.0.0/12 } masquerade") {
 			t.Errorf("the masquerade is wider than the peer address toward this site: %s", line)
 		}
 	}
-	if rules != 3 {
-		t.Errorf("%d rules, want 3", rules)
+	if rules != 4 {
+		t.Errorf("%d rules in hooked chains, want 4", rules)
+	}
+	// Without other sites, nothing but the peer address may write.
+	if strings.Contains(setup.Ruleset, "echo-reply") {
+		t.Errorf("an interface with no other sites admits their answers:\n%s", setup.Ruleset)
 	}
 	if got := setup.Routes; len(got) != 1 || got[0] != InterfacePeer {
 		t.Errorf("routes %v, want the peer address alone", got)
+	}
+	if got := RulesetRemoval("ds0123456789"); got != "table inet datum_connect_ds0123456789\ndelete table inet datum_connect_ds0123456789\n" {
+		t.Errorf("RulesetRemoval = %q", got)
 	}
 }
 

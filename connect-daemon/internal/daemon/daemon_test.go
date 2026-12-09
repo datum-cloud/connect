@@ -54,7 +54,7 @@ func TestJoinWithAndWithoutApproval(t *testing.T) {
 	}
 
 	// An approval that does not cover the routes is no better.
-	narrow, _ := approvalFor(iface, plan)
+	narrow, _ := approvalFor(iface, plan, nil, nil)
 	narrow.Routes = prefixes("fd20:0:1:1::/64")
 	e.helper.approve(narrow)
 	if _, err := e.d.Join(context.Background(), testProject, "net-a", false); apiCode(err) != localapi.CodeNetworkSetupRequired {
@@ -220,7 +220,7 @@ func TestPlanChangeRestartsOnlyThatNetwork(t *testing.T) {
 	// New routes are a new attachment: a new helper session and tunnel.
 	changed := withDNS
 	changed.AllowedRoutes = prefixes("fd20:0:1::/48", "fd20:0:1f::/48")
-	approval, _ := approvalFor(a, changed)
+	approval, _ := approvalFor(a, changed, nil, nil)
 	e.helper.approve(approval)
 	e.resolver.set(changed)
 	eventually(t, "net-a to restart with the new routes", func() bool {
@@ -303,7 +303,7 @@ func TestHelperSessionLoss(t *testing.T) {
 	if got.LastErrorStage != stageApproval || !got.Running || got.Connected {
 		t.Errorf("status without an approval %+v", got)
 	}
-	approval, _ := approvalFor(a, testPlan("net-a", 1))
+	approval, _ := approvalFor(a, testPlan("net-a", 1), nil, nil)
 	e.helper.approve(approval)
 	e.waitState("net-a", localapi.StateConnected)
 }
