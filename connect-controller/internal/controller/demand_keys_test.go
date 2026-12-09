@@ -577,6 +577,21 @@ func TestDemandResolverProjection(t *testing.T) {
 	if world.reconcile(binding.Name).Status.NetworkPlan.ResolverIntent == nil {
 		t.Fatal("DNS expired without withdrawal")
 	}
+	world.addConnector("second-laptop", laptopKey, true)
+	if stale := world.reconcile(binding.Name).Status.NetworkPlan; stale != nil {
+		t.Fatalf("shared key reused the previously accepted DNS plan: %+v", stale)
+	}
+	world.sweep(1)
+	assertRoutes(laptopKey, networkPrefixValue)
+	world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(true, "Authorized", 4))
+	if shared := world.reconcile(binding.Name).Status.NetworkPlan; shared == nil || shared.ResolverIntent != nil || !slices.Equal(shared.DestinationPrefixes, []string{networkPrefixValue}) {
+		t.Fatalf("shared key did not receive a baseline-only plan: %+v", shared)
+	}
+	if err := world.customer.Delete(world.ctx, &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Name: "second-laptop", Namespace: binding.Namespace}}); err != nil {
+		t.Fatal(err)
+	}
+	world.sweep(1)
+	assertRoutes(laptopKey, networkPrefixValue, "fd53::53/128")
 	binding = world.reconcile(binding.Name)
 	binding.Finalizers = []string{"test.example/hold"}
 	if err := world.customer.Update(world.ctx, binding); err != nil {
@@ -603,6 +618,86 @@ func TestDemandResolverProjection(t *testing.T) {
 	plan = world.reconcile("replacement").Status.NetworkPlan
 	if plan == nil || plan.ResolverIntent != nil || !slices.Equal(plan.DestinationPrefixes, []string{networkPrefixValue}) {
 		t.Fatalf("withdrawn plan: %+v", plan)
+	}
+}
+
+func TestDemandResolverRouteConflict(t *testing.T) {
+	const host = "fd20:1::53"
+	for _, test := range []struct {
+		name, baseline string
+		nameservers    []string
+	}{
+		{"contained", networkPrefixValue, []string{host}},
+		{"equal", host + "/128", []string{host}},
+		{"ambiguous", networkPrefixValue, []string{"fd53::53", host}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			world := newKeyWorld(t)
+			world.service.PrivateDNS = true
+			network := unstructuredObject(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "Network"}, "default", "default")
+			if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(network), network); err != nil {
+				t.Fatal(err)
+			}
+			if err := unstructured.SetNestedField(network.Object, test.baseline, "status", "ipam", "ipv6Prefix"); err != nil {
+				t.Fatal(err)
+			}
+			if err := world.customer.Update(world.ctx, network); err != nil {
+				t.Fatal(err)
+			}
+			world.bind("laptop-default", "laptop")
+			world.sweep(1)
+			coversHost := func(key string) bool {
+				t.Helper()
+				obj := world.keyNamed(key)
+				if obj == nil {
+					return false
+				}
+				routes, _, err := unstructured.NestedStringSlice(obj.Object, "spec", "routes")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return slices.ContainsFunc(routes, func(route string) bool { return netip.MustParsePrefix(route).Contains(netip.MustParseAddr(host)) })
+			}
+			if !coversHost(laptopKey) || !coversHost(phoneKey) {
+				t.Fatal("fixture did not establish baseline coverage")
+			}
+			obj := unstructuredObject(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "NetworkContext"}, "default", world.vpc.Name)
+			obj.SetGeneration(1)
+			obj.SetLabels(map[string]string{"networking.datumapis.com/network-uid": "network-uid"})
+			obj.Object["spec"] = map[string]any{"network": map[string]any{"name": "default"}, "location": map[string]any{"name": "dfw"}, "dns": map[string]any{"contextRef": map[string]any{"name": "dns"}, "accessBindingRef": map[string]any{"name": "access"}, "searches": []any{"example.internal"}}}
+			if err := unstructured.SetNestedStringSlice(obj.Object, test.nameservers, "spec", "dns", "nameservers"); err != nil {
+				t.Fatal(err)
+			}
+			if err := world.customer.Create(world.ctx, obj); err != nil {
+				t.Fatal(err)
+			}
+			binding := world.reconcile("laptop-default")
+			ready := meta.FindStatusCondition(binding.Status.Conditions, "Ready")
+			if binding.Status.NetworkPlan != nil || ready == nil || ready.Reason != "ResolverRouteConflict" || ready.Status != metav1.ConditionFalse {
+				t.Fatalf("binding writer accepted conflicting route: %+v", binding.Status)
+			}
+			world.sweep(1)
+			if coversHost(laptopKey) || coversHost(phoneKey) {
+				t.Fatal("endpoint retained a route covering the resolver")
+			}
+			if err := world.customer.Delete(world.ctx, binding); err != nil {
+				t.Fatal(err)
+			}
+			world.sweep(1)
+			if coversHost(laptopKey) || coversHost(phoneKey) {
+				t.Fatal("binding deletion restored resolver coverage")
+			}
+			if err := unstructured.SetNestedStringSlice(obj.Object, []string{"fd53::53"}, "spec", "dns", "nameservers"); err != nil {
+				t.Fatal(err)
+			}
+			if err := world.customer.Update(world.ctx, obj); err != nil {
+				t.Fatal(err)
+			}
+			world.sweep(1)
+			if !coversHost(laptopKey) || !coversHost(phoneKey) {
+				t.Fatal("baseline coverage did not recover after resolver moved")
+			}
+		})
 	}
 }
 

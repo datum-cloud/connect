@@ -134,9 +134,12 @@ func resolveDemandBinding(ctx context.Context, c client.Client, service *endpoin
 		return nil, reason, message, err
 	}
 	key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}, Prefix: assigned, ClientPool: pool}
-	resolver, err := demandResolver(ctx, c, service, endpoint, networkName, prefix, vpc)
+	resolver, conflict, err := demandResolver(ctx, c, service, endpoint, networkName, prefix, vpc)
 	if err != nil {
 		return nil, "", "", err
+	}
+	if conflict != "" {
+		return nil, "ResolverRouteConflict", conflict, nil
 	}
 	if resolver != nil {
 		var connectors connectv1alpha1.ConnectorList
@@ -152,9 +155,9 @@ func resolveDemandBinding(ctx context.Context, c client.Client, service *endpoin
 	return &demandGrant{resolver: resolver, endpoint: endpoint, placement: placement.Name, revision: demandAccessRevision(key), key: key}, "", "", nil
 }
 
-func demandResolver(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint, networkName, prefix string, vpc endpoints.VPCRef) (*networkdns.Candidate, error) {
+func demandResolver(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint, networkName, prefix string, vpc endpoints.VPCRef) (*networkdns.Candidate, string, error) {
 	if !service.PrivateDNS || endpoint.Spec.CustomerProject == "" {
-		return nil, nil
+		return nil, "", nil
 	}
 	read := func(kind, name string) (*unstructured.Unstructured, error) {
 		obj := &unstructured.Unstructured{}
@@ -169,22 +172,34 @@ func demandResolver(ctx context.Context, customer client.Client, service *endpoi
 	}
 	network, err := read("Network", networkName)
 	if err != nil || network == nil || network.GetDeletionTimestamp() != nil {
-		return nil, err
+		return nil, "Network unavailable during resolver lookup", err
 	}
 	observation, err := read("NetworkContext", vpc.Name)
 	if err != nil || observation == nil {
-		return nil, err
+		return nil, "", err
+	}
+	baseline, err := netip.ParsePrefix(prefix)
+	if err != nil {
+		return nil, "invalid baseline IPv6 prefix", nil
+	}
+	names, _, err := unstructured.NestedStringSlice(observation.Object, "spec", "dns", "nameservers")
+	if err != nil {
+		return nil, "cannot verify configured nameservers against the baseline IPv6 prefix", nil
+	}
+	for _, name := range names {
+		addr, err := netip.ParseAddr(name)
+		if err != nil || addr.Zone() != "" {
+			return nil, "cannot verify configured nameserver against the baseline IPv6 prefix", nil
+		}
+		if baseline.Contains(addr) {
+			return nil, fmt.Sprintf("baseline route %s includes configured resolver %s", prefix, addr), nil
+		}
 	}
 	name, _, _ := unstructured.NestedString(observation.Object, "spec", "network", "name")
 	if name != networkName {
-		return nil, nil
+		return nil, "", nil
 	}
-	candidate := networkdns.Derive(observation, string(network.GetUID()), endpoint.Spec.Metro)
-	baseline, err := netip.ParsePrefix(prefix)
-	if candidate == nil || err != nil || baseline == candidate.Resolver {
-		return nil, nil
-	}
-	return candidate, nil
+	return networkdns.Derive(observation, string(network.GetUID()), endpoint.Spec.Metro), "", nil
 }
 
 // selectDemandPlacement keeps a binding on its previously selected placement
@@ -313,8 +328,8 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		return nil, err
 	}
 	keys := map[string]endpoints.AuthorizedKey{}
-	resolver, err := demandResolver(ctx, customer, service, endpoint, networkName, prefix, vpc)
-	if err != nil {
+	resolver, conflict, err := demandResolver(ctx, customer, service, endpoint, networkName, prefix, vpc)
+	if err != nil || conflict != "" {
 		return nil, err
 	}
 	var dnsOwners map[string]client.ObjectKey
