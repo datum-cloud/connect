@@ -28,6 +28,7 @@ func TestFrameRoundTrip(t *testing.T) {
 	messages := []any{
 		&Request{Version: Version, Op: OpInspect},
 		&Request{Version: Version, Op: OpOpen, Interface: "dc0123456789"},
+		&Request{Version: Version, Op: OpOpen, Interface: "dc0123456789", Approval: func() *Approval { a := testApproval(); return &a }()},
 		&Request{Version: Version, Op: OpApply, Network: nw},
 		&Request{Version: Version, Op: OpApply, Network: &Network{Address: nw.Address}},
 		&Response{Version: Version, Session: &SessionInfo{Interface: "dc0123456789", MTU: 1400}},
@@ -35,7 +36,8 @@ func TestFrameRoundTrip(t *testing.T) {
 		&Response{Version: Version, Status: &Status{
 			AllowedUID: 1000,
 			Networks:   []Approval{testApproval()},
-			Active:     []ActiveSession{{Interface: "dc0123456789", Network: nw}, {Interface: "dcb"}},
+			Policy:     func() *Policy { p := DefaultPolicy([]string{"internal.example"}); return &p }(),
+			Active:     []ActiveSession{{Interface: "dc0123456789", Network: nw}, {Interface: "dcb", Policy: true}},
 		}},
 	}
 	for _, want := range messages {
@@ -61,9 +63,41 @@ func TestWireFormat(t *testing.T) {
 	if err := writeFrame(&buf, Request{Version: Version, Op: OpOpen, Interface: "dca"}); err != nil {
 		t.Fatal(err)
 	}
-	want := frame(`{"version":3,"op":"open","interface":"dca"}`)
+	want := frame(`{"version":4,"op":"open","interface":"dca"}`)
 	if !bytes.Equal(buf.Bytes(), want) {
 		t.Errorf("frame = %q, want %q", buf.Bytes(), want)
+	}
+
+	// An open with the network for a policy to grant. A version 3 helper
+	// decodes strictly and would refuse the member, so the version moved.
+	buf.Reset()
+	a := Approval{Interface: "dca", AddressPrefixes: prefixes("fd00::/96"), MTU: 1280}
+	if err := writeFrame(&buf, Request{Version: Version, Op: OpOpen, Interface: "dca", Approval: &a}); err != nil {
+		t.Fatal(err)
+	}
+	want = frame(`{"version":4,"op":"open","interface":"dca","approval":{"interface_name":"dca","address_prefixes":["fd00::/96"],"routes":null,"mtu":1280}}`)
+	if !bytes.Equal(buf.Bytes(), want) {
+		t.Errorf("frame = %q, want %q", buf.Bytes(), want)
+	}
+}
+
+// A daemon of protocol 3 is refused with a version error, which the setup
+// plan turns into an upgrade, and the version 3 frame of an open still
+// decodes, so the refusal is a clean one.
+func TestOlderProtocolIsRefused(t *testing.T) {
+	var req Request
+	if err := readFrame(bytes.NewReader(frame(`{"version":3,"op":"open","interface":"dca"}`)), &req); err != nil {
+		t.Fatal(err)
+	}
+	if err := req.check(); err == nil || err.Code != CodeVersion {
+		t.Fatalf("check = %v, want a version error", err)
+	}
+	var resp Response
+	if err := readFrame(bytes.NewReader(frame(`{"version":3,"status":{"allowed_uid":1000,"networks":[],"active":[]}}`)), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if err := resp.err(); !errors.Is(err, ErrVersion) {
+		t.Fatalf("response err = %v, want ErrVersion", err)
 	}
 }
 
@@ -146,6 +180,13 @@ func TestRequestCheck(t *testing.T) {
 		{Request{Version: Version, Op: OpOpen, Interface: "dca", Site: site}, CodeInvalid},
 		{Request{Version: Version, Op: OpInspect, Site: site}, CodeInvalid},
 		{Request{Version: Version, Op: OpClear, Site: site}, CodeInvalid},
+		{Request{Version: Version, Op: OpOpen, Interface: "dca", Approval: &Approval{Interface: "dca"}}, ""},
+		{Request{Version: Version, Op: OpOpen, Interface: "dca", Approval: &Approval{Interface: "dcb"}}, CodeInvalid},
+		{Request{Version: Version, Op: OpInspect, Approval: &Approval{Interface: "dca"}}, CodeInvalid},
+		{Request{Version: Version, Op: OpClear, Approval: &Approval{Interface: "dca"}}, CodeInvalid},
+		{Request{Version: Version, Op: OpApply, Network: nw, Approval: &Approval{Interface: "dca"}}, CodeInvalid},
+		{Request{Version: Version, Op: OpOpenSite, Site: site, Approval: &Approval{Interface: "dca"}}, CodeInvalid},
+		{Request{Version: 3, Op: OpOpen, Interface: "dca"}, CodeVersion},
 	}
 	for _, tt := range tests {
 		got := ""

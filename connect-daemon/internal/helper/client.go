@@ -121,11 +121,26 @@ func (c *Client) Inspect(ctx context.Context) (Status, error) {
 // The session lasts until Close. If this process dies first, the helper
 // sees the connection end and removes the interface all the same.
 func (c *Client) Open(ctx context.Context, network string) (*Session, error) {
+	return c.OpenNetwork(ctx, network, nil)
+}
+
+// OpenNetwork is Open with the network the daemon means to attach: its
+// narrowest approval, which the administrator's policy may grant when no
+// exact approval covers it. The policy never grants site routing, and
+// grants private DNS only for the domains it lists; Warning after Apply
+// says when DNS was left out. want must name the interface network, or be
+// nil, which is Open.
+func (c *Client) OpenNetwork(ctx context.Context, network string, want *Approval) (*Session, error) {
 	conn, err := c.dial(ctx)
 	if err != nil {
 		return nil, err
 	}
-	resp, fds, err := exchange(conn, Request{Op: OpOpen, Interface: network})
+	req := Request{Op: OpOpen, Interface: network}
+	if want != nil {
+		w := *want
+		req.Approval = &w
+	}
+	resp, fds, err := exchange(conn, req)
 	if err != nil {
 		conn.Close()
 		return nil, err

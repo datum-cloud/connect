@@ -56,8 +56,10 @@ type Resolver interface {
 type Helper interface {
 	// Inspect returns the approvals the helper holds.
 	Inspect(ctx context.Context) (helper.Status, error)
-	// Open starts a session for the approved network with that interface.
-	Open(ctx context.Context, iface string) (Session, error)
+	// Open starts a session for the network with that interface. want is
+	// the network's approval, for the administrator's policy to grant when
+	// no exact approval covers it, or nil.
+	Open(ctx context.Context, iface string, want *helper.Approval) (Session, error)
 }
 
 // Session is one open network at the helper: the TUN device and the means
@@ -274,8 +276,8 @@ func (h helperClient) Inspect(ctx context.Context) (helper.Status, error) {
 	return h.client.Inspect(ctx)
 }
 
-func (h helperClient) Open(ctx context.Context, iface string) (Session, error) {
-	session, err := h.client.Open(ctx, iface)
+func (h helperClient) Open(ctx context.Context, iface string, want *helper.Approval) (Session, error) {
+	session, err := h.client.OpenNetwork(ctx, iface, want)
 	if err != nil {
 		return nil, err
 	}
@@ -700,12 +702,11 @@ func (d *Daemon) Join(ctx context.Context, id, network string, interactive bool)
 		d.log.Warn("the network helper cannot be inspected", "err", err)
 		return localapi.Network{}, localapi.SetupRequired()
 	}
-	held, ok := lookupApproval(status, iface)
 	// A caller that can walk an administrator through an approval is told
 	// when the approved DNS or site routing is not the plan's. A script
 	// joins anyway, and the host then gets whatever DNS the approval holds,
 	// or none, and the attachment reports why site routing is off.
-	if !ok || len(approvalGap(held, want)) > 0 || (interactive && (!sameDNS(held, want) || !siteCovered(held, want))) {
+	if !joinApproved(status, want, interactive) {
 		return localapi.Network{}, localapi.SetupRequired()
 	}
 

@@ -47,13 +47,17 @@ const (
 // The file is decoded strictly, so a helper refuses a file with a field it
 // does not know rather than ignore a setting. A later optional field is
 // added as an omitted-when-empty member and needs a helper that knows it.
-// Approval.DNS and Approval.Site were added that way, so the version is
-// still 1: a file without them reads the same as before, and a helper built
-// before them refuses a file that has one.
+// Approval.DNS, Approval.Site and Policy were added that way, so the
+// version is still 1: a file without them reads the same as before, and a
+// helper built before them refuses a file that has one.
 type Config struct {
 	Version    int        `json:"version"`
 	AllowedUID uint32     `json:"allowed_uid"`
 	Networks   []Approval `json:"networks"`
+	// Policy, when set, approves every network that fits it without an
+	// approval of its own; see Policy. Nil approves no network beyond
+	// Networks.
+	Policy *Policy `json:"policy,omitempty"`
 }
 
 // Approval is one approved network. A session may only create the named
@@ -200,6 +204,11 @@ func (c Config) Validate() error {
 	}
 	if len(c.Networks) > MaxNetworks {
 		return fmt.Errorf("helper: at most %d networks may be approved", MaxNetworks)
+	}
+	if c.Policy != nil {
+		if err := c.Policy.Validate(); err != nil {
+			return err
+		}
 	}
 	seen := make(map[string]bool, len(c.Networks))
 	sites := 0
@@ -358,11 +367,12 @@ func (a Approval) equal(b Approval) bool {
 		a.DNS.equal(b.DNS) && a.Site.equal(b.Site)
 }
 
-// Merge adds the requested approvals to the existing file and returns the
-// result and whether it differs from existing. An existing file with no
-// user is taken as absent. An approval that differs from the existing one
-// for the same interface is an error unless replace is set, so an
-// administrator never widens an approval without being told.
+// Merge adds the requested approvals and policy to the existing file and
+// returns the result and whether it differs from existing. An existing file
+// with no user is taken as absent. An approval or policy that differs from
+// the existing one is an error unless replace is set, so an administrator
+// never widens an approval without being told. A request without a policy
+// keeps the existing one.
 func Merge(existing, requested Config, replace bool) (Config, bool, error) {
 	if err := requested.Validate(); err != nil {
 		return Config{}, false, err
@@ -379,8 +389,16 @@ func Merge(existing, requested Config, replace bool) (Config, bool, error) {
 		Version:    ConfigVersion,
 		AllowedUID: requested.AllowedUID,
 		Networks:   slices.Clone(existing.Networks),
+		Policy:     existing.Policy,
 	}
 	changed := existing.AllowedUID == 0
+	if requested.Policy != nil && !requested.Policy.equal(existing.Policy) {
+		if existing.Policy != nil && !replace {
+			return Config{}, false, errors.New("helper: the existing policy differs; review it and approve again with -replace")
+		}
+		merged.Policy = requested.Policy
+		changed = true
+	}
 	for _, incoming := range requested.Networks {
 		i := slices.IndexFunc(merged.Networks, func(a Approval) bool { return a.Interface == incoming.Interface })
 		switch {
@@ -407,6 +425,13 @@ func (c Config) Revoke(name string) (Config, bool) {
 	kept := slices.DeleteFunc(slices.Clone(c.Networks), func(a Approval) bool { return a.Interface == name })
 	removed := len(kept) != len(c.Networks)
 	c.Networks = kept
+	return c, removed
+}
+
+// RevokePolicy removes the policy and reports whether there was one.
+func (c Config) RevokePolicy() (Config, bool) {
+	removed := c.Policy != nil
+	c.Policy = nil
 	return c, removed
 }
 

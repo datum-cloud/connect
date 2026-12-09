@@ -109,12 +109,25 @@ type Server struct {
 	mu     sync.Mutex
 	active map[string]*session
 	conns  map[*net.UnixConn]struct{}
+
+	// recordMu serializes writes of the policy interface record; see
+	// policyRecordName. granted is the set the record holds, and mu guards
+	// it.
+	recordMu sync.Mutex
+	granted  map[string]bool
 }
 
 // session is one open network. applied, dns, admitting and site are
 // guarded by Server.mu.
 type session struct {
 	approval Approval
+	// request is the network the daemon asked for at open, or nil, and
+	// byPolicy is whether the administrator's policy granted the session
+	// rather than an exact approval. withheld is why the policy left the
+	// request's private DNS out, or empty.
+	request  *Approval
+	byPolicy bool
+	withheld string
 	iface    Interface
 	applied  *connect.Network
 	// dns is set while the host's resolver may hold settings for the
@@ -148,19 +161,25 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 		if a.Site != nil {
 			s.removeLeftoverSite(a.Site.Interface)
 		}
-		if err := s.Backend.Remove(a.Interface); err != nil {
-			s.log().Warn("remove leftover interface", "interface", a.Interface, "err", err)
-			continue
-		}
-		if err := s.Backend.Nftables(attachmentRemoval(a.Interface)); err != nil {
-			s.log().Warn("remove leftover packet filter", "interface", a.Interface, "err", err)
-		}
+		s.removeLeftover(a.Interface)
+	}
+	// The interfaces a policy granted are named in a record rather than in
+	// the approvals. Removing them all empties it.
+	leftover, recorded := s.loadPolicyRecord()
+	for _, name := range leftover {
+		s.removeLeftover(name)
 	}
 
 	s.mu.Lock()
 	s.active = make(map[string]*session)
 	s.conns = make(map[*net.UnixConn]struct{})
+	s.granted = make(map[string]bool)
 	s.mu.Unlock()
+	if recorded {
+		if err := s.Backend.DeleteRecord(policyRecordName); err != nil {
+			s.log().Warn("delete policy interface record", "err", err)
+		}
+	}
 
 	var wg sync.WaitGroup
 	stopped := make(chan struct{})
@@ -212,6 +231,18 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 			delete(s.conns, conn)
 			s.mu.Unlock()
 		})
+	}
+}
+
+// removeLeftover deletes an interface a helper that died left behind, then
+// its packet filter.
+func (s *Server) removeLeftover(name string) {
+	if err := s.Backend.Remove(name); err != nil {
+		s.log().Warn("remove leftover interface", "interface", name, "err", err)
+		return
+	}
+	if err := s.Backend.Nftables(attachmentRemoval(name)); err != nil {
+		s.log().Warn("remove leftover packet filter", "interface", name, "err", err)
 	}
 }
 
@@ -290,7 +321,7 @@ func (s *Server) handle(conn *net.UnixConn) {
 				break
 			}
 			var rerr *Error
-			if sess, rerr = s.open(req.Interface); rerr != nil {
+			if sess, rerr = s.open(req.Interface, req.Approval); rerr != nil {
 				resp.Error = rerr
 				break
 			}
@@ -354,13 +385,16 @@ func (s *Server) inspect() Response {
 		s.log().Error("read approvals", "err", err)
 		return Response{Error: errorf(CodeFailed, "the approvals cannot be read; an administrator must repair them")}
 	}
-	status := &Status{AllowedUID: cfg.AllowedUID, Networks: cfg.Networks, Active: []ActiveSession{}}
+	status := &Status{AllowedUID: cfg.AllowedUID, Networks: cfg.Networks, Policy: cfg.Policy, Active: []ActiveSession{}}
 	if status.Networks == nil {
 		status.Networks = []Approval{}
 	}
 	s.mu.Lock()
 	for name, sess := range s.active {
 		a := ActiveSession{Interface: name}
+		if sess != nil {
+			a.Policy = sess.byPolicy
+		}
 		if sess != nil && sess.applied != nil {
 			a.Network = wireNetwork(*sess.applied)
 		}
@@ -373,22 +407,38 @@ func (s *Server) inspect() Response {
 	return Response{Status: status}
 }
 
-// open creates the interface of an approved network. The name is reserved
-// before the interface exists, so two connections cannot race for it.
-func (s *Server) open(name string) (*session, *Error) {
+// open creates the interface of a network an exact approval or the
+// administrator's policy grants; see Config.Grant. want is the network the
+// daemon asked for, or nil. The name is reserved before the interface
+// exists, so two connections cannot race for it.
+func (s *Server) open(name string, want *Approval) (*session, *Error) {
 	cfg, err := s.approvals()
 	if err != nil {
 		s.log().Error("read approvals", "err", err)
 		return nil, errorf(CodeNotApproved, "the approvals cannot be read; an administrator must repair them")
 	}
-	approval, ok := cfg.Lookup(name)
-	if !ok {
-		return nil, errorf(CodeNotApproved, "no administrator approval names interface %q", clip(name))
+	approval, byPolicy, withheld, err := cfg.Grant(name, want)
+	if err != nil {
+		s.log().Warn("open refused", "interface", clip(name), "err", err)
+		return nil, errorf(CodeNotApproved, "%v", err)
 	}
 	s.mu.Lock()
 	if _, busy := s.active[name]; busy {
 		s.mu.Unlock()
 		return nil, errorf(CodeBusy, "interface %s already has a session", name)
+	}
+	if byPolicy {
+		n := 0
+		for _, other := range s.active {
+			if other == nil || other.byPolicy {
+				// A reservation still opening may be either; count it.
+				n++
+			}
+		}
+		if n >= cfg.Policy.MaxActive {
+			s.mu.Unlock()
+			return nil, errorf(CodeBusy, "the administrator's policy allows %d networks at once; leave another network first", cfg.Policy.MaxActive)
+		}
 	}
 	s.active[name] = nil
 	s.mu.Unlock()
@@ -396,6 +446,27 @@ func (s *Server) open(name string) (*session, *Error) {
 		s.mu.Lock()
 		delete(s.active, name)
 		s.mu.Unlock()
+	}
+
+	// An interface the policy grants is named nowhere in the approvals, so
+	// it goes in a record before it exists, for a helper started after a
+	// crash to remove it. Without the record there is no session.
+	if byPolicy {
+		if err := s.recordPolicyInterface(name, true); err != nil {
+			s.mu.Lock()
+			delete(s.granted, name)
+			s.mu.Unlock()
+			release()
+			s.log().Error("record policy interface", "interface", name, "err", err)
+			return nil, errorf(CodeFailed, "record interface %s: %v", name, err)
+		}
+		inner := release
+		release = func() {
+			if err := s.recordPolicyInterface(name, false); err != nil {
+				s.log().Warn("update policy interface record", "interface", name, "err", err)
+			}
+			inner()
+		}
 	}
 
 	// The filter goes in before the interface exists. It matches the
@@ -423,11 +494,28 @@ func (s *Server) open(name string) (*session, *Error) {
 		s.log().Error("create interface", "interface", name, "err", err)
 		return nil, errorf(CodeFailed, "create interface %s: %v", name, err)
 	}
-	sess := &session{approval: approval, iface: iface}
+	sess := &session{approval: approval, iface: iface, byPolicy: byPolicy, withheld: withheld}
+	if want != nil {
+		w := *want
+		sess.request = &w
+	}
 	s.mu.Lock()
 	s.active[name] = sess
 	s.mu.Unlock()
+	if byPolicy {
+		s.log().Info("network granted by the administrator's policy", "interface", name,
+			"address", approval.AddressPrefixes, "routes", approval.Routes)
+	}
 	return sess, nil
+}
+
+// current reports whether what the session runs under still holds: the
+// approvals on disk grant the same interface the same way. An administrator
+// who changes or removes the approval or the policy ends what the session
+// may do next.
+func (s *Server) current(cfg Config, sess *session) bool {
+	approval, byPolicy, _, err := cfg.Grant(sess.approval.Interface, sess.request)
+	return err == nil && byPolicy == sess.byPolicy && approval.equal(sess.approval)
 }
 
 // apply checks a network against the approval, as it stands on disk now,
@@ -441,7 +529,7 @@ func (s *Server) apply(sess *session, nw connect.Network) (warning string, rerr 
 		s.log().Error("read approvals", "err", err)
 		return "", errorf(CodeNotApproved, "the approvals cannot be read; an administrator must repair them")
 	}
-	if current, ok := cfg.Lookup(name); !ok || !current.equal(sess.approval) {
+	if !s.current(cfg, sess) {
 		return "", errorf(CodeNotApproved, "the approval for %s changed; open the network again", name)
 	}
 	if err := sess.approval.Check(nw); err != nil {
@@ -479,7 +567,11 @@ func (s *Server) apply(sess *session, nw connect.Network) (warning string, rerr 
 	sess.admitting = true
 	s.mu.Unlock()
 	s.log().Info("network applied", "interface", name, "address", nw.Address, "routes", nw.Routes, "mtu", nw.MTU)
-	return s.applyDNS(sess, nw), nil
+	warning = s.applyDNS(sess, nw)
+	if warning == "" {
+		warning = sess.withheld
+	}
+	return warning, nil
 }
 
 // dropAll sets the session's filter back to dropping everything that
@@ -608,10 +700,21 @@ func (s *Server) end(sess *session) {
 	if site != nil {
 		s.closeSite(site)
 	}
+	deleted := false
 	if err := sess.iface.Close(); err != nil {
 		s.log().Error("delete interface; its packet filter stays", "interface", name, "err", err)
 	} else if err := s.Backend.Nftables(attachmentRemoval(name)); err != nil {
+		deleted = true
 		s.log().Warn("remove packet filter", "interface", name, "err", err)
+	} else {
+		deleted = true
+	}
+	// An interface that could not be deleted stays in the record, for the
+	// next start to try again.
+	if sess.byPolicy && deleted {
+		if err := s.recordPolicyInterface(name, false); err != nil {
+			s.log().Warn("update policy interface record", "interface", name, "err", err)
+		}
 	}
 	s.mu.Lock()
 	delete(s.active, name)

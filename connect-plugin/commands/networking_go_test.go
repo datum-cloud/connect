@@ -1,0 +1,199 @@
+package commands
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/spf13/cobra"
+	"go.datum.net/datumctl-plugins/connect/internal/daemonservice"
+)
+
+func goPolicyDocument(uid int) string {
+	return fmt.Sprintf(`{"version":1,"allowed_uid":%d,"networks":[],"policy":{"address_ranges":["fc00::/7"],"minimum_address_prefix":96,`+
+		`"route_ranges":["fc00::/7"],"minimum_route_prefix":16,"maximum_routes_per_attachment":32,"minimum_mtu":1280,"maximum_mtu":1500,`+
+		`"maximum_active_attachments":8,"dns_domains":["internal.example"]}}`, uid)
+}
+
+func goSiteDocument(uid int, iface string) string {
+	return fmt.Sprintf(`{"version":1,"allowed_uid":%d,"networks":[{"interface_name":%q,"address_prefixes":["fd20:0:1::6:0:0/96"],`+
+		`"routes":["fd20:0:1::/48"],"mtu":1280,"site":{"interface_name":"ds%s","local_networks":["192.168.1.0/24"],"remote_networks":[],"mtu":1260}}]}`,
+		uid, iface, strings.TrimPrefix(iface, "dc"))
+}
+
+// goPlan is the Go daemon's setup plan around an approval document.
+func goPlan(uid int, action, document string) string {
+	return fmt.Sprintf(`{"network":"vpc","managed_gateway":true,"gateway_resource":"gw-1","approval_action":%q,"approval_changes":[],`+
+		`"binding":{"assigned_address":"fd20:0:1::6:0:0/96","interface_name":"dcf94d11d731","mtu":1280,"routes":["fd20:0:1::/48"]},`+
+		`"helper_config":{"allowed_uid":%d,"approvals":[],"managed_policy":{"client_only":true,"address_ranges":["fc00::/7"],"route_ranges":["fc00::/7"],`+
+		`"minimum_route_prefix":16,"minimum_mtu":1280,"maximum_mtu":1500,"interface_prefix":"dc","interface_behavior":"ephemeral_exclusive",`+
+		`"maximum_active_attachments":8,"maximum_routes_per_attachment":32,"deny_connect_route_overlap":true}},`+
+		`"helper_socket":"/var/lib/datum-connect-network-%d/connectd.sock","managed_approval":{"interface_name":"dcf94d11d731"},`+
+		`"site_approval":null,"helper_approval":%s}`, action, uid, uid, document)
+}
+
+type goJoinRun struct {
+	stderr     string
+	err        error
+	goCalls    int
+	rustCalls  int
+	document   []byte
+	uid        uint32
+	manualArgs []any
+}
+
+func runGoJoin(t *testing.T, guided bool, plan string, manual string) goJoinRun {
+	t.Helper()
+	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
+	previousGuided, previousRust, previousGo, previousManual := guidedSetupEnabled, ensureNetworking, ensureGoNetworking, goHelperManualCommand
+	t.Cleanup(func() {
+		guidedSetupEnabled, ensureNetworking, ensureGoNetworking, goHelperManualCommand = previousGuided, previousRust, previousGo, previousManual
+	})
+	var run goJoinRun
+	guidedSetupEnabled = func(*cobra.Command, *options) bool { return guided }
+	ensureNetworking = func(*cobra.Command, string, string, daemonservice.HelperApprovals, bool, bool) error {
+		run.rustCalls++
+		return nil
+	}
+	ensureGoNetworking = func(_ *cobra.Command, _, _ string, uid uint32, document []byte, _, _ bool) error {
+		run.goCalls++
+		run.uid, run.document = uid, document
+		return nil
+	}
+	goHelperManualCommand = func(uid uint32, document []byte, executable string, replace, current bool) string {
+		run.manualArgs = []any{uid, string(document), executable, replace, current}
+		return manual
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/health":
+			io.WriteString(w, `{"status":"ok"}`)
+		case "/v1/status":
+			io.WriteString(w, `{"running":true}`)
+		case "/v1/networks/vpc/setup":
+			io.WriteString(w, plan)
+		case "/v1/networks":
+			if run.goCalls == 0 {
+				w.WriteHeader(http.StatusConflict)
+				io.WriteString(w, `{"error":"approval required","code":"network_setup_required"}`)
+				return
+			}
+			io.WriteString(w, `{"network":"vpc","running":true,"connected":true}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	cmd := newJoin(&options{baseURL: server.URL, timeout: time.Second})
+	cmd.Flags().String("project", "demo", "")
+	cmd.Flags().String("output", "json", "")
+	var stderr bytes.Buffer
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(&stderr)
+	cmd.SetIn(strings.NewReader("y\n"))
+	cmd.SetArgs([]string{"vpc", "--wait-timeout", "0"})
+	run.err = cmd.Execute()
+	run.stderr = stderr.String()
+	return run
+}
+
+// goTestUID is the user the Go helper would serve. The Go helper runs
+// only on Linux; Windows has no uid to approve.
+func goTestUID(t *testing.T) int {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the Go network helper does not run on Windows")
+	}
+	return os.Geteuid()
+}
+
+func TestGoDaemonFirstJoinApprovesThePolicyOnce(t *testing.T) {
+	uid := goTestUID(t)
+	document := goPolicyDocument(uid)
+	run := runGoJoin(t, true, goPlan(uid, "install", document), "")
+	if run.err != nil {
+		t.Fatalf("join: %v\n%s", run.err, run.stderr)
+	}
+	if run.goCalls != 1 || run.rustCalls != 0 {
+		t.Fatalf("Go helper setups %d, Rust helper setups %d", run.goCalls, run.rustCalls)
+	}
+	// What goes to the helper is the daemon's document, byte for byte.
+	if string(run.document) != document || run.uid != uint32(uid) {
+		t.Errorf("approved %s for uid %d", run.document, run.uid)
+	}
+	for _, want := range []string{"One-time networking policy for this user", "fc00::/7 (/96 or narrower", "names under internal.example", "never site routing", "will not ask for an administrator password"} {
+		if !strings.Contains(run.stderr, want) {
+			t.Errorf("approval display lacks %q:\n%s", want, run.stderr)
+		}
+	}
+}
+
+func TestGoDaemonSiteApprovalSaysWhatConnectDoes(t *testing.T) {
+	uid := goTestUID(t)
+	run := runGoJoin(t, true, goPlan(uid, "add", goSiteDocument(uid, "dcf94d11d731")), "")
+	if run.err != nil || run.goCalls != 1 {
+		t.Fatalf("join: %v, %d setups", run.err, run.goCalls)
+	}
+	if !strings.Contains(run.stderr, "Connect turns on IPv4 forwarding") || strings.Contains(run.stderr, "Turn on IPv4 forwarding") {
+		t.Errorf("site routing display:\n%s", run.stderr)
+	}
+	if !strings.Contains(run.stderr, "Approval for this network only") || strings.Contains(run.stderr, "One-time networking policy") {
+		t.Errorf("approval display:\n%s", run.stderr)
+	}
+}
+
+func TestGoDaemonPlanRefusalsElevateNothing(t *testing.T) {
+	uid := goTestUID(t)
+	for name, plan := range map[string]string{
+		"another user":       goPlan(uid, "add", goPolicyDocument(uid+1)),
+		"another interface":  goPlan(uid, "add", goSiteDocument(uid, "dc0000000000")),
+		"unknown field":      goPlan(uid, "add", strings.Replace(goPolicyDocument(uid), `"networks":[]`, `"networks":[],"shell":"x"`, 1)),
+		"global policy":      goPlan(uid, "add", strings.Replace(goPolicyDocument(uid), `"route_ranges":["fc00::/7"]`, `"route_ranges":["::/0"]`, 1)),
+		"empty document":     goPlan(uid, "add", fmt.Sprintf(`{"version":1,"allowed_uid":%d,"networks":[]}`, uid)),
+		"newer file version": goPlan(uid, "add", strings.Replace(goPolicyDocument(uid), `"version":1`, `"version":2`, 1)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			run := runGoJoin(t, true, plan, "")
+			if run.err == nil || run.goCalls != 0 || run.rustCalls != 0 {
+				t.Fatalf("err=%v go=%d rust=%d", run.err, run.goCalls, run.rustCalls)
+			}
+			if !strings.Contains(strings.ToLower(run.err.Error()), "nothing was elevated") {
+				t.Errorf("error does not say nothing was elevated: %v", run.err)
+			}
+		})
+	}
+}
+
+func TestGoDaemonScriptedJoinPrintsTheCommand(t *testing.T) {
+	uid := goTestUID(t)
+	document := goPolicyDocument(uid)
+	command := "sudo /usr/libexec/datum-connect/1000/connect-network-helper-abc approve -uid 1000 <<'EOF'\n" + document + "\nEOF"
+	run := runGoJoin(t, false, goPlan(uid, "add", document), command)
+	if run.err == nil || run.goCalls != 0 || run.rustCalls != 0 {
+		t.Fatalf("err=%v go=%d rust=%d", run.err, run.goCalls, run.rustCalls)
+	}
+	if !strings.Contains(run.err.Error(), command) || !strings.Contains(run.err.Error(), "nothing was changed") {
+		t.Errorf("error does not carry the command:\n%v", run.err)
+	}
+	if fmt.Sprint(run.manualArgs) != fmt.Sprint([]any{uint32(uid), document, "", false, true}) {
+		t.Errorf("manual command asked with %v", run.manualArgs)
+	}
+
+	// Without a command to name, it says how to get one.
+	run = runGoJoin(t, false, goPlan(uid, "install", document), "")
+	if run.err == nil || !strings.Contains(run.err.Error(), "once in a terminal") || run.goCalls != 0 {
+		t.Fatalf("err=%v go=%d", run.err, run.goCalls)
+	}
+	if run.manualArgs[4] != false {
+		t.Errorf("an uninstalled helper was taken as current: %v", run.manualArgs)
+	}
+}

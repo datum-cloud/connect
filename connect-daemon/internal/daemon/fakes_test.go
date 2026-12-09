@@ -175,6 +175,7 @@ func (r *fakeResolver) refreshed() int {
 type fakeHelper struct {
 	mu         sync.Mutex
 	approvals  []helper.Approval
+	policy     *helper.Policy
 	inspectErr error
 	warning    string
 	log        []string
@@ -232,23 +233,29 @@ func (h *fakeHelper) Inspect(context.Context) (helper.Status, error) {
 	if h.inspectErr != nil {
 		return helper.Status{}, h.inspectErr
 	}
-	return helper.Status{AllowedUID: testUID, Networks: slices.Clone(h.approvals)}, nil
+	return helper.Status{AllowedUID: testUID, Networks: slices.Clone(h.approvals), Policy: h.policy}, nil
 }
 
-func (h *fakeHelper) Open(_ context.Context, iface string) (Session, error) {
+func (h *fakeHelper) Open(_ context.Context, iface string, want *helper.Approval) (Session, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.opens[iface]++
-	i := slices.IndexFunc(h.approvals, func(a helper.Approval) bool { return a.Interface == iface })
-	if i < 0 {
-		return nil, &helper.Error{Code: helper.CodeNotApproved, Message: "no administrator approval names interface " + iface}
+	// The helper's own decision between exact approvals and the policy.
+	cfg := helper.Config{Version: helper.ConfigVersion, AllowedUID: testUID, Networks: h.approvals, Policy: h.policy}
+	approval, byPolicy, _, err := cfg.Grant(iface, want)
+	if err != nil {
+		return nil, &helper.Error{Code: helper.CodeNotApproved, Message: err.Error()}
 	}
 	if h.sessions[iface] != nil {
 		return nil, &helper.Error{Code: helper.CodeBusy, Message: "interface " + iface + " already has a session"}
 	}
-	s := &fakeSession{h: h, iface: iface, approval: h.approvals[i], done: make(chan struct{}), dev: newFakeDevice(iface)}
+	s := &fakeSession{h: h, iface: iface, approval: approval, done: make(chan struct{}), dev: newFakeDevice(iface)}
 	h.sessions[iface] = s
-	h.log = append(h.log, "open "+iface)
+	if byPolicy {
+		h.log = append(h.log, "open "+iface+" by policy")
+	} else {
+		h.log = append(h.log, "open "+iface)
+	}
 	return s, nil
 }
 

@@ -517,17 +517,23 @@ func TestSetup(t *testing.T) {
 	}
 
 	// The helper approval is a document `connect-network-helper approve`
-	// accepts, and it states exactly the plan.
-	const document = `{"version":1,"allowed_uid":1000,"networks":[{"interface_name":"dcf94d11d731",` +
-		`"address_prefixes":["fd20:0:1::6:0:0/96"],"routes":["fd20:0:1::/48","fd53::53/128"],"mtu":1280,` +
-		`"dns":{"resolver":"fd53::53","domains":["datum.internal"]}}]}`
+	// accepts. With nothing held, it is the one-time policy, with the
+	// network's DNS domain, and no network of its own: the policy grants
+	// this one whole.
+	const document = `{"version":1,"allowed_uid":1000,"networks":[],"policy":{"address_ranges":["fc00::/7"],` +
+		`"minimum_address_prefix":96,"route_ranges":["fc00::/7"],"minimum_route_prefix":16,"maximum_routes_per_attachment":32,` +
+		`"minimum_mtu":1280,"maximum_mtu":1500,"maximum_active_attachments":8,"dns_domains":["datum.internal"]}}`
 	if string(got.HelperApproval) != document {
 		t.Errorf("helper approval\n got %s\nwant %s", got.HelperApproval, document)
 	}
-	approved, err := helper.ParseConfig(got.HelperApproval)
-	if err != nil {
+	if _, err := helper.ParseConfig(got.HelperApproval); err != nil {
 		t.Fatalf("the helper refuses the approval document: %v", err)
 	}
+	exact, err := approvalFor(iface, plan, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approved := helper.Config{Networks: []helper.Approval{exact}}
 
 	tests := []struct {
 		name    string

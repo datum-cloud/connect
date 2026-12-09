@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -433,7 +434,9 @@ func roundTrip(t *testing.T, conn *net.UnixConn, req any) Response {
 
 func wantClosed(t *testing.T, conn *net.UnixConn) {
 	t.Helper()
-	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+	// Linux resets a socket closed with unread data, which is the case
+	// when the helper refuses a peer before reading its request.
+	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
 		t.Fatalf("connection still open: read error %v", err)
 	}
 }

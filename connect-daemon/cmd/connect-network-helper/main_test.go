@@ -21,6 +21,7 @@ func TestRunUsage(t *testing.T) {
 		{"unknown flag", []string{"serve", "-uid", "1000", "-shell"}, 2},
 		{"stray argument", []string{"serve", "-uid", "1000", "extra"}, 2},
 		{"unknown command", []string{"exec", "-uid", "1000"}, 2},
+		{"version with arguments", []string{"version", "-uid", "1000"}, 2},
 	}
 	for _, tt := range tests {
 		var stdout, stderr bytes.Buffer
@@ -39,6 +40,7 @@ func TestChangesNeedRoot(t *testing.T) {
 	for _, args := range [][]string{
 		{"approve", "-uid", "1000", "-config", config},
 		{"revoke", "-uid", "1000", "-config", config, "-interface", "dca"},
+		{"revoke", "-uid", "1000", "-config", config, "-policy"},
 		{"serve", "-uid", "1000", "-config", config, "-socket", config + ".sock"},
 	} {
 		var stdout, stderr bytes.Buffer
@@ -51,5 +53,15 @@ func TestChangesNeedRoot(t *testing.T) {
 	}
 	if _, err := os.Stat(config); err == nil {
 		t.Error("an approval file was written without root")
+	}
+}
+
+func TestVersionNeedsNothing(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if got := run([]string{"version"}, strings.NewReader(""), &stdout, &stderr); got != 0 {
+		t.Fatalf("exit %d: %s", got, stderr.String())
+	}
+	if want := "connect-network-helper protocol 4 approvals 1\n"; stdout.String() != want {
+		t.Errorf("version printed %q, want %q", stdout.String(), want)
 	}
 }

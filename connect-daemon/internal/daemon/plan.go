@@ -153,18 +153,88 @@ func peerSentinel(plan binding.Plan) netip.Prefix {
 	return netip.Prefix{}
 }
 
-// rustManagedPolicy is ManagedPolicy::managed_vpc_default of the Rust helper
-// (connect-lib/ip-adapter/src/helper.rs). The plugin refuses a managed plan
-// without a policy, so the plan carries it, but the Go helper does not read
-// it: it works from exact approvals.
-func rustManagedPolicy() localapi.ManagedPolicy {
-	ula := []netip.Prefix{netip.MustParsePrefix("fc00::/7")}
-	return localapi.ManagedPolicy{
-		ClientOnly: true, AddressRanges: ula, RouteRanges: ula,
-		MinimumRoutePrefix: 16, MinimumMTU: 1280, MaximumMTU: 1500,
-		InterfacePrefix: "dc", InterfaceBehavior: "ephemeral_exclusive",
-		MaximumActiveAttachments: 8, MaximumRoutesPerAttachment: 32, DenyConnectRouteOverlap: true,
+// heldFor returns the approval the helper would open the network under,
+// deciding as the helper does (helper.Config.Grant): an exact approval that
+// covers want, else the administrator's policy, else any exact approval of
+// the interface. byPolicy says the policy granted it. ok is false when
+// nothing would.
+func heldFor(status helper.Status, want helper.Approval) (held helper.Approval, byPolicy, ok bool) {
+	cfg := helper.Config{Version: helper.ConfigVersion, AllowedUID: status.AllowedUID, Networks: status.Networks, Policy: status.Policy}
+	held, byPolicy, _, err := cfg.Grant(want.Interface, &want)
+	return held, byPolicy, err == nil
+}
+
+// joinApproved reports whether the helper holds what a join of want needs:
+// an approval, exact or by policy, of the address, routes and MTU. A caller
+// that can walk an administrator through an approval also needs the
+// approved DNS and site routing to be the plan's; the policy never grants
+// site routing.
+func joinApproved(status helper.Status, want helper.Approval, interactive bool) bool {
+	held, _, ok := heldFor(status, want)
+	if !ok || len(approvalGap(held, want)) > 0 {
+		return false
 	}
+	return !interactive || (sameDNS(held, want) && siteCovered(held, want))
+}
+
+// openRequest is the network an attachment asks the helper to open: the
+// plan's approval, for the administrator's policy to grant when no exact
+// approval covers it. Nil, when the plan cannot be approved at all, opens
+// by the interface name alone.
+func openRequest(iface string, plan binding.Plan, local, permitted []netip.Prefix) *helper.Approval {
+	want, err := approvalFor(iface, plan, local, permitted)
+	if err != nil {
+		return nil
+	}
+	return &want
+}
+
+// proposedPolicy is the policy the plan asks an administrator for when the
+// helper holds none: helper.DefaultPolicy, with the network's private DNS
+// domains.
+func proposedPolicy(want helper.Approval) helper.Policy {
+	var domains []string
+	if want.DNS != nil {
+		domains = want.DNS.Domains
+	}
+	return helper.DefaultPolicy(domains)
+}
+
+// managedPolicy shows a policy in the Rust helper's ManagedPolicy shape,
+// which the plugin displays and checks.
+func managedPolicy(p helper.Policy) localapi.ManagedPolicy {
+	return localapi.ManagedPolicy{
+		ClientOnly:                 true,
+		AddressRanges:              slices.Clone(p.AddressRanges),
+		RouteRanges:                slices.Clone(p.RouteRanges),
+		MinimumRoutePrefix:         uint8(p.MinRouteBits),
+		MinimumMTU:                 uint16(p.MinMTU),
+		MaximumMTU:                 uint16(p.MaxMTU),
+		InterfacePrefix:            "dc",
+		InterfaceBehavior:          "ephemeral_exclusive",
+		MaximumActiveAttachments:   uint8(p.MaxActive),
+		MaximumRoutesPerAttachment: uint8(p.MaxRoutes),
+		DenyConnectRouteOverlap:    true,
+	}
+}
+
+// helperDocument is what the plan asks the administrator to approve, as
+// `connect-network-helper approve` reads it: the proposed policy when the
+// helper holds none, and the network itself when the policy, held or
+// proposed, does not grant all of it. Site routing and private DNS outside
+// the policy's domains are such cases.
+func helperDocument(uid uint32, want helper.Approval, status helper.Status, inspectErr error) (helper.Config, helper.Policy) {
+	doc := helper.Config{Version: helper.ConfigVersion, AllowedUID: uid, Networks: []helper.Approval{}}
+	policy := proposedPolicy(want)
+	if inspectErr == nil && status.Policy != nil {
+		policy = *status.Policy
+	} else {
+		doc.Policy = &policy
+	}
+	if _, withheld, err := policy.Grant(want); err != nil || withheld != "" || want.Site != nil {
+		doc.Networks = append(doc.Networks, want)
+	}
+	return doc, policy
 }
 
 // setupPlan builds the plan of a setup request from the binding's plan and
@@ -175,7 +245,8 @@ func setupPlan(iface string, plan binding.Plan, local, permitted []netip.Prefix,
 		return localapi.SetupPlan{}, localapi.NewError(http.StatusBadRequest, "",
 			fmt.Sprintf("Network %s cannot be approved for the network helper: %v", plan.Network, err))
 	}
-	document, err := json.Marshal(helper.Config{Version: helper.ConfigVersion, AllowedUID: uid, Networks: []helper.Approval{want}})
+	doc, policy := helperDocument(uid, want, status, inspectErr)
+	document, err := json.Marshal(doc)
 	if err != nil {
 		return localapi.SetupPlan{}, fmt.Errorf("daemon: encode the helper approval: %w", err)
 	}
@@ -190,7 +261,7 @@ func setupPlan(iface string, plan binding.Plan, local, permitted []netip.Prefix,
 			Routes:          slices.Clone(plan.AllowedRoutes),
 		},
 		HelperSocket:   socket,
-		HelperConfig:   localapi.HelperConfig{AllowedUID: uid, ManagedPolicy: rustManagedPolicy()},
+		HelperConfig:   localapi.HelperConfig{AllowedUID: uid, ManagedPolicy: managedPolicy(policy)},
 		HelperApproval: document,
 	}
 	// The plugin shows a site approval only with networks on both sides,
@@ -206,7 +277,8 @@ func setupPlan(iface string, plan binding.Plan, local, permitted []netip.Prefix,
 			AdvertiseRoutes: slices.Clone(s.LocalNetworks),
 		}
 	}
-	held, ok := lookupApproval(status, iface)
+	held, _, ok := heldFor(status, want)
+	_, exact := lookupApproval(status, iface)
 	switch {
 	case errors.Is(inspectErr, helper.ErrVersion):
 		result.ApprovalAction = localapi.ActionUpgrade
@@ -223,8 +295,15 @@ func setupPlan(iface string, plan binding.Plan, local, permitted []netip.Prefix,
 			changes = append(changes, "site routing")
 		}
 		result.ApprovalAction = localapi.ActionUnchanged
-		if len(changes) > 0 {
+		switch {
+		case len(changes) == 0:
+		case exact:
 			result.ApprovalAction = localapi.ActionReplace
+			result.ApprovalChanges = changes
+		default:
+			// The policy covers the network but not all of it, and the
+			// helper holds no approval of the network to replace.
+			result.ApprovalAction = localapi.ActionAdd
 			result.ApprovalChanges = changes
 		}
 	}

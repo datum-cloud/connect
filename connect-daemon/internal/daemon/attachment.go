@@ -261,7 +261,7 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 	defer a.d.release(plan.Authority, a.id())
 
 	openCtx, cancelOpen := context.WithTimeout(ctx, a.d.helperTimeout)
-	sess, err := a.d.helper.Open(openCtx, a.iface)
+	sess, err := a.d.helper.Open(openCtx, a.iface, openRequest(a.iface, plan, a.d.forwardNetworks, a.d.siteNetworks))
 	cancelOpen()
 	if err != nil {
 		if ctx.Err() != nil {
