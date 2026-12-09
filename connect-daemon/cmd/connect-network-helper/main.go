@@ -7,14 +7,15 @@
 //
 //	connect-network-helper serve   -uid UID   serve that user's daemon
 //	connect-network-helper check   -uid UID   validate the approval file
-//	connect-network-helper approve -uid UID   merge approvals read from stdin
-//	connect-network-helper revoke  -uid UID -interface NAME
+//	connect-network-helper approve -uid UID   merge approvals and a policy read from stdin
+//	connect-network-helper revoke  -uid UID -interface NAME | -policy
 //	connect-network-helper show    -uid UID   print the approval file
+//	connect-network-helper version            print the protocol and file versions
 //
-// Every subcommand runs as root. approve and revoke are how approvals
-// change: an administrator runs them, usually through sudo from the
-// datumctl plugin. The socket the daemon talks to has no request that
-// writes an approval.
+// Every subcommand but version runs as root. approve and revoke are how
+// approvals and the policy change: an administrator runs them, usually
+// through sudo from the datumctl plugin. The socket the daemon talks to has
+// no request that writes an approval.
 package main
 
 import (
@@ -42,10 +43,20 @@ func main() {
 // run returns the exit code: 0 done, 1 failed, 2 bad usage.
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: connect-network-helper serve|check|approve|revoke|show -uid UID [flags]")
+		fmt.Fprintln(stderr, "usage: connect-network-helper serve|check|approve|revoke|show -uid UID [flags], or version")
 		return 2
 	}
 	cmd := args[0]
+	if cmd == "version" {
+		// The plugin runs this as the user, before it asks for root, to make
+		// sure it holds this helper and not another.
+		if len(args) != 1 {
+			fmt.Fprintln(stderr, "connect-network-helper: version takes no arguments")
+			return 2
+		}
+		fmt.Fprintf(stdout, "connect-network-helper protocol %d approvals %d\n", helper.Version, helper.ConfigVersion)
+		return 0
+	}
 	flags := flag.NewFlagSet("connect-network-helper "+cmd, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	uid := flags.Uint64("uid", 0, "the user whose daemon the helper serves (id -u)")
@@ -53,6 +64,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	socket := flags.String("socket", "", "socket to serve (default: connectd.sock in the user's state directory)")
 	replace := flags.Bool("replace", false, "approve: replace an approval that differs for the same interface")
 	iface := flags.String("interface", "", "revoke: the interface whose approval to remove")
+	policy := flags.Bool("policy", false, "revoke: remove the policy")
 	debug := flags.Bool("debug", false, "serve: log at debug level")
 	if err := flags.Parse(args[1:]); err != nil {
 		return 2
@@ -83,7 +95,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "approve":
 		err = approve(user, *config, *replace, stdin, stdout)
 	case "revoke":
-		err = revoke(user, *config, *iface, stdout)
+		err = revoke(user, *config, *iface, *policy, stdout)
 	default:
 		fmt.Fprintf(stderr, "connect-network-helper: unknown command %q\n", cmd)
 		return 2
@@ -173,8 +185,8 @@ func approve(uid uint32, config string, replace bool, stdin io.Reader, stdout io
 	if requested.AllowedUID != uid {
 		return fmt.Errorf("the approvals name user %d, not -uid %d", requested.AllowedUID, uid)
 	}
-	if len(requested.Networks) == 0 {
-		return errors.New("the approvals name no network")
+	if len(requested.Networks) == 0 && requested.Policy == nil {
+		return errors.New("the approvals name no network and no policy")
 	}
 	if err := helper.EnsureStateDir(filepath.Dir(config)); err != nil {
 		return err
@@ -192,6 +204,14 @@ func approve(uid uint32, config string, replace bool, stdin io.Reader, stdout io
 			return err
 		}
 	}
+	if p := requested.Policy; p != nil {
+		dns := "no host DNS"
+		if len(p.DNSDomains) > 0 {
+			dns = fmt.Sprintf("DNS for %v and below", p.DNSDomains)
+		}
+		fmt.Fprintf(stdout, "approved the policy for user %d: assigned prefixes of /%d or narrower in %v, up to %d routes of /%d or narrower in %v, MTU %d to %d, %d networks at once, %s, never site routing\n",
+			uid, p.MinAddressBits, p.AddressRanges, p.MaxRoutes, p.MinRouteBits, p.RouteRanges, p.MinMTU, p.MaxMTU, p.MaxActive, dns)
+	}
 	for _, a := range requested.Networks {
 		dns := "no host DNS"
 		if a.DNS != nil {
@@ -208,16 +228,27 @@ func approve(uid uint32, config string, replace bool, stdin io.Reader, stdout io
 	return nil
 }
 
-func revoke(uid uint32, config, name string, stdout io.Writer) error {
+func revoke(uid uint32, config, name string, policy bool, stdout io.Writer) error {
 	if err := requireRoot(); err != nil {
 		return err
 	}
-	if name == "" {
-		return errors.New("pass -interface with the approval to remove")
+	if (name == "") == !policy {
+		return errors.New("pass -interface with the approval to remove, or -policy")
 	}
 	cfg, err := load(uid, config)
 	if err != nil {
 		return err
+	}
+	if policy {
+		cfg, removed := cfg.RevokePolicy()
+		if !removed {
+			return errors.New("there is no policy")
+		}
+		if err := helper.Save(config, cfg); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "revoked the policy for user %d; an open session it granted keeps its interface until it next applies a network or ends\n", uid)
+		return nil
 	}
 	cfg, removed := cfg.Revoke(name)
 	if !removed {

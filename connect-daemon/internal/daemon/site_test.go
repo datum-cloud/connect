@@ -283,7 +283,11 @@ func TestSiteSetupPlan(t *testing.T) {
 	}
 	const document = `{"version":1,"allowed_uid":1000,"networks":[{"interface_name":"dcf94d11d731",` +
 		`"address_prefixes":["fd20:0:1::6:0:0/96"],"routes":["fd20:0:1::/48"],"mtu":1280,` +
-		`"site":{"interface_name":"dsf94d11d731","local_networks":["192.168.1.0/24"],"remote_networks":["10.0.5.0/24"],"mtu":1260}}]}`
+		`"site":{"interface_name":"dsf94d11d731","local_networks":["192.168.1.0/24"],"remote_networks":["10.0.5.0/24"],"mtu":1260}}],` +
+		// The policy for later networks rides along, but site routing is
+		// only ever the network's own approval.
+		`"policy":{"address_ranges":["fc00::/7"],"minimum_address_prefix":96,"route_ranges":["fc00::/7"],"minimum_route_prefix":16,` +
+		`"maximum_routes_per_attachment":32,"minimum_mtu":1280,"maximum_mtu":1500,"maximum_active_attachments":8}}`
 	if string(got.HelperApproval) != document {
 		t.Errorf("helper approval\n got %s\nwant %s", got.HelperApproval, document)
 	}

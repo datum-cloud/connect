@@ -84,8 +84,12 @@ func (s *Server) openSite(sess *session, req SiteRequest) (*siteSession, *Error)
 		s.log().Error("read approvals", "err", err)
 		return nil, errorf(CodeNotApproved, "the approvals cannot be read; an administrator must repair them")
 	}
-	current, ok := cfg.Lookup(name)
-	if !ok || !current.equal(sess.approval) {
+	// Site routing turns the host into a router, so only an exact approval
+	// of this network grants it, never the policy.
+	if sess.byPolicy {
+		return nil, errorf(CodeNotApproved, "site routing for %s needs an administrator's approval of the network itself; the policy never grants it", name)
+	}
+	if !s.current(cfg, sess) {
 		return nil, errorf(CodeNotApproved, "the approval for %s changed; open the network again", name)
 	}
 	approved := sess.approval.Site

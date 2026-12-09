@@ -174,10 +174,54 @@ sudo ./connect-network-helper approve -uid "$(id -u)" < approval.json
 ```
 
 The plan's `approval_action` says where the helper stands: `install` when it
-cannot be reached, `add` when it has no approval for the interface,
-`unchanged` when its approval covers the network, and `replace` when it does
-not, with `approval_changes` naming what differs. A `replace` needs
-`approve -replace`, so an approval is never widened without being asked for.
+cannot be reached, `add` when nothing it holds covers the network,
+`unchanged` when an approval or its policy covers the network, and `replace`
+when its approval of the network does not, with `approval_changes` naming
+what differs. A `replace` needs `approve -replace`, so an approval is never
+widened without being asked for.
+
+### The policy
+
+`helper_approval` is a policy rather than a network when the helper holds
+no policy yet. An administrator approves it once, and from then on the
+helper opens any network that fits it with no approval of its own. It is the
+Go form of the Rust helper's `managed_policy`, and bounds the same things:
+
+```json
+{
+  "version": 1,
+  "allowed_uid": 1000,
+  "networks": [],
+  "policy": {
+    "address_ranges": ["fc00::/7"],
+    "minimum_address_prefix": 96,
+    "route_ranges": ["fc00::/7"],
+    "minimum_route_prefix": 16,
+    "maximum_routes_per_attachment": 32,
+    "minimum_mtu": 1280,
+    "maximum_mtu": 1500,
+    "maximum_active_attachments": 8,
+    "dns_domains": ["datum.internal"]
+  }
+}
+```
+
+When the daemon opens a network it sends the network's narrowest approval,
+the same one the plan shows. The helper uses an exact approval of the
+interface when one covers it. Otherwise the policy grants it when the
+interface is `dc` and ten hex digits, the one assigned prefix lies in
+`address_ranges` and is no wider than `minimum_address_prefix`, every route
+lies in `route_ranges` and is no wider than `minimum_route_prefix`, the MTU
+fits, and fewer than `maximum_active_attachments` networks hold the policy
+open. The session is then held to exactly what the daemon asked for, with
+the packet filter of any other session. Private DNS comes with it only for
+domains in `dns_domains` or below them; otherwise the network attaches
+without it and `status` says why.
+
+A policy never grants site routing. A network with a `site` member, or one
+the policy does not cover, still needs an approval of its own, and the plan
+then carries that network. Remove the policy with `revoke -uid UID -policy`.
+A session it granted can apply nothing more once it is gone.
 
 An approval looks like this:
 
@@ -206,7 +250,8 @@ the network still attaches, and the network's `warnings` in `status` say
 which domains to point at which resolver by hand.
 
 Other helper commands: `show -uid UID` prints the approvals, `check -uid
-UID` validates the file, and `revoke -uid UID -interface NAME` removes one.
+UID` validates the file, `revoke -uid UID -interface NAME` removes one, and
+`version` prints the protocol version without root.
 
 ## The packet filter on each interface
 
@@ -397,7 +442,9 @@ for the Connector name and never written.
 The helper keeps `/var/lib/datum-connect-network-<uid>/networks.json`, owned
 by root, and serves `connectd.sock` in the same directory. While a site
 interface is open it also keeps `forwarding-ds<digits>.json` there, the
-forwarding settings it changed and their old values.
+forwarding settings it changed and their old values, and while the policy
+holds networks open, `policy-interfaces.json`, their interface names, so a
+helper restarted after a crash can remove them.
 
 ## Debugging one tunnel without the control plane
 
@@ -420,13 +467,12 @@ version.
 
 ## What is still missing
 
-- The `datumctl connect` plugin cannot finish a first `join` against this
-  daemon. It installs the Rust helper from the plan's `helper_config`, and
-  that helper uses a different approval file and socket. Until the plugin
-  learns to pipe `helper_approval` to `connect-network-helper approve`,
-  approve networks by hand as shown above. The plugin's other managed
-  commands use API shapes this daemon serves, but none has been run against
-  it end to end.
+- The `datumctl connect` plugin sets up this helper on Linux with systemd:
+  it installs the helper under `/usr/libexec/datum-connect/<uid>/` by its
+  SHA-256, pipes `helper_approval` to `approve` through one `sudo`, checks
+  the file, removes a Rust helper service left for the user and starts
+  `datum-connect-network-helper@<uid>`. That flow has not run on a real host
+  yet, and it has no macOS form.
 - Enrollment. The daemon does not create the Connector or the binding.
 - Credentials files and service accounts. Only a datumctl login session
   works, so the daemon cannot run as root or as a system service.
