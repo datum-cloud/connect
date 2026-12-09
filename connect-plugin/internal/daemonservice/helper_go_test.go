@@ -1,3 +1,7 @@
+// The Go network helper runs only on Linux; its systemd flow takes the
+// install lock, which Windows does not provide.
+//go:build !windows
+
 package daemonservice
 
 import (
