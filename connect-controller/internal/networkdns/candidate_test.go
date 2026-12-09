@@ -24,21 +24,19 @@ func TestDerive(t *testing.T) {
 		t.Fatal("wrong NetworkContext")
 	}
 	project := obj.DeepCopy()
-	unstructured.RemoveNestedField(project.Object, "status", "dnsAccess")
+	unstructured.RemoveNestedField(project.Object, "status")
 	if candidate := Derive(project, "network", "cell"); candidate == nil || *candidate != *got {
 		t.Fatalf("project resolver: %+v", candidate)
 	}
 	for name, mutate := range map[string]func(*unstructured.Unstructured){
-		"stale condition": func(copy *unstructured.Unstructured) { copy.SetGeneration(3) },
 		"ambiguous suffix": func(copy *unstructured.Unstructured) {
 			_ = unstructured.SetNestedStringSlice(copy.Object, []string{"first.internal", "second.internal"}, "spec", "dns", "searches")
 		},
-		"withdrawn with settings retained": func(copy *unstructured.Unstructured) {
-			unstructured.RemoveNestedField(copy.Object, "status", "dnsAccess")
-			_ = unstructured.SetNestedSlice(copy.Object, []any{map[string]any{"type": "DNSReady", "status": "Unknown", "observedGeneration": int64(2)}}, "status", "conditions")
+		"missing access reference": func(copy *unstructured.Unstructured) {
+			unstructured.RemoveNestedField(copy.Object, "spec", "dns", "accessBindingRef")
 		},
-		"unverified frontend": func(copy *unstructured.Unstructured) {
-			unstructured.RemoveNestedField(copy.Object, "status", "dnsAccess", "nameservers")
+		"prefix instead of nameserver": func(copy *unstructured.Unstructured) {
+			_ = unstructured.SetNestedStringSlice(copy.Object, []string{"fd53::/64"}, "spec", "dns", "nameservers")
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

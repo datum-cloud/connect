@@ -5,7 +5,6 @@ import (
 	"net/netip"
 	"strings"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -24,14 +23,6 @@ type settings struct {
 	Nameservers      []string  `json:"nameservers"`
 	Searches         []string  `json:"searches"`
 }
-type observation struct {
-	Conditions []metav1.Condition `json:"conditions"`
-	DNSAccess  *struct {
-		ContextRef       reference `json:"contextRef"`
-		AccessBindingRef reference `json:"accessBindingRef"`
-		Nameservers      []string  `json:"nameservers"`
-	} `json:"dnsAccess"`
-}
 
 func Derive(obj *unstructured.Unstructured, networkUID, locationName string) *Candidate {
 	if obj == nil || obj.GetDeletionTimestamp() != nil || obj.GetGeneration() < 1 || networkUID == "" || locationName == "" || obj.GetLabels()["networking.datumapis.com/network-uid"] != networkUID {
@@ -42,33 +33,12 @@ func Derive(obj *unstructured.Unstructured, networkUID, locationName string) *Ca
 	if err != nil || deleting || location != locationName {
 		return nil
 	}
-	var status observation
 	var dns settings
-	statusMap, ok, err := unstructured.NestedMap(obj.Object, "status")
-	if !ok || err != nil || runtime.DefaultUnstructuredConverter.FromUnstructured(statusMap, &status) != nil {
-		return nil
-	}
-	ready := false
-	for _, condition := range status.Conditions {
-		if condition.Type == "DNSReady" {
-			if ready || condition.Status != metav1.ConditionTrue || condition.ObservedGeneration != obj.GetGeneration() {
-				return nil
-			}
-			ready = true
-		}
-	}
-	access := status.DNSAccess
-	if !ready {
-		return nil
-	}
 	dnsMap, ok, err := unstructured.NestedMap(obj.Object, "spec", "dns")
 	if !ok || err != nil || runtime.DefaultUnstructuredConverter.FromUnstructured(dnsMap, &dns) != nil {
 		return nil
 	}
 	if dns.ContextRef.Name == "" || dns.AccessBindingRef.Name == "" || len(dns.Nameservers) != 1 {
-		return nil
-	}
-	if access != nil && (dns.ContextRef != access.ContextRef || dns.AccessBindingRef != access.AccessBindingRef || len(access.Nameservers) != 1 || dns.Nameservers[0] != access.Nameservers[0]) {
 		return nil
 	}
 	addr, err := netip.ParseAddr(dns.Nameservers[0])
