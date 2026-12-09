@@ -7,6 +7,7 @@ on:
       - 'connect-plugin/go.mod'
       - 'connect-plugin/go.sum'
       - 'connect-controller/**'
+      - 'connect-daemon/**'
       - 'connect-lib/**/*.rs'
       - 'connect-lib/**/Cargo.toml'
       - 'connect-lib/Cargo.lock'
@@ -23,6 +24,7 @@ on:
       - 'connect-plugin/go.mod'
       - 'connect-plugin/go.sum'
       - 'connect-controller/**'
+      - 'connect-daemon/**'
       - 'connect-lib/**/*.rs'
       - 'connect-lib/**/Cargo.toml'
       - 'connect-lib/Cargo.lock'
@@ -64,6 +66,26 @@ jobs:
           kubectl kustomize config/components/managed-endpoints/crd >/dev/null
           kubectl kustomize config/components/managed-endpoints/admission >/dev/null
           kubectl kustomize config/components/managed-endpoints/iam >/dev/null
+
+  connect-daemon:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: connect-daemon
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: connect-daemon/go.mod
+          cache-dependency-path: connect-daemon/go.sum
+      - name: Format
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race -count=1 -timeout 5m ./...
+      - name: Build
+        run: go build ./cmd/...
 
   windows-gnu-link:
     runs-on: ubuntu-latest
