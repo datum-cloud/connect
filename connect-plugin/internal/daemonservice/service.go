@@ -47,7 +47,7 @@ func InstallCommand() *cobra.Command {
 		return install(cmd, *o)
 	}}
 	addScopeFlag(cmd, &o.system)
-	cmd.Flags().StringVar(&o.credentialsFile, "credentials-file", "", "Credential JSON to copy into service-owned state")
+	cmd.Flags().StringVar(&o.credentialsFile, "credentials-file", "", "Credential JSON to copy into service-owned state (Rust daemon only; the macOS and Linux daemon uses your datumctl login)")
 	cmd.Flags().StringVar(&o.localIPConfig, "local-ip-config", "", "Absolute path to CONNECT-IP approvals (system daemon or approved networking helper)")
 	cmd.Flags().Uint16Var(&o.port, "port", 47780, "Loopback HTTP port")
 	cmd.Flags().StringVar(&o.executable, "executable", "", "Path to datum-connectd (defaults to PATH lookup)")
@@ -242,6 +242,17 @@ func install(cmd *cobra.Command, o installOptions) error {
 	if err := validatePlatformScope(o.system); err != nil {
 		return err
 	}
+	executable, err := daemonExecutable(o.executable)
+	if err != nil {
+		return err
+	}
+	// Refuse what the Go daemon cannot run before asking for privileges,
+	// so the answer does not depend on sudo.
+	if executableKind(executable) == goDaemon {
+		if err := validateGoDaemonInstall(o); err != nil {
+			return err
+		}
+	}
 	if o.system {
 		if err := requireSystemPrivileges(); err != nil {
 			return err
@@ -251,10 +262,6 @@ func install(cmd *cobra.Command, o installOptions) error {
 		return fmt.Errorf("the Windows system service cannot use the interactive datumctl login helper; pass --credentials-file with renewable Connector or service-account credentials")
 	}
 	localIPConfig, err := validateLocalIPConfig(o.localIPConfig, o.system, o.credentialsFile != "")
-	if err != nil {
-		return err
-	}
-	executable, err := daemonExecutable(o.executable)
 	if err != nil {
 		return err
 	}

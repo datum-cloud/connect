@@ -95,16 +95,23 @@ func EnsureCurrentUser(ctx context.Context, version, executable string, timeout 
 	if sameFilePath(oldExecutable, executable) {
 		return true, false, nil
 	}
-	if err := upgradeUserService(ctx, svc, executable, timeout); err != nil {
+	if err := upgradeUserService(ctx, svc, executable, timeout, progress); err != nil {
 		return true, false, err
 	}
 	return true, true, nil
 }
 
-// upgradeUserService swaps only the executable path in the existing user
-// service definition. It preserves arguments, environment, restart policy,
-// logs, and the service label while leaving all daemon state in place.
-func upgradeUserService(ctx context.Context, svc service.Service, executable string, timeout time.Duration) error {
+// upgradeUserService swaps the executable path in the existing user service
+// definition and rewrites the daemon arguments for the replacement: moving
+// from the Rust daemon to the Go daemon drops the flags of features the Go
+// daemon does not have, and refuses a service that authenticates with
+// --credentials-file. It preserves environment, restart policy, logs, the
+// service label and all daemon state. A replacement that does not become
+// healthy is rolled back to the previous definition.
+func upgradeUserService(ctx context.Context, svc service.Service, executable string, timeout time.Duration, progress io.Writer) error {
+	if progress == nil {
+		progress = io.Discard
+	}
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		return fmt.Errorf("automatic daemon upgrades are supported on macOS and Linux user services only")
 	}
@@ -129,6 +136,17 @@ func upgradeUserService(ctx context.Context, svc service.Service, executable str
 	oldExecutable, newConfig, err := replaceServiceExecutable(runtime.GOOS, oldConfig, executable)
 	if err != nil {
 		return fmt.Errorf("cannot safely upgrade the existing Connect service: %w", err)
+	}
+	if !sameFilePath(oldExecutable, executable) {
+		target := executableKind(executable)
+		var notices []string
+		newConfig, notices, err = rewriteServiceArguments(runtime.GOOS, newConfig, target)
+		if err != nil {
+			return fmt.Errorf("cannot upgrade the existing Connect service to the %s daemon; it is left unchanged: %w", target, err)
+		}
+		for _, notice := range notices {
+			fmt.Fprintf(progress, "Connect service: %s.\n", notice)
+		}
 	}
 	if sameFilePath(oldExecutable, executable) {
 		if status != service.StatusRunning {
