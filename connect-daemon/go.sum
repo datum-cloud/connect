@@ -18,8 +18,8 @@ github.com/vishvananda/netns v0.0.5 h1:DfiHV+j8bA32MFM7bfEunvT8IAqQ/NzSJHtcmW5zd
 github.com/vishvananda/netns v0.0.5/go.mod h1:SpkAiCQRtJ6TvvxPnOSyH3BMl6unz3xZlaprSwhNNJM=
 github.com/yosida95/uritemplate/v3 v3.0.2 h1:Ed3Oyj9yrmi9087+NczuL5BwkIc4wvTb5zIM+UJPGz4=
 github.com/yosida95/uritemplate/v3 v3.0.2/go.mod h1:ILOh0sOhIJR3+L/8afwt/kE++YT040gmv5BQTMR2HP4=
-go.datum.net/connect-go v0.0.0-20261209233805-64d6b3d76d2a h1:Jpc1EzSzZU43TWK/FZ8rnJUlF6n0MSJNcELeKfRGZE8=
-go.datum.net/connect-go v0.0.0-20261209233805-64d6b3d76d2a/go.mod h1:FjBVwzAUP8mtZEQHSrTlfHVludRelhOFe0WtUX6sQZ0=
+go.datum.net/connect-go v0.0.0-20261210025906-a1272fbd0701 h1:17rXpDlvs+Xl/OHlLfPAYwhskdwgP7s0bc2QVbUwGJc=
+go.datum.net/connect-go v0.0.0-20261210025906-a1272fbd0701/go.mod h1:FjBVwzAUP8mtZEQHSrTlfHVludRelhOFe0WtUX6sQZ0=
 go.uber.org/mock v0.5.2 h1:LbtPTcP8A5k9WPXj54PPPbjcI4Y6lhyOZXn+VS7wNko=
 go.uber.org/mock v0.5.2/go.mod h1:wLlUxC2vVTPTaE3UD51E0BGOAElKrILxhVSDYQLld5o=
 go.yaml.in/yaml/v3 v3.0.5 h1:N6y/pJk8buWs9NY5ERU2HSMfm+IuD/OtfdAnq6kESPw=
