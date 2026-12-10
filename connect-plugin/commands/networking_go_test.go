@@ -318,3 +318,21 @@ func TestGoDaemonRejoinOfABlockedNetworkRunsTheSetup(t *testing.T) {
 		})
 	}
 }
+
+// TestGoDaemonApprovalSaysMacOSHasNoHostDNS: the approval of private DNS
+// says on macOS that the host's resolver is not set up, and only there.
+func TestGoDaemonApprovalSaysMacOSHasNoHostDNS(t *testing.T) {
+	uid := goTestUID(t)
+	previous := hostOS
+	t.Cleanup(func() { hostOS = previous })
+	for _, goos := range []string{"darwin", "linux"} {
+		hostOS = goos
+		run := runGoJoin(t, true, goPlan(uid, "install", goPolicyDocument(uid)), "")
+		if run.err != nil {
+			t.Fatalf("join: %v", run.err)
+		}
+		if said := strings.Contains(run.stderr, "On macOS the host's DNS is not set up"); said != (goos == "darwin") {
+			t.Errorf("on %s the approval says of host DNS %v:\n%s", goos, said, run.stderr)
+		}
+	}
+}

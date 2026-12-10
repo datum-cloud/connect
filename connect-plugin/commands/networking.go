@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -199,6 +200,18 @@ func validateGoPlan(plan networkPlan, network string) (daemonservice.GoHelperDoc
 	return doc, nil
 }
 
+// hostOS is the system the daemon and its helper run on, the plugin's own.
+var hostOS = runtime.GOOS
+
+// writeHostDNSNote says, on macOS, that the helper does not set up the
+// host's resolver for the private DNS names it approves.
+func writeHostDNSNote(out io.Writer) {
+	if hostOS == "darwin" {
+		fmt.Fprintln(out, "    On macOS the host's DNS is not set up for these names: the resolver is")
+		fmt.Fprintln(out, "    reachable through the network, but you must query it or configure it yourself.")
+	}
+}
+
 // writeGoNetworkApproval shows the administrator everything the document
 // approves, read from the document itself.
 func writeGoNetworkApproval(out io.Writer, plan networkPlan, doc daemonservice.GoHelperDocument) {
@@ -221,6 +234,7 @@ func writeGoNetworkApproval(out io.Writer, plan networkPlan, doc daemonservice.G
 		fmt.Fprintf(out, "  MTU: %d-%d; networks at once: up to %d\n", p.MinMTU, p.MaxMTU, p.MaxActive)
 		if len(p.DNSDomains) > 0 {
 			fmt.Fprintf(out, "  Private DNS: names under %s, through a resolver the network routes\n", strings.Join(p.DNSDomains, ", "))
+			writeHostDNSNote(out)
 		} else {
 			fmt.Fprintln(out, "  Private DNS: none")
 		}
@@ -237,6 +251,7 @@ func writeGoNetworkApproval(out io.Writer, plan networkPlan, doc daemonservice.G
 		fmt.Fprintf(out, "  MTU: up to %d\n", network.MTU)
 		if network.DNS != nil {
 			fmt.Fprintf(out, "  Private DNS: names under %s through %s\n", strings.Join(network.DNS.Domains, ", "), network.DNS.Resolver)
+			writeHostDNSNote(out)
 		}
 		if site := network.Site; site != nil {
 			fmt.Fprintln(out, "  Site routing:")
