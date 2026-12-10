@@ -244,46 +244,100 @@ func checkGoHelper(ctx context.Context, executable string) error {
 	return nil
 }
 
+// The plugin's own executable and the check that root may run it, which
+// tests replace.
+var (
+	pluginExecutable = func() (string, error) {
+		path, err := os.Executable()
+		if err != nil {
+			return "", err
+		}
+		return filepath.EvalSymlinks(path)
+	}
+	trustedPluginPath = validatePrivilegedExecutable
+	hashCheckCommand  = func() string {
+		if runtime.GOOS == "darwin" {
+			return "/usr/bin/shasum -a 256 -c -"
+		}
+		return "sha256sum -c -"
+	}
+)
+
 // GoHelperManualCommand is what a script prints instead of prompting: the
 // exact command an administrator runs to approve document, with the
-// document as a here-document. When the installed helper is current and no
-// executable is given, it runs the user's installed root-owned helper;
-// otherwise, given the helper executable, it runs this plugin's root side,
-// which installs it. It returns "" when it cannot name an exact command.
+// document as a here-document. It returns "" when it cannot name an exact
+// command.
+//
+// The command is for someone other than the user, so it never has them run
+// a program the user can change as root unchecked:
+//
+//   - When the installed helper is current and no executable is given, it
+//     runs the installed helper's own "approve". Root owns that helper.
+//   - Otherwise, given the helper executable, it runs this plugin's root
+//     side, which installs the helper after checking its SHA-256. When root
+//     owns the plugin and every directory above it, the plugin runs where it
+//     is. When not, the command copies the plugin into a directory only
+//     root can write, checks the copy's SHA-256 against the one printed,
+//     and runs the copy, so the user cannot swap the plugin between the
+//     check and the run.
 func GoHelperManualCommand(uid uint32, document []byte, executable string, replaceApproval, current bool) string {
 	if goHelperPlatform() != nil {
 		return ""
 	}
-	var line []string
+	heredoc := " <<'EOF'\n" + strings.TrimSpace(string(document)) + "\nEOF"
 	if installed := installedGoHelper(uid); current && installed != "" && executable == "" {
-		line = []string{"sudo", installed, "approve", "-uid", strconv.FormatUint(uint64(uid), 10)}
+		line := []string{"sudo", installed, "approve", "-uid", strconv.FormatUint(uint64(uid), 10)}
 		if replaceApproval {
 			line = append(line, "-replace")
 		}
-	} else {
-		if executable == "" {
-			return ""
-		}
-		executable, err := filepath.Abs(executable)
-		if err != nil {
-			return ""
-		}
-		hash, err := executableHash(executable)
-		if err != nil {
-			return ""
-		}
-		plugin, err := os.Executable()
-		if err != nil {
-			return ""
-		}
-		line = goHelperApproveArgs(plugin, uid, executable, hash, false, replaceApproval)
-		line[0] = "sudo"
+		return shellLine(line) + heredoc
 	}
+	if executable == "" {
+		return ""
+	}
+	executable, err := filepath.Abs(executable)
+	if err != nil {
+		return ""
+	}
+	hash, err := executableHash(executable)
+	if err != nil {
+		return ""
+	}
+	plugin, err := pluginExecutable()
+	if err != nil {
+		return ""
+	}
+	if trustedPluginPath(plugin) == nil {
+		line := goHelperApproveArgs(plugin, uid, executable, hash, false, replaceApproval)
+		line[0] = "sudo"
+		return shellLine(line) + heredoc
+	}
+	pluginHash, err := executableHash(plugin)
+	if err != nil {
+		return ""
+	}
+	// The copy's path is a shell variable, so it is spliced in unquoted.
+	line := goHelperApproveArgs("", uid, executable, hash, false, replaceApproval)
+	line[0] = "sudo"
+	quoted := shellLine(line[:2]) + ` "$dir/datumctl-connect" ` + shellLine(line[3:])
+	return "# " + plugin + " is not in a directory only root can change, so this copies it\n" +
+		"# where only root can write, checks the copy is the plugin with SHA-256\n" +
+		"# " + pluginHash + ", and runs the copy as root. Compare that SHA-256\n" +
+		"# with a build of the plugin you trust first.\n" +
+		"dir=$(sudo mktemp -d) &&\n" +
+		"sudo cp -- " + shellQuote(plugin) + ` "$dir/datumctl-connect" &&` + "\n" +
+		"echo " + shellQuote(pluginHash+"  ") + `"$dir/datumctl-connect" | sudo ` + hashCheckCommand() + " &&\n" +
+		quoted + heredoc + "\n" +
+		`sudo rm -rf -- "$dir"`
+}
+
+// shellLine quotes each word of line for a POSIX shell.
+func shellLine(line []string) string {
 	quoted := make([]string, len(line))
 	for i, word := range line {
 		quoted[i] = shellQuote(word)
 	}
-	return strings.Join(quoted, " ") + " <<'EOF'\n" + strings.TrimSpace(string(document)) + "\nEOF"
+	return strings.Join(quoted, " ")
 }
 
 func shellQuote(word string) string {

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -440,5 +441,94 @@ func TestEnsureGoNetworkingRunsOneSudoCommand(t *testing.T) {
 	want := []string{"/usr/bin/sudo", "--", plugin, "daemon", "helper", "approve", "--uid", fmt.Sprint(uid), "--executable", executable, "--sha256", hash, "--upgrade", "--replace-approval"}
 	if len(calls) != 1 || !slices.Equal(calls[0], want) || string(stdin) != document {
 		t.Fatalf("sudo calls %q stdin %q", calls, stdin)
+	}
+}
+
+// TestGoHelperManualCommandChecksAUserOwnedPlugin runs the printed command
+// with a stand-in sudo. The plugin lives where its user can change it, so the
+// command must run a root-side copy whose SHA-256 it checked, and must run
+// nothing when the plugin changed after the command was printed.
+func TestGoHelperManualCommandChecksAUserOwnedPlugin(t *testing.T) {
+	if err := goHelperPlatform(); err != nil {
+		t.Skip(err)
+	}
+	dir := t.TempDir()
+	helper := filepath.Join(dir, "connect-network-helper")
+	if err := os.WriteFile(helper, []byte("helper"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ran := filepath.Join(dir, "ran")
+	plugin := filepath.Join(dir, "plugin dir", "datumctl-connect")
+	if err := os.MkdirAll(filepath.Dir(plugin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The stand-in plugin records where it ran from, its arguments and the
+	// document on standard input.
+	script := "#!/bin/sh\n{ echo \"$0\"; echo \"$*\"; cat; } > " + shellQuote(ran) + "\n"
+	if err := os.WriteFile(plugin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "sudo"), []byte("#!/bin/sh\n[ \"$1\" = -- ] && shift\nexec \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	previousPlugin, previousTrust := pluginExecutable, trustedPluginPath
+	t.Cleanup(func() { pluginExecutable, trustedPluginPath = previousPlugin, previousTrust })
+	pluginExecutable = func() (string, error) { return plugin, nil }
+	trustedPluginPath = validatePrivilegedExecutable
+
+	uid := uint32(os.Geteuid())
+	document := strings.Replace(testGoDocument, "1000", fmt.Sprint(uid), 1)
+	command := GoHelperManualCommand(uid, []byte(document), helper, false, false)
+	pluginHash, _ := executableHash(plugin)
+	if !strings.Contains(command, pluginHash) || strings.Contains(command, "sudo -- "+shellQuote(plugin)) {
+		t.Fatalf("command runs the user's plugin unchecked or does not show its SHA-256:\n%s", command)
+	}
+	run := func() error {
+		shell := exec.Command("/bin/sh", "-c", command)
+		shell.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin:/usr/sbin:/sbin")
+		output, err := shell.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("%v: %s", err, output)
+		}
+		return nil
+	}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(ran)
+	if err != nil {
+		t.Fatalf("the plugin copy did not run: %v", err)
+	}
+	lines := strings.SplitN(string(got), "\n", 3)
+	hash, _ := executableHash(helper)
+	if lines[0] == plugin || !strings.HasSuffix(lines[0], "/datumctl-connect") ||
+		lines[1] != "daemon helper approve --uid "+fmt.Sprint(uid)+" --executable "+helper+" --sha256 "+hash ||
+		strings.TrimSpace(lines[2]) != document {
+		t.Fatalf("the copy ran as %q", got)
+	}
+	if _, err := os.Stat(filepath.Dir(lines[0])); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the command left its copy behind: %v", err)
+	}
+
+	// The user swaps the plugin after the command was printed.
+	os.Remove(ran)
+	if err := os.WriteFile(plugin, []byte(script+"# changed\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = run()
+	if _, err := os.Stat(ran); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a changed plugin ran as root")
+	}
+
+	// A plugin that root owns, in directories only root can change, runs
+	// where it is.
+	trustedPluginPath = func(string) error { return nil }
+	command = GoHelperManualCommand(uid, []byte(document), helper, false, false)
+	if !strings.HasPrefix(command, "sudo -- "+shellQuote(plugin)+" daemon helper approve ") || strings.Contains(command, "mktemp") {
+		t.Fatalf("command for a root-owned plugin:\n%s", command)
 	}
 }

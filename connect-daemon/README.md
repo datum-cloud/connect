@@ -84,6 +84,13 @@ changes nothing. When the installed helper is current, or the join names
 `--helper-executable`, it prints the exact `sudo` command an administrator
 runs, with the approval document inline, and the join succeeds once that
 command has run. Otherwise it says to run the join once in a terminal.
+With a current helper the command runs the installed, root-owned helper's
+own `approve`. Otherwise it runs the plugin's root side, which checks the
+helper's SHA-256 before installing it. When the plugin is not in a
+directory only root can change, the command copies the plugin to a
+root-only directory, checks the copy against the plugin's SHA-256 it
+prints, and runs the copy, so the administrator never runs a program the
+user could swap.
 
 `datumctl connect daemon helper uninstall --uid UID`, run with `sudo`,
 unloads and removes the macOS launchd job. On Linux it removes only a Rust
