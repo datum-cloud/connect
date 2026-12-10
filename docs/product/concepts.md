@@ -32,7 +32,8 @@ A network attachment gives the device an approved IP address and routes through
 a native interface. Applications use permitted network addresses directly.
 
 A **managed project network** uses a project `ConnectGateway` and a durable
-`ConnectNetworkBinding`. The gateway must exist; join never creates one. A
+`ConnectNetworkBinding`. When the project has none for the network, join can create one with your
+consent. A
 successful join reconnects after the daemon or project resumes.
 
 ## Networking policy

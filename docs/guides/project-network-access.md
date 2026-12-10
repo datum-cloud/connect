@@ -6,9 +6,10 @@ Linux; Connect does not support Windows yet.
 
 ## Before you begin
 
-The named Network must already exist, with a managed `ConnectGateway` that
-serves it. Join never creates a gateway; ask your administrator to create one.
-The first join also needs administrator approval of a networking policy for
+The named Network must already exist. If the project has no managed
+`ConnectGateway` that serves it, join can create one for you; see
+[Create the gateway](#create-the-gateway). The first join also needs
+administrator approval of a networking policy for
 your user that covers the network's assigned addresses and routes.
 
 Interactive setup installs the separate networking helper. Scripts never
@@ -27,6 +28,45 @@ this device's network binding, waits for it to be ready, and shows the policy
 or interface and route changes for approval. Approve only the network you
 expect. When more than one managed gateway can serve the network, choose one
 with `--gateway GATEWAY`; the daemon remembers the choice.
+
+## Create the gateway
+
+When the project has no managed gateway for the network, join does not create
+one on its own. Creating a gateway counts against the project's gateway quota,
+and every device connected to the project can use it, so Connect asks first.
+You need permission to list Locations and to create a `ConnectGateway` in the
+project.
+
+In a terminal, join explains this, lists the project's Ready locations with a
+suggested default, and asks you to choose one or cancel. The suggestion is the
+location nearest your time zone, worked out on your machine. A script never
+prompts. It fails with a message that lists the locations; join again with
+`--gateway-location`:
+
+```sh
+datumctl connect join NETWORK --gateway-location LOCATION
+```
+
+This creates one managed `ConnectGateway` for the network, named after the
+network and the location, that runs in the location's region and needs one
+ready location. It creates nothing when a managed gateway or your binding
+already exists, and `--gateway` still chooses among existing gateways. Running
+the same command again, or from another device, uses the same gateway.
+
+A first gateway can take a few minutes, for example while its certificate and
+DNS come up. When join stops before it is ready it says so; run the same
+command again to continue.
+
+`leave` does not delete the gateway, and nothing deletes it later. Other
+devices may use it. To delete a gateway nobody needs, run:
+
+```sh
+datumctl delete connectgateway NAME
+```
+
+If the project has reached its gateway limit, delete an unused gateway with
+that command, or ask for a higher limit. `datumctl get connectgateways` lists
+them.
 
 A successful managed join is saved. The daemon recreates the session after the
 daemon or project resumes, as long as the helper's approval still covers the

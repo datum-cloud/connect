@@ -203,9 +203,8 @@ non-root user with a read-only root filesystem and leader election enabled.
 
 This is a new API group, not an in-place change to NSO's
 `networking.datumapis.com` resources. `datumctl connect join` discovers a
-gateway for the Network or creates one in the nearest location using the Ready
-default `ConnectGatewayClass`, then creates or reuses a `ConnectNetworkBinding`
-for the current Connector. Enrollment, peer discovery, and service advertisements use
+managed gateway for the Network, or creates one in a location the user chooses,
+then creates or reuses a `ConnectNetworkBinding` for the current Connector. Enrollment, peer discovery, and service advertisements use
 Connect `Connector` and `ConnectorAdvertisement` resources. Explicit public
 ingress still uses NSO's HTTPProxy API. No conversion webhook or automatic
 resource copy exists; keep the NSO Network and HTTPProxy APIs available for

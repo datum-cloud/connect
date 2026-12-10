@@ -93,10 +93,11 @@ sequenceDiagram
     User->>CLI: join NETWORK
     CLI->>Daemon: prepare network
     Daemon->>API: read Network and list gateways
-    Daemon->>Daemon: resolve nearest Datum location
-    alt no gateway in that location
-        Daemon->>API: select Ready default gateway class
-        Daemon->>API: create gateway
+    alt no managed gateway for the network
+        Daemon->>API: list Ready locations
+        Daemon-->>CLI: gateway_setup_required with the locations
+        CLI->>Daemon: join again with the location the user chose
+        Daemon->>API: create managed gateway for that location's region
     end
     Daemon->>API: create or reuse binding
     Controller->>API: provision gateway and publish binding status

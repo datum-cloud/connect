@@ -93,8 +93,17 @@ current host session, or `up --auth stored` to reuse stored authorization.
 
 `join NETWORK` uses this device's `ConnectNetworkBinding` for the network, or
 creates one through the project's managed gateway. When more than one managed
-gateway can serve the network, choose one with `--gateway`. `join` never
-creates a gateway.
+gateway can serve the network, choose one with `--gateway`.
+
+When the project has no managed gateway for the network, `join` can create
+one, with your consent. In a terminal it explains what that means and asks you
+to choose a location. A script passes `--gateway-location NAME`, which creates
+one `ConnectGateway` for the network in that location, and has no effect when
+a gateway exists. A gateway counts against the project's gateway quota, and
+every device connected to the project can use it. `leave` does not delete it;
+delete it with `datumctl delete connectgateway NAME`. A new gateway can take a
+few minutes, and a join that stops meanwhile says to run the same command
+again. See [the guide](docs/guides/project-network-access.md).
 
 The first join asks an administrator to approve a root-owned, client-only
 networking policy for your user. Later joins of networks inside that policy do
