@@ -1318,7 +1318,7 @@ func (d *Daemon) Status(_ context.Context, id string) (localapi.ProjectStatus, e
 	}
 	if p.tokenURIUnsaved != "" {
 		status.Notices = append(status.Notices, fmt.Sprintf(
-			"The token endpoint of the credentials file was not saved: %s. The daemon tries again every minute. Until it is saved, a daemon restart accepts whatever token endpoint the file names then.",
+			"The token endpoint of the credentials file was not saved: %s. The daemon tries again every minute while the project is up. Until it is saved, a daemon restart accepts whatever token endpoint the file names then.",
 			strings.TrimSuffix(p.tokenURIUnsaved, ".")))
 	}
 	if saved.Connector != "" && p.key != nil {

@@ -374,6 +374,26 @@ func TestGoHelperRefusedApprovalRemovesWhatItCreated(t *testing.T) {
 	}
 }
 
+// Once the unit may name the executable, a later failure leaves the
+// executable in place: removing it would leave a unit that starts nothing.
+func TestGoHelperFailedStartKeepsTheExecutableTheUnitNames(t *testing.T) {
+	f := newGoHelperFixture(t, "helper build one")
+	f.system.fail["systemctl start "+goHelperUnit+"1000.service"] = errors.New("start failed")
+	if err := f.g.run(context.Background()); err == nil {
+		t.Fatal("a failed start reported success")
+	}
+	dropIn, err := os.ReadFile(f.g.dropIn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dropInExecutable(dropIn) != f.target() {
+		t.Fatalf("drop-in names %q, want %q", dropInExecutable(dropIn), f.target())
+	}
+	if _, err := os.Stat(f.target()); err != nil {
+		t.Errorf("the executable the unit names is gone: %v", err)
+	}
+}
+
 // A helper that changed after the user verified it never runs as root.
 func TestGoHelperRefusesAChangedExecutable(t *testing.T) {
 	f := newGoHelperFixture(t, "helper build one")
