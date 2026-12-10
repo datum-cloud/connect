@@ -4,11 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
+	"os/exec"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	"go.datum.net/connect-go"
 )
 
 var testAdmission = admission{
@@ -39,7 +43,7 @@ func TestPfAdmitRules(t *testing.T) {
 	if want := "table <routes> const { fd20:0:4c::/48, fd53::53/128 }"; lines[0] != want {
 		t.Errorf("table = %q, want %q", lines[0], want)
 	}
-	protocols := complement([]int{6, 17, 58}, true)
+	protocols := complement([]int{1, 6, 17, 58}, true)
 	types := complement([]int{1, 2, 3, 4, 128, 129}, false)
 	want := []string{
 		"block drop in quick on utun1234 inet all",
@@ -48,6 +52,7 @@ func TestPfAdmitRules(t *testing.T) {
 		"block drop in quick on utun1234 inet6 from fd20:0:4c::6:0:0/96 to any",
 		"block drop in quick on utun1234 inet6 from ! <routes> to any",
 		"block drop in quick on utun1234 inet6 proto { " + strings.Join(protocols, " ") + " }",
+		"block drop in quick on utun1234 proto 1 all",
 		"block drop in quick on utun1234 inet6 proto icmp6 icmp6-type { " + strings.Join(types, " ") + " }",
 	}
 	if !slices.Equal(lines[1:], want) {
@@ -56,7 +61,8 @@ func TestPfAdmitRules(t *testing.T) {
 	if strings.Contains(got, "pass") {
 		t.Error("the anchor has a pass rule; it must only block")
 	}
-	if len(protocols) != 252 || slices.Contains(protocols, "0") || slices.Contains(protocols, "6") ||
+	// pfctl refuses "inet6 proto icmp": protocol 1 is in a rule of its own.
+	if len(protocols) != 251 || slices.Contains(protocols, "0") || slices.Contains(protocols, "1") || slices.Contains(protocols, "6") ||
 		slices.Contains(protocols, "17") || slices.Contains(protocols, "58") || !slices.Contains(protocols, "255") {
 		t.Errorf("blocked protocols = %v", protocols)
 	}
@@ -136,6 +142,13 @@ func pfBlocks(t *testing.T, rules string, p pfPacket) bool {
 		case strings.HasPrefix(body, "inet6 proto { "):
 			list := strings.TrimSuffix(strings.TrimPrefix(body, "inet6 proto { "), " }")
 			match = p.ipv6 && slices.Contains(set(list), p.proto)
+		case strings.HasPrefix(body, "proto ") && strings.HasSuffix(body, " all"):
+			// No address family: pf matches IPv4 and IPv6 on the protocol.
+			proto, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(body, "proto "), " all"))
+			if err != nil {
+				t.Fatalf("unexpected rule body %q", body)
+			}
+			match = p.proto == proto
 		default:
 			t.Fatalf("unexpected rule body %q", body)
 		}
@@ -347,6 +360,73 @@ func TestPfAnchors(t *testing.T) {
 	want := []string{"com.apple/000.datum-connect.u501.utun1234", "com.apple/200.AirDrop", "com.apple/250.ApplicationFirewall"}
 	if !slices.Equal(got, want) {
 		t.Errorf("anchors = %v, want %v", got, want)
+	}
+}
+
+// pfctlBanner is what macOS's pfctl prints on standard error for every
+// "-f", whatever the rules.
+var pfctlBanner = []string{
+	"pfctl: Use of -f option, could result in flushing of rules",
+	"present in the main ruleset added by the system at startup.",
+	"See /etc/pf.conf for further details.",
+}
+
+// TestPfctlParsesEveryRuleset has the real pfctl parse, without loading,
+// every kind of ruleset pfRules writes, into an anchor of the helper's
+// form. "pfctl -n" needs no root. pfctl refuses a whole ruleset for one bad
+// rule, and a refused ruleset means no network opens, so any error or
+// warning fails the test.
+func TestPfctlParsesEveryRuleset(t *testing.T) {
+	if _, err := os.Stat(pfctlPath); err != nil {
+		t.Skipf("no %s: %v", pfctlPath, err)
+	}
+	var many []netip.Prefix
+	for i := range 32 {
+		many = append(many, netip.MustParsePrefix(fmt.Sprintf("fd20:0:%x::/48", i+1)))
+	}
+	hostOnly := admissionFor(connect.Network{
+		Address: netip.MustParseAddr("fd20:0:4c::6:0:1"),
+		Routes:  []netip.Prefix{netip.MustParsePrefix("fd20:0:4c::/48")},
+	})
+	withoutDNS := testAdmission
+	withoutDNS.routes = []netip.Prefix{netip.MustParsePrefix("fd20:0:4c::/48")}
+	onlyDNS := testAdmission
+	onlyDNS.routes = []netip.Prefix{netip.MustParsePrefix("fd53::53/128")}
+	manyRoutes := testAdmission
+	manyRoutes.routes = many
+	noRoutes := testAdmission
+	noRoutes.routes = nil
+	for _, tc := range []struct {
+		name  string
+		utun  string
+		admit *admission
+	}{
+		{"drop everything", "utun1001", nil},
+		{"admission without routes", "utun1001", &noRoutes},
+		{"routes and a DNS resolver", "utun1001", &testAdmission},
+		{"routes without DNS", "utun1001", &withoutDNS},
+		{"only the DNS resolver", "utun1001", &onlyDNS},
+		{"no assigned prefix", "utun1001", &hostOnly},
+		{"thirty-two routes", "utun1001", &manyRoutes},
+		{"largest unit", "utun999999999", &testAdmission},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := pfRules(tc.utun, tc.admit)
+			cmd := exec.Command(pfctlPath, "-n", "-a", pfAnchor("u501", tc.utun), "-f", "-")
+			cmd.Stdin = strings.NewReader(rules)
+			cmd.Env = []string{"LC_ALL=C"}
+			var stdout, stderr strings.Builder
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("pfctl -n refused the rules: %v\n%s\nrules:\n%s", err, stderr.String(), rules)
+			}
+			for _, line := range strings.Split(stderr.String()+stdout.String(), "\n") {
+				line = strings.TrimSpace(line)
+				if line != "" && !slices.Contains(pfctlBanner, line) {
+					t.Errorf("pfctl -n printed %q for the rules:\n%s", line, rules)
+				}
+			}
+		})
 	}
 }
 

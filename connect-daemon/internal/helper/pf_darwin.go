@@ -173,7 +173,14 @@ func pfRules(utun string, admit *admission) string {
 	rule("inet6 from ! <routes> to any")
 	// Protocol 0 would mean any protocol to pfctl. pf never reports it for
 	// a packet: it is the hop-by-hop header, which pf reads past.
-	rule("inet6 proto { %s }", strings.Join(complement(admittedProtocols, true), " "))
+	//
+	// pfctl refuses "inet6 proto icmp" (protocol 1), because it takes
+	// protocol 1 for IPv4's ICMP, and refuses the whole ruleset with it. An
+	// IPv6 packet can still carry next header 1, so it is blocked by a rule
+	// without an address family, which pf matches on the protocol alone.
+	// IPv4 is blocked by the "inet all" rule above either way.
+	rule("inet6 proto { %s }", strings.Join(complement(append([]int{1}, admittedProtocols...), true), " "))
+	rule("proto 1 all")
 	rule("inet6 proto icmp6 icmp6-type { %s }", strings.Join(complement(admittedICMPv6Types, false), " "))
 	return b.String()
 }
