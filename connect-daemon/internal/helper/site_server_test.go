@@ -5,6 +5,7 @@ package helper
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/netip"
 	"runtime"
@@ -333,6 +334,9 @@ func TestSiteFailureUndoesEverything(t *testing.T) {
 		// want are the calls after the failing one.
 		want []string
 	}{
+		{"name held by another user", func(b *fakeBackend) {
+			b.failOn["remove "+siteName] = fmt.Errorf("helper: %s: %w", siteName, ErrInterfaceInUse)
+		}, []string{"remove " + siteName, "nft remove " + siteName}},
 		{"filter", func(b *fakeBackend) { b.nftErr["nft admit "+siteName] = errors.New("no nf_tables") },
 			[]string{"nft remove " + siteName}},
 		{"create", func(b *fakeBackend) { b.failOn["create "+siteName+" 1380"] = errors.New("exists") },

@@ -5,6 +5,7 @@ package helper
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 )
@@ -119,6 +120,31 @@ func TestFilterLeftoversRemovedAtStartup(t *testing.T) {
 	if got := h.backend.calls(); !slices.Equal(got, want) {
 		t.Errorf("startup calls %q, want %q", got, want)
 	}
+}
+
+// Another user of the machine can hold the same interface name for the
+// same network. The helper must not load a filter that matches it, create
+// over it, or remove anything of it.
+func TestOpenLeavesAnotherUsersInterfaceAlone(t *testing.T) {
+	const name = "dc0123456789"
+	inUse := fmt.Errorf("helper: %s: %w", name, ErrInterfaceInUse)
+	h := startHarnessWith(t, func(h *harness) {
+		h.backend.failOn["remove "+name] = inUse
+	}, testApproval())
+	if _, err := h.client.Open(context.Background(), name); !errors.Is(err, ErrBusy) {
+		t.Fatalf("Open = %v, want ErrBusy", err)
+	}
+	// The startup sweep removes only this helper's own filter, and the
+	// refused open asks the backend whose the name is and nothing else.
+	want := []string{"remove " + name, "nft remove " + name, "remove " + name}
+	if got := h.backend.calls(); !slices.Equal(got, want) {
+		t.Errorf("calls %q, want %q", got, want)
+	}
+	// The name is free once the other user's interface is gone.
+	h.backend.mu.Lock()
+	delete(h.backend.failOn, "remove "+name)
+	h.backend.mu.Unlock()
+	h.open(name)
 }
 
 func TestFilterFailsClosed(t *testing.T) {

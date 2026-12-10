@@ -75,6 +75,12 @@ func kernelServer(t *testing.T, cfg Config) (*Client, string) {
 	return &Client{Socket: socket}, dir
 }
 
+// kernelTable is the table the kernel backend of stateDir loads for the
+// interface.
+func kernelTable(stateDir, name string) string {
+	return tablePrefix + stateNamespace(stateDir) + "_" + name
+}
+
 func nftTable(t *testing.T, table string) (string, bool) {
 	t.Helper()
 	out, err := exec.Command("nft", "list", "table", "inet", table).CombinedOutput()
@@ -182,8 +188,8 @@ func TestKernelPacketFilter(t *testing.T) {
 		Routes:          prefixes("fd7a:115c:a1e1::/64"),
 		MTU:             1400,
 	}
-	client, _ := kernelServer(t, Config{Version: ConfigVersion, AllowedUID: 1000, Networks: []Approval{approval}})
-	table := filterTable(name)
+	client, dir := kernelServer(t, Config{Version: ConfigVersion, AllowedUID: 1000, Networks: []Approval{approval}})
+	table := kernelTable(dir, name)
 
 	s, err := client.Open(context.Background(), name)
 	if err != nil {
@@ -310,7 +316,7 @@ func TestKernelSite(t *testing.T) {
 	if len(routes) != 1 || routes[0].LinkIndex != link.Attrs().Index {
 		t.Errorf("route to the other site %+v", routes)
 	}
-	if text, ok := nftTable(t, "datum_connect_"+siteName); !ok || !strings.Contains(text, "masquerade") {
+	if text, ok := nftTable(t, kernelTable(dir, siteName)); !ok || !strings.Contains(text, "masquerade") {
 		t.Errorf("site filter:\n%s", text)
 	}
 	if !bytes.Equal(before, []byte("1\n")) {
@@ -339,7 +345,7 @@ func TestKernelSite(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		_, linkErr := netlink.LinkByName(siteName)
-		_, tableThere := nftTable(t, "datum_connect_"+siteName)
+		_, tableThere := nftTable(t, kernelTable(dir, siteName))
 		if linkErr != nil && !tableThere {
 			break
 		}
@@ -354,4 +360,72 @@ func TestKernelSite(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, forwardingRecordName(siteName))); !os.IsNotExist(err) {
 		t.Errorf("the forwarding record outlived the site interface: %v", err)
 	}
+}
+
+// TestKernelHelpersOfTwoUsers gives two helpers, as two users of one
+// machine run them, the same interface name, which the same network gives
+// both. The second must leave the first's interface and filter alone and
+// refuse the name.
+func TestKernelHelpersOfTwoUsers(t *testing.T) {
+	const name = "dcfeedbeef03"
+	approval := Approval{
+		Interface:       name,
+		AddressPrefixes: prefixes("fd7a:115c:a1e0::/64"),
+		Routes:          prefixes("fd7a:115c:a1e1::/64"),
+		MTU:             1400,
+	}
+	cfg := Config{Version: ConfigVersion, AllowedUID: 1000, Networks: []Approval{approval}}
+	first, firstDir := kernelServer(t, cfg)
+	s, err := first.Open(context.Background(), name)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	holds := func(when string) {
+		t.Helper()
+		got, err := netlink.LinkByName(name)
+		if err != nil || got.Attrs().Index != link.Attrs().Index {
+			t.Fatalf("%s: the first helper's interface is %v, %v", when, got, err)
+		}
+		if text, ok := nftTable(t, kernelTable(firstDir, name)); !ok || !strings.Contains(text, `iifname "`+name+`" drop`) {
+			t.Fatalf("%s: the first helper's filter:\n%s", when, text)
+		}
+	}
+
+	// The second helper starts, and its startup removes its leftovers.
+	second, secondDir := kernelServer(t, cfg)
+	if kernelTable(firstDir, name) == kernelTable(secondDir, name) {
+		t.Fatal("two helpers share a filter table")
+	}
+	if _, err := second.Inspect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	holds("after the second helper started")
+
+	if _, err := second.Open(context.Background(), name); !errors.Is(err, ErrBusy) {
+		t.Fatalf("second Open = %v, want ErrBusy", err)
+	}
+	holds("after the second helper refused the name")
+	if _, ok := nftTable(t, kernelTable(secondDir, name)); ok {
+		t.Error("the second helper left a filter that matches the first's interface")
+	}
+
+	backend, err := NewKernelBackend(secondDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.Remove(name); !errors.Is(err, ErrInterfaceInUse) {
+		t.Errorf("Remove of another helper's interface = %v, want ErrInterfaceInUse", err)
+	}
+	if _, err := backend.Create(name, 1280); !errors.Is(err, ErrInterfaceInUse) {
+		t.Errorf("Create over another helper's interface = %v, want ErrInterfaceInUse", err)
+	}
+	if err := backend.Nftables(attachmentRemoval(name)); err != nil {
+		t.Fatal(err)
+	}
+	holds("after the second backend's calls")
 }

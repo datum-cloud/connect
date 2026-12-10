@@ -437,8 +437,15 @@ UID` validates the file, `revoke -uid UID -interface NAME` removes one, and
 
 The daemon holds the interface's descriptor, so it can write any packet into
 the host. The helper therefore loads one nftables table per interface, named
-`datum_connect_<interface>`, whose rules match only packets that arrived on
-that interface. The host needs the `nftables` package: the helper runs
+`datum_connect_<namespace>_<interface>`, whose rules match only packets that
+arrived on that interface. The namespace is the helper's, `u` and the user
+ID by default, so two users of one machine never share a table.
+
+Two users who join the same network get the same interface name, since the
+name comes from the project and network. The helper deletes only an
+interface that carries its own mark, so the second user's join is refused
+with "in use by another user of this machine" and the first user's
+interface and filter are left alone. The host needs the `nftables` package: the helper runs
 `/usr/sbin/nft` or `/sbin/nft` and nothing else, and without it, or without
 nf_tables in the kernel, no session opens.
 
@@ -453,7 +460,7 @@ transaction, clearing the network sets it back to dropping everything, and
 the table is deleted only after the interface is gone. Look at it with:
 
 ```sh
-sudo nft list table inet datum_connect_dcf94d11d731
+sudo nft list table inet datum_connect_u1000_dcf94d11d731
 ```
 
 ## Site routing
@@ -517,7 +524,7 @@ fewer networks than the approval lists, never more.
 
 When the session opens its site interface the helper:
 
-- loads the table `datum_connect_ds…` before the interface exists. It
+- loads the table `datum_connect_<namespace>_ds…` before the interface exists. It
   admits into the host only IPv4 from 192.0.0.1 to the local networks as
   TCP, UDP, ICMP echo request, destination unreachable and time exceeded,
   and from the remote networks to the local networks as TCP, UDP and ICMP
@@ -598,8 +605,8 @@ network.
    LAN, then from a host there reach a host on 10.0.5.0/24. `status` shows
    `site_networks` and `site_counters.from_site` and `to_site` rising.
 6. Spoofing through a real session. While joined, `nft list table inet
-   datum_connect_dc…` shows the admitted routes and address, and
-   `nft list table inet datum_connect_ds…` the site rules. Revoke the site
+   datum_connect_<namespace>_dc…` shows the admitted routes and address, and
+   `nft list table inet datum_connect_<namespace>_ds…` the site rules. Revoke the site
    from the advertisement and check that `forwarded_networks` empties within
    30 seconds and new connections from the VPC fail.
 
@@ -644,7 +651,7 @@ that name; these are only the names of what they create.
 | Connector | `--name`, else the name saved for the project, else the hostname (lowercase, `.local` dropped, other characters than a-z and 0-9 made `-`, trimmed, at most 63, `device` if empty), else `connect-` and the first 40 hex digits of the public key. One that holds another key is refused, not suffixed. |
 | ConnectNetworkBinding | `binding-` and the first 16 hex digits of SHA-256(network, 0, Connector). The gateway is not an input: a Connector holds one binding per network. |
 | Attachment interface | `dc` and the first 10 hex digits of SHA-256(project, 0, network) |
-| Site interface and its nft table | `ds` and the attachment's digits; table `datum_connect_<interface>` |
+| Site interface and its nft table | `ds` and the attachment's digits; table `datum_connect_<namespace>_<interface>` |
 | Helper namespace | `u<uid>` for the default state directory, else `s` and 8 hex digits of SHA-256 of its path |
 | macOS utun | `utun` and 1000 + FNV-1a(namespace `/` interface) mod 4096, then the next free unit |
 | macOS pf anchor | `com.apple/000.datum-connect.<namespace>.<utun>` |

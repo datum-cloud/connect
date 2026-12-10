@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -15,8 +16,8 @@ import (
 // daemon can write any packet into the host through it. The Rust helper
 // relayed every packet and checked it in user space. This helper has the
 // kernel check them instead: one nftables table per interface, owned by the
-// interface and named after it, whose rules match only packets that arrived
-// on it.
+// interface and named after it and the helper's namespace, whose rules
+// match only packets that arrived on it.
 //
 // From the moment a session opens until a network is applied, the table
 // drops everything that arrives on the interface. Once a network is
@@ -50,7 +51,38 @@ import (
 const filterPriority = -450
 
 // filterTable is the name of the nftables table of an interface's filter.
-func filterTable(name string) string { return "datum_connect_" + name }
+func filterTable(name string) string { return tablePrefix + name }
+
+// tablePrefix starts the name of every nftables table the helper loads.
+const tablePrefix = "datum_connect_"
+
+// namespacedRuleset returns ruleset with the namespace added to the name of
+// every table it names, "datum_connect_<namespace>_<interface>". Interface
+// names come from the project and network, not from the user, so without
+// the namespace the helpers of two users of one machine would replace and
+// delete each other's filter. Only a table statement names a table in the
+// text the server generates; a statement that names a table outside the
+// prefix is refused.
+func namespacedRuleset(ruleset, namespace string) (string, error) {
+	if namespace == "" {
+		return "", errors.New("helper: the packet filter needs a namespace")
+	}
+	lines := strings.SplitAfter(ruleset, "\n")
+	for i, line := range lines {
+		for _, statement := range []string{"table inet ", "delete table inet "} {
+			rest, ok := strings.CutPrefix(line, statement)
+			if !ok {
+				continue
+			}
+			name, ok := strings.CutPrefix(rest, tablePrefix)
+			if !ok {
+				return "", errors.New("helper: unrecognized packet filter")
+			}
+			lines[i] = statement + tablePrefix + namespace + "_" + name
+		}
+	}
+	return strings.Join(lines, ""), nil
+}
 
 // admission is what the filter of an interface admits once a network is
 // applied to it.

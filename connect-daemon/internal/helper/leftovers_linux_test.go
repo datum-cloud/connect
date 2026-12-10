@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -29,5 +30,24 @@ func TestMarkedInterfaces(t *testing.T) {
 	}
 	if got := markedInterfaces(links, mine); !slices.Equal(got, []string{"dc0123456789"}) {
 		t.Errorf("markedInterfaces = %q", got)
+	}
+}
+
+// Only a TUN interface with this helper's alias may be deleted. Another
+// user's, or one with no alias, is in use by someone else.
+func TestOwnedLink(t *testing.T) {
+	mine := interfaceAlias(stateNamespace("/var/lib/datum-connect-network-1000"))
+	other := interfaceAlias(stateNamespace("/var/lib/datum-connect-network-1001"))
+	attrs := func(alias string) netlink.LinkAttrs { return netlink.LinkAttrs{Name: "dc0123456789", Alias: alias} }
+	if err := ownedLink(&netlink.Tuntap{LinkAttrs: attrs(mine)}, mine); err != nil {
+		t.Errorf("own interface: %v", err)
+	}
+	for _, alias := range []string{other, "", mine + " "} {
+		if err := ownedLink(&netlink.Tuntap{LinkAttrs: attrs(alias)}, mine); !errors.Is(err, ErrInterfaceInUse) {
+			t.Errorf("alias %q: %v, want ErrInterfaceInUse", alias, err)
+		}
+	}
+	if err := ownedLink(&netlink.Dummy{LinkAttrs: attrs(mine)}, mine); err == nil || errors.Is(err, ErrInterfaceInUse) {
+		t.Errorf("not a TUN interface: %v", err)
 	}
 }

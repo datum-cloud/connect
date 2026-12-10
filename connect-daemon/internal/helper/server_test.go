@@ -516,6 +516,7 @@ func TestSessionLifecycle(t *testing.T) {
 	want := []string{
 		"remove dc0123456789",
 		"nft remove dc0123456789",
+		"remove dc0123456789",
 		"nft drop dc0123456789",
 		"create dc0123456789 1280",
 		"apply dc0123456789 fd20:0:4c::6:0:1",

@@ -137,6 +137,11 @@ func (s *Server) openSite(sess *session, req SiteRequest) (*siteSession, *Error)
 // in opened as it goes so closeSite removes exactly what exists.
 func (s *Server) createSite(opened *siteSession) error {
 	setup := opened.setup
+	// As for an attachment: the name must be free, or held by a leftover
+	// of this helper, before a filter that matches it goes in.
+	if err := s.Backend.Remove(setup.Link.Name); err != nil {
+		return fmt.Errorf("claim the interface name: %w", err)
+	}
 	if err := s.Backend.Nftables(setup.Ruleset); err != nil {
 		return fmt.Errorf("install the packet filter: %w", err)
 	}
@@ -307,7 +312,9 @@ func (s *Server) removeLeftoverSite(name string) {
 			stored = true
 		}
 	}
-	if err := s.Backend.Remove(name); err != nil {
+	if err := s.Backend.Remove(name); errors.Is(err, ErrInterfaceInUse) {
+		s.log().Info("a site interface of this name is in use by another user; leaving it", "interface", name)
+	} else if err != nil {
 		s.log().Warn("remove leftover site interface", "interface", name, "err", err)
 		s.restoreForwarding(record, stored)
 		return

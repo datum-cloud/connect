@@ -20,6 +20,11 @@ import (
 	"go.datum.net/connect-daemon/internal/hostdns"
 )
 
+// ErrInterfaceInUse is the error of a Backend that found the interface name
+// held by something it did not create: another user's helper or another
+// program.
+var ErrInterfaceInUse = errors.New("the interface is in use")
+
 // Backend is the kernel side of the helper: the calls that need root. The
 // server decides what is allowed and the backend only carries it out, so a
 // test can serve with a fake.
@@ -27,8 +32,10 @@ type Backend interface {
 	// Create makes a new TUN interface with the given name and MTU. It
 	// never adopts an interface that already exists.
 	Create(name string, mtu int) (Interface, error)
-	// Remove deletes a TUN interface an earlier helper process left
-	// behind. It succeeds when there is none.
+	// Remove deletes a TUN interface an earlier process of this helper
+	// left behind. It succeeds when there is none. It never deletes an
+	// interface this helper did not create: for one of those its error
+	// matches ErrInterfaceInUse.
 	Remove(name string) error
 	// Leftovers returns the attachment interfaces that a helper of this
 	// state directory created and that still exist. It finds them by a
@@ -255,8 +262,14 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 
 // removeLeftover deletes an interface a helper that died left behind, then
 // its packet filter.
+//
+// An interface of that name that this helper did not create is another
+// user's and stays. The filter removed then is still this helper's own: the
+// backend keeps each helper's filters apart.
 func (s *Server) removeLeftover(name string) error {
-	if err := s.Backend.Remove(name); err != nil {
+	if err := s.Backend.Remove(name); errors.Is(err, ErrInterfaceInUse) {
+		s.log().Info("an interface of this name is in use by another user; leaving it", "interface", name)
+	} else if err != nil {
 		s.log().Warn("remove leftover interface", "interface", name, "err", err)
 		return err
 	}
@@ -506,6 +519,21 @@ func (s *Server) open(name string, want *Approval) (*session, *Error) {
 			}
 			inner()
 		}
+	}
+
+	// The name is this helper's to use only when no interface holds it, or
+	// one this helper left behind, which goes now. Another user of the
+	// machine can hold the same name for the same network, and nothing may
+	// change for them: not their interface, and not a filter that matches
+	// packets by its name.
+	if err := s.Backend.Remove(name); err != nil {
+		release()
+		if errors.Is(err, ErrInterfaceInUse) {
+			s.log().Warn("open refused: the interface is in use", "interface", name)
+			return nil, errorf(CodeBusy, "interface %s is in use by another user of this machine", name)
+		}
+		s.log().Error("remove leftover interface", "interface", name, "err", err)
+		return nil, errorf(CodeFailed, "remove leftover interface %s: %v", name, err)
 	}
 
 	// The filter goes in before the interface exists. It matches the

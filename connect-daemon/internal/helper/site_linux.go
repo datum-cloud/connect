@@ -17,7 +17,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func (kernelBackend) Nftables(ruleset string) error { return runNft(ruleset) }
+// Nftables loads the ruleset into tables named for this helper's namespace;
+// see namespacedRuleset.
+func (b kernelBackend) Nftables(ruleset string) error {
+	ruleset, err := namespacedRuleset(ruleset, b.namespace)
+	if err != nil {
+		return err
+	}
+	return runNft(ruleset)
+}
 
 func (kernelBackend) ConfigureSite(name string, addresses, routes []netip.Prefix) error {
 	link, err := netlink.LinkByName(name)
