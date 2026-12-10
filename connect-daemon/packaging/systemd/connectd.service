@@ -1,0 +1,56 @@
+# Datum Connect daemon, as a user service.
+#
+# Install it under /usr/lib/systemd/user/ and enable it for the user:
+#
+#   systemctl --user enable --now connectd.service
+#
+# connectd runs as the user and holds the Connector key. It has no
+# capabilities and needs none: the root helper,
+# datum-connect-network-helper@<uid>.service, creates the TUN interface and
+# installs the address and routes, and passes connectd the interface's file
+# descriptor over /var/lib/datum-connect-network-<uid>/connectd.sock.
+#
+# With no flags connectd serves the local API on 127.0.0.1:47780 and keeps
+# its state in $DATUM_CONNECT_DIR, or in
+# $XDG_STATE_HOME/datumctl/connect/daemon (~/.local/state/... by default),
+# which is where the datumctl connect plugin looks for the setup token. To
+# change the state directory, the port or the helper socket, add
+# -state-dir, -port or -helper-socket in a drop-in that replaces ExecStart.
+#
+# The daemon reads the Datum API with the user's datumctl login session, so
+# it must be able to run the datumctl binary the plugin names at "up".
+
+[Unit]
+Description=Datum Connect daemon
+Documentation=https://github.com/datum-cloud/connect
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/connectd serve
+Restart=on-failure
+RestartSec=5
+# Exit code 2 is bad flags, which a restart cannot fix. A network that
+# fails does not stop the daemon: it is retried and shown in the status.
+RestartPreventExitStatus=2
+
+UMask=0077
+
+# A user manager cannot drop capabilities or build mount namespaces without
+# unprivileged user namespaces, so this unit keeps to the settings that work
+# everywhere once NoNewPrivileges is on. ProtectSystem, ProtectHome and
+# PrivateTmp are left out for that reason, not because they are unwanted.
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# AF_UNIX reaches the helper, AF_INET and AF_INET6 reach the gateway, the
+# Datum API and the loopback API port, and AF_NETLINK lets the Go runtime
+# list interfaces and routes.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=default.target
