@@ -253,9 +253,9 @@ func ownConnector() object {
 	return object{"metadata": object{"name": writerConnector}, "spec": object{"classRef": "masque", "publicKey": hex.EncodeToString(writerKey)}}
 }
 
-// readyController makes every Connector and binding Ready.
+// readyController makes every Connector, binding and gateway Ready.
 func readyController(path string, obj object) {
-	if strings.HasPrefix(path, connectorsPath+"/") || strings.HasPrefix(path, bindingsPath+"/") {
+	if strings.HasPrefix(path, connectorsPath+"/") || strings.HasPrefix(path, bindingsPath+"/") || strings.HasPrefix(path, gatewaysPath+"/") {
 		markReady(obj, "Ready")
 	}
 }
@@ -737,7 +737,7 @@ func TestEnsureBinding(t *testing.T) {
 			f, server := newFakeCluster(t)
 			project(f)
 			f.controller = func(path string, obj object) {
-				if strings.HasPrefix(path, connectorsPath+"/") {
+				if strings.HasPrefix(path, connectorsPath+"/") || strings.HasPrefix(path, gatewaysPath+"/") {
 					markReady(obj, "Ready")
 				}
 				if path == bindingsPath+"/"+bindingName() {
@@ -935,6 +935,9 @@ func TestAPITypesMatchController(t *testing.T) {
 	check("ConnectNetworkBindingSpec", reflect.TypeFor[bindingSpec]())
 	class, _ := reflect.TypeFor[connectorClassList]().Field(0).Type.Elem().FieldByName("Spec")
 	check("ConnectorClassSpec", class.Type)
+	check("ConnectGatewaySpec", reflect.TypeFor[gatewaySpec]())
+	check("ConnectGatewayPlacementPolicy", reflect.TypeFor[gatewayPlacement]())
+	check("ConnectGatewayAvailability", reflect.TypeFor[gatewayAvailability]())
 	if _, ok := tags["ConnectGatewaySpec"]["contractVersion"]; !ok {
 		t.Error("ConnectGatewaySpec has no contractVersion")
 	}

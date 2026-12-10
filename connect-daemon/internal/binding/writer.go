@@ -142,8 +142,9 @@ type WriterConfig struct {
 //
 // Every create is idempotent: an object that exists and matches is used as
 // it is, and one that does not match is an *OwnershipError, never an
-// overwrite. The Writer never creates a gateway and never assigns an
-// address; the controller does both.
+// overwrite. The Writer creates a gateway only on the caller's instruction
+// (GatewayChoice.CreateIn) and never assigns an address; the controller does
+// both.
 type Writer struct {
 	api       *client
 	connector string
@@ -318,7 +319,7 @@ func (w *Writer) connectorClass(ctx context.Context) (string, error) {
 //     of contract managed-network-v1 that serves the network (else a
 //     *GatewayNotFoundError when Explicit), or the project's only such
 //     gateway. With several and no usable choice the error is an
-//     *AmbiguousGatewayError naming them; with none an *UnavailableError.
+//     *AmbiguousGatewayError naming them; with none, see below.
 //  4. The Connector is created if it does not exist, as EnsureConnector does:
 //     a gateway that starts on demand waits for a Ready Connector.
 //  5. The binding is created under the name Name gives, unless it exists.
@@ -328,10 +329,19 @@ func (w *Writer) connectorClass(ctx context.Context) (string, error) {
 //     A binding whose Accepted condition is False for a reason other than
 //     ConnectorNotReady, or one not Ready in time, is an *UnavailableError.
 //
-// Unlike the Rust daemon it never creates a gateway. The Rust daemon creates
-// a legacy-v1 gateway in the nearest location when the project has no
-// managed one; the controller publishes no transport for a binding to such a
-// gateway, so this daemon could not attach through it.
+// When the project has no managed gateway for the network and no binding
+// exists, the gateway is created only if choice.CreateIn names an eligible
+// Location (see GatewayLocation): a managed-network-v1 gateway that selects
+// that Location's region and needs one Ready location (setUpGateway). Without
+// it the error is a *GatewaySetupRequiredError listing the Locations, so the
+// caller can ask the user, whose gateway it is for the whole project. The
+// Rust daemon created a legacy-v1 gateway in the nearest location instead;
+// the controller publishes no transport for a binding to such a gateway.
+//
+// When the wait of step 6 runs out and the gateway is not Ready, the error is
+// a *GatewayProvisioningError: the join is idempotent, so running it again
+// continues. A gateway whose placement matches no Location is an
+// *UnavailableError at once.
 func (w *Writer) EnsureBinding(ctx context.Context, network string, choice GatewayChoice) (Joined, error) {
 	if !validName(network) {
 		return Joined{}, errors.New("binding: the network name is not a valid resource name")
@@ -414,9 +424,11 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 		if !chosen {
 			switch len(managed) {
 			case 0:
-				return Joined{}, &UnavailableError{Message: fmt.Sprintf(
-					"the project has no managed ConnectGateway (contract managed-network-v1) for network %q; ask an administrator to create one. This daemon does not create gateways",
-					network)}
+				// Only here, with no managed gateway and no binding, does a
+				// gateway get created, and only when the caller asked for it.
+				if gateway, err = w.setUpGateway(ctx, network, choice.CreateIn); err != nil {
+					return Joined{}, err
+				}
 			case 1:
 				gateway = managed[0]
 			default:
@@ -465,6 +477,7 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 
 	deadline := time.Now().Add(w.bindingTimeout)
 	connectorWaitLogged, gatewayWaitLogged := false, false
+	gatewayPath := resource("connectgateways", gateway.Metadata.Name)
 	for {
 		conditions := b.Status.Conditions
 		if current(b.Metadata, conditions, "Ready") {
@@ -487,8 +500,20 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 			w.log.Info("waiting for the gateway to become ready", "network", network, "gateway", gateway.Metadata.Name, "reason", accepted.Reason, "stage", "gateway_workload_startup")
 			gatewayWaitLogged = true
 		}
+		var gw gatewayItem
+		if _, err := w.api.get(ctx, gatewayPath, &gw); err != nil {
+			return Joined{}, err
+		}
+		if stalled := gatewayStalled(gw); stalled != "" {
+			return Joined{}, &UnavailableError{Err: ready(name, b.Metadata.Generation, conditions), Message: fmt.Sprintf(
+				"ConnectGateway %s can not come up: %s. Nothing will change by waiting; ask an administrator to fix or delete the gateway",
+				gateway.Metadata.Name, stalled)}
+		}
 		if !time.Now().Before(deadline) {
 			why := ready(name, b.Metadata.Generation, conditions)
+			if !connectorWaitLogged && !current(gw.Metadata, gw.Status.Conditions, "Ready") {
+				return Joined{}, &GatewayProvisioningError{Network: network, Gateway: gateway.Metadata.Name, Binding: name, Err: why}
+			}
 			if connectorWaitLogged {
 				return Joined{}, &UnavailableError{Err: why, Message: fmt.Sprintf(
 					"ConnectNetworkBinding %s is still rejected because Connector %s is not Ready; check its Ready condition and retry `datumctl connect join %s`",
