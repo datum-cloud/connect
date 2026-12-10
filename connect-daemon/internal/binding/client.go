@@ -146,6 +146,14 @@ func (c *client) get(ctx context.Context, path string, out any) (bool, error) {
 // one; a second 401 is returned like any other status. The error is set only
 // when no complete response arrived.
 func (c *client) send(ctx context.Context, method, path string, body []byte) (int, []byte, error) {
+	return c.sendAs(ctx, method, path, "application/json", body)
+}
+
+// mergePatchType is the content type of a JSON merge patch.
+const mergePatchType = "application/merge-patch+json"
+
+// sendAs is send with the body's content type named.
+func (c *client) sendAs(ctx context.Context, method, path, contentType string, body []byte) (int, []byte, error) {
 	for attempt := range 2 {
 		token, err := c.tokens.Token(ctx)
 		if err != nil {
@@ -162,7 +170,7 @@ func (c *client) send(ctx context.Context, method, path string, body []byte) (in
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Accept", "application/json")
 		if body != nil {
-			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Type", contentType)
 		}
 		req.Header.Set("User-Agent", "Datum Connect Daemon ("+runtime.GOOS+"; "+runtime.GOARCH+")")
 		resp, err := c.http.Do(req)

@@ -325,6 +325,7 @@ func setupPlan(iface string, plan binding.Plan, local, permitted []netip.Prefix,
 	result := localapi.SetupPlan{
 		Network:         plan.Network,
 		GatewayResource: plan.Gateway,
+		GatewayLocation: plan.Location,
 		Approval: localapi.InterfaceApproval{
 			InterfaceName:   iface,
 			AssignedAddress: plan.AllowedAddress,

@@ -538,8 +538,10 @@ type fakeControl struct {
 	// bindErrs fails EnsureBinding per network.
 	bindErrs map[string]error
 	// bindings are the networks with a binding. RemoveBinding deletes one.
-	bindings  map[string]bool
-	gateways  map[string]string // the gateway each binding names
+	bindings map[string]bool
+	gateways map[string]string // the gateway each binding names
+	// preferred is the preferredLocation EnsureBinding reports per network.
+	preferred map[string]string
 	removeErr error
 	log       []string
 }
@@ -601,6 +603,9 @@ func (c *fakeControl) EnsureBinding(_ context.Context, network string, choice bi
 	if choice.Create {
 		call += " create"
 	}
+	if choice.NoMeasure {
+		call += " nomeasure"
+	}
 	c.record(call)
 	if err := c.bindErrs[network]; err != nil {
 		return binding.Joined{}, err
@@ -621,7 +626,7 @@ func (c *fakeControl) EnsureBinding(_ context.Context, network string, choice bi
 		}
 	}
 	c.bindings[network] = true
-	return binding.Joined{Binding: binding.Name(network, c.connector), Gateway: c.gateways[network], Created: created}, nil
+	return binding.Joined{Binding: binding.Name(network, c.connector), Gateway: c.gateways[network], Created: created, PreferredLocation: c.preferred[network]}, nil
 }
 
 func (c *fakeControl) RemoveBinding(_ context.Context, network string) (bool, error) {

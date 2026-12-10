@@ -45,9 +45,7 @@ datumctl connect join NETWORK --create-gateway
 ```
 
 This creates one managed `ConnectGateway`, named after the network, that runs
-in every available location and needs one of them ready. Each device is served
-from one of its ready locations, chosen by the platform, not necessarily the
-nearest. The command creates nothing when a managed gateway or your binding
+in every available location and needs one of them ready. The command creates nothing when a managed gateway or your binding
 already exists, and `--gateway` still chooses among existing gateways. Running
 the same command again, or from another device, uses the same gateway.
 
@@ -71,6 +69,35 @@ A successful managed join is saved. The daemon recreates the session after the
 daemon or project resumes, as long as the helper's approval still covers the
 network. A missing approval fails closed and requires another interactive
 join.
+
+## Which location serves your device
+
+A gateway runs in several locations. When you join, the daemon measures how
+long a connection takes to each location that is ready and asks to be served
+from the fastest. `status` and `join` show the location a network is served
+from next to the gateway name.
+
+This happens when you join. A device that travels is moved the next time it
+joins, not while it stays connected; run `datumctl connect join NETWORK` again
+after you move. A location is kept when it is nearly as fast as the best one,
+so small changes in timing do not move you.
+
+A join replaces a location that someone set by hand on the binding, unless
+the daemon cannot measure that location and the binding is working. There is
+no way yet to pin a location.
+
+The platform does not always move you at once. It can wait up to a minute for
+the location you asked for to be ready to serve you before it falls back to
+another ready location, and join waits for the network to be ready in the
+meantime, so a join can take longer than usual.
+
+To measure, the daemon opens a TCP connection to each location's gateway
+address, a few times, and closes it at once. It sends no data and no
+credentials. The whole measurement takes at most about two seconds. If it
+cannot measure, for example when a network blocks the connection or the
+platform has no ready location yet, join carries on and the platform chooses
+the location. Asking for a location needs permission to update the binding; a
+project without it also falls back to the platform's choice.
 
 ## Use and verify the attachment
 

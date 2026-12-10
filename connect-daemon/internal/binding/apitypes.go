@@ -66,6 +66,10 @@ type bindingSpec struct {
 	NetworkRef   string `json:"networkRef,omitempty"`
 	GatewayRef   string `json:"gatewayRef"`
 	ConnectorRef string `json:"connectorRef"`
+	// PreferredLocation is the Location the device asks to be served from,
+	// the one its measured connection time is least to. It is left out when
+	// there is no preference.
+	PreferredLocation string `json:"preferredLocation,omitempty"`
 }
 
 // newBinding is a ConnectNetworkBinding as the Writer creates it.
@@ -74,6 +78,18 @@ type newBinding struct {
 	Kind       string      `json:"kind"`
 	Metadata   objectMeta  `json:"metadata"`
 	Spec       bindingSpec `json:"spec"`
+}
+
+// bindingPatch is the JSON merge patch that sets a binding's
+// preferredLocation. The resourceVersion makes the API refuse it with a 409
+// when the binding changed since it was read.
+type bindingPatch struct {
+	Metadata struct {
+		ResourceVersion string `json:"resourceVersion,omitempty"`
+	} `json:"metadata"`
+	Spec struct {
+		PreferredLocation string `json:"preferredLocation"`
+	} `json:"spec"`
 }
 
 // deleteOptions is the DeleteOptions body of a preconditioned delete.
