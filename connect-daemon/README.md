@@ -528,6 +528,17 @@ existing binding a join changes:
   is made. The wait for the binding measures once, when the gateway reports
   `Ready`, and patches then.
 
+The controller does not always honour the preference at once. A new binding
+waits up to 60 seconds for its preferred Location to be ready to serve it
+before it is served from another ready Location, and a binding that is
+already served moves only when the preferred Location is ready. During that
+time the binding is not `Ready`, so the join simply keeps waiting, within its
+total budget (`DefaultJoinBudget`, 200 seconds from the start). The placement
+list and the probes count against that budget: nothing is measured when less
+than 5 seconds are left, and the measurement and the patch are cut off at its
+end. A patch that fails leaves the binding at the generation it had, and the
+wait is for that generation.
+
 This is done when a device joins. Nothing measures in the background: a device
 that moves is served from the Location it was given until it joins again. The
 join does nothing new on the tunnel.

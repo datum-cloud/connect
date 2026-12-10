@@ -82,6 +82,11 @@ joins, not while it stays connected; run `datumctl connect join NETWORK` again
 after you move. A location is kept when it is nearly as fast as the best one,
 so small changes in timing do not move you.
 
+The platform does not always move you at once. It can wait up to a minute for
+the location you asked for to be ready to serve you before it falls back to
+another ready location, and join waits for the network to be ready in the
+meantime, so a join can take longer than usual.
+
 To measure, the daemon opens a TCP connection to each location's gateway
 address, a few times, and closes it at once. It sends no data and no
 credentials. The whole measurement takes at most about two seconds. If it
