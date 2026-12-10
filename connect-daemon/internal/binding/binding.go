@@ -26,6 +26,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"go.datum.net/connect-daemon/keytoken"
@@ -94,8 +95,9 @@ func (e *NotReadyError) Error() string {
 
 // AmbiguousGatewayError reports that the Connector has no binding for the
 // network and the project has more than one managed gateway that could serve
-// it, so nothing picks one. Creating a binding with an explicit gatewayRef
-// resolves it. It matches ErrBindingNotFound.
+// it, so nothing picks one. Joining with a chosen gateway, or a binding an
+// administrator creates with an explicit gatewayRef, resolves it. It matches
+// ErrBindingNotFound.
 type AmbiguousGatewayError struct {
 	// Network is the network that was asked for.
 	Network string
@@ -104,8 +106,8 @@ type AmbiguousGatewayError struct {
 }
 
 func (e *AmbiguousGatewayError) Error() string {
-	return fmt.Sprintf("binding: multiple managed ConnectGateways exist for network %q: %s; create a ConnectNetworkBinding with explicit gatewayRef, connectorRef and networkRef to choose one",
-		e.Network, strings.Join(e.Gateways, ", "))
+	return fmt.Sprintf("binding: more than one managed ConnectGateway can serve network %q: %s; choose one with `datumctl connect join %s --gateway GATEWAY`",
+		e.Network, strings.Join(e.Gateways, ", "), e.Network)
 }
 
 // Is makes the error match ErrBindingNotFound: there is no binding either way.
@@ -262,6 +264,11 @@ type Resolver struct {
 	// nudgeGap is the least time between two re-reads that Refresh asked for.
 	nudgeGap time.Duration
 	nudge    chan struct{}
+
+	// names maps a network to the name of the binding last found for it,
+	// which Resolve reads first. mu guards it.
+	mu    sync.Mutex
+	names map[string]string
 }
 
 // New returns a Resolver. It makes no request.
@@ -283,6 +290,7 @@ func New(cfg Config) (*Resolver, error) {
 		staleAfter: cfg.StaleAfter,
 		nudgeGap:   5 * time.Second,
 		nudge:      make(chan struct{}, 1),
+		names:      map[string]string{},
 	}
 	if r.log == nil {
 		r.log = slog.Default()
@@ -405,32 +413,35 @@ type advertisementList struct {
 }
 
 // Resolve reads the binding that attaches the Connector to network and
-// returns its Plan.
+// returns its Plan. The binding is the one whose connectorRef and
+// networkRef name them, whatever its name (see findBinding).
 //
 // The error matches ErrBindingNotFound when there is no binding, and is an
 // *AmbiguousGatewayError when in addition more than one managed gateway
 // could serve the network. It is a *NotReadyError when the control plane has
 // not made the binding Ready for its current generation. It matches
 // ErrNotOwned, ErrUnsupported or ErrInvalidStatus when the binding cannot be
-// used, and ErrRefused when the API refuses the credential. Any other error
-// is a failure to reach or read the API.
+// used, a *DuplicateBindingError among them, and ErrRefused when the API
+// refuses the credential. Any other error is a failure to reach or read the
+// API.
 func (r *Resolver) Resolve(ctx context.Context, network string) (Plan, error) {
 	if !validName(network) {
 		return Plan{}, errors.New("binding: the network name is not a valid resource name")
 	}
-	name := Name(network, r.connector)
-	var object bindingObject
-	found, err := r.api.get(ctx, resource("connectnetworkbindings", name), &object)
+	r.mu.Lock()
+	hint := r.names[network]
+	r.mu.Unlock()
+	found, ok, err := findBinding(ctx, r.api, r.connector, network, hint)
 	if err != nil {
 		return Plan{}, err
 	}
-	if !found {
-		return Plan{}, r.notFound(ctx, network, name)
+	if !ok {
+		return Plan{}, r.notFound(ctx, network, Name(network, r.connector))
 	}
-	if object.Spec.ConnectorRef != r.connector ||
-		(object.Spec.NetworkRef != "" && object.Spec.NetworkRef != network) {
-		return Plan{}, fmt.Errorf("%w: %s", ErrNotOwned, name)
-	}
+	r.mu.Lock()
+	r.names[network] = found.name
+	r.mu.Unlock()
+	name, object := found.name, found.object
 	if err := ready(name, object.Metadata.Generation, object.Status.Conditions); err != nil {
 		return Plan{}, err
 	}

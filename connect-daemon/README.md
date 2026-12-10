@@ -269,15 +269,25 @@ this device's public key.
 
 1. The project must have the `Network`, or the answer is
    `network_not_found`.
-2. The gateway is the project's one `ConnectGateway` with
-   `contractVersion: managed-network-v1` that serves the network, or the one
-   an existing binding names. With none or with several, the join fails and
-   names them.
-3. The Connector is created if it is missing, as on `up`.
-4. The binding `binding-…` (see `binding.Name`) is created with
-   `gatewayRef`, `connectorRef` and `networkRef`, or the existing one is
-   used when those match. A binding that names anything else is a conflict
-   and is not changed.
+2. The device's binding for the network is the one whose `connectorRef`
+   and `networkRef` name this Connector and the network, whatever its name,
+   so a binding an administrator created by hand is used. Two such bindings
+   are an error that names them. A binding of another Connector is never
+   used.
+3. Without a binding, the gateway is the one the join names with
+   `--gateway`, else the one saved for the network from an earlier join,
+   else the project's only `ConnectGateway` with
+   `contractVersion: managed-network-v1` that serves the network. With
+   several and no choice the join answers 409 `gateway_required`, naming
+   them and the flag; a `--gateway` that cannot serve the network answers
+   400 `gateway_not_found`. A saved gateway that no longer serves the
+   network is passed over. The gateway the binding names is saved in
+   `connectd.json` under `gateways`, also for a binding the upgrade from the
+   Rust daemon brought along, and outlives a leave.
+4. The Connector is created if it is missing, as on `up`, and a missing
+   binding is created as `binding-…` (see `binding.Name`) with `gatewayRef`,
+   `connectorRef` and `networkRef`. A `--gateway` other than the one an
+   existing binding names is a conflict, and nothing is changed.
 5. The join waits up to 4 minutes for the binding's `Ready` condition at its
    current generation. A binding whose `Accepted` condition is `False` for
    any reason but `ConnectorNotReady` fails at once with that reason.

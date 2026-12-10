@@ -374,8 +374,17 @@ func (h *handler) join(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	gateway, _, err := body.optional("gateway")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 	if !validNetwork(network) {
 		writeError(w, NewError(http.StatusBadRequest, "", "Invalid network name"))
+		return
+	}
+	if gateway != "" && !validNetwork(gateway) {
+		writeError(w, NewError(http.StatusBadRequest, CodeGatewayNotFound, "Invalid gateway name"))
 		return
 	}
 	unlock, err := h.lock(r.Context())
@@ -384,7 +393,7 @@ func (h *handler) join(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unlock()
-	result, err := h.backend.Join(r.Context(), project, network, interactive)
+	result, err := h.backend.Join(r.Context(), project, network, JoinOptions{Interactive: interactive, Gateway: gateway})
 	if err != nil {
 		writeError(w, err)
 		return
@@ -439,7 +448,12 @@ func (h *handler) setup(w http.ResponseWriter, r *http.Request, segment string) 
 	if !ok {
 		return
 	}
-	plan, err := h.backend.Setup(r.Context(), project, name)
+	gateway := r.URL.Query().Get("gateway")
+	if gateway != "" && !validNetwork(gateway) {
+		writeError(w, NewError(http.StatusBadRequest, CodeGatewayNotFound, "Invalid gateway name"))
+		return
+	}
+	plan, err := h.backend.Setup(r.Context(), project, name, gateway)
 	if err != nil {
 		writeError(w, err)
 		return

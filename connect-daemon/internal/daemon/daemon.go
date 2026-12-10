@@ -95,9 +95,9 @@ type ControlPlane interface {
 	// RefreshConnector waits until the existing Connector is Ready and
 	// does not create it.
 	RefreshConnector(ctx context.Context) (binding.ConnectorIdentity, error)
-	// EnsureBinding creates the network's binding when it does not exist
-	// and waits until it is Ready.
-	EnsureBinding(ctx context.Context, network string) (binding.Joined, error)
+	// EnsureBinding creates the network's binding when it does not exist,
+	// through the chosen gateway, and waits until it is Ready.
+	EnsureBinding(ctx context.Context, network string, choice binding.GatewayChoice) (binding.Joined, error)
 	// RemoveBinding deletes the network's binding and reports whether there
 	// was one.
 	RemoveBinding(ctx context.Context, network string) (bool, error)
@@ -761,15 +761,53 @@ func (d *Daemon) connected(id string) (connection, error) {
 // ensureBinding creates the network's binding when it does not exist and
 // waits until it is Ready, as the Rust daemon does before it reads a
 // managed network's plan.
-func (d *Daemon) ensureBinding(ctx context.Context, id, network string, c connection) error {
-	joined, err := c.control.EnsureBinding(ctx, network)
+//
+// A new binding attaches through gateway when it is set: the user chose it
+// for this join, and a gateway that cannot serve the network is an error.
+// Otherwise it attaches through the gateway saved for the network, when
+// that still serves it, or the project's only managed gateway for it. The
+// gateway the binding names is then saved, so a later join after a leave,
+// a restart or an upgrade uses it without asking again.
+func (d *Daemon) ensureBinding(ctx context.Context, id, network, gateway string, c connection) error {
+	choice := binding.GatewayChoice{Name: gateway, Explicit: gateway != ""}
+	if gateway == "" {
+		d.mu.Lock()
+		if saved := d.state.Projects[id]; saved != nil {
+			choice.Name = saved.Gateways[network]
+		}
+		d.mu.Unlock()
+	}
+	joined, err := c.control.EnsureBinding(ctx, network, choice)
 	if err != nil {
 		return controlError(id, network, c.connector, err)
 	}
 	if joined.Created {
 		d.log.Info("created the network's binding", "project", id, "network", network, "binding", joined.Binding, "gateway", joined.Gateway)
 	}
+	d.rememberGateway(id, network, joined.Gateway)
 	return nil
+}
+
+// rememberGateway saves the gateway the network's binding names, so that a
+// binding created for the network again uses it. A failure to save is
+// logged: the binding exists, and the next join saves it again.
+func (d *Daemon) rememberGateway(id, network, gateway string) {
+	if gateway == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	saved := d.saved(id)
+	if saved == nil || saved.Gateways[network] == gateway {
+		return
+	}
+	if saved.Gateways == nil {
+		saved.Gateways = map[string]string{}
+	}
+	saved.Gateways[network] = gateway
+	if err := d.commit(id, saved); err != nil {
+		d.log.Warn("could not save the network's gateway", "project", id, "network", network, "gateway", gateway, "err", err)
+	}
 }
 
 // Setup reports what joining the network installs and what approval the
@@ -781,12 +819,12 @@ func (d *Daemon) ensureBinding(ctx context.Context, id, network string, c connec
 // Like the Rust daemon's setup, it first makes sure the network's binding
 // exists and is Ready, because the plan is read from the binding's status.
 // It changes nothing on the host.
-func (d *Daemon) Setup(ctx context.Context, id, network string) (localapi.SetupPlan, error) {
+func (d *Daemon) Setup(ctx context.Context, id, network, gateway string) (localapi.SetupPlan, error) {
 	c, err := d.connected(id)
 	if err != nil {
 		return localapi.SetupPlan{}, err
 	}
-	if err := d.ensureBinding(ctx, id, network, c); err != nil {
+	if err := d.ensureBinding(ctx, id, network, gateway, c); err != nil {
 		return localapi.SetupPlan{}, err
 	}
 	plan, err := c.resolver.Resolve(ctx, network)
@@ -808,7 +846,8 @@ func (d *Daemon) Setup(ctx context.Context, id, network string) (localapi.SetupP
 // waits for it to come up. An attachment that fails its first attempt is
 // taken back, intent included, and Join returns why. One that is still
 // connecting after Options.JoinWait is left running and reported as it is.
-func (d *Daemon) Join(ctx context.Context, id, network string, interactive bool) (localapi.Network, error) {
+func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.JoinOptions) (localapi.Network, error) {
+	interactive := options.Interactive
 	d.mutation.Lock()
 	defer d.mutation.Unlock()
 	c, err := d.connected(id)
@@ -822,7 +861,7 @@ func (d *Daemon) Join(ctx context.Context, id, network string, interactive bool)
 		return running.status(), nil
 	}
 
-	if err := d.ensureBinding(ctx, id, network, c); err != nil {
+	if err := d.ensureBinding(ctx, id, network, options.Gateway, c); err != nil {
 		return localapi.Network{}, err
 	}
 	plan, err := c.resolver.Resolve(ctx, network)

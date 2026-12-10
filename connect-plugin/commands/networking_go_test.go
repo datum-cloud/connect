@@ -197,3 +197,61 @@ func TestGoDaemonScriptedJoinPrintsTheCommand(t *testing.T) {
 		t.Errorf("an uninstalled helper was taken as current: %v", run.manualArgs)
 	}
 }
+
+// --gateway goes to the daemon with the join and with the setup plan, and a
+// join that needs a gateway chosen shows the daemon's list and the flag.
+func TestJoinSendsTheChosenGateway(t *testing.T) {
+	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
+	previousGuided := guidedSetupEnabled
+	t.Cleanup(func() { guidedSetupEnabled = previousGuided })
+	guidedSetupEnabled = func(*cobra.Command, *options) bool { return false }
+	var bodies []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/health":
+			io.WriteString(w, `{"status":"ok"}`)
+		case "/v1/status":
+			io.WriteString(w, `{"running":true}`)
+		case "/v1/networks":
+			data, _ := io.ReadAll(r.Body)
+			bodies = append(bodies, string(data))
+			if !strings.Contains(string(data), `"gateway"`) {
+				w.WriteHeader(http.StatusConflict)
+				io.WriteString(w, `{"code":"gateway_required","error":"more than one managed ConnectGateway can serve network \"vpc\": gw-a, gw-b; choose one with `+"`datumctl connect join vpc --gateway GATEWAY`"+`"}`)
+				return
+			}
+			io.WriteString(w, `{"network":"vpc","running":true,"connected":true}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	run := func(args ...string) error {
+		cmd := newJoin(&options{baseURL: server.URL, timeout: time.Second})
+		cmd.Flags().String("project", "demo", "")
+		cmd.Flags().String("output", "json", "")
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(append([]string{"vpc", "--wait-timeout", "0"}, args...))
+		return cmd.Execute()
+	}
+	err := run()
+	if err == nil || !strings.Contains(err.Error(), "gw-a, gw-b") || !strings.Contains(err.Error(), "--gateway") ||
+		!strings.Contains(err.Error(), "datumctl get connectgateways") {
+		t.Errorf("join without a gateway: %v", err)
+	}
+	if err := run("--gateway", "gw-b"); err != nil {
+		t.Fatal(err)
+	}
+	if last := bodies[len(bodies)-1]; !strings.Contains(last, `"gateway":"gw-b"`) {
+		t.Errorf("join body %s", last)
+	}
+	if got := setupPath("vpc", "gw-b"); got != "/v1/networks/vpc/setup?gateway=gw-b" {
+		t.Errorf("setupPath = %q", got)
+	}
+	if got := setupPath("vpc", ""); got != "/v1/networks/vpc/setup" {
+		t.Errorf("setupPath without a gateway = %q", got)
+	}
+}

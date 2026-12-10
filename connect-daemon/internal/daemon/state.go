@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -69,6 +70,10 @@ type projectState struct {
 	Session *sessionState `json:"session,omitempty"`
 	// Networks are the joined networks, sorted.
 	Networks []string `json:"networks"`
+	// Gateways maps a network to the ConnectGateway its binding last named.
+	// It outlives a leave, so that joining again creates the binding
+	// through the same gateway without asking.
+	Gateways map[string]string `json:"gateways,omitempty"`
 }
 
 // sessionState is a datumctl login session reference.
@@ -81,6 +86,7 @@ type sessionState struct {
 func (p *projectState) clone() *projectState {
 	c := *p
 	c.Networks = slices.Clone(p.Networks)
+	c.Gateways = maps.Clone(p.Gateways)
 	if p.Session != nil {
 		session := *p.Session
 		c.Session = &session

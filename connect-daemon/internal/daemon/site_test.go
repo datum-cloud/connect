@@ -128,7 +128,7 @@ func TestSiteFailureLeavesTheAttachmentUp(t *testing.T) {
 	e.helper.approve(approval)
 
 	// An interactive join asks for the site approval first.
-	if _, err := e.d.Join(context.Background(), testProject, "net-a", true); apiCode(err) != localapi.CodeNetworkSetupRequired {
+	if _, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{Interactive: true}); apiCode(err) != localapi.CodeNetworkSetupRequired {
 		t.Fatalf("interactive join without the site approval: %v", err)
 	}
 	joined := e.join("net-a")
@@ -266,7 +266,7 @@ func TestSiteSetupPlan(t *testing.T) {
 	iface := InterfaceName(testProject, "net-a")
 	siteName := "ds" + strings.TrimPrefix(iface, "dc")
 
-	got, err := e.d.Setup(ctx, testProject, "net-a")
+	got, err := e.d.Setup(ctx, testProject, "net-a", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,7 +300,7 @@ func TestSiteSetupPlan(t *testing.T) {
 	without := approved.Networks[0]
 	without.Site = nil
 	e.helper.approve(without)
-	if got, err := e.d.Setup(ctx, testProject, "net-a"); err != nil || got.ApprovalAction != localapi.ActionReplace ||
+	if got, err := e.d.Setup(ctx, testProject, "net-a", ""); err != nil || got.ApprovalAction != localapi.ActionReplace ||
 		!slices.Equal(got.ApprovalChanges, []string{"site routing"}) {
 		t.Errorf("without site routing: %q %q %v", got.ApprovalAction, got.ApprovalChanges, err)
 	}
@@ -309,7 +309,7 @@ func TestSiteSetupPlan(t *testing.T) {
 	wider.Site = &helper.SiteApproval{Interface: siteName, LocalNetworks: prefixes("192.168.0.0/16"),
 		RemoteNetworks: prefixes("10.0.0.0/8"), MTU: 1260}
 	e.helper.approve(wider)
-	if got, err := e.d.Setup(ctx, testProject, "net-a"); err != nil || got.ApprovalAction != localapi.ActionUnchanged {
+	if got, err := e.d.Setup(ctx, testProject, "net-a", ""); err != nil || got.ApprovalAction != localapi.ActionUnchanged {
 		t.Errorf("wider site routing: %q %q %v", got.ApprovalAction, got.ApprovalChanges, err)
 	}
 }
@@ -318,7 +318,7 @@ func TestSiteSetupPlanForTheLANAlone(t *testing.T) {
 	e := newSiteEnv(t, siteLAN, nil)
 	e.up()
 	e.resolver.set(testPlan("net-a", 1))
-	got, err := e.d.Setup(context.Background(), testProject, "net-a")
+	got, err := e.d.Setup(context.Background(), testProject, "net-a", "")
 	if err != nil {
 		t.Fatal(err)
 	}

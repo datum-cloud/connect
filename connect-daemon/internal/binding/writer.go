@@ -310,15 +310,21 @@ func (w *Writer) connectorClass(ctx context.Context) (string, error) {
 //
 //  1. The project must have the Network, or the error matches
 //     ErrNetworkNotFound.
-//  2. The gateway is the one ConnectGateway of contract managed-network-v1
-//     that serves the network, or the one an existing binding already
-//     names. More than one is an *AmbiguousGatewayError, none an
-//     *UnavailableError.
-//  3. The Connector is created if it does not exist, as EnsureConnector does:
+//  2. The Connector's binding for the network is looked for by its
+//     connectorRef and networkRef, whatever its name (see findBinding). One
+//     that exists keeps the gateway it names; a choice marked Explicit of
+//     another gateway is a *GatewayConflictError.
+//  3. Otherwise the gateway is the chosen one, which must be a ConnectGateway
+//     of contract managed-network-v1 that serves the network (else a
+//     *GatewayNotFoundError when Explicit), or the project's only such
+//     gateway. With several and no usable choice the error is an
+//     *AmbiguousGatewayError naming them; with none an *UnavailableError.
+//  4. The Connector is created if it does not exist, as EnsureConnector does:
 //     a gateway that starts on demand waits for a Ready Connector.
-//  4. The binding is created, or the existing one is used when it names this
-//     Connector, network and gateway. Any other is an *OwnershipError.
-//  5. It waits for the binding's Ready condition at its current generation.
+//  5. The binding is created under the name Name gives, unless it exists.
+//     One that names another Connector, network or gateway is an
+//     *OwnershipError.
+//  6. It waits for the binding's Ready condition at its current generation.
 //     A binding whose Accepted condition is False for a reason other than
 //     ConnectorNotReady, or one not Ready in time, is an *UnavailableError.
 //
@@ -326,9 +332,12 @@ func (w *Writer) connectorClass(ctx context.Context) (string, error) {
 // a legacy-v1 gateway in the nearest location when the project has no
 // managed one; the controller publishes no transport for a binding to such a
 // gateway, so this daemon could not attach through it.
-func (w *Writer) EnsureBinding(ctx context.Context, network string) (Joined, error) {
+func (w *Writer) EnsureBinding(ctx context.Context, network string, choice GatewayChoice) (Joined, error) {
 	if !validName(network) {
 		return Joined{}, errors.New("binding: the network name is not a valid resource name")
+	}
+	if choice.Name != "" && !validName(choice.Name) {
+		return Joined{}, &GatewayNotFoundError{Network: network, Gateway: choice.Name}
 	}
 	var gateways gatewayList
 	if _, err := w.api.get(ctx, resource("connectgateways", ""), &gateways); err != nil {
@@ -345,54 +354,76 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string) (Joined, err
 		return Joined{}, fmt.Errorf("%w: %s", ErrNetworkNotFound, network)
 	}
 	var managed []gatewayItem
+	var candidates []string
 	for _, gateway := range gateways.Items {
 		if gateway.Spec.ContractVersion == managedContract &&
 			(gateway.Spec.NetworkRef == "" || gateway.Spec.NetworkRef == network) {
 			managed = append(managed, gateway)
+			candidates = append(candidates, gateway.Metadata.Name)
 		}
+	}
+	slices.Sort(candidates)
+	byName := func(name string) (gatewayItem, bool) {
+		i := slices.IndexFunc(managed, func(g gatewayItem) bool { return g.Metadata.Name == name })
+		if i < 0 {
+			return gatewayItem{}, false
+		}
+		return managed[i], true
+	}
+
+	existing, exists, err := findBinding(ctx, w.api, w.connector, network, "")
+	var duplicate *DuplicateBindingError
+	switch {
+	case errors.As(err, &duplicate):
+		return Joined{}, err
+	case errors.Is(err, ErrNotOwned):
+		return Joined{}, &OwnershipError{Resource: "connectnetworkbindings/" + Name(network, w.connector), Reason: "the existing binding belongs to another Connector or network"}
+	case err != nil:
+		return Joined{}, err
 	}
 	name := Name(network, w.connector)
-	path := resource("connectnetworkbindings", name)
-	// With several gateways, a binding that exists already chose one.
-	if len(gateways.Items) > 1 && len(managed) > 0 {
-		var existing bindingObject
-		found, err := w.api.get(ctx, path, &existing)
-		if err != nil {
-			return Joined{}, err
+	var gateway gatewayItem
+	if exists {
+		// A binding that exists already chose its gateway.
+		name = existing.name
+		ref := existing.object.Spec.GatewayRef
+		if choice.Explicit && choice.Name != ref {
+			return Joined{}, &GatewayConflictError{Network: network, Binding: name, Gateway: ref, Chosen: choice.Name}
 		}
-		if found {
-			if existing.Spec.ConnectorRef != w.connector ||
-				(existing.Spec.NetworkRef != "" && existing.Spec.NetworkRef != network) {
-				return Joined{}, &OwnershipError{Resource: "connectnetworkbindings/" + name, Reason: "the existing binding belongs to another Connector or network"}
-			}
-			managed = slices.DeleteFunc(managed, func(g gatewayItem) bool { return g.Metadata.Name != existing.Spec.GatewayRef })
-			if len(managed) == 0 {
-				for _, gateway := range gateways.Items {
-					if gateway.Metadata.Name == existing.Spec.GatewayRef && gateway.Spec.ContractVersion != managedContract && gateway.Spec.NetworkRef == network {
-						return Joined{}, &UnavailableError{Message: fmt.Sprintf(
-							"ConnectNetworkBinding %s attaches through ConnectGateway %s, which is not a managed-network-v1 gateway; this daemon joins only through managed gateways. Run `datumctl connect leave %s`, then join again",
-							name, gateway.Metadata.Name, network)}
-					}
+		var ok bool
+		if gateway, ok = byName(ref); !ok {
+			for _, g := range gateways.Items {
+				if g.Metadata.Name == ref && g.Spec.ContractVersion != managedContract && g.Spec.NetworkRef == network {
+					return Joined{}, &UnavailableError{Message: fmt.Sprintf(
+						"ConnectNetworkBinding %s attaches through ConnectGateway %s, which is not a managed-network-v1 gateway; this daemon joins only through managed gateways. Run `datumctl connect leave %s`, then join again",
+						name, g.Metadata.Name, network)}
 				}
-				return Joined{}, &OwnershipError{Resource: "connectnetworkbindings/" + name, Reason: "the existing binding references an unavailable or incompatible gateway"}
+			}
+			return Joined{}, &OwnershipError{Resource: "connectnetworkbindings/" + name, Reason: "the existing binding references an unavailable or incompatible gateway"}
+		}
+	} else {
+		chosen := false
+		if choice.Name != "" {
+			if gateway, chosen = byName(choice.Name); !chosen {
+				if choice.Explicit {
+					return Joined{}, &GatewayNotFoundError{Network: network, Gateway: choice.Name, Candidates: candidates}
+				}
+				w.log.Info("the gateway saved for the network no longer serves it; choosing again", "network", network, "gateway", choice.Name)
+			}
+		}
+		if !chosen {
+			switch len(managed) {
+			case 0:
+				return Joined{}, &UnavailableError{Message: fmt.Sprintf(
+					"the project has no managed ConnectGateway (contract managed-network-v1) for network %q; ask an administrator to create one. This daemon does not create gateways",
+					network)}
+			case 1:
+				gateway = managed[0]
+			default:
+				return Joined{}, &AmbiguousGatewayError{Network: network, Gateways: candidates}
 			}
 		}
 	}
-	switch len(managed) {
-	case 0:
-		return Joined{}, &UnavailableError{Message: fmt.Sprintf(
-			"the project has no managed ConnectGateway (contract managed-network-v1) for network %q; ask an administrator to create one. This daemon does not create gateways",
-			network)}
-	case 1:
-	default:
-		names := make([]string, 0, len(managed))
-		for _, gateway := range managed {
-			names = append(names, gateway.Metadata.Name)
-		}
-		slices.Sort(names)
-		return Joined{}, &AmbiguousGatewayError{Network: network, Gateways: names}
-	}
-	gateway := managed[0]
 	w.log.Info("selected project ConnectGateway", "network", network, "gateway", gateway.Metadata.Name, "location", "controller-selected", "stage", "gateway_selected")
 
 	// Register the Connector before its binding: a gateway that starts on
@@ -409,6 +440,7 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string) (Joined, err
 		}
 		return nil
 	}
+	path := resource("connectnetworkbindings", name)
 	var b bindingObject
 	found, err = w.api.get(ctx, path, &b)
 	if err != nil {
@@ -483,8 +515,9 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string) (Joined, err
 	}
 }
 
-// RemoveBinding deletes the binding that attaches the Connector to network.
-// It reports false when there is none. A binding of another Connector is an
+// RemoveBinding deletes the binding that attaches the Connector to network,
+// found by its connectorRef and networkRef whatever its name (see
+// findBinding). It reports false when there is none. A binding of another Connector is an
 // *OwnershipError and is left alone. The delete is preconditioned on the UID
 // and resourceVersion just read, so an object replaced or changed in between
 // is not deleted: the error then matches ErrBindingChanged. A binding that is
@@ -493,16 +526,18 @@ func (w *Writer) RemoveBinding(ctx context.Context, network string) (bool, error
 	if !validName(network) {
 		return false, errors.New("binding: the network name is not a valid resource name")
 	}
-	name := Name(network, w.connector)
-	path := resource("connectnetworkbindings", name)
-	var b bindingObject
-	found, err := w.api.get(ctx, path, &b)
-	if err != nil || !found {
+	existing, found, err := findBinding(ctx, w.api, w.connector, network, "")
+	var duplicate *DuplicateBindingError
+	switch {
+	case errors.As(err, &duplicate):
+		return false, err
+	case errors.Is(err, ErrNotOwned):
+		return false, &OwnershipError{Resource: "connectnetworkbindings/" + Name(network, w.connector), Reason: "it belongs to another Connector"}
+	case err != nil || !found:
 		return false, err
 	}
-	if b.Spec.ConnectorRef != w.connector {
-		return false, &OwnershipError{Resource: "connectnetworkbindings/" + name, Reason: "it belongs to another Connector"}
-	}
+	name, b := existing.name, existing.object
+	path := resource("connectnetworkbindings", name)
 	if b.Metadata.UID == "" || b.Metadata.ResourceVersion == "" {
 		return false, fmt.Errorf("%w: the ConnectNetworkBinding %s has no uid or resourceVersion", ErrInvalidStatus, name)
 	}

@@ -318,7 +318,7 @@ func resolveError(project, network, connector string, err error) error {
 	var ambiguous *binding.AmbiguousGatewayError
 	switch {
 	case errors.As(err, &ambiguous):
-		return localapi.NewError(http.StatusNotImplemented, "", strings.TrimPrefix(ambiguous.Error(), "binding: "))
+		return localapi.NewError(http.StatusConflict, localapi.CodeGatewayRequired, strings.TrimPrefix(ambiguous.Error(), "binding: "))
 	case errors.Is(err, binding.ErrBindingNotFound):
 		// The binding was made Ready a moment ago, so it was deleted since.
 		return localapi.NewError(http.StatusNotFound, localapi.CodeNetworkNotFound,
@@ -357,13 +357,19 @@ func upError(project, connector string, enrolled bool, err error) error {
 // (cloud_error in connect-lib/daemon/src/runtime.rs): 403 quota_exceeded for
 // a quota denial, 404 network_not_found for a missing Network, 409 for an
 // object that is not this device's, 501 for a project that cannot serve the
-// request as it is set up, and 502 for any other refusal or failure.
+// request as it is set up, and 502 for any other refusal or failure. Unlike
+// the Rust daemon's 501, a network that several managed gateways could serve
+// is 409 gateway_required, and a chosen gateway that cannot serve it 400
+// gateway_not_found: the user can resolve both with --gateway.
 func controlError(project, network, connector string, err error) error {
 	var (
 		quota       *binding.QuotaError
 		owned       *binding.OwnershipError
 		unavailable *binding.UnavailableError
 		ambiguous   *binding.AmbiguousGatewayError
+		missing     *binding.GatewayNotFoundError
+		conflict    *binding.GatewayConflictError
+		duplicate   *binding.DuplicateBindingError
 		invalid     *binding.ValidationError
 		api         *binding.APIError
 	)
@@ -376,7 +382,13 @@ func controlError(project, network, connector string, err error) error {
 	case errors.As(err, &owned):
 		return localapi.NewError(http.StatusConflict, "", strings.TrimPrefix(owned.Error(), "binding: "))
 	case errors.As(err, &ambiguous):
-		return localapi.NewError(http.StatusNotImplemented, "", strings.TrimPrefix(ambiguous.Error(), "binding: "))
+		// The user chooses: a conflict the plugin shows with the flag that
+		// resolves it, not a limit of the daemon.
+		return localapi.NewError(http.StatusConflict, localapi.CodeGatewayRequired, strings.TrimPrefix(ambiguous.Error(), "binding: "))
+	case errors.As(err, &missing):
+		return localapi.NewError(http.StatusBadRequest, localapi.CodeGatewayNotFound, strings.TrimPrefix(missing.Error(), "binding: "))
+	case errors.As(err, &conflict), errors.As(err, &duplicate):
+		return localapi.NewError(http.StatusConflict, "", strings.TrimPrefix(err.Error(), "binding: "))
 	case errors.As(err, &unavailable):
 		return localapi.NewError(http.StatusNotImplemented, "", unavailable.Message)
 	case errors.Is(err, binding.ErrBindingChanged):

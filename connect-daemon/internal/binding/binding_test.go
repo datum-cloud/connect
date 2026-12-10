@@ -291,6 +291,53 @@ func TestResolve(t *testing.T) {
 	}
 }
 
+// A binding an administrator created under another name is the
+// Connector's binding when its connectorRef and networkRef say so. One of
+// another Connector never is, and two of this one are refused by name.
+func TestResolveFindsTheBindingByItsFields(t *testing.T) {
+	renamed := func(name, connector string) object {
+		return readyBinding(func(b object) {
+			b["metadata"].(object)["name"] = name
+			b["spec"].(object)["connectorRef"] = connector
+		})
+	}
+	t.Run("another name", func(t *testing.T) {
+		api, server := newFakeAPI(t)
+		api.set("connectnetworkbindings", object{"items": []any{renamed("chosen-by-admin", testConnector), renamed("routers", "router")}})
+		api.set("connectnetworkbindings/chosen-by-admin", renamed("chosen-by-admin", testConnector))
+		resolver := newResolver(t, server, &fakeTokens{tokens: []string{"token-1"}}, nil)
+		plan, err := resolver.Resolve(t.Context(), testNetwork)
+		if err != nil || plan.Binding != "chosen-by-admin" || plan.Gateway != "gw-1" {
+			t.Fatalf("Resolve = %+v, %v", plan, err)
+		}
+		// The next read goes to the name found, without a list.
+		before := api.requestCount()
+		if _, err := resolver.Resolve(t.Context(), testNetwork); err != nil {
+			t.Fatal(err)
+		}
+		if got := api.requests[before:]; len(got) != 1 || got[0] != "GET "+connectBase+"connectnetworkbindings/chosen-by-admin" {
+			t.Errorf("second Resolve asked %q", got)
+		}
+	})
+	t.Run("another Connector's under another name", func(t *testing.T) {
+		api, server := newFakeAPI(t)
+		api.set("connectnetworkbindings", object{"items": []any{renamed("routers", "router")}})
+		_, err := newResolver(t, server, &fakeTokens{tokens: []string{"token-1"}}, nil).Resolve(t.Context(), testNetwork)
+		if !errors.Is(err, ErrBindingNotFound) {
+			t.Errorf("Resolve = %v, want no binding", err)
+		}
+	})
+	t.Run("two of this Connector", func(t *testing.T) {
+		api, server := newFakeAPI(t)
+		api.set("connectnetworkbindings", object{"items": []any{renamed("b-two", testConnector), renamed("a-one", testConnector)}})
+		_, err := newResolver(t, server, &fakeTokens{tokens: []string{"token-1"}}, nil).Resolve(t.Context(), testNetwork)
+		var duplicate *DuplicateBindingError
+		if !errors.As(err, &duplicate) || !errors.Is(err, ErrNotOwned) || strings.Join(duplicate.Bindings, ",") != "a-one,b-two" {
+			t.Errorf("Resolve = %v", err)
+		}
+	})
+}
+
 func TestResolveDNS(t *testing.T) {
 	intent := func(binding object) object { return networkPlan(binding)["resolverIntent"].(object) }
 	tests := []struct {

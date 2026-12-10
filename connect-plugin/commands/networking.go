@@ -258,12 +258,12 @@ func writeGoNetworkApproval(out io.Writer, plan networkPlan, doc daemonservice.G
 // scriptedSetupError is what a join that may not prompt says when the Go
 // daemon's helper needs an approval: the exact command an administrator
 // runs, when there is one, or how to get one.
-func scriptedSetupError(cmd *cobra.Command, opts *options, client *connectapi.Client, project, network, executable string, replaceApproval bool) error {
+func scriptedSetupError(cmd *cobra.Command, opts *options, client *connectapi.Client, project, network, gateway, executable string, replaceApproval bool) error {
 	refused := fmt.Errorf("networking needs local administrator approval. Run this join interactively on the daemon's device; scripts and remote API clients never elevate")
 	if !localDaemonURL(opts.baseURL) || os.Geteuid() <= 0 {
 		return refused
 	}
-	data, err := client.Request(cmd.Context(), http.MethodPost, "/v1/networks/"+url.PathEscape(network)+"/setup", project, nil)
+	data, err := client.Request(cmd.Context(), http.MethodPost, setupPath(network, gateway), project, nil)
 	if err != nil {
 		return refused
 	}
@@ -280,6 +280,16 @@ func scriptedSetupError(cmd *cobra.Command, opts *options, client *connectapi.Cl
 		return fmt.Errorf("networking for %s needs administrator approval on this device, and this join may not prompt, so nothing was changed.\nRun `datumctl connect join %s` once in a terminal on this device: it installs the network helper and asks for the administrator password once. Or rerun this join with --helper-executable PATH to print the exact command", network, network)
 	}
 	return fmt.Errorf("networking for %s needs administrator approval on this device, and this join may not prompt, so nothing was changed.\nReview what it approves, then run as an administrator and retry the join:\n\n%s", network, command)
+}
+
+// setupPath is the daemon's setup plan endpoint for network, asking for a
+// binding through gateway when one is chosen.
+func setupPath(network, gateway string) string {
+	path := "/v1/networks/" + url.PathEscape(network) + "/setup"
+	if gateway != "" {
+		path += "?gateway=" + url.QueryEscape(gateway)
+	}
+	return path
 }
 
 func writeApprovalChange(out io.Writer, plan networkPlan) {
@@ -442,12 +452,12 @@ func hasSubnetRoutes(network networkDisplay) bool {
 }
 
 func newJoin(opts *options) *cobra.Command {
-	var peer, executable string
+	var peer, executable, gateway string
 	var tcp, udp []string
 	var routes, advertise []string
 	var ping, upgrade, replaceApproval, wait, noWait bool
 	var waitTimeout time.Duration
-	cmd := &cobra.Command{Use: "join NETWORK", Short: "Join a VPC gateway or direct Connector", Long: "Join NETWORK, a project network this device's Connector already has a ConnectNetworkBinding for. The daemon reads the binding and attaches through the gateway it names; it creates no gateway or binding.\n\nThe first join asks for one-time administrator approval of a networking policy for your user. Later joins of networks inside that policy do not prompt. A network outside the policy, or one that makes this device a site router for its LAN, asks for an approval of its own. Site routing is never covered by the policy.\n\nJoined networks reconnect when the daemon or project resumes. Scripts never prompt or elevate: when an approval is needed, they print the exact command for an administrator to run.\n\n--peer and the traffic flags set up a direct Connector attachment, which needs a daemon that supports direct peers.", Example: "  datumctl connect join staging-vpc\n  datumctl connect join friend --peer laptop --allow-tcp 22", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: "join NETWORK", Short: "Join a VPC gateway or direct Connector", Long: "Join NETWORK, a project network. The daemon uses this device's ConnectNetworkBinding for the network, whatever its name, or creates one through the project's managed gateway, and attaches through the gateway the binding names; it creates no gateway. When more than one managed gateway can serve the network, choose one with --gateway; the daemon remembers the choice for later joins of the network.\n\nThe first join asks for one-time administrator approval of a networking policy for your user. Later joins of networks inside that policy do not prompt. A network outside the policy, or one that makes this device a site router for its LAN, asks for an approval of its own. Site routing is never covered by the policy.\n\nJoined networks reconnect when the daemon or project resumes. Scripts never prompt or elevate: when an approval is needed, they print the exact command for an administrator to run.\n\n--peer and the traffic flags set up a direct Connector attachment, which needs a daemon that supports direct peers.", Example: "  datumctl connect join staging-vpc\n  datumctl connect join staging-vpc --gateway GATEWAY\n  datumctl connect join friend --peer laptop --allow-tcp 22", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if wait && noWait {
 			return fmt.Errorf("choose either --wait or --no-wait")
 		}
@@ -483,6 +493,9 @@ func newJoin(opts *options) *cobra.Command {
 		}
 		if ping {
 			rules = append(rules, networkRule{Protocol: "icmp_echo"})
+		}
+		if gateway != "" && peer != "" {
+			return fmt.Errorf("--gateway chooses a managed VPC gateway; it cannot be combined with --peer")
 		}
 		if peer != "" && len(rules) == 0 {
 			return fmt.Errorf("choose permitted traffic with --allow-tcp PORT, --allow-udp PORT, or --allow-ping; IP access is not granted implicitly")
@@ -523,7 +536,11 @@ func newJoin(opts *options) *cobra.Command {
 		join := func() (json.RawMessage, error) {
 			// An interactive join is told about an approval the daemon would
 			// otherwise do without, such as a site router's.
-			return client.Request(cmd.Context(), http.MethodPost, "/v1/networks", project, map[string]any{"network": args[0], "interactive": guidedSetupEnabled(cmd, opts)})
+			body := map[string]any{"network": args[0], "interactive": guidedSetupEnabled(cmd, opts)}
+			if gateway != "" {
+				body["gateway"] = gateway
+			}
+			return client.Request(cmd.Context(), http.MethodPost, "/v1/networks", project, body)
 		}
 		var result json.RawMessage
 		if !upgrade {
@@ -533,9 +550,9 @@ func newJoin(opts *options) *cobra.Command {
 		needsSetup := errors.As(err, &apiError) && apiError.Code == "network_setup_required"
 		if upgrade || needsSetup {
 			if !guidedSetupEnabled(cmd, opts) {
-				return scriptedSetupError(cmd, opts, client, project, args[0], executable, replaceApproval)
+				return scriptedSetupError(cmd, opts, client, project, args[0], gateway, executable, replaceApproval)
 			}
-			data, planErr := client.Request(cmd.Context(), http.MethodPost, "/v1/networks/"+url.PathEscape(args[0])+"/setup", project, nil)
+			data, planErr := client.Request(cmd.Context(), http.MethodPost, setupPath(args[0], gateway), project, nil)
 			if planErr != nil {
 				return friendlyError(cmd, opts, project, planErr)
 			}
@@ -628,6 +645,7 @@ func newJoin(opts *options) *cobra.Command {
 	cmd.Flags().StringSliceVar(&udp, "allow-udp", nil, "Approved destination UDP ports (subnet mode: client to subnet; host mode: both directions)")
 	cmd.Flags().BoolVar(&ping, "allow-ping", false, "Permit ping (subnet mode: client to subnet; host mode: both directions)")
 	cmd.Flags().StringVar(&executable, "helper-executable", "", "Explicit local helper build instead of downloading this plugin's release")
+	cmd.Flags().StringVar(&gateway, "gateway", "", "Managed ConnectGateway to join through when more than one can serve the network; the daemon remembers it for later joins")
 	cmd.Flags().BoolVar(&upgrade, "upgrade-helper", false, "Approve matching-helper upgrade; active IP attachments disconnect")
 	cmd.Flags().BoolVar(&replaceApproval, "replace-helper-approval", false, "Replace a changed administrator approval for this network; active IP attachments disconnect")
 	cmd.Flags().BoolVar(&wait, "wait", false, "Wait for the peer to connect after joining")

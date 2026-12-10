@@ -48,6 +48,13 @@ const (
 	// CodeNotSupported is the code of an endpoint this daemon does not
 	// implement. The Rust daemon has no such code.
 	CodeNotSupported = "not_supported"
+	// CodeGatewayRequired is the code of a join that more than one managed
+	// gateway could serve: the message names them and the --gateway flag
+	// that chooses one. The Rust daemon has no such code.
+	CodeGatewayRequired = "gateway_required"
+	// CodeGatewayNotFound is the code of a join whose chosen gateway cannot
+	// serve the network. The message names the ones that can.
+	CodeGatewayNotFound = "gateway_not_found"
 )
 
 // States a network reports in its "state" field. The plugin words its status
@@ -94,15 +101,27 @@ type Backend interface {
 	// the privileged helper still has to be told to approve. Like Join it
 	// creates the network's binding when there is none; it changes nothing
 	// on the host.
-	Setup(ctx context.Context, project, network string) (SetupPlan, error)
+	// Gateway is the ConnectGateway a binding the call creates attaches
+	// through, or empty to use the one saved or the only one.
+	Setup(ctx context.Context, project, network, gateway string) (SetupPlan, error)
 	// Join creates the network's binding when there is none, waits until it
 	// is Ready and attaches the device to the network. When the helper has
-	// not approved the attachment, it returns SetupRequired. Interactive is
-	// true when the caller can walk an administrator through an approval.
-	Join(ctx context.Context, project, network string, interactive bool) (Network, error)
+	// not approved the attachment, it returns SetupRequired.
+	Join(ctx context.Context, project, network string, options JoinOptions) (Network, error)
 	// Leave detaches the device, clears the saved intent to attach and
 	// deletes the network's binding.
 	Leave(ctx context.Context, project, network string) (LeaveResult, error)
+}
+
+// JoinOptions are the choices of a join besides the network.
+type JoinOptions struct {
+	// Interactive is true when the caller can walk an administrator through
+	// an approval.
+	Interactive bool
+	// Gateway is the ConnectGateway to attach through when the join creates
+	// the network's binding, or empty to use the one saved for the network
+	// or the project's only managed gateway for it.
+	Gateway string
 }
 
 // Error is a failure with a place in the wire contract.

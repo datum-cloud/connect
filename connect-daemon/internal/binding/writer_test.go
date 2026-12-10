@@ -515,7 +515,7 @@ func TestEnsureBinding(t *testing.T) {
 			}
 		}
 		w := newWriter(t, server, func(c *WriterConfig) { c.BindingTimeout = 5 * time.Second })
-		joined, err := w.EnsureBinding(ctx, writerNetwork)
+		joined, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -535,7 +535,7 @@ func TestEnsureBinding(t *testing.T) {
 		}
 
 		// Running it again is a no-op.
-		again, err := w.EnsureBinding(ctx, writerNetwork)
+		again, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
 		if err != nil || again.Created || again.Gateway != "gw-managed" || len(f.writes()) != 2 {
 			t.Errorf("second EnsureBinding: %+v, %v, writes %q", again, err, f.writes())
 		}
@@ -548,7 +548,7 @@ func TestEnsureBinding(t *testing.T) {
 		f.put(connectorsPath+"/"+writerConnector, ownConnector())
 		f.put(bindingsPath+"/"+bindingName(), object{"metadata": object{"name": bindingName()},
 			"spec": object{"gatewayRef": "gw-second", "connectorRef": writerConnector, "networkRef": writerNetwork}})
-		joined, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork)
+		joined, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork, GatewayChoice{})
 		if err != nil || joined.Gateway != "gw-second" || joined.Created || len(f.writes()) != 0 {
 			t.Errorf("EnsureBinding: %+v, %v, writes %q", joined, err, f.writes())
 		}
@@ -586,7 +586,7 @@ func TestEnsureBinding(t *testing.T) {
 					"spec": object{"gatewayRef": "gw-elsewhere", "connectorRef": writerConnector, "networkRef": writerNetwork}})
 			}, func(err error) bool {
 				var owned *OwnershipError
-				return errors.As(err, &owned) && strings.Contains(err.Error(), "already targets another Connector or gateway")
+				return errors.As(err, &owned) && strings.Contains(err.Error(), "references an unavailable or incompatible gateway")
 			}},
 			{"binding of another Connector among several gateways", func(f *fakeCluster) {
 				f.put(gatewaysPath+"/gw-legacy", legacyGateway("gw-legacy", writerNetwork))
@@ -612,7 +612,7 @@ func TestEnsureBinding(t *testing.T) {
 			f, server := newFakeCluster(t)
 			project(f)
 			tt.setup(f)
-			_, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork)
+			_, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork, GatewayChoice{})
 			if !tt.check(err) {
 				t.Errorf("%s: %v", tt.name, err)
 			}
@@ -622,11 +622,97 @@ func TestEnsureBinding(t *testing.T) {
 		}
 	})
 
+	t.Run("a chosen gateway among several", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		project(f)
+		f.put(gatewaysPath+"/gw-second", managedGateway("gw-second", writerNetwork))
+		f.controller = readyController
+		w := newWriter(t, server, nil)
+		joined, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{Name: "gw-second", Explicit: true})
+		if err != nil || joined != (Joined{Binding: bindingName(), Gateway: "gw-second", Created: true}) {
+			t.Fatalf("EnsureBinding: %+v, %v", joined, err)
+		}
+		if got := f.get(bindingsPath + "/" + bindingName())["spec"].(object)["gatewayRef"]; got != "gw-second" {
+			t.Errorf("gatewayRef %v", got)
+		}
+		// The binding keeps its gateway; choosing another is a conflict.
+		_, err = w.EnsureBinding(ctx, writerNetwork, GatewayChoice{Name: "gw-managed", Explicit: true})
+		var conflict *GatewayConflictError
+		if !errors.As(err, &conflict) || conflict.Gateway != "gw-second" {
+			t.Errorf("another explicit gateway: %v", err)
+		}
+		// A saved choice is not explicit: the binding's gateway wins.
+		if joined, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{Name: "gw-managed"}); err != nil || joined.Gateway != "gw-second" {
+			t.Errorf("saved choice over an existing binding: %+v, %v", joined, err)
+		}
+	})
+
+	t.Run("a chosen gateway that cannot serve the network", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		project(f)
+		f.put(gatewaysPath+"/gw-second", managedGateway("gw-second", writerNetwork))
+		f.put(gatewaysPath+"/gw-legacy", legacyGateway("gw-legacy", writerNetwork))
+		f.put(gatewaysPath+"/gw-other", managedGateway("gw-other", "other-net"))
+		for _, name := range []string{"gw-legacy", "gw-other", "gw-missing", "Not_A_Name"} {
+			_, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork, GatewayChoice{Name: name, Explicit: true})
+			var missing *GatewayNotFoundError
+			if !errors.As(err, &missing) || (name != "Not_A_Name" && !slices.Equal(missing.Candidates, []string{"gw-managed", "gw-second"})) {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+		// A saved choice that no longer serves it is passed over: with two
+		// gateways left the user must choose.
+		_, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork, GatewayChoice{Name: "gw-missing"})
+		var ambiguous *AmbiguousGatewayError
+		if !errors.As(err, &ambiguous) || !strings.Contains(err.Error(), "--gateway") {
+			t.Errorf("stale saved choice: %v", err)
+		}
+		if len(f.writes()) != 0 {
+			t.Errorf("writes %q", f.writes())
+		}
+	})
+
+	t.Run("a binding under another name is used and never another Connector's", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		project(f)
+		f.put(gatewaysPath+"/gw-second", managedGateway("gw-second", writerNetwork))
+		f.put(connectorsPath+"/"+writerConnector, ownConnector())
+		f.controller = readyController
+		f.put(bindingsPath+"/theirs", object{"metadata": object{"name": "theirs"},
+			"spec": object{"gatewayRef": "gw-managed", "connectorRef": "someone-else", "networkRef": writerNetwork}})
+		f.put(bindingsPath+"/by-hand", object{"metadata": object{"name": "by-hand"},
+			"spec": object{"gatewayRef": "gw-second", "connectorRef": writerConnector, "networkRef": writerNetwork}})
+		w := newWriter(t, server, nil)
+		joined, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
+		if err != nil || joined != (Joined{Binding: "by-hand", Gateway: "gw-second"}) || len(f.writes()) != 0 {
+			t.Fatalf("EnsureBinding: %+v, %v, writes %q", joined, err, f.writes())
+		}
+		f.put(bindingsPath+"/by-hand-too", object{"metadata": object{"name": "by-hand-too"},
+			"spec": object{"gatewayRef": "gw-managed", "connectorRef": writerConnector, "networkRef": writerNetwork}})
+		_, err = w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
+		var duplicate *DuplicateBindingError
+		if !errors.As(err, &duplicate) || !slices.Equal(duplicate.Bindings, []string{"by-hand", "by-hand-too"}) {
+			t.Errorf("two bindings: %v", err)
+		}
+		if _, err := w.RemoveBinding(ctx, writerNetwork); !errors.As(err, &duplicate) {
+			t.Errorf("RemoveBinding of two bindings: %v", err)
+		}
+		f.mu.Lock()
+		delete(f.objects, bindingsPath+"/by-hand-too")
+		f.mu.Unlock()
+		if removed, err := w.RemoveBinding(ctx, writerNetwork); err != nil || !removed || f.get(bindingsPath+"/by-hand") != nil {
+			t.Errorf("RemoveBinding: %v, %v", removed, err)
+		}
+		if f.get(bindingsPath+"/theirs") == nil {
+			t.Error("another Connector's binding was removed")
+		}
+	})
+
 	t.Run("quota on the binding", func(t *testing.T) {
 		f, server := newFakeCluster(t)
 		project(f)
 		f.refuse["POST "+bindingsPath] = refusalAnswer{http.StatusForbidden, `{"message":"` + quotaMessage + `"}`}
-		_, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork)
+		_, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork, GatewayChoice{})
 		var quota *QuotaError
 		if !errors.As(err, &quota) {
 			t.Errorf("EnsureBinding: %v", err)
@@ -658,7 +744,7 @@ func TestEnsureBinding(t *testing.T) {
 					obj["status"] = object{"conditions": tt.conditions}
 				}
 			}
-			_, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork)
+			_, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork, GatewayChoice{})
 			var unavailable *UnavailableError
 			if !errors.As(err, &unavailable) || !strings.Contains(err.Error(), tt.want) {
 				t.Errorf("%s: %v", tt.name, err)
@@ -676,7 +762,7 @@ func TestEnsureBinding(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
 		defer cancel()
-		_, err := newWriter(t, server, func(c *WriterConfig) { c.BindingTimeout = time.Minute }).EnsureBinding(ctx, writerNetwork)
+		_, err := newWriter(t, server, func(c *WriterConfig) { c.BindingTimeout = time.Minute }).EnsureBinding(ctx, writerNetwork, GatewayChoice{})
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("EnsureBinding: %v", err)
 		}

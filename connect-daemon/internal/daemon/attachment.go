@@ -166,6 +166,10 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 			continue
 		}
 		a.update(func(s *snapshot) { s.plan = plan })
+		// A binding the daemon did not create, such as one an upgrade from
+		// the Rust daemon brought along, chose a gateway too: keep it for
+		// the next time the binding is created.
+		a.d.rememberGateway(a.project, a.network, plan.Gateway)
 
 		changed, attached, err := a.session(ctx, *plan, events)
 		a.update(func(s *snapshot) {

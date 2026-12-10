@@ -64,7 +64,7 @@ func TestHelpExplainsScopeAndPreviewLimitations(t *testing.T) {
 		{newDial(&options{}), []string{"loopback-only", "Traffic connects when your application", "hangup LOCALPORT"}},
 		{newUp(&options{}), upWants},
 		{newPing(&options{}), []string{"CONNECTOR", "ICMP ping are not supported"}},
-		{newJoin(&options{}), []string{"--peer", "administrator approval", "reconnect when the daemon", "never covered by the policy", "Scripts never prompt or elevate", "creates no gateway or binding"}},
+		{newJoin(&options{}), []string{"--peer", "administrator approval", "reconnect when the daemon", "never covered by the policy", "Scripts never prompt or elevate", "it creates no gateway", "--gateway"}},
 		{newLeave(&options{}), []string{"deletes nothing in the project", "serve and dial", "forgets that the network should reconnect"}},
 	} {
 		t.Run(tt.cmd.Name(), func(t *testing.T) {

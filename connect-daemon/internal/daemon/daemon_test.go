@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -46,7 +47,7 @@ func TestJoinWithAndWithoutApproval(t *testing.T) {
 	iface := InterfaceName(testProject, "net-a")
 
 	// No approval: the join is refused and nothing is kept or started.
-	_, err := e.d.Join(context.Background(), testProject, "net-a", false)
+	_, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{})
 	if apiCode(err) != localapi.CodeNetworkSetupRequired {
 		t.Fatalf("Join without approval: %v, want %s", err, localapi.CodeNetworkSetupRequired)
 	}
@@ -58,14 +59,14 @@ func TestJoinWithAndWithoutApproval(t *testing.T) {
 	narrow, _ := approvalFor(iface, plan, nil, nil)
 	narrow.Routes = prefixes("fd20:0:1:1::/64")
 	e.helper.approve(narrow)
-	if _, err := e.d.Join(context.Background(), testProject, "net-a", false); apiCode(err) != localapi.CodeNetworkSetupRequired {
+	if _, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{}); apiCode(err) != localapi.CodeNetworkSetupRequired {
 		t.Fatalf("Join with a narrow approval: %v", err)
 	}
 
 	// A helper that cannot be reached needs setting up as well.
 	e.network(plan)
 	e.helper.inspectErr = errors.New("connect: no such file or directory")
-	if _, err := e.d.Join(context.Background(), testProject, "net-a", false); apiCode(err) != localapi.CodeNetworkSetupRequired {
+	if _, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{}); apiCode(err) != localapi.CodeNetworkSetupRequired {
 		t.Fatalf("Join without a helper: %v", err)
 	}
 	e.helper.inspectErr = nil
@@ -102,13 +103,13 @@ func sameNetwork(a, b localapi.Network) bool {
 func TestJoinErrors(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
-	if _, err := e.d.Join(ctx, testProject, "net-a", false); apiCode(err) != localapi.CodeProjectNotConfigured {
+	if _, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{}); apiCode(err) != localapi.CodeProjectNotConfigured {
 		t.Errorf("Join before up: %v", err)
 	}
 	e.up()
 
 	// The binding is created, then gone before it could be read.
-	_, err := e.d.Join(ctx, testProject, "net-a", false)
+	_, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{})
 	var api *localapi.Error
 	if !errors.As(err, &api) || api.Code != localapi.CodeNetworkNotFound || api.Status != http.StatusNotFound ||
 		!strings.Contains(api.Message, binding.Name("net-a", "laptop")) {
@@ -130,18 +131,21 @@ func TestJoinErrors(t *testing.T) {
 		{"quota", &binding.QuotaError{Resource: "/apis/x/connectnetworkbindings"}, http.StatusForbidden, localapi.CodeQuotaExceeded, "project quota exceeded"},
 		{"binding of another gateway", &binding.OwnershipError{Resource: "connectnetworkbindings/b", Reason: "it already targets another Connector or gateway"}, http.StatusConflict, "", "already targets another"},
 		{"no managed gateway", &binding.UnavailableError{Message: "the project has no managed ConnectGateway"}, http.StatusNotImplemented, "", "no managed ConnectGateway"},
-		{"two managed gateways", &binding.AmbiguousGatewayError{Network: "net-a", Gateways: []string{"g1", "g2"}}, http.StatusNotImplemented, "", "g1, g2"},
+		{"two managed gateways", &binding.AmbiguousGatewayError{Network: "net-a", Gateways: []string{"g1", "g2"}}, http.StatusConflict, localapi.CodeGatewayRequired, "g1, g2; choose one with `datumctl connect join net-a --gateway GATEWAY`"},
+		{"chosen gateway cannot serve it", &binding.GatewayNotFoundError{Network: "net-b", Gateway: "g3", Candidates: []string{"g1", "g2"}}, http.StatusBadRequest, localapi.CodeGatewayNotFound, "choose one of: g1, g2"},
+		{"binding through another gateway", &binding.GatewayConflictError{Network: "net-b", Binding: "b", Gateway: "g1", Chosen: "g2"}, http.StatusConflict, "", "leave the network first"},
+		{"two bindings", &binding.DuplicateBindingError{Network: "net-b", Bindings: []string{"b1", "b2"}}, http.StatusConflict, "", "b1, b2"},
 		{"not ready in time", &binding.UnavailableError{Message: "timed out waiting for ConnectNetworkBinding b approval"}, http.StatusNotImplemented, "", "timed out"},
 		{"permission denied", &binding.APIError{Status: http.StatusForbidden, Resource: "/apis/x/connectnetworkbindings"}, http.StatusBadGateway, "", "lacks permission"},
 		{"validation", &binding.ValidationError{Method: "POST", Resource: "/x", Reason: "Invalid", Fields: []string{"spec.gatewayRef"}}, http.StatusBadGateway, "", "spec.gatewayRef"},
 	}
 	for _, tt := range refusals {
 		e.control.bindErrs["net-b"] = tt.err
-		_, err := e.d.Join(ctx, testProject, "net-b", false)
+		_, err := e.d.Join(ctx, testProject, "net-b", localapi.JoinOptions{})
 		if !errors.As(err, &api) || api.Status != tt.status || api.Code != tt.code || !strings.Contains(api.Message, tt.text) {
 			t.Errorf("Join, %s: %v (%+v)", tt.name, err, api)
 		}
-		if _, err := e.d.Setup(ctx, testProject, "net-b"); !errors.As(err, &api) || api.Status != tt.status || api.Code != tt.code {
+		if _, err := e.d.Setup(ctx, testProject, "net-b", ""); !errors.As(err, &api) || api.Status != tt.status || api.Code != tt.code {
 			t.Errorf("Setup, %s: %v", tt.name, err)
 		}
 		if got := e.status("net-b"); got.Network != "" {
@@ -150,18 +154,18 @@ func TestJoinErrors(t *testing.T) {
 	}
 
 	e.resolver.withdraw("net-a", &binding.NotReadyError{Binding: "binding-x", Condition: "Ready", Status: "False", Reason: "PolicyDenied"})
-	if _, err := e.d.Join(ctx, testProject, "net-a", false); !errors.As(err, &api) || api.Status != http.StatusConflict || !strings.Contains(api.Message, "PolicyDenied") {
+	if _, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{}); !errors.As(err, &api) || api.Status != http.StatusConflict || !strings.Contains(api.Message, "PolicyDenied") {
 		t.Errorf("Join of a binding that is not ready: %v", err)
 	}
 	e.resolver.withdraw("net-a", &binding.APIError{Status: http.StatusForbidden, Resource: "/x"})
-	if _, err := e.d.Join(ctx, testProject, "net-a", false); apiCode(err) != localapi.CodeCredentialsRequired {
+	if _, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{}); apiCode(err) != localapi.CodeCredentialsRequired {
 		t.Errorf("Join with a refused login: %v", err)
 	}
 
 	if _, err := e.d.Down(ctx, testProject); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.d.Join(ctx, testProject, "net-a", false); apiCode(err) != localapi.CodeProjectDown {
+	if _, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{}); apiCode(err) != localapi.CodeProjectDown {
 		t.Errorf("Join while down: %v", err)
 	}
 }
@@ -172,7 +176,7 @@ func TestJoinThatFailsIsTakenBack(t *testing.T) {
 	iface := e.network(testPlan("net-a", 1))
 	// The gateway advertises a route the plan, and so the approval, lacks.
 	e.tunnels.advertise(iface, netip.MustParsePrefix("fd99::/64"))
-	_, err := e.d.Join(context.Background(), testProject, "net-a", false)
+	_, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{})
 	var api *localapi.Error
 	if !errors.As(err, &api) || api.Status != http.StatusBadGateway || !strings.Contains(api.Message, "fd99::/64 is outside the approved routes") {
 		t.Fatalf("Join: %v", err)
@@ -343,6 +347,64 @@ func TestHelperSessionLoss(t *testing.T) {
 	e.waitState("net-a", localapi.StateConnected)
 }
 
+// The gateway a join chose is saved, and a join after a leave, after a
+// restart, or of a network the daemon attached without a join reuses it.
+func TestJoinRemembersTheGateway(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	// The binding the join creates names the chosen gateway, and so does
+	// its plan.
+	plan := testPlan("net-a", 1)
+	plan.Gateway = "gw-east"
+	e.network(plan)
+	if _, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{Gateway: "gw-east"}); err != nil {
+		t.Fatal(err)
+	}
+	if calls := e.control.calls(); calls[len(calls)-1] != "ensure-binding net-a via gw-east!" {
+		t.Fatalf("join asked the control plane %q", calls)
+	}
+	if _, err := e.d.Leave(context.Background(), testProject, "net-a"); err != nil {
+		t.Fatal(err)
+	}
+	e.d.Close()
+	e.start()
+	if _, err := e.d.Up(context.Background(), localapi.UpRequest{Project: testProject, Auth: "stored"}); err != nil {
+		t.Fatal(err)
+	}
+	e.join("net-a")
+	if calls := e.control.calls(); calls[len(calls)-1] != "ensure-binding net-a via gw-east" {
+		t.Errorf("join after a leave and a restart asked %q, want the saved gateway", calls)
+	}
+	// Setup uses it as well.
+	if _, err := e.d.Setup(context.Background(), testProject, "net-a", ""); err != nil {
+		t.Fatal(err)
+	}
+	if calls := e.control.calls(); calls[len(calls)-1] != "ensure-binding net-a via gw-east" {
+		t.Errorf("setup asked %q", calls)
+	}
+
+	// A network attached from the saved state alone, as after an upgrade
+	// from the Rust daemon, saves the gateway its binding names.
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "daemon"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	saved := `{"version":1,"projects":{"proj":{"desired_up":true,"connector":"laptop","connector_uid":"u",` +
+		`"session":{"helper_path":"/usr/bin/datumctl","session":"me@example.com","api_endpoint":"https://api.example.com"},"networks":["net-c"]}}}`
+	if err := os.WriteFile(filepath.Join(dir, "daemon", "connectd.json"), []byte(saved), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := &env{t: t, dir: dir, resolver: newFakeResolver(), control: newFakeControl(), helper: newFakeHelper(), tunnels: newFakeTunnels()}
+	m.network(testPlan("net-c", 3))
+	m.start()
+	m.waitState("net-c", localapi.StateConnected)
+	eventually(t, "the gateway to be saved", func() bool {
+		data, _ := os.ReadFile(filepath.Join(dir, "daemon", "connectd.json"))
+		var file fileState
+		return json.Unmarshal(data, &file) == nil && file.Projects[testProject].Gateways["net-c"] == "gw-3"
+	})
+}
+
 func TestRestartReattachesPersistedNetworks(t *testing.T) {
 	e := newEnv(t)
 	up := e.up()
@@ -445,8 +507,13 @@ func TestLeaveCleansUp(t *testing.T) {
 		t.Error("leaving one network disturbed the other")
 	}
 	saved, err := os.ReadFile(filepath.Join(e.dir, "daemon", "connectd.json"))
-	if err != nil || strings.Contains(string(saved), "net-a") || !strings.Contains(string(saved), "net-b") {
+	var file fileState
+	if err != nil || json.Unmarshal(saved, &file) != nil || !slices.Equal(file.Projects[testProject].Networks, []string{"net-b"}) {
 		t.Errorf("state file after leave: %s (%v)", saved, err)
+	}
+	// The gateway of the network left stays saved for the next join.
+	if got := file.Projects[testProject].Gateways["net-a"]; got == "" {
+		t.Errorf("the gateway of a network left was forgotten: %s", saved)
 	}
 	// Leaving again, or a network never joined, is not an error.
 	if result, err := e.d.Leave(context.Background(), testProject, "net-a"); err != nil || result.IntentCleared || result.BindingRemoved {
@@ -565,11 +632,11 @@ func TestStatusShapes(t *testing.T) {
 func TestSetup(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
-	if _, err := e.d.Setup(ctx, testProject, "net-a"); apiCode(err) != localapi.CodeProjectNotConfigured {
+	if _, err := e.d.Setup(ctx, testProject, "net-a", ""); apiCode(err) != localapi.CodeProjectNotConfigured {
 		t.Errorf("Setup before up: %v", err)
 	}
 	e.up()
-	if _, err := e.d.Setup(ctx, testProject, "net-a"); apiCode(err) != localapi.CodeNetworkNotFound {
+	if _, err := e.d.Setup(ctx, testProject, "net-a", ""); apiCode(err) != localapi.CodeNetworkNotFound {
 		t.Errorf("Setup without a binding: %v", err)
 	}
 	plan := testPlan("net-a", 1)
@@ -578,7 +645,7 @@ func TestSetup(t *testing.T) {
 	e.resolver.set(plan)
 	iface := InterfaceName(testProject, "net-a")
 
-	got, err := e.d.Setup(ctx, testProject, "net-a")
+	got, err := e.d.Setup(ctx, testProject, "net-a", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -643,7 +710,7 @@ func TestSetup(t *testing.T) {
 		if tt.held != nil {
 			e.helper.approve(*tt.held(approved.Networks[0]))
 		}
-		got, err := e.d.Setup(ctx, testProject, "net-a")
+		got, err := e.d.Setup(ctx, testProject, "net-a", "")
 		if err != nil || got.ApprovalAction != tt.action || !slices.Equal(got.ApprovalChanges, tt.changes) {
 			t.Errorf("%s: action %q changes %q (%v), want %q %q", tt.name, got.ApprovalAction, got.ApprovalChanges, err, tt.action, tt.changes)
 		}
@@ -656,10 +723,10 @@ func TestSetup(t *testing.T) {
 	without := approved.Networks[0]
 	without.DNS = nil
 	e.helper.approve(without)
-	if _, err := e.d.Join(ctx, testProject, "net-a", true); apiCode(err) != localapi.CodeNetworkSetupRequired {
+	if _, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{Interactive: true}); apiCode(err) != localapi.CodeNetworkSetupRequired {
 		t.Errorf("interactive join without the DNS approval: %v", err)
 	}
-	if joined, err := e.d.Join(ctx, testProject, "net-a", false); err != nil || joined.State != localapi.StateConnected {
+	if joined, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{}); err != nil || joined.State != localapi.StateConnected {
 		t.Errorf("scripted join without the DNS approval: %+v, %v", joined, err)
 	}
 
@@ -668,7 +735,7 @@ func TestSetup(t *testing.T) {
 	public.AllowedRoutes = prefixes("2001:db8::/32")
 	e.resolver.set(public)
 	var api *localapi.Error
-	if _, err := e.d.Setup(ctx, testProject, "net-c"); !errors.As(err, &api) || api.Status != http.StatusBadRequest || !strings.Contains(api.Message, "unique local") {
+	if _, err := e.d.Setup(ctx, testProject, "net-c", ""); !errors.As(err, &api) || api.Status != http.StatusBadRequest || !strings.Contains(api.Message, "unique local") {
 		t.Errorf("Setup of a plan with a public route: %v", err)
 	}
 }
@@ -682,7 +749,7 @@ func TestOneSessionPerGateway(t *testing.T) {
 	b := e.network(shared)
 	e.join("net-a")
 
-	_, err := e.d.Join(context.Background(), testProject, "net-b", false)
+	_, err := e.d.Join(context.Background(), testProject, "net-b", localapi.JoinOptions{})
 	var api *localapi.Error
 	if !errors.As(err, &api) || !strings.Contains(api.Message, "one session per Connector") || !strings.Contains(api.Message, "proj/net-a") {
 		t.Fatalf("Join on a gateway already in use: %v", err)

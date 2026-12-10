@@ -28,6 +28,7 @@ type fakeBackend struct {
 	calls       []string
 	up          UpRequest
 	interactive bool
+	gateway     string
 	entered     chan struct{}
 	release     chan struct{}
 	active      atomic.Int32
@@ -50,12 +51,14 @@ func (f *fakeBackend) Down(_ context.Context, project string) (ProjectStatus, er
 	return f.status, f.err
 }
 
-func (f *fakeBackend) Setup(_ context.Context, project, network string) (SetupPlan, error) {
+func (f *fakeBackend) Setup(_ context.Context, project, network, gateway string) (SetupPlan, error) {
 	f.calls = append(f.calls, "setup "+project+" "+network)
+	f.gateway = gateway
 	return f.plan, f.err
 }
 
-func (f *fakeBackend) Join(_ context.Context, project, network string, interactive bool) (Network, error) {
+func (f *fakeBackend) Join(_ context.Context, project, network string, options JoinOptions) (Network, error) {
+	interactive := options.Interactive
 	if f.entered != nil {
 		if f.active.Add(1) > 1 {
 			f.overlapped.Store(true)
@@ -67,6 +70,7 @@ func (f *fakeBackend) Join(_ context.Context, project, network string, interacti
 	}
 	f.calls = append(f.calls, "join "+project+" "+network)
 	f.interactive = interactive
+	f.gateway = options.Gateway
 	return f.joined, f.err
 }
 
@@ -294,6 +298,35 @@ func TestJoin(t *testing.T) {
 		if len(backend.calls) != 1 || backend.calls[0] != "join p1 staging-vpc" || backend.interactive != interactive {
 			t.Errorf("%s: calls = %v, interactive = %v", body, backend.calls, backend.interactive)
 		}
+	}
+}
+
+// A join and a setup may name the gateway a new binding attaches through.
+func TestJoinAndSetupCarryTheGateway(t *testing.T) {
+	backend := &fakeBackend{joined: connectedNetwork()}
+	recorder := do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks?project=p1", token: testToken,
+		body: `{"network":"staging-vpc","gateway":"gw-east"}`})
+	expect(t, recorder, http.StatusOK, connectedNetworkJSON)
+	if backend.gateway != "gw-east" {
+		t.Errorf("join gateway = %q", backend.gateway)
+	}
+	backend = &fakeBackend{}
+	do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks/staging-vpc/setup?project=p1&gateway=gw-east", token: testToken})
+	if backend.gateway != "gw-east" {
+		t.Errorf("setup gateway = %q", backend.gateway)
+	}
+	for _, target := range []string{"/v1/networks/staging-vpc/setup?project=p1&gateway=GW_East"} {
+		backend = &fakeBackend{}
+		recorder := do(newTestHandler(t, backend), request{method: "POST", target: target, token: testToken})
+		if recorder.Code != http.StatusBadRequest || len(backend.calls) != 0 {
+			t.Errorf("%s: %d, calls %v", target, recorder.Code, backend.calls)
+		}
+	}
+	backend = &fakeBackend{}
+	recorder = do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks?project=p1", token: testToken,
+		body: `{"network":"staging-vpc","gateway":"GW_East"}`})
+	if recorder.Code != http.StatusBadRequest || len(backend.calls) != 0 {
+		t.Errorf("invalid gateway: %d, calls %v", recorder.Code, backend.calls)
 	}
 }
 

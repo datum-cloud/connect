@@ -37,10 +37,10 @@ func TestPolicyCoversLaterJoins(t *testing.T) {
 	e.resolver.set(dnsPlan("net-a", 1, "datum.internal"))
 	e.resolver.set(dnsPlan("net-b", 2, "datum.internal"))
 
-	if _, err := e.d.Join(ctx, testProject, "net-a", true); apiCode(err) != localapi.CodeNetworkSetupRequired {
+	if _, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{Interactive: true}); apiCode(err) != localapi.CodeNetworkSetupRequired {
 		t.Fatalf("first join with nothing approved: %v", err)
 	}
-	setup, err := e.d.Setup(ctx, testProject, "net-a")
+	setup, err := e.d.Setup(ctx, testProject, "net-a", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,11 +58,11 @@ func TestPolicyCoversLaterJoins(t *testing.T) {
 	e.helper.mu.Unlock()
 
 	for _, network := range []string{"net-a", "net-b"} {
-		setup, err := e.d.Setup(ctx, testProject, network)
+		setup, err := e.d.Setup(ctx, testProject, network, "")
 		if err != nil || setup.ApprovalAction != localapi.ActionUnchanged {
 			t.Errorf("%s: plan action %q, %v", network, setup.ApprovalAction, err)
 		}
-		joined, err := e.d.Join(ctx, testProject, network, true)
+		joined, err := e.d.Join(ctx, testProject, network, localapi.JoinOptions{Interactive: true})
 		if err != nil || joined.State != localapi.StateConnected {
 			t.Fatalf("%s: interactive join under the policy: %+v, %v", network, joined, err)
 		}
@@ -84,10 +84,10 @@ func TestPolicyGapsAskForTheNetwork(t *testing.T) {
 
 	// Private DNS under a domain the policy does not list.
 	e.resolver.set(dnsPlan("net-c", 3, "other.example"))
-	if _, err := e.d.Join(ctx, testProject, "net-c", true); apiCode(err) != localapi.CodeNetworkSetupRequired {
+	if _, err := e.d.Join(ctx, testProject, "net-c", localapi.JoinOptions{Interactive: true}); apiCode(err) != localapi.CodeNetworkSetupRequired {
 		t.Fatalf("interactive join with DNS outside the policy: %v", err)
 	}
-	setup, err := e.d.Setup(ctx, testProject, "net-c")
+	setup, err := e.d.Setup(ctx, testProject, "net-c", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestPolicyGapsAskForTheNetwork(t *testing.T) {
 		t.Errorf("document %s", setup.HelperApproval)
 	}
 	// A script joins under the policy, without the DNS.
-	if joined, err := e.d.Join(ctx, testProject, "net-c", false); err != nil || joined.State != localapi.StateConnected {
+	if joined, err := e.d.Join(ctx, testProject, "net-c", localapi.JoinOptions{}); err != nil || joined.State != localapi.StateConnected {
 		t.Errorf("scripted join: %+v, %v", joined, err)
 	}
 
@@ -107,10 +107,10 @@ func TestPolicyGapsAskForTheNetwork(t *testing.T) {
 	wide := testPlan("net-d", 4)
 	wide.AllowedRoutes = prefixes("fd30::/48")
 	e.resolver.set(wide)
-	if _, err := e.d.Join(ctx, testProject, "net-d", false); apiCode(err) != localapi.CodeNetworkSetupRequired {
+	if _, err := e.d.Join(ctx, testProject, "net-d", localapi.JoinOptions{}); apiCode(err) != localapi.CodeNetworkSetupRequired {
 		t.Fatalf("join with a route outside the policy: %v", err)
 	}
-	setup, err = e.d.Setup(ctx, testProject, "net-d")
+	setup, err = e.d.Setup(ctx, testProject, "net-d", "")
 	if err != nil || setup.ApprovalAction != localapi.ActionAdd {
 		t.Fatalf("plan %q, %v", setup.ApprovalAction, err)
 	}
@@ -130,10 +130,10 @@ func TestPolicyNeverCoversSiteRouting(t *testing.T) {
 	e.helper.policy = &p
 	e.resolver.set(testPlan("net-a", 1))
 
-	if _, err := e.d.Join(ctx, testProject, "net-a", true); apiCode(err) != localapi.CodeNetworkSetupRequired {
+	if _, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{Interactive: true}); apiCode(err) != localapi.CodeNetworkSetupRequired {
 		t.Fatalf("interactive join of a site router under the policy alone: %v", err)
 	}
-	setup, err := e.d.Setup(ctx, testProject, "net-a")
+	setup, err := e.d.Setup(ctx, testProject, "net-a", "")
 	if err != nil {
 		t.Fatal(err)
 	}

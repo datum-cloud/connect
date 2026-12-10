@@ -44,6 +44,10 @@ func friendlyError(cmd *cobra.Command, opts *options, projectID string, err erro
 		return fmt.Errorf("%s\nRetry with --verbose for diagnostics", strings.TrimSpace(response.Message))
 	case "project_not_configured", "credentials_required":
 		return fmt.Errorf("Connect is not set up for project %q.\n\nConnect this device first:\n  %s\n\nIf you have not signed in, run `datumctl login`, then run the command above through datumctl.\nFor unattended servers, you can supply --credentials-file PATH (the Go daemon does not accept credentials files yet; it uses your datumctl login session).\nRun `datumctl connect up --help` for details", projectID, setupCommand(projectID))
+	case "gateway_required", "gateway_not_found":
+		// The message names the gateways that can serve the network and the
+		// --gateway flag that chooses one.
+		return fmt.Errorf("%s\nList them: datumctl get connectgateways --project %q", strings.TrimSpace(response.Message), projectID)
 	case "project_down":
 		return fmt.Errorf("Connect is down for project %q.\nRun: %s", projectID, setupCommand(projectID))
 	}

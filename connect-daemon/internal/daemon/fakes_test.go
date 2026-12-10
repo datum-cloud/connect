@@ -531,6 +531,7 @@ type fakeControl struct {
 	bindErrs map[string]error
 	// bindings are the networks with a binding. RemoveBinding deletes one.
 	bindings  map[string]bool
+	gateways  map[string]string // the gateway each binding names
 	removeErr error
 	log       []string
 }
@@ -569,16 +570,35 @@ func (c *fakeControl) RefreshConnector(context.Context) (binding.ConnectorIdenti
 	return binding.ConnectorIdentity{Name: c.connector, UID: c.uid}, nil
 }
 
-func (c *fakeControl) EnsureBinding(_ context.Context, network string) (binding.Joined, error) {
+// EnsureBinding records the call, with the gateway chosen as
+// "ensure-binding NETWORK via GATEWAY" (and "!" when explicit). A new binding
+// names the chosen gateway, or "gw"; an existing one keeps its own.
+func (c *fakeControl) EnsureBinding(_ context.Context, network string, choice binding.GatewayChoice) (binding.Joined, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.record("ensure-binding " + network)
+	call := "ensure-binding " + network
+	if choice.Name != "" {
+		call += " via " + choice.Name
+		if choice.Explicit {
+			call += "!"
+		}
+	}
+	c.record(call)
 	if err := c.bindErrs[network]; err != nil {
 		return binding.Joined{}, err
 	}
+	if c.gateways == nil {
+		c.gateways = map[string]string{}
+	}
 	created := !c.bindings[network]
+	if created {
+		c.gateways[network] = "gw"
+		if choice.Name != "" {
+			c.gateways[network] = choice.Name
+		}
+	}
 	c.bindings[network] = true
-	return binding.Joined{Binding: binding.Name(network, c.connector), Gateway: "gw", Created: created}, nil
+	return binding.Joined{Binding: binding.Name(network, c.connector), Gateway: c.gateways[network], Created: created}, nil
 }
 
 func (c *fakeControl) RemoveBinding(_ context.Context, network string) (bool, error) {
@@ -707,7 +727,7 @@ func (e *env) network(plan binding.Plan) string {
 
 func (e *env) join(network string) localapi.Network {
 	e.t.Helper()
-	joined, err := e.d.Join(context.Background(), testProject, network, false)
+	joined, err := e.d.Join(context.Background(), testProject, network, localapi.JoinOptions{})
 	if err != nil {
 		e.t.Fatalf("Join(%s): %v", network, err)
 	}
