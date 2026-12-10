@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"text/template"
 
 	"github.com/spf13/cobra"
 )
@@ -87,9 +88,9 @@ func TestServiceArgumentsForTheGoDaemon(t *testing.T) {
 			want:    []string{"--repo", "/s"},
 			notices: 4,
 		},
-		"a credentials file is refused": {
-			in:  []string{"--repo", "/s", "--credentials-file", "/s/credentials.json"},
-			err: errUpgradeCredentialsFile,
+		"a credentials file is kept": {
+			in:   []string{"--repo", "/s", "--credentials-file", "/s/credentials.json"},
+			want: []string{"--repo", "/s", "--credentials-file", "/s/credentials.json"},
 		},
 		"an unknown flag is refused":        {in: []string{"--repo", "/s", "--surprise"}, err: errAny},
 		"a stray word is refused":           {in: []string{"--repo", "/s", "extra"}, err: errAny},
@@ -174,12 +175,32 @@ func TestRewriteSystemdArgumentsForTheGoDaemon(t *testing.T) {
 	}
 }
 
-func TestRewriteSystemdRefusesACredentialsService(t *testing.T) {
-	unit := strings.Replace(testSystemdUnit, `"--local-ip-config"`, `"--credentials-file"`, 1)
-	if _, _, err := rewriteServiceArguments("linux", []byte(unit), goDaemon); !errors.Is(err, errUpgradeCredentialsFile) {
-		t.Fatalf("err = %v", err)
+// TestRewriteKeepsACredentialsService checks that a headless Rust service,
+// which reads the API with a credentials file, moves to the Go daemon with
+// the file, on Linux and on macOS.
+func TestRewriteKeepsACredentialsService(t *testing.T) {
+	const path = "/home/u/Connect State/credentials.json"
+	unit := strings.Replace(testSystemdUnit, `"--local-ip-config" "/home/u/Connect State/local-ip.json"`, `"--credentials-file" "`+path+`"`, 1)
+	updated, _, err := rewriteServiceArguments("linux", []byte(unit), goDaemon)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// The Rust daemon keeps it.
+	if program, err := systemdProgram(updated); err != nil || !argumentPair(program, "--credentials-file", path) {
+		t.Errorf("systemd program %q, %v", program, err)
+	}
+	plist := strings.Replace(launchdPlist, "<string>--relay-urls</string>\n\t\t<string>https://a.example.com,https://b.example.com&amp;x</string>",
+		"<string>--credentials-file</string>\n\t\t<string>"+path+"</string>", 1)
+	if plist == launchdPlist {
+		t.Fatal("the fixture did not change")
+	}
+	updated, _, err = rewriteServiceArguments("darwin", []byte(plist), goDaemon)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if program, err := launchdProgram(updated); err != nil || !argumentPair(program, "--credentials-file", path) {
+		t.Errorf("launchd program %q, %v", program, err)
+	}
+	// The Rust daemon keeps it too.
 	if got, _, err := rewriteServiceArguments("linux", []byte(unit), rustDaemon); err != nil || string(got) != unit {
 		t.Fatalf("the Rust rewrite changed the unit: %v", err)
 	}
@@ -266,8 +287,8 @@ func TestValidateGoDaemonInstall(t *testing.T) {
 	if err := validateGoDaemonInstall(installOptions{port: 47780}); err != nil {
 		t.Errorf("refused the user service: %v", err)
 	}
-	if err := validateGoDaemonInstall(installOptions{credentialsFile: "/c.json"}); !errors.Is(err, errGoCredentialsFile) {
-		t.Errorf("credentials file: %v", err)
+	if err := validateGoDaemonInstall(installOptions{credentialsFile: "/c.json"}); err != nil {
+		t.Errorf("refused a credentials file: %v", err)
 	}
 	for _, o := range []installOptions{{system: true}, {localIPConfig: "/ip.json"}} {
 		if validateGoDaemonInstall(o) == nil {
@@ -276,20 +297,97 @@ func TestValidateGoDaemonInstall(t *testing.T) {
 	}
 }
 
-// TestInstallRefusesAGoDaemonCredentialsService checks the refusal happens
-// before anything is written, and that it names the supported path.
-func TestInstallRefusesAGoDaemonCredentialsService(t *testing.T) {
-	if validatePlatformScope(false) != nil {
+// TestInstallChecksAGoDaemonCredentialsFile checks that a credentials file
+// the Go daemon would refuse is refused before anything is written, and
+// that a system service still is.
+func TestInstallChecksAGoDaemonCredentialsFile(t *testing.T) {
+	if validatePlatformScope(false) != nil || (runtime.GOOS != "linux" && runtime.GOOS != "darwin") {
 		t.Skip("user services are not available on this host")
 	}
 	exe := fakeGoDaemon(t)
 	cmd := &cobra.Command{}
-	err := install(cmd, installOptions{port: 47780, executable: exe, credentialsFile: filepath.Join(t.TempDir(), "credentials.json")})
-	if !errors.Is(err, errGoCredentialsFile) || !strings.Contains(err.Error(), "datumctl login") {
-		t.Fatalf("install: %v", err)
+	open := filepath.Join(t.TempDir(), "credentials.json")
+	if err := os.WriteFile(open, []byte(`{"refresh_token":"secret"}`), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	err = install(cmd, installOptions{port: 47780, executable: exe, system: true})
+	if err := os.Chmod(open, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{open: "chmod 600", "credentials.json": "absolute", filepath.Join(t.TempDir(), "missing.json"): "no such file"} {
+		err := install(cmd, installOptions{port: 47780, executable: exe, credentialsFile: path})
+		if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "secret") {
+			t.Errorf("install with %s: %v, want %q", path, err, want)
+		}
+	}
+	err := install(cmd, installOptions{port: 47780, executable: exe, system: true})
 	if err == nil || !strings.Contains(err.Error(), "omit --system") {
 		t.Fatalf("system install: %v", err)
+	}
+}
+
+// TestGoServiceCarriesTheCredentialsPath checks that the Go daemon's
+// service definition, a systemd unit on Linux and a launchd job on macOS,
+// carries the credentials file's path and never its contents, and that
+// nothing is copied.
+func TestGoServiceCarriesTheCredentialsPath(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("the Go daemon's service runs on macOS and Linux")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "credentials.json")
+	if err := os.WriteFile(path, []byte(`{"type":"connector","refresh_token":"secret-refresh"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	copyTo, servicePath, err := serviceCredentialsFor(path, true, stateDir)
+	if err != nil || copyTo != "" || servicePath != path {
+		t.Fatalf("Go daemon: copy to %q, service reads %q, %v", copyTo, servicePath, err)
+	}
+	// The Rust daemon's service still reads a copy in its state directory.
+	if copyTo, servicePath, err := serviceCredentialsFor(path, false, stateDir); err != nil || copyTo != filepath.Join(stateDir, "credentials.json") || servicePath != copyTo {
+		t.Errorf("Rust daemon: copy to %q, service reads %q, %v", copyTo, servicePath, err)
+	}
+
+	exe := filepath.Join(t.TempDir(), "datum-connectd")
+	if err := os.WriteFile(exe, []byte("binary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, cfg, err := makeService(false, exe, 47780, servicePath, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyConfig(cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	if !argumentPair(cfg.Arguments, "--credentials-file", path) {
+		t.Fatalf("arguments %q", cfg.Arguments)
+	}
+
+	// Linux: the user unit the plugin's template renders.
+	identity := func(s string) string { return s }
+	tmpl := template.Must(template.New("").Funcs(template.FuncMap{"cmd": identity, "cmdEscape": identity}).Parse(systemdUnit(false)))
+	var unit strings.Builder
+	if err := tmpl.Execute(&unit, map[string]any{"Description": cfg.Description, "Path": exe, "Name": serviceName, "Arguments": cfg.Arguments}); err != nil {
+		t.Fatal(err)
+	}
+	program, err := systemdProgram([]byte(unit.String()))
+	if err != nil || !argumentPair(program, "--credentials-file", path) {
+		t.Errorf("systemd program %q, %v:\n%s", program, err, unit.String())
+	}
+	// macOS: the launchd job's ProgramArguments.
+	plist, err := setLaunchdProgram([]byte(launchdPlist), append([]string{exe}, cfg.Arguments...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if program, err := launchdProgram(plist); err != nil || !argumentPair(program, "--credentials-file", path) {
+		t.Errorf("launchd program %q, %v", program, err)
+	}
+	for name, definition := range map[string]string{"systemd": unit.String(), "launchd": string(plist), "arguments": strings.Join(cfg.Arguments, " ")} {
+		if strings.Contains(definition, "secret") {
+			t.Errorf("the %s definition carries the credential", name)
+		}
+	}
+	if entries, _ := os.ReadDir(stateDir); len(entries) != 0 {
+		t.Errorf("the Go service copied %d files into its state directory", len(entries))
 	}
 }

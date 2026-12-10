@@ -109,8 +109,8 @@ func EnsureCurrentUser(ctx context.Context, version, executable string, timeout 
 // upgradeUserService swaps the executable path in the existing user service
 // definition and rewrites the daemon arguments for the replacement: moving
 // from the Rust daemon to the Go daemon drops the flags of features the Go
-// daemon does not have, and refuses a service that authenticates with
-// --credentials-file. It preserves environment, restart policy, logs, the
+// daemon does not have, and keeps --credentials-file, which both take. It
+// preserves environment, restart policy, logs, the
 // service label and all daemon state. A replacement that does not become
 // healthy is rolled back to the previous definition.
 func upgradeUserService(ctx context.Context, svc service.Service, executable string, timeout time.Duration, progress io.Writer) error {
