@@ -260,7 +260,10 @@ lowercase hex, which `status` prints as `connector.public_key`, and whose
 then waits up to 60 seconds for the Connector to be Ready. A Connector of the
 name with another key is a conflict, and nothing is adopted. Once enrolled,
 `up` only re-reads the Connector: a Connector an administrator deleted is not
-created again, and the name cannot change.
+created again, and the name cannot change. A saved name is enrolled even
+without a saved UID, as an earlier build or an import may leave it; `up`
+then takes the UID from the Connector of that name, and only when it holds
+this device's public key.
 
 `join` and the setup plan then make sure of the network's binding:
 

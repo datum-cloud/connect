@@ -440,6 +440,15 @@ func TestEnsureConnector(t *testing.T) {
 		if identity, err := w.RefreshConnector(ctx); err != nil || identity.UID == "" {
 			t.Errorf("RefreshConnector: %+v, %v", identity, err)
 		}
+		// A saved name without a UID takes the UID only from a Connector of
+		// this device's key.
+		other := ownConnector()
+		other["spec"].(object)["publicKey"] = strings.Repeat("ab", 32)
+		f.put(connectorsPath+"/"+writerConnector, other)
+		var owned *OwnershipError
+		if identity, err := w.RefreshConnector(ctx); !errors.As(err, &owned) || identity.UID != "" || len(f.writes()) != 0 {
+			t.Errorf("RefreshConnector of another key's Connector: %+v, %v, writes %q", identity, err, f.writes())
+		}
 	})
 
 	t.Run("refusals", func(t *testing.T) {

@@ -55,11 +55,14 @@ type fileState struct {
 type projectState struct {
 	// DesiredUp is whether the user asked for the project to be connected.
 	DesiredUp bool `json:"desired_up"`
-	// Connector is the Connector's resource name.
+	// Connector is the Connector's resource name. It is saved only once the
+	// control plane had the Connector with this device's key, so a saved name
+	// means the device is enrolled.
 	Connector string `json:"connector,omitempty"`
-	// ConnectorUID is the Connector's UID once the device is enrolled: the
-	// control plane has the Connector with this device's key and has made it
-	// Ready. Empty means the device is not enrolled yet.
+	// ConnectorUID is the Connector's UID as `up` last read it. A state from
+	// an earlier build, or imported without one, has a name and no UID; the
+	// next `up` reads it from the Connector of that name with this device's
+	// key, and never creates the Connector.
 	ConnectorUID string `json:"connector_uid,omitempty"`
 	// Session names the datumctl login the daemon reads the API with. It
 	// is a reference: datumctl keeps the tokens.

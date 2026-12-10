@@ -829,6 +829,40 @@ func TestUp(t *testing.T) {
 		}
 	})
 
+	t.Run("a saved name without a UID is enrolled", func(t *testing.T) {
+		// An earlier build saved the Connector's name and no UID. An
+		// administrator has since deleted the Connector: up must not create
+		// it again.
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "daemon"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		saved := `{"version":1,"projects":{"proj":{"desired_up":false,"connector":"laptop","networks":[]}}}`
+		if err := os.WriteFile(filepath.Join(dir, "daemon", "connectd.json"), []byte(saved), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		e := &env{t: t, dir: dir, resolver: newFakeResolver(), control: newFakeControl(), helper: newFakeHelper(), tunnels: newFakeTunnels()}
+		e.start()
+		e.control.refreshErr = fmt.Errorf("%w: laptop", binding.ErrConnectorNotFound)
+		_, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", Session: testSession})
+		var api *localapi.Error
+		if !errors.As(err, &api) || !strings.Contains(api.Message, "no longer exists") {
+			t.Errorf("up of a device whose Connector was deleted: %v", err)
+		}
+		if calls := e.control.calls(); !slices.Equal(calls, []string{"refresh-connector laptop"}) {
+			t.Errorf("up asked the control plane %q, want only a re-read", calls)
+		}
+		// The Connector is back with this device's key: up takes its UID.
+		e.control.refreshErr = nil
+		status, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", Session: testSession})
+		if err != nil || status.Connector.Name != "laptop" || status.Connector.UID != "uid-1" || !status.Enrolled {
+			t.Errorf("up: %+v %+v, %v", status, status.Connector, err)
+		}
+		if calls := e.control.calls(); slices.Contains(calls, "ensure-connector laptop") {
+			t.Errorf("an enrolled device's Connector was created: %q", calls)
+		}
+	})
+
 	t.Run("a device the Rust daemon enrolled keeps its identity", func(t *testing.T) {
 		dir := t.TempDir()
 		seed := make([]byte, ed25519.SeedSize)

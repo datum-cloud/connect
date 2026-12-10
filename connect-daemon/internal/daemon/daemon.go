@@ -611,11 +611,15 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 	if err != nil {
 		return localapi.ProjectStatus{}, d.projectError(id, "enrollment", err)
 	}
-	// A device is enrolled once this daemon or the Rust daemon has seen its
-	// Connector Ready. It keeps that name: the Rust daemon refuses to rename
-	// an enrolled Connector.
+	// A device is enrolled once this daemon or the Rust daemon has saved its
+	// Connector's name. It keeps that name: the Rust daemon refuses to rename
+	// an enrolled Connector. A saved name without a UID, as an earlier build
+	// or an import without one leaves it, is enrolled too: the Connector is
+	// only re-read, so one an administrator deleted is not created again, and
+	// its UID is taken only from a Connector that holds this device's public
+	// key (RefreshConnector refuses any other).
 	rustName := d.store.rustConnectorName(id)
-	enrolled := saved.Connector != "" && saved.ConnectorUID != ""
+	enrolled := saved.Connector != ""
 	switch {
 	case enrolled:
 	case rustName != "" && (saved.Connector == "" || saved.Connector == rustName):
@@ -959,7 +963,7 @@ func (d *Daemon) Status(_ context.Context, id string) (localapi.ProjectStatus, e
 	status := localapi.ProjectStatus{
 		DesiredUp:            saved.DesiredUp,
 		Running:              p.resolver != nil,
-		Enrolled:             saved.Connector != "" && saved.ConnectorUID != "",
+		Enrolled:             saved.Connector != "",
 		CredentialConfigured: saved.Session != nil,
 		LastError:            p.lastError,
 		LastErrorStage:       p.lastStage,
