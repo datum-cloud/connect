@@ -35,6 +35,9 @@ type wireStatus struct {
 	// RustImportError is ProjectStatus.RustImportFailure. The Rust daemon
 	// has no such field, so it is left out when empty.
 	RustImportError string `json:"rust_import_error,omitempty"`
+	// Notices is ProjectStatus.Notices. The Rust daemon has no such
+	// field, so it is left out when empty.
+	Notices []string `json:"notices,omitempty"`
 }
 
 // wireNetworking is the helper summary for saved direct-peer attachments. A
@@ -170,6 +173,7 @@ func statusBody(project string, status ProjectStatus) wireStatus {
 		LastError:            optional(status.LastError),
 		LastErrorStage:       optional(status.LastErrorStage),
 		RustImportError:      status.RustImportFailure,
+		Notices:              status.Notices,
 	}
 }
 

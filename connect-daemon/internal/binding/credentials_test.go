@@ -2102,3 +2102,92 @@ func TestFileTokenSourceSavesTheFixedEndpointAgainAfterAFailure(t *testing.T) {
 		}
 	}
 }
+
+// TestWriteOwnerOnlyModeAndLinks checks the copy is 0600 whatever was at
+// its path, that a symbolic link at the path is replaced and its target
+// left alone, and that a symbolic link for the directory is refused.
+func TestWriteOwnerOnlyModeAndLinks(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "copies")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "copy.json")
+	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeOwnerOnly(path, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if data, _ := os.ReadFile(path); err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || string(data) != "new" {
+		t.Errorf("copy %v %q, %v; want a regular 0600 file holding the new data", info.Mode(), data, err)
+	}
+
+	target := filepath.Join(base, "target")
+	if err := os.WriteFile(target, []byte("not yours"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeOwnerOnly(path, []byte("secret-refresh")); err != nil {
+		t.Fatal(err)
+	}
+	if data, _ := os.ReadFile(target); string(data) != "not yours" {
+		t.Errorf("the link's target was written: %q", data)
+	}
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		t.Errorf("the link was not replaced by a 0600 file: %v, %v", info, err)
+	}
+
+	elsewhere := filepath.Join(base, "elsewhere")
+	if err := os.Mkdir(elsewhere, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(base, "linked")
+	if err := os.Symlink(elsewhere, linked); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeOwnerOnly(filepath.Join(linked, "copy.json"), []byte("secret-refresh")); err == nil || !strings.Contains(err.Error(), "not a symbolic link") {
+		t.Errorf("a linked directory: %v", err)
+	}
+	if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
+		t.Errorf("the linked directory holds %d files", len(entries))
+	}
+}
+
+// TestWriteOwnerOnlyWritesWhereItChecked checks that a directory swapped
+// for a link after it was checked is never written to: the copy lands in
+// the directory that was checked.
+func TestWriteOwnerOnlyWritesWhereItChecked(t *testing.T) {
+	base := t.TempDir()
+	dir, moved, other := filepath.Join(base, "copies"), filepath.Join(base, "moved"), filepath.Join(base, "other")
+	for _, d := range []string{dir, other} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	previous := dirOpened
+	t.Cleanup(func() { dirOpened = previous })
+	dirOpened = func() {
+		if err := os.Rename(dir, moved); err != nil {
+			t.Error(err)
+		}
+		if err := os.Symlink(other, dir); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := writeOwnerOnly(filepath.Join(dir, "copy.json"), []byte("secret-refresh")); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(other); len(entries) != 0 {
+		t.Errorf("the swapped-in directory holds %v", entries)
+	}
+	if data, err := os.ReadFile(filepath.Join(moved, "copy.json")); err != nil || string(data) != "secret-refresh" {
+		t.Errorf("the checked directory's copy: %q, %v", data, err)
+	}
+}

@@ -65,7 +65,7 @@ func TestHelpExplainsScopeAndPreviewLimitations(t *testing.T) {
 		{newUp(&options{}), upWants},
 		{newPing(&options{}), []string{"CONNECTOR", "ICMP ping are not supported"}},
 		{newJoin(&options{}), []string{"--peer", "administrator approval", "reconnect when the daemon", "never covered by the policy", "Scripts never prompt or elevate", "it creates no gateway", "--gateway"}},
-		{newLeave(&options{}), []string{"deletes nothing in the project", "serve and dial", "forgets that the network should reconnect"}},
+		{newLeave(&options{}), []string{"deletes nothing in the project", "forgets that the network should reconnect"}},
 	} {
 		t.Run(tt.cmd.Name(), func(t *testing.T) {
 			var out bytes.Buffer
@@ -80,6 +80,25 @@ func TestHelpExplainsScopeAndPreviewLimitations(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The macOS and Linux daemon shares no services, opens no forwards and has
+// no direct peers, so its help sends nobody to serve, dial, ping or --peer.
+func TestGoSideHelpNamesNoRemovedCommand(t *testing.T) {
+	upLong, upExample := upHelp("linux", "/unused")
+	joinLong, joinExample := joinHelp("darwin")
+	leave := newLeave(&options{}).Long
+	for name, text := range map[string]string{"up": upLong + upExample, "join": joinLong + joinExample, "leave": leave} {
+		for _, stale := range []string{"connect serve", "connect dial", "connect ping", "serve and dial", "with serve", "--peer", "services and forwards"} {
+			if strings.Contains(text, stale) {
+				t.Errorf("%s help names %q:\n%s", name, stale, text)
+			}
+		}
+	}
+	// Windows keeps the Rust daemon and its direct peers.
+	if long, example := joinHelp("windows"); !strings.Contains(long+example, "--peer") {
+		t.Errorf("Windows join help lost --peer: %s", long+example)
 	}
 }
 

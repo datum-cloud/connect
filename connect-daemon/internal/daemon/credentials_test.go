@@ -776,3 +776,53 @@ func TestPinTokenURIKeepsAFixedEndpoint(t *testing.T) {
 		t.Errorf("a pin brought back the file reference: %+v", got)
 	}
 }
+
+// TestStatusSaysTheTokenEndpointIsUnsaved checks that a token endpoint the
+// daemon could not save shows in the status until a save works.
+func TestStatusSaysTheTokenEndpointIsUnsaved(t *testing.T) {
+	ctx := context.Background()
+	first := newFakeTokenEndpoint(t)
+	path := credentialsFile(t, first, testProject)
+	e := newEnv(t)
+	if _, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", CredentialsFile: path}); err != nil {
+		t.Fatal(err)
+	}
+	// The project was saved before the token endpoint was fixed.
+	e.d.mu.Lock()
+	e.d.state.Projects[testProject].Credentials.TokenURI = ""
+	e.d.mu.Unlock()
+	ref := credentialsState{Path: path, APIEndpoint: savedCredentials(t, e).APIEndpoint}
+	notices := func() []string {
+		t.Helper()
+		status, err := e.d.Status(ctx, testProject)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return status.Notices
+	}
+
+	// A directory where the state file goes makes every save fail.
+	statePath := filepath.Join(e.dir, "daemon", "connectd.json")
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(statePath, "blocked"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.pinTokenURI(testProject, ref, first.URL+"/token"); err == nil {
+		t.Fatal("the save worked")
+	}
+	if got := notices(); len(got) != 1 || !strings.Contains(got[0], "token endpoint of the credentials file was not saved") || !strings.Contains(got[0], "tries again") {
+		t.Fatalf("notices %q", got)
+	}
+
+	if err := os.RemoveAll(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.d.pinTokenURI(testProject, ref, first.URL+"/token"); err != nil {
+		t.Fatal(err)
+	}
+	if got := notices(); len(got) != 0 {
+		t.Errorf("notices after a save that worked: %q", got)
+	}
+}

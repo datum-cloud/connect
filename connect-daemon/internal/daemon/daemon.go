@@ -237,6 +237,10 @@ type project struct {
 	attachments map[string]*attachment
 	lastError   string
 	lastStage   string
+	// tokenURIUnsaved is why the token endpoint tokens fixed could not be
+	// saved, while it is still unsaved; tokens tries again. Empty when
+	// there is nothing to save.
+	tokenURIUnsaved string
 }
 
 var _ localapi.Backend = (*Daemon)(nil)
@@ -421,20 +425,29 @@ func (d *Daemon) projectConfig(id, connector string, key ed25519.PrivateKey, ses
 // endpoint was fixed. It changes nothing when the project reads the API
 // another way now, or its reference already names a token endpoint: only
 // up replaces one. Its error is a save that failed, which the source tries
-// again. d.mu is not held.
+// again; until one works the project's status carries a notice. d.mu is
+// not held.
 func (d *Daemon) pinTokenURI(id string, creds credentialsState, tokenURI string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	unsaved := func(reason string) {
+		if p := d.projects[id]; p != nil {
+			p.tokenURIUnsaved = reason
+		}
+	}
 	saved := d.saved(id)
 	if saved == nil || saved.Credentials == nil || saved.Credentials.TokenURI != "" ||
 		saved.Credentials.Path != creds.Path || saved.Credentials.APIEndpoint != creds.APIEndpoint {
+		unsaved("")
 		return nil
 	}
 	saved.Credentials.TokenURI = tokenURI
 	if err := d.commit(id, saved); err != nil {
 		d.log.Warn("could not save the token endpoint of the credentials file; trying again", "project", id, "err", err)
+		unsaved(err.Error())
 		return err
 	}
+	unsaved("")
 	d.log.Info("saved the token endpoint of the credentials file", "project", id)
 	return nil
 }
@@ -596,7 +609,7 @@ func (d *Daemon) resume(id string) error {
 	defer d.mu.Unlock()
 	p := d.project(id)
 	p.key, p.resolver, p.control, p.tokens = key, resolver, control, tokens
-	p.lastError, p.lastStage = "", ""
+	p.lastError, p.lastStage, p.tokenURIUnsaved = "", "", ""
 	for _, network := range saved.Networks {
 		if p.attachments[network] == nil {
 			p.attachments[network] = d.startAttachment(id, network, p, nil)
@@ -798,6 +811,7 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 	p.key = key
 	if !unchanged {
 		p.resolver, p.control, p.tokens = resolver, control, tokens
+		p.tokenURIUnsaved = ""
 	}
 	p.lastError, p.lastStage = "", ""
 	// An up is how the user takes the device over after a failed import:
@@ -1161,13 +1175,17 @@ func (d *Daemon) helperReady(ctx context.Context, a *attachment, interactive boo
 // its interface, routes and DNS are removed. The network's
 // ConnectNetworkBinding stays in the control plane, so a later join reuses
 // it without creating anything; the Rust daemon deletes it on every leave.
-// The result's BindingKept says so when the attachment had read a binding
-// the control plane had not withdrawn.
+// The result's BindingKept says so when a binding is known to remain: the
+// attachment had read one the control plane had not withdrawn or, when
+// there was no attachment or it had read none yet, the connected project's
+// control plane still has one.
 //
 // With options.RemoveBinding, and while the project is connected, the
 // binding is then deleted, preconditioned on the UID and resourceVersion it
 // was read with. That order is the Rust daemon's: a failed delete never
-// leaves traffic flowing.
+// leaves traffic flowing. A delete that fails, or cannot be tried while the
+// project is down, leaves the local leave standing; the result's
+// BindingNotRemoved says why the binding stayed.
 func (d *Daemon) Leave(ctx context.Context, id, network string, options localapi.LeaveOptions) (localapi.LeaveResult, error) {
 	d.mutation.Lock()
 	defer d.mutation.Unlock()
@@ -1181,13 +1199,14 @@ func (d *Daemon) Leave(ctx context.Context, id, network string, options localapi
 	}
 	var a *attachment
 	var control ControlPlane
+	var resolver Resolver
 	connector := ""
 	if err == nil {
 		if p := d.projects[id]; p != nil {
 			a = p.attachments[network]
 			delete(p.attachments, network)
 			if p.resolver != nil {
-				control = p.control
+				control, resolver = p.control, p.resolver
 			}
 		}
 		if saved != nil {
@@ -1199,12 +1218,19 @@ func (d *Daemon) Leave(ctx context.Context, id, network string, options localapi
 		return localapi.LeaveResult{}, err
 	}
 	result := localapi.LeaveResult{IntentCleared: had}
+	read := false
 	if a != nil {
 		// The binding the attachment last read, unless the control plane
 		// withdrew it, is what a plain leave keeps.
 		snap := a.snapshot()
-		result.BindingKept = !options.RemoveBinding && snap.plan != nil && snap.phase != phaseWithdrawn
+		read = snap.plan != nil
+		result.BindingKept = !options.RemoveBinding && read && snap.phase != phaseWithdrawn
 		a.stop()
+	}
+	if !options.RemoveBinding && !read && resolver != nil {
+		// No attachment read the binding: the project was not attached to
+		// the network, or had not got that far. Ask the control plane.
+		result.BindingKept = d.bindingRemains(ctx, resolver, id, network)
 	}
 	if options.RemoveBinding {
 		if control == nil {
@@ -1213,10 +1239,43 @@ func (d *Daemon) Leave(ctx context.Context, id, network string, options localapi
 			result.BindingNotRemoved = bindingNotRemovedDown
 			d.log.Warn("leave kept the binding: the project is not connected", "project", id, "network", network)
 		} else if result.BindingRemoved, err = control.RemoveBinding(ctx, network); err != nil {
-			return localapi.LeaveResult{}, controlError(id, network, connector, err)
+			// The local leave stands here too: the caller is told the
+			// device left, the binding stayed and why, not only why.
+			result.BindingRemoved = false
+			result.BindingNotRemoved = leaveReason(controlError(id, network, connector, err))
+			d.log.Warn("leave kept the binding: the delete failed", "project", id, "network", network, "err", err)
 		}
 	}
 	return result, nil
+}
+
+// bindingRemains reports whether the control plane has this device's
+// binding for network Ready, so it still grants the Connector its address
+// and gateway access. An attachment counts a binding that is not Ready as
+// withdrawn, and so does this. A read that fails proves nothing, so it
+// reports false.
+func (d *Daemon) bindingRemains(ctx context.Context, resolver Resolver, id, network string) bool {
+	ctx, cancel := context.WithTimeout(ctx, bindingReadTimeout)
+	defer cancel()
+	if _, err := resolver.Resolve(ctx, network); err != nil {
+		d.log.Debug("leave found no Ready binding", "project", id, "network", network, "err", err)
+		return false
+	}
+	return true
+}
+
+// bindingReadTimeout bounds the read of a binding during a leave, which
+// has already left by then.
+const bindingReadTimeout = 10 * time.Second
+
+// leaveReason is the message of err, a controlError, as a leave reports
+// why it kept the binding.
+func leaveReason(err error) string {
+	var api *localapi.Error
+	if errors.As(err, &api) {
+		return api.Message
+	}
+	return err.Error()
 }
 
 // bindingNotRemovedDown is why a leave asked to remove the binding kept it
@@ -1256,6 +1315,11 @@ func (d *Daemon) Status(_ context.Context, id string) (localapi.ProjectStatus, e
 		if err := p.tokens.Err(); err != nil {
 			status.LastError, status.LastErrorStage = err.Error(), "credentials"
 		}
+	}
+	if p.tokenURIUnsaved != "" {
+		status.Notices = append(status.Notices, fmt.Sprintf(
+			"The token endpoint of the credentials file was not saved: %s. The daemon tries again every minute while the project is up. Until it is saved, a daemon restart accepts whatever token endpoint the file names then.",
+			strings.TrimSuffix(p.tokenURIUnsaved, ".")))
 	}
 	if saved.Connector != "" && p.key != nil {
 		status.Connector = &localapi.Connector{

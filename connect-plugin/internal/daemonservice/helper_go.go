@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -398,6 +399,52 @@ func helperApproveCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&upgrade, "upgrade", false, "Approve restarting the helper on a new executable; active IP attachments disconnect")
 	cmd.Flags().BoolVar(&replaceApproval, "replace-approval", false, "Replace a changed administrator approval or policy")
 	return cmd
+}
+
+// madeDirs records the directories a setup run created, so a run that
+// fails can remove them again.
+type madeDirs []string
+
+// add records path. A nil madeDirs records nothing.
+func (m *madeDirs) add(path string) {
+	if m != nil {
+		*m = append(*m, path)
+	}
+}
+
+// mkdir creates path with mode unless it exists, and records it when it
+// did not.
+func (m *madeDirs) mkdir(path string, mode os.FileMode) error {
+	err := os.Mkdir(path, mode)
+	if err == nil {
+		m.add(path)
+		return nil
+	}
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	return err
+}
+
+// lock takes the installer lock in dir, recording dir when the lock
+// created it.
+func (m *madeDirs) lock(dir string) (func(), error) {
+	_, err := os.Lstat(dir)
+	missing := errors.Is(err, os.ErrNotExist)
+	unlock, err := daemoninstall.Lock(dir)
+	if err == nil && missing {
+		m.add(dir)
+	}
+	return unlock, err
+}
+
+// removeEmpty removes, newest first, each recorded directory that is still
+// empty. A directory that holds anything stays: rmdir refuses it, and so
+// does every directory above it.
+func (m madeDirs) removeEmpty() {
+	for i := len(m) - 1; i >= 0; i-- {
+		_ = syscall.Rmdir(m[i])
+	}
 }
 
 // goHelperRequest is what the root side installs and approves: the helper

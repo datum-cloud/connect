@@ -3,12 +3,17 @@
 package binding
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // readOwnerOnly opens the credentials file without following a symbolic
@@ -164,27 +169,118 @@ func stampOf(info os.FileInfo, st *syscall.Stat_t) fileStamp {
 // and changes the opened directory, never the path again, so a link or
 // another directory swapped in between is never changed.
 func checkPrivateDir(dir string) error {
+	d, err := openPrivateDir(dir)
+	if err != nil {
+		return err
+	}
+	return d.Close()
+}
+
+// openPrivateDir is checkPrivateDir, returning the opened directory for
+// the caller to work in through its descriptor.
+func openPrivateDir(dir string) (*os.File, error) {
 	refuse := fmt.Errorf("binding: %s must be a directory owned by the daemon's user, not a symbolic link", dir)
-	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
-			return refuse
+			return nil, refuse
 		}
-		return fmt.Errorf("binding: open the directory of the rotated token copy: %w", err)
+		return nil, fmt.Errorf("binding: open the directory of the rotated token copy: %w", err)
 	}
-	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return fmt.Errorf("binding: inspect the directory of the rotated token copy: %w", err)
+		f.Close()
+		return nil, fmt.Errorf("binding: inspect the directory of the rotated token copy: %w", err)
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || !info.IsDir() || int(st.Uid) != processUID() {
-		return refuse
+		f.Close()
+		return nil, refuse
 	}
 	if info.Mode().Perm() != 0o700 {
 		if err := f.Chmod(0o700); err != nil {
-			return fmt.Errorf("binding: protect the directory of the rotated token copy: %w", err)
+			f.Close()
+			return nil, fmt.Errorf("binding: protect the directory of the rotated token copy: %w", err)
 		}
 	}
+	return f, nil
+}
+
+// dirOpened is called between the check of the copy's directory and the
+// first file made in it. Tests replace it to swap the directory there.
+var dirOpened = func() {}
+
+// writeOwnerOnly replaces path with data through a 0600 file beside it, so
+// a reader sees the old file or the new, never a part. The directory is
+// created 0700 when missing, and must be a directory of this user, not a
+// symbolic link.
+//
+// Everything after that check goes through the directory's descriptor,
+// never its path again, so a directory or link swapped in for it after the
+// check is never written to. The temporary file is created exclusively and
+// without following a link, and is made 0600 through its own descriptor
+// whatever the umask. It then replaces path by rename, so a symbolic link
+// at path is replaced, never followed.
+func writeOwnerOnly(path string, data []byte) error {
+	dir, name := filepath.Dir(path), filepath.Base(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("binding: create the directory of the rotated token copy: %w", err)
+	}
+	d, err := openPrivateDir(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	dirOpened()
+	dfd := int(d.Fd())
+	tmp, f, err := createTempAt(dfd, name)
+	if err != nil {
+		return fmt.Errorf("binding: create the rotated token copy: %w", err)
+	}
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = unix.Unlinkat(dfd, tmp, 0)
+		}
+	}()
+	err = f.Chmod(0o600)
+	if err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return fmt.Errorf("binding: write the rotated token copy: %w", err)
+	}
+	if err := unix.Renameat(dfd, tmp, dfd, name); err != nil {
+		return fmt.Errorf("binding: replace the rotated token copy: %w", err)
+	}
+	renamed = true
+	_ = d.Sync() // best effort: not every platform can sync a directory
 	return nil
+}
+
+// createTempAt creates a new file named "."+name+".RANDOM.tmp" in the
+// directory dfd, exclusively, without following a link, and 0600.
+func createTempAt(dfd int, name string) (string, *os.File, error) {
+	for range 16 {
+		suffix := make([]byte, 8)
+		if _, err := rand.Read(suffix); err != nil {
+			return "", nil, err
+		}
+		tmp := "." + name + "." + hex.EncodeToString(suffix) + tempSuffix
+		fd, err := unix.Openat(dfd, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+		if errors.Is(err, unix.EEXIST) {
+			continue
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		return tmp, os.NewFile(uintptr(fd), tmp), nil
+	}
+	return "", nil, errors.New("binding: no free temporary file name")
 }

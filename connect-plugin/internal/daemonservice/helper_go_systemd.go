@@ -11,8 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-
-	"go.datum.net/datumctl-plugins/connect/internal/daemoninstall"
 )
 
 // goHelperUnit is the systemd template unit the helper runs under, one
@@ -87,10 +85,13 @@ func (g *systemdGoHelper) helper(ctx context.Context, target string, stdin []byt
 	return nil
 }
 
-func (g *systemdGoHelper) ensureDir(path string, mode os.FileMode) error {
+// ensureDir creates path when it is missing, recording it in made unless
+// made is nil, and checks it.
+func (g *systemdGoHelper) ensureDir(path string, mode os.FileMode, made *madeDirs) error {
 	if err := os.Mkdir(path, mode); err != nil && !errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("create %s: %w", path, err)
 	} else if err == nil {
+		made.add(path)
 		if err := os.Chmod(path, mode); err != nil {
 			return err
 		}
@@ -103,38 +104,56 @@ func (g *systemdGoHelper) ensureDir(path string, mode os.FileMode) error {
 
 // run installs and approves. Nothing is approved before the executable is
 // in place and verified, and nothing starts before the helper accepted the
-// approval and checked the file.
-func (g *systemdGoHelper) run(ctx context.Context) error {
+// approval and checked the file. A run that fails before the unit names
+// the executable removes the executable it copied, and every directory it
+// created that is still empty.
+func (g *systemdGoHelper) run(ctx context.Context) (err error) {
 	if g.Out == nil {
 		g.Out = io.Discard
 	}
+	var made madeDirs
+	copied, committed := "", false
+	// Registered before the lock is taken, so it runs after unlock has
+	// removed the lock file.
+	defer func() {
+		if err == nil {
+			return
+		}
+		if copied != "" && !committed {
+			_ = os.Remove(copied)
+		}
+		made.removeEmpty()
+	}()
 	if err := g.Trust(filepath.Dir(filepath.Dir(g.ExecutableDir))); err != nil {
 		return err
 	}
-	if err := g.ensureDir(filepath.Dir(g.ExecutableDir), 0o755); err != nil {
+	if err := g.ensureDir(filepath.Dir(g.ExecutableDir), 0o755, &made); err != nil {
 		return err
 	}
-	if err := g.ensureDir(g.ExecutableDir, 0o755); err != nil {
+	if err := g.ensureDir(g.ExecutableDir, 0o755, &made); err != nil {
 		return err
 	}
 	if err := g.Trust(filepath.Dir(g.StateDir)); err != nil {
 		return err
 	}
-	if err := os.Mkdir(g.StateDir, 0o711); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := made.mkdir(g.StateDir, 0o711); err != nil {
 		return err
 	}
 	if err := g.Trust(g.StateDir); err != nil {
 		return err
 	}
-	unlock, err := daemoninstall.Lock(filepath.Join(g.StateDir, "installer"))
+	unlock, err := made.lock(filepath.Join(g.StateDir, "installer"))
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	target, err := g.installExecutable()
+	target, fresh, err := g.installExecutable()
 	if err != nil {
 		return err
+	}
+	if fresh {
+		copied = target
 	}
 	current := g.currentExecutable()
 	replacing := current != "" && current != target
@@ -162,6 +181,8 @@ func (g *systemdGoHelper) run(ctx context.Context) error {
 		return err
 	}
 
+	// From here the drop-in may name the executable.
+	committed = true
 	if err := g.installUnit(target); err != nil {
 		return err
 	}
@@ -193,33 +214,43 @@ func (g *systemdGoHelper) run(ctx context.Context) error {
 
 // installExecutable copies the verified helper to a root-owned path named
 // by its digest and checks the copy, as the Rust flow does. It returns the
-// installed path.
-func (g *systemdGoHelper) installExecutable() (string, error) {
-	target := g.executable()
+// installed path, and whether this call copied it there.
+func (g *systemdGoHelper) installExecutable() (target string, fresh bool, err error) {
+	target = g.executable()
 	if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
 		if err := copyPrivateFile(g.Source, target, 256<<20); err != nil {
-			return "", err
+			return "", false, err
+		}
+		fresh = true
+		fail := func(err error) (string, bool, error) {
+			_ = os.Remove(target)
+			return "", false, err
 		}
 		if actual, err := executableHash(target); err != nil || actual != g.Digest {
-			_ = os.Remove(target)
-			return "", errors.New("the network helper changed after it was verified; no privileged code ran")
+			return fail(errors.New("the network helper changed after it was verified; no privileged code ran"))
 		}
 		if err := os.Chmod(target, 0o700); err != nil {
-			return "", err
+			return fail(err)
 		}
 	} else if err != nil {
-		return "", err
+		return "", false, err
+	}
+	refuse := func(err error) (string, bool, error) {
+		if fresh {
+			_ = os.Remove(target)
+		}
+		return "", false, err
 	}
 	if err := g.Relabel(target); err != nil {
-		return "", err
+		return refuse(err)
 	}
 	if err := g.Trust(target); err != nil {
-		return "", err
+		return refuse(err)
 	}
 	if actual, err := executableHash(target); err != nil || actual != g.Digest {
-		return "", errors.New("the installed network helper does not match its digest; left unchanged")
+		return refuse(errors.New("the installed network helper does not match its digest; left unchanged"))
 	}
-	return target, nil
+	return target, fresh, nil
 }
 
 // currentExecutable is the helper executable the instance's drop-in names,
@@ -270,7 +301,7 @@ func (g *systemdGoHelper) installUnit(target string) error {
 			return err
 		}
 	}
-	if err := g.ensureDir(filepath.Dir(g.dropIn()), 0o755); err != nil {
+	if err := g.ensureDir(filepath.Dir(g.dropIn()), 0o755, nil); err != nil {
 		return err
 	}
 	return writeUnitFile(g.dropIn(), []byte(goHelperDropIn(target)))

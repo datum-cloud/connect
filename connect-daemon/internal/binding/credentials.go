@@ -1021,47 +1021,6 @@ func (s *FileTokenSource) save(now time.Time) {
 	s.log.Info("saved the rotated refresh token", "token_copy", s.copyPath)
 }
 
-// writeOwnerOnly replaces path with data through a 0600 file beside it, so
-// a reader sees the old file or the new, never a part. The directory is
-// created 0700 when missing, and must be a directory of this user, not a
-// symbolic link. A symbolic link at path is replaced, never followed.
-func writeOwnerOnly(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("binding: create the directory of the rotated token copy: %w", err)
-	}
-	if err := checkPrivateDir(dir); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
-	if err != nil {
-		return fmt.Errorf("binding: create the rotated token copy: %w", err)
-	}
-	defer os.Remove(tmp.Name())
-	// CreateTemp makes the file 0600; the chmod keeps it so under any umask.
-	err = tmp.Chmod(0o600)
-	if err == nil {
-		_, err = tmp.Write(data)
-	}
-	if err == nil {
-		err = tmp.Sync()
-	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return fmt.Errorf("binding: write the rotated token copy: %w", err)
-	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
-		return fmt.Errorf("binding: replace the rotated token copy: %w", err)
-	}
-	if d, err := os.Open(dir); err == nil {
-		d.Sync() // best effort: not every platform can sync a directory
-		d.Close()
-	}
-	return nil
-}
-
 // signAssertion signs the service account's one-minute RS256 assertion, the
 // claims of the Rust daemon: iss and sub the client ID, aud the token
 // endpoint's origin.

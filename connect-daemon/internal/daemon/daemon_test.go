@@ -618,13 +618,50 @@ func TestLeaveCleansUp(t *testing.T) {
 	if got := file.Projects[testProject].Gateways["net-a"]; got == "" {
 		t.Errorf("the gateway of a network left was forgotten: %s", saved)
 	}
-	// Leaving again, or a network never joined, is not an error.
-	// Neither knows of a binding, so neither says one was kept.
-	if result, err := e.d.Leave(context.Background(), testProject, "net-a", localapi.LeaveOptions{}); err != nil || result.IntentCleared || result.BindingRemoved || result.BindingKept {
+	// Leaving again, or a network never joined, is not an error. With no
+	// attachment the control plane is asked: the binding of the network
+	// left stays and is said to, and a network never joined has none.
+	if result, err := e.d.Leave(context.Background(), testProject, "net-a", localapi.LeaveOptions{}); err != nil || result.IntentCleared || result.BindingRemoved || !result.BindingKept {
 		t.Errorf("second Leave: %+v, %v", result, err)
 	}
 	if result, err := e.d.Leave(context.Background(), testProject, "net-z", localapi.LeaveOptions{}); err != nil || result.BindingKept {
 		t.Errorf("Leave of a network never joined: %+v, %v", result, err)
+	}
+}
+
+// A plain leave says the binding stays when no attachment read it, as
+// after a restart whose reconnect has not got that far: the control plane
+// still has it. One that is not Ready grants nothing, as for an
+// attachment. While the project is down nothing can be read, so nothing is
+// claimed.
+func TestLeaveWithoutAnAttachmentSaysTheBindingStays(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	e.up()
+	e.network(testPlan("net-a", 1))
+	e.join("net-a")
+	// The attachment is gone, as when the daemon restarted and has not
+	// started it yet; the saved intent and the binding remain.
+	e.d.mu.Lock()
+	a := e.d.projects[testProject].attachments["net-a"]
+	delete(e.d.projects[testProject].attachments, "net-a")
+	e.d.mu.Unlock()
+	a.stop()
+	result, err := e.d.Leave(ctx, testProject, "net-a", localapi.LeaveOptions{})
+	if err != nil || !result.IntentCleared || !result.BindingKept {
+		t.Errorf("Leave without an attachment: %+v, %v", result, err)
+	}
+
+	e.resolver.withdraw("net-b", &binding.NotReadyError{Binding: "b", Reason: "waiting for the gateway"})
+	if result, err := e.d.Leave(ctx, testProject, "net-b", localapi.LeaveOptions{}); err != nil || result.BindingKept {
+		t.Errorf("Leave of a binding not Ready: %+v, %v", result, err)
+	}
+
+	if _, err := e.d.Down(ctx, testProject); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := e.d.Leave(ctx, testProject, "net-a", localapi.LeaveOptions{}); err != nil || result.BindingKept {
+		t.Errorf("Leave while down: %+v, %v", result, err)
 	}
 }
 
@@ -673,20 +710,20 @@ func TestLeaveDeletesTheBindingWhenAsked(t *testing.T) {
 	e.join("net-a")
 	remove := localapi.LeaveOptions{RemoveBinding: true}
 
-	// A binding that changed in between is not deleted, and leave says so.
-	// The local side is gone already, as the Rust daemon orders it.
+	// A binding that changed in between is not deleted, and leave says so:
+	// the device left, the binding stayed, and why. The local side is gone
+	// already, as the Rust daemon orders it.
 	e.control.removeErr = fmt.Errorf("%w: b", binding.ErrBindingChanged)
-	_, err := e.d.Leave(ctx, testProject, "net-a", remove)
-	var api *localapi.Error
-	if !errors.As(err, &api) || api.Status != http.StatusBadGateway || !strings.Contains(api.Message, "Run leave again") {
-		t.Errorf("Leave of a changed binding: %v", err)
+	result, err := e.d.Leave(ctx, testProject, "net-a", remove)
+	if err != nil || !result.IntentCleared || result.BindingRemoved || result.BindingKept || !strings.Contains(result.BindingNotRemoved, "Run leave again") {
+		t.Errorf("Leave of a changed binding: %+v, %v", result, err)
 	}
 	if got := e.status("net-a"); got.Network != "" {
 		t.Errorf("a failed delete kept the attachment: %+v", got)
 	}
 	e.control.removeErr = &binding.OwnershipError{Resource: "connectnetworkbindings/b", Reason: "it belongs to another Connector"}
-	if _, err := e.d.Leave(ctx, testProject, "net-a", remove); !errors.As(err, &api) || api.Status != http.StatusConflict {
-		t.Errorf("Leave of another Connector's binding: %v", err)
+	if result, err := e.d.Leave(ctx, testProject, "net-a", remove); err != nil || result.BindingRemoved || !strings.Contains(result.BindingNotRemoved, "another Connector") {
+		t.Errorf("Leave of another Connector's binding: %+v, %v", result, err)
 	}
 	e.control.removeErr = nil
 	if result, err := e.d.Leave(ctx, testProject, "net-a", remove); err != nil || !result.BindingRemoved || result.IntentCleared || result.BindingNotRemoved != "" || result.BindingKept {
@@ -707,7 +744,7 @@ func TestLeaveDeletesTheBindingWhenAsked(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := len(e.control.calls())
-	result, err := e.d.Leave(ctx, testProject, "net-b", remove)
+	result, err = e.d.Leave(ctx, testProject, "net-b", remove)
 	if err != nil || result.BindingRemoved || !result.IntentCleared || !strings.Contains(result.BindingNotRemoved, "not connected") || result.BindingKept {
 		t.Errorf("Leave while down: %+v, %v", result, err)
 	}

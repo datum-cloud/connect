@@ -3,6 +3,7 @@ package commands
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -57,6 +58,13 @@ type goJoinRun struct {
 
 func runGoJoin(t *testing.T, guided bool, plan string, manual string) goJoinRun {
 	t.Helper()
+	return runGoJoinWith(t, guided, plan, manual, nil)
+}
+
+// runGoJoinWith is runGoJoin with the Go helper setup failing with
+// setupErr when it is not nil.
+func runGoJoinWith(t *testing.T, guided bool, plan string, manual string, setupErr error) goJoinRun {
+	t.Helper()
 	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
 	previousGuided, previousRust, previousGo, previousManual := guidedSetupEnabled, ensureNetworking, ensureGoNetworking, goHelperManualCommand
 	t.Cleanup(func() {
@@ -72,7 +80,7 @@ func runGoJoin(t *testing.T, guided bool, plan string, manual string) goJoinRun 
 		run.goCalls++
 		run.uid, run.document = uid, document
 		run.upgrade, run.replace = upgrade, replace
-		return nil
+		return setupErr
 	}
 	goHelperManualCommand = func(uid uint32, document []byte, executable string, replace, current bool) string {
 		run.manualArgs = []any{uid, string(document), executable, replace, current}
@@ -166,6 +174,22 @@ func TestGoDaemonWidenedPolicyReplacesTheHeldOne(t *testing.T) {
 	}
 	if strings.Contains(run.stderr, "One-time networking policy") || strings.Contains(run.stderr, "will reconnect") {
 		t.Errorf("display:\n%s", run.stderr)
+	}
+}
+
+// The helper's approve, run when the daemon could not ask the helper what
+// it holds, refuses an approval that differs and names its own -replace
+// flag. The plugin user is told the join flag instead.
+func TestGoDaemonHelperRefusalNamesTheJoinFlag(t *testing.T) {
+	uid := goTestUID(t)
+	refusal := errors.New("networking approval failed: helper: the existing approval for dcf94d11d731 differs; review it and approve again with -replace")
+	run := runGoJoinWith(t, true, goPlan(uid, "install", goPolicyDocument(uid)), "", refusal)
+	if run.err == nil || run.goCalls != 1 {
+		t.Fatalf("join: %v, %d setups", run.err, run.goCalls)
+	}
+	want := "the existing approval for dcf94d11d731 differs; review it and rerun `datumctl connect join vpc --replace-helper-approval`"
+	if !strings.Contains(run.err.Error(), want) || strings.Contains(run.err.Error(), " -replace") {
+		t.Errorf("err %q, want it to contain %q", run.err, want)
 	}
 }
 

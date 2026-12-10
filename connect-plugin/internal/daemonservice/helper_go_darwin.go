@@ -12,8 +12,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-
-	"go.datum.net/datumctl-plugins/connect/internal/daemoninstall"
 )
 
 // goHelperPlatform reports whether this host can run the Go helper: launchd
@@ -130,16 +128,25 @@ func (g *launchdGoHelper) helper(ctx context.Context, target string, stdin []byt
 // run installs and approves. Nothing is approved before the executable is
 // staged and verified, the installed executable is replaced only after the
 // helper accepted the approval and checked the file, and a replacement
-// whose job does not load is rolled back.
-func (g *launchdGoHelper) run(ctx context.Context) error {
+// whose job does not load is rolled back. A run that fails removes every
+// directory it created that is still empty.
+func (g *launchdGoHelper) run(ctx context.Context) (err error) {
 	if g.Out == nil {
 		g.Out = io.Discard
 	}
+	var made madeDirs
+	// Registered before the lock is taken, so it runs after unlock has
+	// removed the lock file and the staged copy is gone.
+	defer func() {
+		if err != nil {
+			made.removeEmpty()
+		}
+	}()
 	dir := filepath.Dir(g.Executable)
 	if err := g.Trust(filepath.Dir(dir)); err != nil {
 		return err
 	}
-	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := made.mkdir(dir, 0o755); err != nil {
 		return fmt.Errorf("create %s: %w", dir, err)
 	}
 	if err := g.Trust(dir); err != nil {
@@ -148,13 +155,13 @@ func (g *launchdGoHelper) run(ctx context.Context) error {
 	if err := g.Trust(filepath.Dir(g.StateDir)); err != nil {
 		return err
 	}
-	if err := os.Mkdir(g.StateDir, 0o711); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := made.mkdir(g.StateDir, 0o711); err != nil {
 		return err
 	}
 	if err := g.Trust(g.StateDir); err != nil {
 		return err
 	}
-	unlock, err := daemoninstall.Lock(filepath.Join(g.StateDir, "installer"))
+	unlock, err := made.lock(filepath.Join(g.StateDir, "installer"))
 	if err != nil {
 		return err
 	}

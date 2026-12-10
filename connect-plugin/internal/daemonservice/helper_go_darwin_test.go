@@ -103,6 +103,26 @@ func TestLaunchdGoHelperFirstInstall(t *testing.T) {
 	}
 }
 
+// A refused first approval leaves none of the directories it created.
+func TestLaunchdGoHelperRefusedApprovalRemovesItsDirectories(t *testing.T) {
+	g, f, _ := newLaunchdFixture(t, "helper build one")
+	f.fail = "approve"
+	if err := g.run(context.Background()); err == nil {
+		t.Fatal("a refused approval succeeded")
+	}
+	for _, dir := range []string{filepath.Dir(g.Executable), g.StateDir} {
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			entries, _ := os.ReadDir(dir)
+			t.Errorf("%s stayed (%v), holding %v", dir, err, entries)
+		}
+	}
+	for _, dir := range []string{filepath.Dir(filepath.Dir(g.Executable)), filepath.Dir(g.StateDir)} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Errorf("a directory that was there before was removed: %v", err)
+		}
+	}
+}
+
 // A later approval on a loaded job of the same build reloads nothing: the
 // helper reads its approvals on every request.
 func TestLaunchdGoHelperLaterApprovalReloadsNothing(t *testing.T) {

@@ -152,6 +152,13 @@ daemon's own state, which from then on wins over Rust state that was never
 imported. A later start then records an unparsable `state.json` as seen
 instead of failing on it; one it cannot read at all is reported again.
 
+A project's `status` may also carry `notices`, a list of sentences about
+things that did not stop the daemon but that you should know. The field is
+left out when there are none, and `datumctl connect status` prints each as
+a `Notice:` line. Today the one notice says the token endpoint of a
+credentials file could not be saved. The daemon tries the save again every
+minute while the project is up and drops the notice once it works.
+
 The imported networks attach through the Go helper, which holds none of
 the Rust helper's approvals. Until it does, they report `approval_required`.
 Run `datumctl connect join NETWORK` for each of them. The first installs
@@ -448,12 +455,15 @@ every leave, so a later `join` finds and reuses it and creates nothing.
 Deleting it could disconnect other Connectors, so removal is explicit.
 While the binding stays, the control plane still grants the Connector its
 address and gateway access for the network. A leave that kept a binding
-the attachment had read, and the control plane had not withdrawn, answers
+the control plane had not withdrawn answers
 `control_plane_binding_kept: true`, and `datumctl connect leave` then says
 the binding was kept, what it still grants, and the command that removes
-it. The field is left out otherwise: after a removal, when `--remove-binding`
-could not remove it, and when the daemon knew of no binding, for example
-for a network it never resolved.
+it. The daemon knows from the attachment that read the binding, or, when
+none did and the project is up, from asking the control plane, with a
+10 second limit. The field is left out otherwise: after a removal, when
+`--remove-binding` could not remove it, when no binding exists or it is
+not ready, and when the daemon could not ask, for example while the
+project is down.
 `leave --remove-binding` (`DELETE /v1/networks/NETWORK?remove_binding=true`)
 also deletes it, while the project is up, with its `uid` and
 `resourceVersion` as preconditions, so a binding replaced or changed in the
@@ -464,6 +474,11 @@ host, but the binding is not deleted: the response's
 `control_plane_binding_not_removed_reason` says so and why, and `datumctl
 connect leave --remove-binding` prints it and exits non-zero. Run `up`, then
 the same leave again, to delete it.
+A delete that fails while the project is up is reported the same way:
+the network has left the host, the answer is 200 with the reason in
+`control_plane_binding_not_removed_reason`, and the command exits non-zero.
+A client of this API must read that field; the status code alone does not
+say the binding was removed.
 
 Unlike the Rust daemon, `join` never creates a gateway. When the project has
 no managed gateway the Rust daemon creates a `legacy-v1` one in the nearest

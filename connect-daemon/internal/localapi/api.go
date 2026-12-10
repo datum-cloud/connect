@@ -201,6 +201,10 @@ type ProjectStatus struct {
 	// daemon held may be missing. It concerns the whole daemon, not only
 	// this project. Empty is left out.
 	RustImportFailure string
+	// Notices say what the daemon could not do although the project
+	// works, such as saving the credentials file's token endpoint, and
+	// that it keeps trying. Empty is left out.
+	Notices []string
 }
 
 // Authentication is the provenance of the daemon's credentials.
@@ -421,8 +425,10 @@ type LeaveResult struct {
 	BindingNotRemoved string
 	// BindingKept is whether a leave that was not asked to remove the
 	// binding left one in place: the attachment had read the binding and
-	// the control plane had not withdrawn it. The binding still grants the
-	// Connector its address and gateway access for the network.
+	// the control plane had not withdrawn it, or, with no attachment that
+	// read one, the connected control plane has it Ready. The binding
+	// still grants the Connector its address and gateway access for the
+	// network.
 	BindingKept bool
 	// IntentCleared is whether the daemon held a saved intent to attach.
 	// False leaves the field out.
