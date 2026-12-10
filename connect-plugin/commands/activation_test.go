@@ -38,8 +38,8 @@ func TestConnectAPIBaseURL(t *testing.T) {
 		want    string
 		wantErr bool
 	}{
-		{name: "datumctl hostname", host: "api.staging.env.datum.net", want: "https://api.staging.env.datum.net"},
-		{name: "explicit https", host: "https://api.staging.env.datum.net/", want: "https://api.staging.env.datum.net"},
+		{name: "datumctl hostname", host: "api.example.com", want: "https://api.example.com"},
+		{name: "explicit https", host: "https://api.example.com/", want: "https://api.example.com"},
 		{name: "local test server", host: "http://127.0.0.1:8443", want: "http://127.0.0.1:8443"},
 		{name: "unsupported scheme", host: "file:///tmp/api", wantErr: true},
 		{name: "query", host: "https://api.example.test?scope=other", wantErr: true},

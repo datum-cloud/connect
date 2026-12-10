@@ -84,7 +84,7 @@ func TestValidate(t *testing.T) {
 		mutate func(*Config)
 		ok     bool
 	}{
-		{"staging values", func(*Config) {}, true},
+		{"good config", func(*Config) {}, true},
 		{"several domains", func(c *Config) { c.Domains = []string{"datum.internal", "a-1.b2.example"} }, true},
 		{"digit labels", func(c *Config) { c.Domains = []string{"10.in-addr.arpa"} }, true},
 		{"domain at max length", func(c *Config) { c.Domains = []string{maxLen} }, true},
