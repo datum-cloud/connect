@@ -571,8 +571,8 @@ func TestEnsureBinding(t *testing.T) {
 				f.mu.Unlock()
 				f.put(gatewaysPath+"/gw-legacy", legacyGateway("gw-legacy", writerNetwork))
 			}, func(err error) bool {
-				var unavailable *UnavailableError
-				return errors.As(err, &unavailable) && strings.Contains(err.Error(), "no managed ConnectGateway")
+				var need *GatewaySetupRequiredError
+				return errors.As(err, &need) && strings.Contains(err.Error(), "no managed ConnectGateway")
 			}},
 			{"two managed gateways", func(f *fakeCluster) {
 				f.put(gatewaysPath+"/gw-second", managedGateway("gw-second", writerNetwork))

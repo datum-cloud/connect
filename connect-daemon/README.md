@@ -40,7 +40,7 @@ credential.
 
 The daemon writes to the control plane what the Rust daemon writes for a
 managed gateway, described under "Up, join and leave" below. It creates a
-gateway only when a join names a location for it, and it never assigns an
+gateway only when a join consents to it, and it never assigns an
 address: the control plane assigns each Connector's addresses.
 
 ## Install and join with the plugin
@@ -296,8 +296,8 @@ curl -s -X DELETE -H "$auth" "$api/v1/networks/$network?project=$project"
 # Add &remove_binding=true to delete the binding as well. A join may name
 # the gateway a new binding uses: {"network":"...","gateway":"..."}. When the
 # project has no gateway for the network, a join answers 409
-# gateway_setup_required; join again with {"network":"...","gateway_location":
-# "LOCATION"} to create one there.
+# gateway_setup_required; join again with {"network":"...","create_gateway":true}
+# to create one.
 curl -s -X POST -H "$auth" "$api/v1/down?project=$project"
 ```
 
@@ -444,7 +444,7 @@ this device's public key.
    `gateway_conflict` and changes nothing; `leave --remove-binding` frees
    the choice.
    With no managed gateway at all, the join creates one only when the
-   request has `gateway_location`; see "A project with no gateway" below.
+   request has `create_gateway`; see "A project with no gateway" below.
 4. The Connector is created if it is missing, as on `up`, and a missing
    binding is created as `binding-…` (see `binding.Name`) with `gatewayRef`,
    `connectorRef` and `networkRef`. A `--gateway` other than the one an
@@ -455,9 +455,7 @@ this device's public key.
    the wait ends and the gateway the binding uses is not `Ready`, the answer
    is 503 `gateway_provisioning` instead: a first gateway can take minutes
    (certificate, DNS), nothing is wrong, and the same join again continues
-   where it stopped. A gateway that reports `Degraded` with
-   `NoMatchingLocations`, or `SelectorResolved` `False`, fails at once with a
-   message saying so.
+   where it stopped.
 
 Running `up` or `join` again changes nothing when the objects exist. A
 create that project quota refuses answers 403 with `quota_exceeded`.
@@ -498,35 +496,24 @@ say the binding was removed.
 When the project has no managed gateway for the network and the device has no
 binding, `join` does not create one on its own. A gateway counts against the
 project's gateway quota, and in the supported mode every Ready Connector in
-the project may use every gateway in it, so the user decides. The daemon
-lists the project's Locations (`locations.miloapis.com`) and answers 409
-`gateway_setup_required`. The Locations it offers are the Ready ones that
-have a `topology.datum.net/region`. The body carries them as `details`:
+the project may use every gateway in it, so the user decides. The join
+answers 409 `gateway_setup_required` and makes no write. The body names the
+network and the gateway that would be created, as `details`:
 
 ```json
 {
   "code": "gateway_setup_required",
   "error": "The project has no gateway for network \"net-a\". ...",
-  "details": {
-    "network": "net-a",
-    "locations": [
-      {"name": "location-one", "region": "region-one", "city": "Example City",
-       "city_code": "exc", "country_code": "xx",
-       "latitude": "10.5", "longitude": "-20.25"}
-    ]
-  }
+  "details": {"network": "net-a", "gateway": "net-a"}
 }
 ```
 
-`city`, `city_code`, `country_code`, `latitude` and `longitude` are left out
-when the Location has none. `details` is sent only by the codes that
-document it; every other error body is unchanged. When no Location is
-eligible, or the user may not list them, the answer is the 501 of a project
-that cannot serve the request, saying an administrator must create the
-gateway.
+`details` is sent only by the codes that document it (this one and
+`gateway_provisioning`, which carries `network` and `gateway`); every other
+error body is unchanged.
 
-A join with `"gateway_location": "LOCATION"` (a lowercase DNS name) is the
-consent. When the project still has no gateway and no binding, the daemon
+A join with `"create_gateway": true` (a boolean; any other type is a 422) is
+the consent. When the project still has no gateway and no binding, the daemon
 creates one `ConnectGateway`, in the project's `default` namespace:
 
 ```yaml
@@ -537,26 +524,28 @@ spec:
     locationSelector:
       matchExpressions:
       - key: topology.datum.net/region
-        operator: In
-        values: [REGION of the Location]
+        operator: Exists
     availability:
       minReady: 1
 ```
 
-and carries on as above with the Connector and the binding. A location that
-is not eligible answers 400 `gateway_location_not_found`, with the eligible
-ones in `details`. The field has no effect when a managed gateway or the
+It runs in every Location that has a region, and needs one of them Ready.
+The platform serves each device from one of its ready locations, not
+necessarily the nearest. The join then carries on as above with the Connector
+and the binding. The field has no effect when a managed gateway or the
 binding exists, and it never replaces a gateway chosen with `gateway`. The
 setup plan does not take it: a join makes the binding before the plan is
 read.
 
-The gateway's name is the network and the location joined with a hyphen
-(dots become hyphens); a name over 63 characters is cut to 54 and gets a
-hyphen and 8 hex digits of the SHA-256 of the network and location, so a
-retry or a second device reaches the same object. A create that answers 409
-reuses the object only when it is a managed gateway for the network, and
-otherwise answers 409 with the name. A create that quota refuses answers 403
-`quota_exceeded`.
+The gateway is named after the network: the network's own name when it has at
+most 63 characters, else its first 54 characters (dots as hyphens) and 8 hex
+digits of the SHA-256 of the network. A retry or a second device reaches the
+same object. A create that answers 409 reuses the object only when it is a
+managed gateway for the network, and otherwise answers 409 with its name. A
+create that quota refuses answers 403 `quota_exceeded`. A gateway that
+reports no location for it (`Degraded` with `NoMatchingLocations`, or
+`SelectorResolved` `False`) fails the join at once, saying the platform has
+no location available for it yet.
 
 `leave` does not delete the gateway, and nothing deletes it later. Deleting
 it affects every device that uses it.

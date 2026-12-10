@@ -379,10 +379,12 @@ func (h *handler) join(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	location, _, err := body.optional("gateway_location")
-	if err != nil {
-		writeError(w, err)
-		return
+	createGateway := false
+	if raw, ok := body["create_gateway"]; ok {
+		if json.Unmarshal(raw, &createGateway) != nil || isNull(raw) {
+			writeError(w, unprocessable("create_gateway: invalid type, expected a boolean"))
+			return
+		}
 	}
 	if !validNetwork(network) {
 		writeError(w, NewError(http.StatusBadRequest, "", "Invalid network name"))
@@ -392,17 +394,13 @@ func (h *handler) join(w http.ResponseWriter, r *http.Request) {
 		writeError(w, NewError(http.StatusBadRequest, CodeGatewayNotFound, "Invalid gateway name"))
 		return
 	}
-	if location != "" && !validNetwork(location) {
-		writeError(w, NewError(http.StatusBadRequest, CodeGatewayLocationNotFound, "Invalid gateway location name"))
-		return
-	}
 	unlock, err := h.lock(r.Context())
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	defer unlock()
-	result, err := h.backend.Join(r.Context(), project, network, JoinOptions{Interactive: interactive, Gateway: gateway, GatewayLocation: location})
+	result, err := h.backend.Join(r.Context(), project, network, JoinOptions{Interactive: interactive, Gateway: gateway, CreateGateway: createGateway})
 	if err != nil {
 		writeError(w, err)
 		return

@@ -330,11 +330,11 @@ func (w *Writer) connectorClass(ctx context.Context) (string, error) {
 //     ConnectorNotReady, or one not Ready in time, is an *UnavailableError.
 //
 // When the project has no managed gateway for the network and no binding
-// exists, the gateway is created only if choice.CreateIn names an eligible
-// Location (see GatewayLocation): a managed-network-v1 gateway that selects
-// that Location's region and needs one Ready location (setUpGateway). Without
-// it the error is a *GatewaySetupRequiredError listing the Locations, so the
-// caller can ask the user, whose gateway it is for the whole project. The
+// exists, the gateway is created only if choice.Create is set: one
+// managed-network-v1 gateway for the network that runs in every Location
+// with a region and needs one of them Ready (setUpGateway). Without it the
+// error is a *GatewaySetupRequiredError naming the gateway, so the caller can
+// ask the user, whose gateway it is for the whole project. The
 // Rust daemon created a legacy-v1 gateway in the nearest location instead;
 // the controller publishes no transport for a binding to such a gateway.
 //
@@ -426,7 +426,7 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 			case 0:
 				// Only here, with no managed gateway and no binding, does a
 				// gateway get created, and only when the caller asked for it.
-				if gateway, err = w.setUpGateway(ctx, network, choice.CreateIn); err != nil {
+				if gateway, err = w.setUpGateway(ctx, network, choice.Create); err != nil {
 					return Joined{}, err
 				}
 			case 1:

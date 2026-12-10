@@ -60,15 +60,10 @@ const (
 	CodeGatewayConflict = "gateway_conflict"
 	// CodeGatewaySetupRequired is the code of a join for a network the
 	// project has no managed gateway for, when the join did not say to
-	// create one. The error's details hold the network and the Locations a
-	// gateway can be created in, for the caller to ask the user; joining
-	// again with JoinOptions.GatewayLocation creates it. The Rust daemon has
-	// no such code.
+	// create one. The error's details hold the network and the name of the
+	// gateway that would be created; joining again with
+	// JoinOptions.CreateGateway creates it. The Rust daemon has no such code.
 	CodeGatewaySetupRequired = "gateway_setup_required"
-	// CodeGatewayLocationNotFound is the code of a join whose gateway
-	// location is not one a gateway can be created in. The details hold the
-	// ones that are.
-	CodeGatewayLocationNotFound = "gateway_location_not_found"
 	// CodeGatewayProvisioning is the code of a join that gave up waiting
 	// because the gateway it attaches through is still being set up. Joining
 	// again continues where it stopped.
@@ -143,12 +138,12 @@ type JoinOptions struct {
 	// the network's binding, or empty to use the one saved for the network
 	// or the project's only managed gateway for it.
 	Gateway string
-	// GatewayLocation is the name of a Location to create a managed gateway
-	// in when the project has none for the network and the join has to
-	// create the binding. It is the user's consent: without it the join
-	// answers CodeGatewaySetupRequired and creates nothing. It has no effect
-	// when a gateway or the binding exists.
-	GatewayLocation string
+	// CreateGateway is the user's consent to create the network's managed
+	// gateway when the project has none and the join has to create the
+	// binding. The gateway runs in every available location. Without it the
+	// join answers CodeGatewaySetupRequired and creates nothing. It has no
+	// effect when a gateway or the binding exists.
+	CreateGateway bool
 }
 
 // LeaveOptions are the choices of a leave besides the network.
@@ -172,26 +167,11 @@ type Error struct {
 	Details any
 }
 
-// GatewayLocation is a Location a gateway can be created in, as the details
-// of CodeGatewaySetupRequired and CodeGatewayLocationNotFound list it.
-type GatewayLocation struct {
-	Name        string `json:"name"`
-	Region      string `json:"region"`
-	City        string `json:"city,omitempty"`
-	CityCode    string `json:"city_code,omitempty"`
-	CountryCode string `json:"country_code,omitempty"`
-	// Latitude and Longitude are decimal degrees as strings, as the control
-	// plane holds them, and left out when the Location has none.
-	Latitude  string `json:"latitude,omitempty"`
-	Longitude string `json:"longitude,omitempty"`
-}
-
-// GatewaySetupDetails are the details of CodeGatewaySetupRequired and
-// CodeGatewayLocationNotFound.
+// GatewaySetupDetails are the details of CodeGatewaySetupRequired.
 type GatewaySetupDetails struct {
 	Network string `json:"network"`
-	// Locations are sorted by name.
-	Locations []GatewayLocation `json:"locations"`
+	// Gateway is the name the gateway would be created under.
+	Gateway string `json:"gateway"`
 }
 
 // GatewayProvisioningDetails are the details of CodeGatewayProvisioning.
