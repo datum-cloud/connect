@@ -421,8 +421,10 @@ type LeaveResult struct {
 	BindingNotRemoved string
 	// BindingKept is whether a leave that was not asked to remove the
 	// binding left one in place: the attachment had read the binding and
-	// the control plane had not withdrawn it. The binding still grants the
-	// Connector its address and gateway access for the network.
+	// the control plane had not withdrawn it, or, with no attachment that
+	// read one, the connected control plane has it Ready. The binding
+	// still grants the Connector its address and gateway access for the
+	// network.
 	BindingKept bool
 	// IntentCleared is whether the daemon held a saved intent to attach.
 	// False leaves the field out.

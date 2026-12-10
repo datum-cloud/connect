@@ -1161,8 +1161,10 @@ func (d *Daemon) helperReady(ctx context.Context, a *attachment, interactive boo
 // its interface, routes and DNS are removed. The network's
 // ConnectNetworkBinding stays in the control plane, so a later join reuses
 // it without creating anything; the Rust daemon deletes it on every leave.
-// The result's BindingKept says so when the attachment had read a binding
-// the control plane had not withdrawn.
+// The result's BindingKept says so when a binding is known to remain: the
+// attachment had read one the control plane had not withdrawn or, when
+// there was no attachment or it had read none yet, the connected project's
+// control plane still has one.
 //
 // With options.RemoveBinding, and while the project is connected, the
 // binding is then deleted, preconditioned on the UID and resourceVersion it
@@ -1181,13 +1183,14 @@ func (d *Daemon) Leave(ctx context.Context, id, network string, options localapi
 	}
 	var a *attachment
 	var control ControlPlane
+	var resolver Resolver
 	connector := ""
 	if err == nil {
 		if p := d.projects[id]; p != nil {
 			a = p.attachments[network]
 			delete(p.attachments, network)
 			if p.resolver != nil {
-				control = p.control
+				control, resolver = p.control, p.resolver
 			}
 		}
 		if saved != nil {
@@ -1199,12 +1202,19 @@ func (d *Daemon) Leave(ctx context.Context, id, network string, options localapi
 		return localapi.LeaveResult{}, err
 	}
 	result := localapi.LeaveResult{IntentCleared: had}
+	read := false
 	if a != nil {
 		// The binding the attachment last read, unless the control plane
 		// withdrew it, is what a plain leave keeps.
 		snap := a.snapshot()
-		result.BindingKept = !options.RemoveBinding && snap.plan != nil && snap.phase != phaseWithdrawn
+		read = snap.plan != nil
+		result.BindingKept = !options.RemoveBinding && read && snap.phase != phaseWithdrawn
 		a.stop()
+	}
+	if !options.RemoveBinding && !read && resolver != nil {
+		// No attachment read the binding: the project was not attached to
+		// the network, or had not got that far. Ask the control plane.
+		result.BindingKept = d.bindingRemains(ctx, resolver, id, network)
 	}
 	if options.RemoveBinding {
 		if control == nil {
@@ -1218,6 +1228,25 @@ func (d *Daemon) Leave(ctx context.Context, id, network string, options localapi
 	}
 	return result, nil
 }
+
+// bindingRemains reports whether the control plane has this device's
+// binding for network Ready, so it still grants the Connector its address
+// and gateway access. An attachment counts a binding that is not Ready as
+// withdrawn, and so does this. A read that fails proves nothing, so it
+// reports false.
+func (d *Daemon) bindingRemains(ctx context.Context, resolver Resolver, id, network string) bool {
+	ctx, cancel := context.WithTimeout(ctx, bindingReadTimeout)
+	defer cancel()
+	if _, err := resolver.Resolve(ctx, network); err != nil {
+		d.log.Debug("leave found no Ready binding", "project", id, "network", network, "err", err)
+		return false
+	}
+	return true
+}
+
+// bindingReadTimeout bounds the read of a binding during a leave, which
+// has already left by then.
+const bindingReadTimeout = 10 * time.Second
 
 // bindingNotRemovedDown is why a leave asked to remove the binding kept it
 // while the project is not connected.

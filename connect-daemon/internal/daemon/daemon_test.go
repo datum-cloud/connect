@@ -618,13 +618,50 @@ func TestLeaveCleansUp(t *testing.T) {
 	if got := file.Projects[testProject].Gateways["net-a"]; got == "" {
 		t.Errorf("the gateway of a network left was forgotten: %s", saved)
 	}
-	// Leaving again, or a network never joined, is not an error.
-	// Neither knows of a binding, so neither says one was kept.
-	if result, err := e.d.Leave(context.Background(), testProject, "net-a", localapi.LeaveOptions{}); err != nil || result.IntentCleared || result.BindingRemoved || result.BindingKept {
+	// Leaving again, or a network never joined, is not an error. With no
+	// attachment the control plane is asked: the binding of the network
+	// left stays and is said to, and a network never joined has none.
+	if result, err := e.d.Leave(context.Background(), testProject, "net-a", localapi.LeaveOptions{}); err != nil || result.IntentCleared || result.BindingRemoved || !result.BindingKept {
 		t.Errorf("second Leave: %+v, %v", result, err)
 	}
 	if result, err := e.d.Leave(context.Background(), testProject, "net-z", localapi.LeaveOptions{}); err != nil || result.BindingKept {
 		t.Errorf("Leave of a network never joined: %+v, %v", result, err)
+	}
+}
+
+// A plain leave says the binding stays when no attachment read it, as
+// after a restart whose reconnect has not got that far: the control plane
+// still has it. One that is not Ready grants nothing, as for an
+// attachment. While the project is down nothing can be read, so nothing is
+// claimed.
+func TestLeaveWithoutAnAttachmentSaysTheBindingStays(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t)
+	e.up()
+	e.network(testPlan("net-a", 1))
+	e.join("net-a")
+	// The attachment is gone, as when the daemon restarted and has not
+	// started it yet; the saved intent and the binding remain.
+	e.d.mu.Lock()
+	a := e.d.projects[testProject].attachments["net-a"]
+	delete(e.d.projects[testProject].attachments, "net-a")
+	e.d.mu.Unlock()
+	a.stop()
+	result, err := e.d.Leave(ctx, testProject, "net-a", localapi.LeaveOptions{})
+	if err != nil || !result.IntentCleared || !result.BindingKept {
+		t.Errorf("Leave without an attachment: %+v, %v", result, err)
+	}
+
+	e.resolver.withdraw("net-b", &binding.NotReadyError{Binding: "b", Reason: "waiting for the gateway"})
+	if result, err := e.d.Leave(ctx, testProject, "net-b", localapi.LeaveOptions{}); err != nil || result.BindingKept {
+		t.Errorf("Leave of a binding not Ready: %+v, %v", result, err)
+	}
+
+	if _, err := e.d.Down(ctx, testProject); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := e.d.Leave(ctx, testProject, "net-a", localapi.LeaveOptions{}); err != nil || result.BindingKept {
+		t.Errorf("Leave while down: %+v, %v", result, err)
 	}
 }
 
