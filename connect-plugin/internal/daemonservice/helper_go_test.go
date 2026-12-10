@@ -596,6 +596,13 @@ func TestGoHelperUninstall(t *testing.T) {
 	if err := os.WriteFile(approvals, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Files named almost as the setup names its helper are not its own.
+	lookalikes := []string{"connect-network-helper-notes", "connect-network-helper-" + strings.Repeat("AB", 32), "connect-network-helper-" + strings.Repeat("ab", 31)}
+	for _, name := range lookalikes {
+		if err := os.WriteFile(filepath.Join(f.g.ExecutableDir, name), []byte("x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	f.system.calls = nil
 
 	if err := f.g.uninstall(context.Background(), false); err != nil {
@@ -614,7 +621,11 @@ func TestGoHelperUninstall(t *testing.T) {
 	}
 	// Another user's instances use the template; a file the setup did not
 	// name, and the approvals, stay.
-	for _, kept := range []string{filepath.Join(f.g.UnitDir, goHelperUnit+".service"), other, approvals} {
+	kept := []string{filepath.Join(f.g.UnitDir, goHelperUnit+".service"), other, approvals}
+	for _, name := range lookalikes {
+		kept = append(kept, filepath.Join(f.g.ExecutableDir, name))
+	}
+	for _, kept := range kept {
 		if _, err := os.Lstat(kept); err != nil {
 			t.Errorf("%s was removed: %v", kept, err)
 		}

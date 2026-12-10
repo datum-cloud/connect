@@ -184,7 +184,7 @@ func (g *systemdGoHelper) run(ctx context.Context) error {
 	// A running helper reads the approval file on every request, so an
 	// added approval needs no restart.
 	if replacing {
-		if strings.HasPrefix(filepath.Base(current), "connect-network-helper-") && filepath.Dir(current) == g.ExecutableDir {
+		if goExecutable.MatchString(filepath.Base(current)) && filepath.Dir(current) == g.ExecutableDir {
 			_ = os.Remove(current)
 		}
 	}
@@ -326,6 +326,10 @@ func (g *systemdGoHelper) removeRustService(ctx context.Context) error {
 // user's executable directory: "helper-" and its SHA-256.
 var rustExecutable = regexp.MustCompile(`^helper-[0-9a-f]{64}$`)
 
+// goExecutable is how the setup names the helper it installs:
+// "connect-network-helper-" and its SHA-256.
+var goExecutable = regexp.MustCompile(`^connect-network-helper-[0-9a-f]{64}$`)
+
 // removeRustExecutables removes the helper executables the Rust flow left
 // in the user's executable directory, a directory only root can write.
 // Only regular files named as the Rust flow names them are touched.
@@ -389,7 +393,7 @@ func (g *systemdGoHelper) uninstall(ctx context.Context, removeApprovals bool) e
 		return err
 	}
 	if err := g.removeExecutables(func(name string) bool {
-		return strings.HasPrefix(name, "connect-network-helper-") || rustExecutable.MatchString(name)
+		return goExecutable.MatchString(name) || rustExecutable.MatchString(name)
 	}); err != nil {
 		return err
 	}
