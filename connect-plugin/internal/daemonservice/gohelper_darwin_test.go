@@ -3,7 +3,6 @@ package daemonservice
 import (
 	"context"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,12 +79,8 @@ type fakeLaunchctl struct {
 	fail   string // fails the first call whose arguments contain it
 }
 
-func (f *fakeLaunchctl) run(_ context.Context, stdin io.Reader, name string, args ...string) ([]byte, error) {
-	var in []byte
-	if stdin != nil {
-		in, _ = io.ReadAll(stdin)
-	}
-	f.calls = append(f.calls, launchctlCall{name, args, string(in)})
+func (f *fakeLaunchctl) run(_ context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+	f.calls = append(f.calls, launchctlCall{name, args, string(stdin)})
 	if f.fail != "" && strings.Contains(strings.Join(args, " "), f.fail) {
 		return []byte("failed"), errors.New("exit status 1")
 	}

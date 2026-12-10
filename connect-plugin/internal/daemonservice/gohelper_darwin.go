@@ -1,10 +1,9 @@
 package daemonservice
 
 // This file installs the Go network helper, connect-network-helper from the
-// connect-daemon module, as a launchd daemon on macOS. Nothing calls it
-// yet: the shared install flow in networking.go still manages the Rust
-// helper through kardianos/service. The functions here are the pieces that
-// flow needs for the Go helper, each small enough to wire in on its own.
+// connect-daemon module, as a launchd daemon on macOS. helper_go_darwin.go
+// drives it from the root side of EnsureGoNetworking and from
+// "daemon helper uninstall".
 //
 // The job matches connect-daemon/packaging/launchd: one launchd job per
 // user, labelled net.datum.connect.network-helper.<uid>, running
@@ -17,14 +16,12 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"text/template"
-	"time"
 )
 
 const (
@@ -120,18 +117,6 @@ func renderGoHelperPlist(uid uint32, executable string) ([]byte, error) {
 		UID:        uid,
 	})
 	return out.Bytes(), err
-}
-
-// commandRunner runs a program with stdin and returns its combined output.
-type commandRunner func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, error)
-
-func runCommand(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Stdin = stdin
-	cmd.Env = []string{"PATH=/usr/bin:/bin:/usr/sbin:/sbin"}
-	return cmd.CombinedOutput()
 }
 
 // goHelperService manages uid's helper job. It must run as root.
@@ -236,7 +221,7 @@ func (s *goHelperService) Approve(ctx context.Context, approvals []byte, replace
 	if replace {
 		args = append(args, "-replace")
 	}
-	out, err := s.run(ctx, bytes.NewReader(approvals), s.Executable, args...)
+	out, err := s.run(ctx, approvals, s.Executable, args...)
 	if err != nil {
 		return "", fmt.Errorf("connect-network-helper approve: %w: %s", err, bytes.TrimSpace(out))
 	}
