@@ -315,3 +315,34 @@ func TestDemandNewBindingFallsBackAfterTheGracePeriod(t *testing.T) {
 		t.Fatalf("after the preferred key is Ready: want Ready at iad, got %+v", binding.Status)
 	}
 }
+
+// A binding with no preference stays on its placement when the key there
+// stops being Ready, however old the binding is: only a binding waiting for
+// the Location it prefers is served from another one.
+func TestDemandBindingWithNoPreferenceStaysOnItsPlacement(t *testing.T) {
+	world := newKeyWorld(t)
+	world.sweep(1)
+	world.addLocation("iad")
+	world.bind("laptop-default", "laptop")
+	world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(true, "Authorized", 4))
+	world.at("iad", func() {
+		world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(true, "Authorized", 4))
+	})
+	world.setPreferred("laptop-default", "iad")
+	binding := world.reconcile("laptop-default")
+	if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionTrue || binding.Status.Location != "iad" {
+		t.Fatalf("binding at its preferred Location: %+v", binding.Status)
+	}
+	created := binding.CreationTimestamp.Time
+	world.at("iad", func() {
+		world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(false, "VPCNotFound", 4))
+	})
+	for _, preferred := range []string{"", "region-nine"} {
+		world.setPreferred("laptop-default", preferred)
+		world.clock = created.Add(10 * time.Minute)
+		binding = world.reconcile("laptop-default")
+		if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionFalse || binding.Status.SelectedPlacementRef != "gw-iad" || binding.Status.Location != "iad" {
+			t.Fatalf("preferred %q: want not Ready and still at iad, got %+v", preferred, binding.Status)
+		}
+	}
+}

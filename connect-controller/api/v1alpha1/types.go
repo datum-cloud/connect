@@ -344,6 +344,7 @@ type ConnectNetworkBindingStatus struct {
 	Transport *ConnectTransportSummary `json:"transport,omitempty"`
 	// Location is the Location of the selected placement, so clients need not
 	// parse the placement name. Demand mode sets it with selectedPlacementRef.
+	// It says where the binding is served only while the binding is Ready.
 	Location string `json:"location,omitempty"`
 }
 
