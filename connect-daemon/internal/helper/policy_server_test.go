@@ -78,7 +78,7 @@ func TestPolicySession(t *testing.T) {
 
 	// Inside the policy but outside what the daemon asked for: refused.
 	wider := testNetwork()
-	wider.Routes = prefixes("fd20::/32")
+	wider.Routes = prefixes("fd20:db8::/32")
 	if err := s.Apply(wider); !errors.Is(err, ErrRefused) {
 		t.Fatalf("Apply of a route the request did not name = %v, want ErrRefused", err)
 	}

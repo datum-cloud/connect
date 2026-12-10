@@ -63,7 +63,7 @@ func wantSiteOpen() []string {
 func wantSiteClose() []string {
 	return []string{
 		"nft drop dc0123456789",
-		"clear dc0123456789 fd20:0:4c::6:0:1",
+		"clear dc0123456789 fd20:db8:4c::6:0:1",
 		"delete " + siteName,
 		"sysctl " + lanSysctl + "=0",
 		"unsave " + siteRecord,

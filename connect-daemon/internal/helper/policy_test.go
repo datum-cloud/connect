@@ -104,7 +104,7 @@ func TestPolicyGrant(t *testing.T) {
 		{"narrowest MTU", nil, func(a *Approval) { a.MTU = 1280 }, true},
 		{"widest MTU", nil, func(a *Approval) { a.MTU = 1500 }, true},
 		{"route of exactly the minimum", nil, func(a *Approval) { a.Routes = prefixes("fd20::/16", "fd53::53/128") }, true},
-		{"host address", nil, func(a *Approval) { a.AddressPrefixes = prefixes("fd20:0:4c::6:0:1/128") }, true},
+		{"host address", nil, func(a *Approval) { a.AddressPrefixes = prefixes("fd20:db8:4c::6:0:1/128") }, true},
 
 		{"interface name too short", nil, func(a *Approval) { a.Interface = "dc01234567" }, false},
 		{"interface name too long", nil, func(a *Approval) { a.Interface = "dc0123456789a" }, false},
@@ -112,9 +112,9 @@ func TestPolicyGrant(t *testing.T) {
 		{"interface name upper case", nil, func(a *Approval) { a.Interface = "dc012345678A" }, false},
 		{"site interface name", nil, func(a *Approval) { a.Interface = "ds0123456789" }, false},
 		{"other interface", nil, func(a *Approval) { a.Interface = "eth0" }, false},
-		{"address prefix too wide", nil, func(a *Approval) { a.AddressPrefixes = prefixes("fd20:0:4c::/64") }, false},
+		{"address prefix too wide", nil, func(a *Approval) { a.AddressPrefixes = prefixes("fd20:db8:4c::/64") }, false},
 		{"two address prefixes", nil, func(a *Approval) {
-			a.AddressPrefixes = prefixes("fd20:0:4c::6:0:0/96", "fd20:0:4c::7:0:0/96")
+			a.AddressPrefixes = prefixes("fd20:db8:4c::6:0:0/96", "fd20:db8:4c::7:0:0/96")
 		}, false},
 		{"address outside the ranges", func(p *Policy) { p.AddressRanges = prefixes("fd30::/16") }, nil, false},
 		{"route outside the ranges", func(p *Policy) { p.RouteRanges = prefixes("fd20::/16") }, nil, false},
@@ -359,8 +359,8 @@ func TestNetworkPolicy(t *testing.T) {
 	if err := p.Validate(); err != nil {
 		t.Fatalf("the proposal is not a valid policy: %v", err)
 	}
-	if !slices.Equal(p.AddressRanges, prefixes("fd20:0:4c::6:0:0/96")) || p.MinAddressBits != 96 ||
-		!slices.Equal(p.RouteRanges, prefixes("fd20:0:4c::/48", "fd53::53/128")) || p.MinRouteBits != 48 ||
+	if !slices.Equal(p.AddressRanges, prefixes("fd20:db8:4c::6:0:0/96")) || p.MinAddressBits != 96 ||
+		!slices.Equal(p.RouteRanges, prefixes("fd20:db8:4c::/48", "fd53::53/128")) || p.MinRouteBits != 48 ||
 		!slices.Equal(p.DNSDomains, []string{"internal.example"}) || p.MaxActive != 8 || p.MaxRoutes != MaxRoutes {
 		t.Fatalf("NetworkPolicy = %+v", p)
 	}
@@ -370,9 +370,9 @@ func TestNetworkPolicy(t *testing.T) {
 
 	refused := map[string]func(*Approval){
 		"a unique local /16 route":          func(a *Approval) { a.Routes = prefixes("fd99::/16") },
-		"a route beside the network":        func(a *Approval) { a.Routes = prefixes("fd20:0:4d::/48") },
-		"a route wider than the network":    func(a *Approval) { a.Routes = prefixes("fd20::/32") },
-		"an address beside the assignment":  func(a *Approval) { a.AddressPrefixes = prefixes("fd20:0:4c::7:0:0/96") },
+		"a route beside the network":        func(a *Approval) { a.Routes = prefixes("fd20:db8:4d::/48") },
+		"a route wider than the network":    func(a *Approval) { a.Routes = prefixes("fd20:db8::/32") },
+		"an address beside the assignment":  func(a *Approval) { a.AddressPrefixes = prefixes("fd20:db8:4c::7:0:0/96") },
 		"an address elsewhere in the range": func(a *Approval) { a.AddressPrefixes = prefixes("fd99::/96") },
 	}
 	for name, change := range refused {
@@ -398,9 +398,9 @@ func TestNetworkPolicy(t *testing.T) {
 	}
 	// Routes inside one another are listed once.
 	nested := want
-	nested.Routes = prefixes("fd20:0:4c::/64", "fd20:0:4c::/48", "fd20:0:4c::53/128")
+	nested.Routes = prefixes("fd20:db8:4c::/64", "fd20:db8:4c::/48", "fd20:db8:4c::53/128")
 	nested.DNS = nil
-	if p := NetworkPolicy(nested); !slices.Equal(p.RouteRanges, prefixes("fd20:0:4c::/48")) {
+	if p := NetworkPolicy(nested); !slices.Equal(p.RouteRanges, prefixes("fd20:db8:4c::/48")) {
 		t.Errorf("nested routes = %v", p.RouteRanges)
 	}
 }
@@ -442,8 +442,8 @@ func TestPolicyWithNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := held
-	want.AddressRanges = prefixes("fd20:0:4c::6:0:0/96", "fd30:0:1::6:0:0/96")
-	want.RouteRanges = prefixes("fd20:0:4c::/48", "fd53::53/128", "fd30::/32")
+	want.AddressRanges = prefixes("fd20:db8:4c::6:0:0/96", "fd30:0:1::6:0:0/96")
+	want.RouteRanges = prefixes("fd20:db8:4c::/48", "fd53::53/128", "fd30::/32")
 	want.MinRouteBits = 32
 	want.DNSDomains = []string{"internal.example", "other.example"}
 	if !wider.equal(&want) {
@@ -462,7 +462,7 @@ func TestPolicyWithNetwork(t *testing.T) {
 		t.Error("the widened policy grants a /16 outside both networks")
 	}
 	// The held policy is unchanged.
-	if !slices.Equal(held.RouteRanges, prefixes("fd20:0:4c::/48", "fd53::53/128")) || held.MinRouteBits != 48 {
+	if !slices.Equal(held.RouteRanges, prefixes("fd20:db8:4c::/48", "fd53::53/128")) || held.MinRouteBits != 48 {
 		t.Errorf("WithNetwork changed the held policy: %+v", held)
 	}
 	// A network the policy covers already widens nothing.
@@ -473,11 +473,11 @@ func TestPolicyWithNetwork(t *testing.T) {
 	// A range a new one covers is replaced, not kept beside it.
 	covering := second
 	covering.Interface = "dc1111111111"
-	covering.AddressPrefixes = prefixes("fd20:0:4c::6:0:0/96")
-	covering.Routes = prefixes("fd20::/32")
+	covering.AddressPrefixes = prefixes("fd20:db8:4c::6:0:0/96")
+	covering.Routes = prefixes("fd20:db8::/32")
 	covering.DNS = nil
 	merged, err := held.WithNetwork(covering)
-	if err != nil || !slices.Equal(merged.RouteRanges, prefixes("fd53::53/128", "fd20::/32")) {
+	if err != nil || !slices.Equal(merged.RouteRanges, prefixes("fd53::53/128", "fd20:db8::/32")) {
 		t.Errorf("merged route ranges %v, %v", merged.RouteRanges, err)
 	}
 }

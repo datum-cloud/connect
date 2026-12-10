@@ -63,9 +63,9 @@ func TestPolicyProposalIsTheNetworksOwn(t *testing.T) {
 	}
 	doc := helperDoc(t, setup)
 	want := helper.Policy{
-		AddressRanges:  prefixes("fd20:0:1::6:0:0/96"),
+		AddressRanges:  prefixes("fd20:db8:1::6:0:0/96"),
 		MinAddressBits: 96,
-		RouteRanges:    prefixes("fd20:0:1::/48", "fd53::53/128"),
+		RouteRanges:    prefixes("fd20:db8:1::/48", "fd53::53/128"),
 		MinRouteBits:   48,
 		MaxRoutes:      helper.MaxRoutes,
 		MinMTU:         helper.MinMTU,
@@ -135,9 +135,9 @@ func TestPolicyWidensForASecondNetwork(t *testing.T) {
 	}
 	doc := helperDoc(t, setup)
 	wider := first
-	wider.AddressRanges = prefixes("fd20:0:1::6:0:0/96", "fd20:0:2::6:0:0/96")
+	wider.AddressRanges = prefixes("fd20:db8:1::6:0:0/96", "fd20:db8:2::6:0:0/96")
 	// The resolver's host route is common to both and listed once.
-	wider.RouteRanges = prefixes("fd20:0:1::/48", "fd53::53/128", "fd20:0:2::/48")
+	wider.RouteRanges = prefixes("fd20:db8:1::/48", "fd53::53/128", "fd20:db8:2::/48")
 	wider.DNSDomains = []string{"datum.internal", "other.internal"}
 	if doc.Policy == nil || len(doc.Networks) != 0 || !reflect.DeepEqual(*doc.Policy, wider) {
 		t.Fatalf("second document %s, want the policy %+v", setup.HelperApproval, wider)
@@ -165,10 +165,10 @@ func TestPolicyWideningOverTheLimitFails(t *testing.T) {
 	e := newEnv(t)
 	e.up()
 	ctx := context.Background()
-	held := helper.NetworkPolicy(helper.Approval{AddressPrefixes: prefixes("fd20:0:1::6:0:0/96")})
+	held := helper.NetworkPolicy(helper.Approval{AddressPrefixes: prefixes("fd20:db8:1::6:0:0/96")})
 	held.RouteRanges = nil
 	for i := range helper.MaxPolicyRanges {
-		held.RouteRanges = append(held.RouteRanges, netip.MustParsePrefix(fmt.Sprintf("fd20:0:%x::/48", 0x10+i)))
+		held.RouteRanges = append(held.RouteRanges, netip.MustParsePrefix(fmt.Sprintf("fd20:db8:%x::/48", 0x10+i)))
 	}
 	e.helper.policy = &held
 	e.resolver.set(testPlan("net-b", 2))

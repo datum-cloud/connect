@@ -49,8 +49,8 @@ func testPlan(network string, n int) binding.Plan {
 		Authority:      fmt.Sprintf("gw-%d.connect.example.com", n),
 		VPC:            "ns/" + network,
 		Transports:     []string{"h3", "h2"},
-		AllowedAddress: netip.MustParsePrefix(fmt.Sprintf("fd20:0:%x::6:0:0/96", n)),
-		AllowedRoutes:  prefixes(fmt.Sprintf("fd20:0:%x::/48", n)),
+		AllowedAddress: netip.MustParsePrefix(fmt.Sprintf("fd20:db8:%x::6:0:0/96", n)),
+		AllowedRoutes:  prefixes(fmt.Sprintf("fd20:db8:%x::/48", n)),
 		MTU:            binding.MTU,
 	}
 }

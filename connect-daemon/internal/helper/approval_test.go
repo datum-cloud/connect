@@ -22,17 +22,17 @@ func prefixes(s ...string) []netip.Prefix {
 func testApproval() Approval {
 	return Approval{
 		Interface:       "dc0123456789",
-		AddressPrefixes: prefixes("fd20:0:4c::6:0:0/96"),
-		Routes:          prefixes("fd20:0:4c::/48", "fd53::53/128"),
+		AddressPrefixes: prefixes("fd20:db8:4c::6:0:0/96"),
+		Routes:          prefixes("fd20:db8:4c::/48", "fd53::53/128"),
 		MTU:             1400,
 	}
 }
 
 func testNetwork() connect.Network {
 	return connect.Network{
-		Prefix:  netip.MustParsePrefix("fd20:0:4c::6:0:0/96"),
-		Address: netip.MustParseAddr("fd20:0:4c::6:0:1"),
-		Routes:  prefixes("fd20:0:4c::/48", "fd53::53/128"),
+		Prefix:  netip.MustParsePrefix("fd20:db8:4c::6:0:0/96"),
+		Address: netip.MustParseAddr("fd20:db8:4c::6:0:1"),
+		Routes:  prefixes("fd20:db8:4c::/48", "fd53::53/128"),
 		MTU:     1280,
 	}
 }
@@ -97,7 +97,7 @@ func TestApprovalValidate(t *testing.T) {
 		{"route wider than /16", func(a *Approval) { a.Routes = prefixes("fd00::/15") }, false},
 		{"link-local route", func(a *Approval) { a.Routes = prefixes("fe80::/64") }, false},
 		{"multicast route", func(a *Approval) { a.Routes = prefixes("ff02::/16") }, false},
-		{"route with host bits", func(a *Approval) { a.Routes = prefixes("fd20:0:4c::1/48") }, false},
+		{"route with host bits", func(a *Approval) { a.Routes = prefixes("fd20:db8:4c::1/48") }, false},
 		{"zero route", func(a *Approval) { a.Routes = []netip.Prefix{{}} }, false},
 
 		{"zero MTU", func(a *Approval) { a.MTU = 0 }, false},
@@ -161,7 +161,7 @@ func TestApprovalCheck(t *testing.T) {
 	addr := netip.MustParseAddr
 	var manyRoutes []netip.Prefix
 	for i := range MaxRoutes + 1 {
-		manyRoutes = append(manyRoutes, netip.MustParsePrefix(fmt.Sprintf("fd20:0:4c:%x::/64", i)))
+		manyRoutes = append(manyRoutes, netip.MustParsePrefix(fmt.Sprintf("fd20:db8:4c:%x::/64", i)))
 	}
 	tests := []struct {
 		name   string
@@ -171,8 +171,8 @@ func TestApprovalCheck(t *testing.T) {
 		{"the approved network", func(*connect.Network) {}, true},
 		{"no routes", func(n *connect.Network) { n.Routes = nil }, true},
 		{"no prefix means a /128", func(n *connect.Network) { n.Prefix = netip.Prefix{} }, true},
-		{"a narrower assignment", func(n *connect.Network) { n.Prefix = netip.MustParsePrefix("fd20:0:4c::6:0:0/112") }, true},
-		{"a narrower route", func(n *connect.Network) { n.Routes = prefixes("fd20:0:4c:1::/64") }, true},
+		{"a narrower assignment", func(n *connect.Network) { n.Prefix = netip.MustParsePrefix("fd20:db8:4c::6:0:0/112") }, true},
+		{"a narrower route", func(n *connect.Network) { n.Routes = prefixes("fd20:db8:4c:1::/64") }, true},
 		{"MTU left alone", func(n *connect.Network) { n.MTU = 0 }, true},
 		{"the approved MTU", func(n *connect.Network) { n.MTU = 1400 }, true},
 		{"the most routes", func(n *connect.Network) { n.Routes = manyRoutes[:MaxRoutes] }, true},
@@ -184,11 +184,11 @@ func TestApprovalCheck(t *testing.T) {
 		{"half the internet", func(n *connect.Network) { n.Routes = prefixes("::/1", "8000::/1") }, false},
 		{"route outside the approval", func(n *connect.Network) { n.Routes = prefixes("fd99::/48") }, false},
 		{"public route", func(n *connect.Network) { n.Routes = prefixes("2001:4860::/32") }, false},
-		{"route wider than the approval", func(n *connect.Network) { n.Routes = prefixes("fd20::/32") }, false},
-		{"route that contains the approval", func(n *connect.Network) { n.Routes = prefixes("fd20:0:4c::/47") }, false},
+		{"route wider than the approval", func(n *connect.Network) { n.Routes = prefixes("fd20:db8::/32") }, false},
+		{"route that contains the approval", func(n *connect.Network) { n.Routes = prefixes("fd20:db8:4c::/47") }, false},
 		{"next to the approved host route", func(n *connect.Network) { n.Routes = prefixes("fd53::52/127") }, false},
 		{"IPv4 route", func(n *connect.Network) { n.Routes = prefixes("10.0.0.0/8") }, false},
-		{"route with host bits", func(n *connect.Network) { n.Routes = prefixes("fd20:0:4c::1/48") }, false},
+		{"route with host bits", func(n *connect.Network) { n.Routes = prefixes("fd20:db8:4c::1/48") }, false},
 		{"zero route", func(n *connect.Network) { n.Routes = []netip.Prefix{{}} }, false},
 		{"link-local route", func(n *connect.Network) { n.Routes = prefixes("fe80::/64") }, false},
 		{"loopback route", func(n *connect.Network) { n.Routes = prefixes("::1/128") }, false},
@@ -196,17 +196,17 @@ func TestApprovalCheck(t *testing.T) {
 
 		{"no address", func(n *connect.Network) { n.Address = netip.Addr{} }, false},
 		{"address outside the approved prefix", func(n *connect.Network) {
-			n.Address = addr("fd20:0:4c::7:0:1")
+			n.Address = addr("fd20:db8:4c::7:0:1")
 			n.Prefix = netip.Prefix{}
 		}, false},
-		{"address outside its own prefix", func(n *connect.Network) { n.Address = addr("fd20:0:4c::7:0:1") }, false},
+		{"address outside its own prefix", func(n *connect.Network) { n.Address = addr("fd20:db8:4c::7:0:1") }, false},
 		{"prefix outside the approval", func(n *connect.Network) {
-			n.Prefix = netip.MustParsePrefix("fd20:0:4d::/96")
-			n.Address = addr("fd20:0:4d::1")
+			n.Prefix = netip.MustParsePrefix("fd20:db8:4d::/96")
+			n.Address = addr("fd20:db8:4d::1")
 		}, false},
-		{"prefix wider than the approval", func(n *connect.Network) { n.Prefix = netip.MustParsePrefix("fd20:0:4c::/64") }, false},
+		{"prefix wider than the approval", func(n *connect.Network) { n.Prefix = netip.MustParsePrefix("fd20:db8:4c::/64") }, false},
 		{"everything as prefix", func(n *connect.Network) { n.Prefix = netip.MustParsePrefix("::/0") }, false},
-		{"prefix with host bits", func(n *connect.Network) { n.Prefix = netip.MustParsePrefix("fd20:0:4c::6:0:1/96") }, false},
+		{"prefix with host bits", func(n *connect.Network) { n.Prefix = netip.MustParsePrefix("fd20:db8:4c::6:0:1/96") }, false},
 		{"public address", func(n *connect.Network) {
 			n.Address = addr("2001:db8::1")
 			n.Prefix = netip.Prefix{}
@@ -219,7 +219,7 @@ func TestApprovalCheck(t *testing.T) {
 			n.Address = addr("::ffff:192.0.2.1")
 			n.Prefix = netip.Prefix{}
 		}, false},
-		{"zoned address", func(n *connect.Network) { n.Address = addr("fd20:0:4c::6:0:1%eth0") }, false},
+		{"zoned address", func(n *connect.Network) { n.Address = addr("fd20:db8:4c::6:0:1%eth0") }, false},
 		{"link-local address", func(n *connect.Network) {
 			n.Address = addr("fe80::1")
 			n.Prefix = netip.Prefix{}
@@ -276,8 +276,8 @@ func TestParseConfig(t *testing.T) {
   "networks": [
     {
       "interface_name": "dc0123456789",
-      "address_prefixes": ["fd20:0:4c::6:0:0/96"],
-      "routes": ["fd20:0:4c::/48", "fd53::53/128"],
+      "address_prefixes": ["fd20:db8:4c::6:0:0/96"],
+      "routes": ["fd20:db8:4c::/48", "fd53::53/128"],
       "mtu": 1400
     }
   ]
@@ -393,11 +393,11 @@ func TestOverlaps(t *testing.T) {
 		b    connect.Network
 		want bool
 	}{
-		{"same routes", connect.Network{Address: netip.MustParseAddr("fd77::1"), Routes: prefixes("fd20:0:4c::/48")}, true},
-		{"route inside", connect.Network{Address: netip.MustParseAddr("fd77::1"), Routes: prefixes("fd20:0:4c:1::/64")}, true},
-		{"route around", connect.Network{Address: netip.MustParseAddr("fd77::1"), Routes: prefixes("fd20::/32")}, true},
-		{"route over the address", connect.Network{Address: netip.MustParseAddr("fd77::1"), Routes: prefixes("fd20:0:4c::6:0:0/96")}, true},
-		{"address inside a route", connect.Network{Address: netip.MustParseAddr("fd20:0:4c::9")}, true},
+		{"same routes", connect.Network{Address: netip.MustParseAddr("fd77::1"), Routes: prefixes("fd20:db8:4c::/48")}, true},
+		{"route inside", connect.Network{Address: netip.MustParseAddr("fd77::1"), Routes: prefixes("fd20:db8:4c:1::/64")}, true},
+		{"route around", connect.Network{Address: netip.MustParseAddr("fd77::1"), Routes: prefixes("fd20:db8::/32")}, true},
+		{"route over the address", connect.Network{Address: netip.MustParseAddr("fd77::1"), Routes: prefixes("fd20:db8:4c::6:0:0/96")}, true},
+		{"address inside a route", connect.Network{Address: netip.MustParseAddr("fd20:db8:4c::9")}, true},
 		{"same address", connect.Network{Address: base.Address}, true},
 		{"apart", connect.Network{Address: netip.MustParseAddr("fd77::1"), Routes: prefixes("fd88::/48")}, false},
 	}

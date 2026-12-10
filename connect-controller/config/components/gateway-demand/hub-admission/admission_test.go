@@ -538,26 +538,26 @@ func TestDemandHubAdmission(t *testing.T) {
 	manyRoutes["routes"] = routes
 	deny("authorized key with too many routes", create(keys, authorizedKey(keyName, manyRoutes, nil)), keyContract)
 	addressed := keySpec()
-	addressed["prefix"], addressed["clientPool"] = "fd20:0:4c::1:0:0/96", "fd20:0:4c::2:0:0/96"
+	addressed["prefix"], addressed["clientPool"] = "fd20:db8:4c::1:0:0/96", "fd20:db8:4c::2:0:0/96"
 	allow("authorized key gaining assigned addresses", replace(keys, keyName, "", authorizedKey(keyName, addressed, object{"annotations": object{nonce: "first"}})))
 	unmasked := keySpec()
-	unmasked["prefix"], unmasked["clientPool"] = "fd20:0:4c::1:0:1/96", "fd20:0:4c::2:0:0/96"
+	unmasked["prefix"], unmasked["clientPool"] = "fd20:db8:4c::1:0:1/96", "fd20:db8:4c::2:0:0/96"
 	deny("authorized key with an unmasked prefix", create(keys, authorizedKey(keyName, unmasked, nil)), keyContract)
 	prefixOnly := keySpec()
-	prefixOnly["prefix"] = "fd20:0:4c::1:0:0/96"
+	prefixOnly["prefix"] = "fd20:db8:4c::1:0:0/96"
 	deny("authorized key with a prefix and no pool", create(keys, authorizedKey(keyName, prefixOnly, nil)), keyContract)
 	widePool := keySpec()
-	widePool["prefix"], widePool["clientPool"] = "fd20:0:4c::1:0:0/96", "fd20:0:4c::/64"
+	widePool["prefix"], widePool["clientPool"] = "fd20:db8:4c::1:0:0/96", "fd20:db8:4c::/64"
 	deny("authorized key with a pool that is not a /96", create(keys, authorizedKey(keyName, widePool, nil)), keyContract)
 	samePool := keySpec()
-	samePool["prefix"], samePool["clientPool"] = "fd20:0:4c::1:0:0/96", "fd20:0:4c::1:0:0/96"
+	samePool["prefix"], samePool["clientPool"] = "fd20:db8:4c::1:0:0/96", "fd20:db8:4c::1:0:0/96"
 	deny("authorized key whose pool is its prefix", create(keys, authorizedKey(keyName, samePool, nil)), keyContract)
 	direction := func(name, action string, match object) object {
 		return object{"rules": []any{object{"name": name, "action": action, "match": match}}}
 	}
 	private := object{"path": "Private"}
 	ruled := keySpec()
-	ruled["prefix"], ruled["clientPool"] = "fd20:0:4c::1:0:0/96", "fd20:0:4c::2:0:0/96"
+	ruled["prefix"], ruled["clientPool"] = "fd20:db8:4c::1:0:0/96", "fd20:db8:4c::2:0:0/96"
 	ruled["trafficPolicy"] = object{"ingress": direction("allow-private", "Allow", private), "egress": direction("allow-private", "Allow", private)}
 	allow("authorized key gaining the private traffic policy", replace(keys, keyName, "", authorizedKey(keyName, ruled, object{"annotations": object{nonce: "first"}})))
 	for name, policy := range map[string]object{

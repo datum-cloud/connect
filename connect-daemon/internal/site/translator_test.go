@@ -8,8 +8,8 @@ import (
 )
 
 var (
-	sitePrefix  = pfx("fd20:0:4c::6:0:0/96")
-	otherPrefix = pfx("fd20:0:4c::a:0:0/96")
+	sitePrefix  = pfx("fd20:db8:4c::6:0:0/96")
+	otherPrefix = pfx("fd20:db8:4c::a:0:0/96")
 	siteHost    = ip("192.168.1.10")
 	farHost     = ip("10.0.5.20")
 )
@@ -191,7 +191,7 @@ func TestNothingReachesTheLANThatNoHostAskedFor(t *testing.T) {
 		copy(packet[at:], values)
 		return packet
 	}
-	outside := ip("fd20:0:4c::1:0:0").As16()
+	outside := ip("fd20:db8:4c::1:0:0").As16()
 	expired := answer6(sent, synBody(80, 4000, nil))
 	expired[7] = 0
 	short := answer6(sent, synBody(80, 4000, nil))
@@ -341,7 +341,7 @@ func TestANetworkThatMovesToAnotherConnectorLeavesItsFlowsBehind(t *testing.T) {
 	tr, remotes, _ := testTranslator()
 	request := packet4(siteHost, farHost, protoTCP, synBody(4000, 80, nil))
 	sent := mustOutbound(t, tr, request)
-	elsewhere := pfx("fd20:0:4c::b:0:0/96")
+	elsewhere := pfx("fd20:db8:4c::b:0:0/96")
 	remotes.Set([]Remote{{Network: pfx("10.0.5.0/24"), Prefix: elsewhere}})
 	// The new Connector cannot answer a flow sent to the old one, and the
 	// old one no longer speaks for the network.

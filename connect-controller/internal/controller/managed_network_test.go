@@ -164,7 +164,7 @@ func TestApplicablePoliciesComposeAdditively(t *testing.T) {
 		{ObjectMeta: metav1.ObjectMeta{Name: "direct", Namespace: "project", Generation: 1}, Spec: connectv1alpha1.ConnectConnectionPolicySpec{NetworkRefs: []connectv1alpha1.LocalObjectReference{{Name: "network"}}, GatewayRef: &connectv1alpha1.LocalObjectReference{Name: "production"}, ConnectorSelector: *policySelector(), Access: connectv1alpha1.ConnectPolicyAccess{Permission: "Network"}}},
 		{ObjectMeta: metav1.ObjectMeta{Name: "selected", Namespace: "project", Generation: 2}, Spec: connectv1alpha1.ConnectConnectionPolicySpec{NetworkRefs: []connectv1alpha1.LocalObjectReference{{Name: "network"}}, GatewaySelector: policySelector(), ConnectorSelector: *policySelector(), Access: connectv1alpha1.ConnectPolicyAccess{Permission: "Network"}}},
 	}
-	revision, count, err := effectivePolicyRevision(policies, connector, gateway, "fd20:0:27::/48", "network")
+	revision, count, err := effectivePolicyRevision(policies, connector, gateway, "fd20:db8:27::/48", "network")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,8 +183,8 @@ func TestGatewayPlacementBindingResolution(t *testing.T) {
 	placement := &connectv1alpha1.ConnectGatewayPlacement{ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(gateway, connectv1alpha1.GroupVersion.WithKind("ConnectGateway"))}, Name: "production-dfw", Namespace: "project", Labels: map[string]string{"connect.datum.net/gateway": "production"}}, Spec: connectv1alpha1.ConnectGatewayPlacementSpec{GatewayRef: "production", LocationRef: "dfw"}, Status: connectv1alpha1.ConnectGatewayPlacementStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Assigned"}}}}
 	connector := &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Name: "laptop", Namespace: "project", Labels: map[string]string{"policy.connect.datum.net/environment": "staging"}}}
 	policy := &connectv1alpha1.ConnectConnectionPolicy{ObjectMeta: metav1.ObjectMeta{Name: "allow", Namespace: "project", Generation: 1}, Spec: connectv1alpha1.ConnectConnectionPolicySpec{NetworkRefs: []connectv1alpha1.LocalObjectReference{{Name: "network"}}, GatewayRef: &connectv1alpha1.LocalObjectReference{Name: "production"}, ConnectorSelector: metav1.LabelSelector{MatchLabels: map[string]string{"policy.connect.datum.net/environment": "staging"}}, Access: connectv1alpha1.ConnectPolicyAccess{Permission: "Network"}}}
-	binding := &connectv1alpha1.ConnectNetworkBinding{ObjectMeta: metav1.ObjectMeta{Name: "laptop-production", Namespace: "project", Generation: 2}, Spec: connectv1alpha1.ConnectNetworkBindingSpec{NetworkRef: "network", GatewayRef: "production", ConnectorRef: "laptop"}, Status: connectv1alpha1.ConnectNetworkBindingStatus{NetworkPlan: &connectv1alpha1.ConnectNetworkPlanSummary{ExpectedPrefix: "fd20:0:27:10:1:1::/96"}}}
-	network := &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "networking.datumapis.com/v1alpha", "kind": "Network", "metadata": map[string]interface{}{"name": "network", "namespace": "project"}, "status": map[string]interface{}{"ipam": map[string]interface{}{"ipv6Prefix": "fd20:0:27::/48"}}}}
+	binding := &connectv1alpha1.ConnectNetworkBinding{ObjectMeta: metav1.ObjectMeta{Name: "laptop-production", Namespace: "project", Generation: 2}, Spec: connectv1alpha1.ConnectNetworkBindingSpec{NetworkRef: "network", GatewayRef: "production", ConnectorRef: "laptop"}, Status: connectv1alpha1.ConnectNetworkBindingStatus{NetworkPlan: &connectv1alpha1.ConnectNetworkPlanSummary{ExpectedPrefix: "fd20:db8:27:10:1:1::/96"}}}
+	network := &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": "networking.datumapis.com/v1alpha", "kind": "Network", "metadata": map[string]interface{}{"name": "network", "namespace": "project"}, "status": map[string]interface{}{"ipam": map[string]interface{}{"ipv6Prefix": "fd20:db8:27::/48"}}}}
 	network.SetGroupVersionKind(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "Network"})
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(binding).WithObjects(gateway, placement, connector, policy, binding, network).Build()
 	policy.Spec.NetworkRefs = nil
@@ -219,7 +219,7 @@ func TestGatewayPlacementBindingResolution(t *testing.T) {
 			t.Fatal("legacy policy widened", count, err)
 		}
 	}
-	if got.Status.NetworkPlan == nil || len(got.Status.NetworkPlan.DestinationPrefixes) != 1 || got.Status.NetworkPlan.DestinationPrefixes[0] != "fd20:0:27::/48" || got.Status.NetworkPlan.MTU != 1280 {
+	if got.Status.NetworkPlan == nil || len(got.Status.NetworkPlan.DestinationPrefixes) != 1 || got.Status.NetworkPlan.DestinationPrefixes[0] != "fd20:db8:27::/48" || got.Status.NetworkPlan.MTU != 1280 {
 		t.Fatalf("network plan = %+v", got.Status.NetworkPlan)
 	}
 	if !meta.IsStatusConditionTrue(got.Status.Conditions, "Ready") {

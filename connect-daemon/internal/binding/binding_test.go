@@ -145,8 +145,8 @@ func readyBinding(edits ...func(binding object)) object {
 				"message": "the gateway accepts this Connector's key for the network",
 			}},
 			"networkPlan": object{
-				"expectedPrefix":      "fd20:0:4c:0:6::/96",
-				"destinationPrefixes": []any{"fd53::53/128", "fd20:0:4c::/48"},
+				"expectedPrefix":      "fd20:db8:4c:0:6::/96",
+				"destinationPrefixes": []any{"fd53::53/128", "fd20:db8:4c::/48"},
 				"mtu":                 1280,
 				"resolverIntent": object{
 					"project": testProject, "network": testNetwork, "binding": testBinding,
@@ -286,8 +286,8 @@ func TestResolve(t *testing.T) {
 		Authority:      "gw-example.connect.datum.net",
 		VPC:            "ns-example/default-us-central-1",
 		Transports:     []string{"h3", "h2"},
-		AllowedAddress: netip.MustParsePrefix("fd20:0:4c:0:6::/96"),
-		AllowedRoutes:  prefixes("fd20:0:4c::/48", "fd53::53/128"),
+		AllowedAddress: netip.MustParsePrefix("fd20:db8:4c:0:6::/96"),
+		AllowedRoutes:  prefixes("fd20:db8:4c::/48", "fd53::53/128"),
 		MTU:            1280,
 		DNS:            &DNS{Resolver: netip.MustParseAddr("fd53::53"), Domains: []string{"internal.example"}},
 	}
@@ -363,7 +363,7 @@ func TestResolveDNS(t *testing.T) {
 		{"host is not routed", func(b object) { intent(b)["host"] = "fd54::53/128" }, false},
 		{"host is loopback", func(b object) {
 			intent(b)["host"] = "::1/128"
-			networkPlan(b)["destinationPrefixes"] = []any{"::1/128", "fd20:0:4c::/48"}
+			networkPlan(b)["destinationPrefixes"] = []any{"::1/128", "fd20:db8:4c::/48"}
 		}, false},
 		{"bad suffix", func(b object) { intent(b)["suffix"] = "Internal_Example" }, false},
 	}
@@ -554,7 +554,7 @@ func TestResolveErrors(t *testing.T) {
 		{
 			name: "assigned prefix is not a /96",
 			setup: func(api *fakeAPI) {
-				api.set("connectnetworkbindings/"+testBinding, readyBinding(func(b object) { networkPlan(b)["expectedPrefix"] = "fd20:0:4c::/64" }))
+				api.set("connectnetworkbindings/"+testBinding, readyBinding(func(b object) { networkPlan(b)["expectedPrefix"] = "fd20:db8:4c::/64" }))
 			},
 			checks: []check{is(ErrInvalidStatus)},
 		},
@@ -725,17 +725,17 @@ func TestSite(t *testing.T) {
 		object{"metadata": object{"generation": 2}, "spec": object{"connectorRef": testConnector, "networks": []any{"192.168.10.0/24", "10.1.0.0/16"}}, "status": accepted(2)},
 		// Another Connector: one route inside the VPC, one in another VPC.
 		object{"metadata": object{"generation": 1}, "spec": object{"connectorRef": "router"}, "status": with(accepted(1), "routes", []any{
-			object{"network": "10.2.0.0/16", "binding": "binding-x", "prefix": "fd20:0:4c:0:7:0:a02:0/112"},
-			object{"network": "10.2.0.0/16", "binding": "binding-y", "prefix": "fd20:0:99:0:7:0:a02:0/112"},
+			object{"network": "10.2.0.0/16", "binding": "binding-x", "prefix": "fd20:db8:4c:0:7:0:a02:0/112"},
+			object{"network": "10.2.0.0/16", "binding": "binding-y", "prefix": "fd20:db8:99:0:7:0:a02:0/112"},
 		})},
 		// Accepted for an earlier generation only.
 		object{"metadata": object{"generation": 5}, "spec": object{"connectorRef": "stale"}, "status": with(accepted(4), "routes", []any{
-			object{"network": "10.3.0.0/16", "prefix": "fd20:0:4c:0:8:0:a03:0/112"},
+			object{"network": "10.3.0.0/16", "prefix": "fd20:db8:4c:0:8:0:a03:0/112"},
 		})},
 		// Not accepted.
 		object{"metadata": object{"generation": 1}, "spec": object{"connectorRef": "refused"}, "status": object{
 			"observedGeneration": 1, "conditions": []any{object{"type": "Accepted", "status": "False"}},
-			"routes": []any{object{"network": "10.4.0.0/16", "prefix": "fd20:0:4c:0:9:0:a04:0/112"}},
+			"routes": []any{object{"network": "10.4.0.0/16", "prefix": "fd20:db8:4c:0:9:0:a04:0/112"}},
 		}},
 	}})
 	tokens := &fakeTokens{tokens: []string{"token-1"}}
@@ -749,7 +749,7 @@ func TestSite(t *testing.T) {
 		Routes: []SiteRoute{{
 			Connector: "router",
 			Network:   netip.MustParsePrefix("10.2.0.0/16"),
-			Prefix:    netip.MustParsePrefix("fd20:0:4c:0:7:0:a02:0/112"),
+			Prefix:    netip.MustParsePrefix("fd20:db8:4c:0:7:0:a02:0/112"),
 		}},
 	}
 	if plan.Site == nil || fmt.Sprint(*plan.Site) != fmt.Sprint(*want) {
@@ -789,14 +789,14 @@ func TestPlanIdentity(t *testing.T) {
 	}{
 		{"same status", func(object) {}, true, true},
 		{"routes in another order", func(b object) {
-			networkPlan(b)["destinationPrefixes"] = []any{"fd20:0:4c::/48", "fd53::53/128"}
+			networkPlan(b)["destinationPrefixes"] = []any{"fd20:db8:4c::/48", "fd53::53/128"}
 		}, true, true},
 		{"status noise", func(b object) { status(b)["somethingNew"] = "x" }, true, true},
 		{"another placement", func(b object) { status(b)["selectedPlacementRef"] = "gw-1-eu-west-1" }, false, true},
 		{"resolver gone", func(b object) { delete(networkPlan(b), "resolverIntent") }, false, true},
-		{"another prefix", func(b object) { networkPlan(b)["expectedPrefix"] = "fd20:0:4c:0:7::/96" }, false, false},
+		{"another prefix", func(b object) { networkPlan(b)["expectedPrefix"] = "fd20:db8:4c:0:7::/96" }, false, false},
 		{"another route", func(b object) {
-			networkPlan(b)["destinationPrefixes"] = []any{"fd20:0:4c::/48", "fd53::53/128", "fd20:0:4d::/48"}
+			networkPlan(b)["destinationPrefixes"] = []any{"fd20:db8:4c::/48", "fd53::53/128", "fd20:db8:4d::/48"}
 		}, false, false},
 		{"another authority", func(b object) {
 			transport(b)["authority"] = "gw-2.connect.datum.net"

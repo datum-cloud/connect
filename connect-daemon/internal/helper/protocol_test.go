@@ -20,9 +20,9 @@ func frame(body string) []byte {
 
 func TestFrameRoundTrip(t *testing.T) {
 	nw := &Network{
-		Prefix:  netip.MustParsePrefix("fd20:0:4c::6:0:0/96"),
-		Address: netip.MustParseAddr("fd20:0:4c::6:0:1"),
-		Routes:  []netip.Prefix{netip.MustParsePrefix("fd20:0:4c::/48"), netip.MustParsePrefix("fd53::53/128")},
+		Prefix:  netip.MustParsePrefix("fd20:db8:4c::6:0:0/96"),
+		Address: netip.MustParseAddr("fd20:db8:4c::6:0:1"),
+		Routes:  []netip.Prefix{netip.MustParsePrefix("fd20:db8:4c::/48"), netip.MustParsePrefix("fd53::53/128")},
 		MTU:     1280,
 	}
 	messages := []any{

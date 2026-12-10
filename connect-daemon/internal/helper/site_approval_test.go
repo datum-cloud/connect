@@ -64,8 +64,8 @@ func TestApprovalSiteValidate(t *testing.T) {
 func TestConfigAllowsOneSite(t *testing.T) {
 	other := siteApproval()
 	other.Interface = "dcabcdefabcd"
-	other.AddressPrefixes = prefixes("fd20:0:4d::6:0:0/96")
-	other.Routes = prefixes("fd20:0:4d::/48")
+	other.AddressPrefixes = prefixes("fd20:db8:4d::6:0:0/96")
+	other.Routes = prefixes("fd20:db8:4d::/48")
 	other.Site.Interface = "dsabcdefabcd"
 	if err := testConfig(siteApproval(), other).Validate(); err == nil {
 		t.Error("two site approvals were accepted")
@@ -78,7 +78,7 @@ func TestConfigAllowsOneSite(t *testing.T) {
 
 func TestApprovalFileSite(t *testing.T) {
 	const file = `{"version":1,"allowed_uid":1000,"networks":[{"interface_name":"dc0123456789",` +
-		`"address_prefixes":["fd20:0:4c::6:0:0/96"],"routes":["fd20:0:4c::/48","fd53::53/128"],"mtu":1400,` +
+		`"address_prefixes":["fd20:db8:4c::6:0:0/96"],"routes":["fd20:db8:4c::/48","fd53::53/128"],"mtu":1400,` +
 		`"site":{"interface_name":"ds0123456789","local_networks":["192.168.1.0/24"],` +
 		`"remote_networks":["10.0.5.0/24","10.0.6.0/24"],"mtu":1380}}]}`
 	cfg, err := ParseConfig([]byte(file))

@@ -970,8 +970,8 @@ func TestDemandKeyRejectsStaleCellReports(t *testing.T) {
 		"enabled":        func(member *unstructured.Unstructured) { spec(member)["enabled"] = false },
 		"no prefix":      withPrefix(""),
 		"IPv4 prefix":    withPrefix("10.0.0.0/8"),
-		"wide prefix":    withPrefix("fd20:0:4c::/64"),
-		"unmasked /96":   withPrefix("fd20:0:4c:0:ff00:1:0:1/96"),
+		"wide prefix":    withPrefix("fd20:db8:4c::/64"),
+		"unmasked /96":   withPrefix("fd20:db8:4c:0:ff00:1:0:1/96"),
 		"garbage prefix": withPrefix("not-a-prefix"),
 	} {
 		world.mutateMember = mutate
@@ -982,7 +982,7 @@ func TestDemandKeyRejectsStaleCellReports(t *testing.T) {
 		}
 	}
 	// A cell whose key API predates assigned ranges allocates its own /96.
-	world.mutateMember = withPrefix("fd20:0:4c:0:ff00:1::/96")
+	world.mutateMember = withPrefix("fd20:db8:4c:0:ff00:1::/96")
 	world.placeKey(key, "cell-a", galacticStatus(true, "Authorized", 4))
 	if condition := readyCondition(world.reconcile("laptop-default")); condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "AddressMismatch" {
 		t.Fatalf("a /96 the IPAM service did not assign was accepted: %+v", condition)
@@ -1029,7 +1029,7 @@ func TestDemandAddressesComeFromIPAM(t *testing.T) {
 		}
 		// The IPAM service binds the claim.
 		world.ipamBlocks++
-		claim.Object["status"] = map[string]any{"phase": "Bound", "allocatedCIDR": fmt.Sprintf("fd20:0:4c:0:0:%x::/96", world.ipamBlocks)}
+		claim.Object["status"] = map[string]any{"phase": "Bound", "allocatedCIDR": fmt.Sprintf("fd20:db8:4c:0:0:%x::/96", world.ipamBlocks)}
 		if err := world.customer.Update(world.ctx, claim); err != nil {
 			t.Fatal(err)
 		}
@@ -1164,7 +1164,7 @@ func TestDemandAddressesReleasedAndRefused(t *testing.T) {
 		}
 	}
 	bound := func(cidr string) map[string]any { return map[string]any{"phase": "Bound", "allocatedCIDR": cidr} }
-	rebind(demandAddressPool, bound("fd20:0:4c::/64"), nil)
+	rebind(demandAddressPool, bound("fd20:db8:4c::/64"), nil)
 	wantReason("a pool that is not a /96", "AddressInvalid")
 	rebind(demandAddressPool, bound(prefix), nil)
 	wantReason("a pool equal to the prefix", "AddressInvalid")

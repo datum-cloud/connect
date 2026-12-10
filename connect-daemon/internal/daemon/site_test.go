@@ -29,7 +29,7 @@ var (
 // otherSite is a network behind another Connector, mapped into the VPC of
 // testPlan(_, n).
 func otherSite(n int, network string) binding.SiteRoute {
-	prefix := netip.MustParsePrefix("fd20:0:" + string(rune('0'+n)) + "::7:0:0/96")
+	prefix := netip.MustParsePrefix("fd20:db8:" + string(rune('0'+n)) + "::7:0:0/96")
 	nw := netip.MustParsePrefix(network)
 	return binding.SiteRoute{
 		Connector: "other",
@@ -196,7 +196,7 @@ func TestSiteFollowFailureRule(t *testing.T) {
 	iface := site.NewInterface("dc0123456789", 1280, siteLAN, siteOthers)
 	routing := &siteRouting{iface: iface, networks: &site.Networks{}, remotes: &site.Remotes{}}
 	resolver := &scriptedSite{fakeResolver: newFakeResolver(), calls: make(chan struct{}), answers: make(chan siteAnswer)}
-	vpc := prefixes("fd20:0:1::/48")
+	vpc := prefixes("fd20:db8:1::/48")
 	advertised := &binding.Site{Networks: siteLAN, Routes: []binding.SiteRoute{otherSite(1, "10.0.5.0/24")}}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -282,11 +282,11 @@ func TestSiteSetupPlan(t *testing.T) {
 		t.Errorf("site approval %+v, want %+v", got.SiteApproval, want)
 	}
 	const document = `{"version":1,"allowed_uid":1000,"networks":[{"interface_name":"dcf94d11d731",` +
-		`"address_prefixes":["fd20:0:1::6:0:0/96"],"routes":["fd20:0:1::/48"],"mtu":1280,` +
+		`"address_prefixes":["fd20:db8:1::6:0:0/96"],"routes":["fd20:db8:1::/48"],"mtu":1280,` +
 		`"site":{"interface_name":"dsf94d11d731","local_networks":["192.168.1.0/24"],"remote_networks":["10.0.5.0/24"],"mtu":1260}}],` +
 		// The policy for later networks rides along, but site routing is
 		// only ever the network's own approval.
-		`"policy":{"address_ranges":["fd20:0:1::6:0:0/96"],"minimum_address_prefix":96,"route_ranges":["fd20:0:1::/48"],"minimum_route_prefix":48,` +
+		`"policy":{"address_ranges":["fd20:db8:1::6:0:0/96"],"minimum_address_prefix":96,"route_ranges":["fd20:db8:1::/48"],"minimum_route_prefix":48,` +
 		`"maximum_routes_per_attachment":32,"minimum_mtu":1280,"maximum_mtu":1500,"maximum_active_attachments":8}}`
 	if string(got.HelperApproval) != document {
 		t.Errorf("helper approval\n got %s\nwant %s", got.HelperApproval, document)

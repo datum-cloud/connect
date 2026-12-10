@@ -519,14 +519,14 @@ func TestSessionLifecycle(t *testing.T) {
 		"remove dc0123456789",
 		"nft drop dc0123456789",
 		"create dc0123456789 1280",
-		"apply dc0123456789 fd20:0:4c::6:0:1",
+		"apply dc0123456789 fd20:db8:4c::6:0:1",
 		"nft admit dc0123456789",
 		"nft drop dc0123456789",
-		"clear dc0123456789 fd20:0:4c::6:0:1",
-		"apply dc0123456789 fd20:0:4c::6:0:1",
+		"clear dc0123456789 fd20:db8:4c::6:0:1",
+		"apply dc0123456789 fd20:db8:4c::6:0:1",
 		"nft admit dc0123456789",
 		"nft drop dc0123456789",
-		"clear dc0123456789 fd20:0:4c::6:0:1",
+		"clear dc0123456789 fd20:db8:4c::6:0:1",
 		"delete dc0123456789",
 		"nft remove dc0123456789",
 	}
@@ -554,7 +554,7 @@ func TestDisconnectClearsAndDeletes(t *testing.T) {
 	}
 	// The daemon dies: its end of the socket closes with no goodbye.
 	s.conn.Close()
-	h.backend.wait(t, "clear dc0123456789 fd20:0:4c::6:0:1")
+	h.backend.wait(t, "clear dc0123456789 fd20:db8:4c::6:0:1")
 	h.backend.wait(t, "delete dc0123456789")
 
 	select {
@@ -576,7 +576,7 @@ func TestDisconnectWithoutNetworkDeletes(t *testing.T) {
 	}
 	conn.Close()
 	h.backend.wait(t, "delete dc0123456789")
-	if slices.Contains(h.backend.calls(), "clear dc0123456789 fd20:0:4c::6:0:1") {
+	if slices.Contains(h.backend.calls(), "clear dc0123456789 fd20:db8:4c::6:0:1") {
 		t.Error("cleared a network that was never applied")
 	}
 }
@@ -588,7 +588,7 @@ func TestFailedApplyIsClearedAtTheEnd(t *testing.T) {
 		t.Fatalf("Apply = %v, want ErrFailed", err)
 	}
 	s.Close()
-	h.backend.wait(t, "clear dc0123456789 fd20:0:4c::6:0:1")
+	h.backend.wait(t, "clear dc0123456789 fd20:db8:4c::6:0:1")
 	h.backend.wait(t, "delete dc0123456789")
 }
 
@@ -604,7 +604,7 @@ func TestServerStopEndsSessions(t *testing.T) {
 	}
 	h.served <- nil
 	calls := h.backend.calls()
-	if n := len(calls); n < 3 || calls[n-3] != "clear dc0123456789 fd20:0:4c::6:0:1" ||
+	if n := len(calls); n < 3 || calls[n-3] != "clear dc0123456789 fd20:db8:4c::6:0:1" ||
 		calls[n-2] != "delete dc0123456789" || calls[n-1] != "nft remove dc0123456789" {
 		t.Errorf("Serve returned before cleanup: %q", calls)
 	}
@@ -747,12 +747,12 @@ func TestApplyRefusals(t *testing.T) {
 	hostile := map[string]func(*connect.Network){
 		"default route":                func(n *connect.Network) { n.Routes = prefixes("::/0") },
 		"route outside the approval":   func(n *connect.Network) { n.Routes = prefixes("fd99::/48") },
-		"route wider than approval":    func(n *connect.Network) { n.Routes = prefixes("fd20::/32") },
-		"address outside the prefix":   func(n *connect.Network) { n.Address = netip.MustParseAddr("fd20:0:4c::7:0:1") },
-		"prefix outside the approval":  func(n *connect.Network) { n.Prefix = netip.MustParsePrefix("fd20:0:4c::/64") },
+		"route wider than approval":    func(n *connect.Network) { n.Routes = prefixes("fd20:db8::/32") },
+		"address outside the prefix":   func(n *connect.Network) { n.Address = netip.MustParseAddr("fd20:db8:4c::7:0:1") },
+		"prefix outside the approval":  func(n *connect.Network) { n.Prefix = netip.MustParsePrefix("fd20:db8:4c::/64") },
 		"MTU above the approval":       func(n *connect.Network) { n.MTU = 1500 },
 		"MTU below the IPv6 minimum":   func(n *connect.Network) { n.MTU = 576 },
-		"more routes than the maximum": func(n *connect.Network) { n.Routes = slices.Repeat(prefixes("fd20:0:4c::/48"), MaxRoutes+1) },
+		"more routes than the maximum": func(n *connect.Network) { n.Routes = slices.Repeat(prefixes("fd20:db8:4c::/48"), MaxRoutes+1) },
 	}
 	for name, change := range hostile {
 		nw := testNetwork()
@@ -833,7 +833,7 @@ func TestSessionsMayNotOverlap(t *testing.T) {
 	if err := sa.Apply(testNetwork()); err != nil {
 		t.Fatal(err)
 	}
-	nw := connect.Network{Address: netip.MustParseAddr("fd30::1"), Routes: prefixes("fd20:0:4c:1::/64")}
+	nw := connect.Network{Address: netip.MustParseAddr("fd30::1"), Routes: prefixes("fd20:db8:4c:1::/64")}
 	if err := sb.Apply(nw); !errors.Is(err, ErrBusy) {
 		t.Fatalf("overlapping Apply = %v, want ErrBusy", err)
 	}
@@ -852,9 +852,9 @@ func TestMalformedRequestEndsTheSession(t *testing.T) {
 		"unknown op":       frame(`{"version":3,"op":"approve"}`),
 		"wrong version":    frame(`{"version":1,"op":"clear"}`),
 		"oversized":        {0x7f, 0xff, 0xff, 0xff},
-		"apply and an fd":  frame(`{"version":3,"op":"apply","interface":"eth0","network":{"address":"fd20:0:4c::6:0:1"}}`),
+		"apply and an fd":  frame(`{"version":3,"op":"apply","interface":"eth0","network":{"address":"fd20:db8:4c::6:0:1"}}`),
 		"two JSON values":  frame(`{"version":3,"op":"clear"}{"version":3,"op":"clear"}`),
-		"route as garbage": frame(`{"version":3,"op":"apply","network":{"address":"fd20:0:4c::6:0:1","routes":["::/0;rm"]}}`),
+		"route as garbage": frame(`{"version":3,"op":"apply","network":{"address":"fd20:db8:4c::6:0:1","routes":["::/0;rm"]}}`),
 	}
 	for name, in := range bad {
 		t.Run(name, func(t *testing.T) {

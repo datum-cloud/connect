@@ -83,11 +83,11 @@ status:
   routes:
     - network: 192.168.1.0/24
       binding: home
-      prefix: fd20:0:4c::a:c0a8:100/120
+      prefix: fd20:db8:4c::a:c0a8:100/120
 ```
 
 A host's address is the binding's range with the host's IPv4 address as the
-last 32 bits. Here `192.168.1.5` is `fd20:0:4c::a:c0a8:105`. The address
+last 32 bits. Here `192.168.1.5` is `fd20:db8:4c::a:c0a8:105`. The address
 differs for each binding, because each binding has its own range.
 
 The Connector's daemon picks an accepted advertisement up within 30 seconds; it

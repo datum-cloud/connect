@@ -41,7 +41,7 @@ func TestFilterFollowsTheSession(t *testing.T) {
 	// Re-applying with fewer routes replaces the admitted sources in one
 	// transaction, with no drop-all in between.
 	second := testNetwork()
-	second.Routes = prefixes("fd20:0:4c::/48")
+	second.Routes = prefixes("fd20:db8:4c::/48")
 	if err := s.Apply(second); err != nil {
 		t.Fatal(err)
 	}
@@ -55,12 +55,12 @@ func TestFilterFollowsTheSession(t *testing.T) {
 	want := []string{
 		"nft drop " + name,
 		"create " + name + " 1280",
-		"apply " + name + " fd20:0:4c::6:0:1",
+		"apply " + name + " fd20:db8:4c::6:0:1",
 		"nft admit " + name,
-		"apply " + name + " fd20:0:4c::6:0:1",
+		"apply " + name + " fd20:db8:4c::6:0:1",
 		"nft admit " + name,
 		"nft drop " + name,
-		"clear " + name + " fd20:0:4c::6:0:1",
+		"clear " + name + " fd20:db8:4c::6:0:1",
 		"delete " + name,
 		"nft remove " + name,
 	}
@@ -94,7 +94,7 @@ func TestFilterOnDisconnect(t *testing.T) {
 	want := []string{
 		"nft admit " + name,
 		"nft drop " + name,
-		"clear " + name + " fd20:0:4c::6:0:1",
+		"clear " + name + " fd20:db8:4c::6:0:1",
 		"delete " + name,
 		"nft remove " + name,
 	}
@@ -106,8 +106,8 @@ func TestFilterOnDisconnect(t *testing.T) {
 func TestFilterLeftoversRemovedAtStartup(t *testing.T) {
 	other := testApproval()
 	other.Interface = "dcabcdefabcd"
-	other.AddressPrefixes = prefixes("fd20:0:4d::6:0:0/96")
-	other.Routes = prefixes("fd20:0:4d::/48")
+	other.AddressPrefixes = prefixes("fd20:db8:4d::6:0:0/96")
+	other.Routes = prefixes("fd20:db8:4d::/48")
 	h := startHarnessWith(t, func(h *harness) {
 		// A leftover that cannot be removed keeps its filter.
 		h.backend.failOn["remove dcabcdefabcd"] = errors.New("not a TUN interface")
@@ -184,8 +184,8 @@ func TestFilterFailsClosed(t *testing.T) {
 		}
 		// The drop-all filter is still the one loaded: the failed
 		// transaction changed nothing.
-		got := since(h.backend.calls(), "apply "+name+" fd20:0:4c::6:0:1")
-		if want := []string{"apply " + name + " fd20:0:4c::6:0:1", "nft admit " + name}; !slices.Equal(got, want) {
+		got := since(h.backend.calls(), "apply "+name+" fd20:db8:4c::6:0:1")
+		if want := []string{"apply " + name + " fd20:db8:4c::6:0:1", "nft admit " + name}; !slices.Equal(got, want) {
 			t.Errorf("calls %q, want %q", got, want)
 		}
 	})

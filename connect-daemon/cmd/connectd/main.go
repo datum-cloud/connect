@@ -35,7 +35,7 @@
 //
 //	connectd tunnel -key-file connector.key \
 //	  -authority gw-example.connect.datum.net -vpc ns-example/default-us-central-1 \
-//	  -allow-address fd20:0:4c::6:0:0/96 -allow-route fd20:0:4c::/48
+//	  -allow-address fd20:db8:4c::6:0:0/96 -allow-route fd20:db8:4c::/48
 package main
 
 import (

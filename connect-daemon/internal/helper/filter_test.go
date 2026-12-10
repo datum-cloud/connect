@@ -39,9 +39,9 @@ delete table inet datum_connect_dc0123456789
 table inet datum_connect_dc0123456789 {
 	chain admit {
 		meta nfproto != ipv6 drop
-		ip6 daddr != fd20:0:4c::6:0:1 drop
-		ip6 saddr fd20:0:4c::6:0:0/96 drop
-		ip6 saddr != { fd20:0:4c::/48, fd53::53/128 } drop
+		ip6 daddr != fd20:db8:4c::6:0:1 drop
+		ip6 saddr fd20:db8:4c::6:0:0/96 drop
+		ip6 saddr != { fd20:db8:4c::/48, fd53::53/128 } drop
 		ip6 nexthdr { 6, 17 } accept
 		ip6 nexthdr 58 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply } accept
 		drop
@@ -73,8 +73,8 @@ func TestAttachmentRulesetWithoutRoutesAdmitsNothing(t *testing.T) {
 	got := attachmentRuleset("dc0123456789", &admit)
 	wantAdmit := `	chain admit {
 		meta nfproto != ipv6 drop
-		ip6 daddr != fd20:0:4c::6:0:1 drop
-		ip6 saddr fd20:0:4c::6:0:1/128 drop
+		ip6 daddr != fd20:db8:4c::6:0:1 drop
+		ip6 saddr fd20:db8:4c::6:0:1/128 drop
 		drop
 	}
 `
@@ -142,8 +142,8 @@ func TestOutermost(t *testing.T) {
 		in, want []netip.Prefix
 	}{
 		{nil, nil},
-		{prefixes("fd53::53/128", "fd20:0:4c::/48"), prefixes("fd20:0:4c::/48", "fd53::53/128")},
-		{prefixes("fd20:0:4c::/48", "fd20:0:4c:1::/64", "fd20::/16"), prefixes("fd20::/16")},
+		{prefixes("fd53::53/128", "fd20:db8:4c::/48"), prefixes("fd20:db8:4c::/48", "fd53::53/128")},
+		{prefixes("fd20:db8:4c::/48", "fd20:db8:4c:1::/64", "fd20::/16"), prefixes("fd20::/16")},
 		{prefixes("fd20::/16", "fd20::/16"), prefixes("fd20::/16")},
 		{prefixes("fd20::/32", "fd20::/48", "fd21::/32"), prefixes("fd20::/32", "fd21::/32")},
 	}

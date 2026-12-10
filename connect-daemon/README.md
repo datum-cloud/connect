@@ -522,7 +522,7 @@ from what the control plane assigned that network: its assigned prefix as
 the one address range, its routes (the network's prefix and, when it has
 one, the resolver's host route) as the route ranges, its shortest route as
 `minimum_route_prefix`, and its private DNS domains. For a network
-assigned `fd20:0:4c::6:0:0/96` with the route `fd20:0:4c::/48` and a
+assigned `fd20:db8:4c::6:0:0/96` with the route `fd20:db8:4c::/48` and a
 resolver at `fd53::53`:
 
 ```json
@@ -531,9 +531,9 @@ resolver at `fd53::53`:
   "allowed_uid": 1000,
   "networks": [],
   "policy": {
-    "address_ranges": ["fd20:0:4c::6:0:0/96"],
+    "address_ranges": ["fd20:db8:4c::6:0:0/96"],
     "minimum_address_prefix": 96,
-    "route_ranges": ["fd20:0:4c::/48", "fd53::53/128"],
+    "route_ranges": ["fd20:db8:4c::/48", "fd53::53/128"],
     "minimum_route_prefix": 48,
     "maximum_routes_per_attachment": 32,
     "minimum_mtu": 1280,
@@ -619,8 +619,8 @@ An approval looks like this:
   "networks": [
     {
       "interface_name": "dcf94d11d731",
-      "address_prefixes": ["fd20:0:4c::6:0:0/96"],
-      "routes": ["fd20:0:4c::/48", "fd53::53/128"],
+      "address_prefixes": ["fd20:db8:4c::6:0:0/96"],
+      "routes": ["fd20:db8:4c::/48", "fd53::53/128"],
       "mtu": 1280,
       "dns": {"resolver": "fd53::53", "domains": ["datum.internal"]}
     }
@@ -707,8 +707,8 @@ helper must hold it:
   "networks": [
     {
       "interface_name": "dcf94d11d731",
-      "address_prefixes": ["fd20:0:4c::6:0:0/96"],
-      "routes": ["fd20:0:4c::/48"],
+      "address_prefixes": ["fd20:db8:4c::6:0:0/96"],
+      "routes": ["fd20:db8:4c::/48"],
       "mtu": 1280,
       "site": {
         "interface_name": "dsf94d11d731",
@@ -805,7 +805,7 @@ network.
    start `connectd serve -forward-networks 192.168.1.0/24`, approve the plan
    and join. From a workload in the project's VPC, reach the host through
    the Connector's /96: the address is the /96 prefix with 192.168.1.20 in
-   its last 32 bits, for example `curl http://[fd20:0:4c::6:c0a8:114]/`.
+   its last 32 bits, for example `curl http://[fd20:db8:4c::6:c0a8:114]/`.
    On the LAN host, `tcpdump` shows the connection coming from the VM's LAN
    address. `status` shows `forwarded_networks` and `site_counters.to_lan`
    and `nat_flows` rising.
@@ -951,8 +951,8 @@ sudo ./connectd tunnel \
   -key-file connector.key \
   -authority gw-example.connect.datum.net \
   -vpc ns-example/default-us-central-1 \
-  -allow-address fd20:0:4c::6:0:0/96 \
-  -allow-route fd20:0:4c::/48,fd53::53/128
+  -allow-address fd20:db8:4c::6:0:0/96 \
+  -allow-route fd20:db8:4c::/48,fd53::53/128
 ```
 
 Its exit codes are 0 stopped by a signal, 1 the tunnel or network setup
