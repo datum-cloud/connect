@@ -44,6 +44,11 @@ func (g *systemdGoHelper) instance() string {
 	return goHelperUnit + strconv.FormatUint(uint64(g.UID), 10) + ".service"
 }
 
+// executable is where the helper whose SHA-256 is g.Digest is installed.
+func (g *systemdGoHelper) executable() string {
+	return filepath.Join(g.ExecutableDir, "connect-network-helper-"+g.Digest)
+}
+
 // dropIn is the instance's drop-in that names the executable.
 func (g *systemdGoHelper) dropIn() string {
 	return filepath.Join(g.UnitDir, g.instance()+".d", "10-executable.conf")
@@ -188,7 +193,7 @@ func (g *systemdGoHelper) run(ctx context.Context) error {
 // by its digest and checks the copy, as the Rust flow does. It returns the
 // installed path.
 func (g *systemdGoHelper) installExecutable() (string, error) {
-	target := filepath.Join(g.ExecutableDir, "connect-network-helper-"+g.Digest)
+	target := g.executable()
 	if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
 		if err := copyPrivateFile(g.Source, target, 256<<20); err != nil {
 			return "", err

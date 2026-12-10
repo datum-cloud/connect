@@ -309,14 +309,21 @@ func New(cfg Config) (*Resolver, error) {
 
 // Name returns the name of the ConnectNetworkBinding that attaches connector
 // to network: "binding-" and the first 16 hex digits of the SHA-256 of the
-// network name, a zero byte and the Connector name.
+// network name, a zero byte and the Connector name. It is the Rust daemon's
+// derivation. The gateway is left out on purpose: a Connector holds one
+// binding per network, whichever gateway serves it, so the name must not
+// change when the gateway does. A binding found under another name is
+// reused under that name (findBinding); this name is only what a new one
+// is created as.
 func Name(network, connector string) string {
 	sum := sha256.Sum256([]byte(network + "\x00" + connector))
 	return "binding-" + hex.EncodeToString(sum[:8])
 }
 
 // ConnectorName returns the resource name a Connector has when it was not
-// given one: "connect-" and the first 40 hex digits of its public key.
+// given one: "connect-" and the first 40 hex digits of its public key, as
+// the Rust daemon derives it. A Connector of that name that holds another
+// key is refused, never renamed or suffixed.
 func ConnectorName(key ed25519.PublicKey) string {
 	return "connect-" + hex.EncodeToString(key)[:40]
 }

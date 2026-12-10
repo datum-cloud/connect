@@ -606,6 +606,28 @@ user's interfaces carry another alias and another program's none. When the
 record cannot be read it is kept, and the helper serves only once that
 sweep worked.
 
+## Names
+
+Every name the daemon, the helper and the plugin choose is a pure function
+of the inputs below, with no random part, clock or counter. An object found
+under another name, such as a binding an administrator made, is reused under
+that name; these are only the names of what they create.
+
+| Name | Derived from |
+| --- | --- |
+| Connector | `--name`, else the name saved for the project, else the hostname (lowercase, `.local` dropped, other characters than a-z and 0-9 made `-`, trimmed, at most 63, `device` if empty), else `connect-` and the first 40 hex digits of the public key. One that holds another key is refused, not suffixed. |
+| ConnectNetworkBinding | `binding-` and the first 16 hex digits of SHA-256(network, 0, Connector). The gateway is not an input: a Connector holds one binding per network. |
+| Attachment interface | `dc` and the first 10 hex digits of SHA-256(project, 0, network) |
+| Site interface and its nft table | `ds` and the attachment's digits; table `datum_connect_<interface>` |
+| Helper namespace | `u<uid>` for the default state directory, else `s` and 8 hex digits of SHA-256 of its path |
+| macOS utun | `utun` and 1000 + FNV-1a(namespace `/` interface) mod 4096, then the next free unit |
+| macOS pf anchor | `com.apple/000.datum-connect.<namespace>.<utun>` |
+| Helper jobs | launchd `net.datum.connect.network-helper.<uid>`; systemd `datum-connect-network-helper@<uid>.service` |
+| Helper executable | macOS a fixed path; Linux `<libexec>/datum-connect/<uid>/connect-network-helper-<sha256>` |
+
+Temporary files that are written and renamed into place take random names;
+none outlives the write.
+
 ## macOS
 
 The helper runs on macOS for attachments only. Site routing needs Linux:

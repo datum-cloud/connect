@@ -536,13 +536,17 @@ func TestPickUtun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// FNV-1a of "u1000/dc0123456789" modulo 4096, plus 1000.
+	if first != "utun3224" {
+		t.Errorf("pickUtun = %s, want utun3224", first)
+	}
 	if again, _ := b.pickUtun("dc0123456789"); again != first {
 		t.Errorf("pickUtun is not stable: %s then %s", first, again)
 	}
 	host.setExists(first, true)
 	next, err := b.pickUtun("dc0123456789")
-	if err != nil || next == first {
-		t.Errorf("pickUtun = %s, %v with %s taken", next, err, first)
+	if err != nil || next != "utun3225" {
+		t.Errorf("pickUtun = %s, %v with %s taken; want the next unit, utun3225", next, err, first)
 	}
 	var unit int
 	if _, err := fmt.Sscanf(next, "utun%d", &unit); err != nil || unit < utunUnitBase || unit >= utunUnitBase+utunUnitSpan {

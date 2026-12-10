@@ -255,3 +255,22 @@ func TestDeviceNamesAndShellSafeHints(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestDeviceNameFromHostname(t *testing.T) {
+	for hostname, want := range map[string]string{
+		"Alice-MacBook-Pro.local":      "alice-macbook-pro",
+		"build_01.example.com":         "build-01-example-com",
+		"--edge--":                     "edge",
+		"":                             "device",
+		"...":                          "device",
+		strings.Repeat("a", 62) + ".b": strings.Repeat("a", 62),
+		strings.Repeat("a", 70):        strings.Repeat("a", 63),
+	} {
+		if got := deviceNameFromHostname(hostname); got != want {
+			t.Errorf("deviceNameFromHostname(%q) = %q, want %q", hostname, got, want)
+		}
+		if !validDeviceName(deviceNameFromHostname(hostname)) {
+			t.Errorf("deviceNameFromHostname(%q) is not a valid name", hostname)
+		}
+	}
+}

@@ -207,6 +207,7 @@ func TestName(t *testing.T) {
 		network, connector, want string
 	}{
 		{"staging-vpc", "macbook", "binding-431e95b98fac3da2"},
+		{"net-a", "alice-laptop", "binding-62764226219d7d83"},
 	}
 	for _, tt := range tests {
 		if got := Name(tt.network, tt.connector); got != tt.want {
@@ -221,6 +222,13 @@ func TestName(t *testing.T) {
 func TestConnectorName(t *testing.T) {
 	key := ed25519.PublicKey(bytes.Repeat([]byte{0xab}, ed25519.PublicKeySize))
 	if got, want := ConnectorName(key), "connect-"+strings.Repeat("ab", 20); got != want {
+		t.Errorf("ConnectorName = %q, want %q", got, want)
+	}
+	key = make(ed25519.PublicKey, ed25519.PublicKeySize)
+	for i := range key {
+		key[i] = byte(i)
+	}
+	if got, want := ConnectorName(key), "connect-000102030405060708090a0b0c0d0e0f10111213"; got != want {
 		t.Errorf("ConnectorName = %q, want %q", got, want)
 	}
 }
