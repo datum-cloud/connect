@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  # goreleaser builds and publishes everything: the plugin for every
+  # platform, and the Go daemon and network helper for macOS and Linux.
+  goreleaser:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: connect-plugin
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          # The daemon module needs the newer Go; it builds the plugin too.
+          go-version-file: connect-daemon/go.mod
+          cache-dependency-path: |
+            connect-plugin/go.sum
+            connect-daemon/go.sum
+      - name: Verify CLI and installer before publishing
+        run: go test ./...
+      - name: Verify the Go daemon before publishing
+        run: go test ./...
+        working-directory: connect-daemon
+      - name: Install Syft CLI
+        # The action runs the installer of the pinned Syft release, which
+        # checks the download against the release's checksums, and puts
+        # syft on the PATH for GoReleaser.
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: v1.57.2
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --clean
+          workdir: connect-plugin
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
