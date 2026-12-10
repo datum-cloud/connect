@@ -126,6 +126,17 @@ func HelperCommand() *cobra.Command {
 				}
 				return output.Write(cmd, map[string]any{"action": "stopped", "uid": uid}, fmt.Sprintf("Stopped networking helper for user %d. Its peer-IP interfaces are released.\n", uid))
 			case "uninstall":
+				// The Go helper's launchd job on macOS, then the Rust
+				// helper's service when there is one.
+				removed, goDir, err := uninstallGoHelper(cmd.Context(), uid)
+				if err != nil {
+					return err
+				}
+				if removed {
+					if _, err := svc.Status(); errors.Is(err, service.ErrNotInstalled) {
+						return output.Write(cmd, map[string]any{"action": "uninstalled", "uid": uid, "state_dir": goDir}, fmt.Sprintf("Uninstalled networking helper. Administrator approvals remain at %s.\n", goDir))
+					}
+				}
 				if err := svc.Stop(); err != nil {
 					return fmt.Errorf("stop helper before uninstalling: %w", err)
 				}

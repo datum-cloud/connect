@@ -30,12 +30,15 @@ import (
 //
 // The user side (EnsureGoNetworking) checks the helper executable and runs
 // one sudo command: this plugin's hidden "daemon helper approve". That root
-// side (goHelperInstall) copies the executable to a root-owned path under
-// its SHA-256, pipes the document to "connect-network-helper approve",
-// checks the result with "connect-network-helper check", stops a Rust
-// helper service left for the same user, and starts the systemd instance
-// datum-connect-network-helper@<uid>. Where it may run is decided per
-// platform: helper_go_linux.go, helper_go_darwin.go and helper_go_other.go.
+// side (installGoHelper) copies the executable to a root-owned path, pipes
+// the document to "connect-network-helper approve", checks the result with
+// "connect-network-helper check", stops a Rust helper service left for the
+// same user, and starts the helper: on Linux the systemd instance
+// datum-connect-network-helper@<uid> running a copy named by its SHA-256
+// (helper_go_systemd.go), on macOS the launchd job
+// net.datum.connect.network-helper.<uid> running the copy in
+// /Library/PrivilegedHelperTools/datum-connect (helper_go_darwin.go). Other
+// platforms refuse (helper_go_other.go).
 
 // GoHelperDocument is the approval document of the Go helper, as
 // `connect-network-helper approve` reads it. The plugin decodes it strictly

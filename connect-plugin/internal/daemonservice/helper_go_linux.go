@@ -67,3 +67,7 @@ func installedGoHelper(uid uint32) string {
 	}
 	return executable
 }
+
+// uninstallGoHelper leaves the systemd instance alone: "daemon helper
+// uninstall" removes only the Rust helper's service on Linux.
+func uninstallGoHelper(context.Context, uint32) (bool, string, error) { return false, "", nil }
