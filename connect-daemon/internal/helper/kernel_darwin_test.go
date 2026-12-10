@@ -323,18 +323,32 @@ func pfAnchorRules(t *testing.T, anchor string) []string {
 }
 
 // pfSnapshot is pf's state as far as the helper may change it: whether pf
-// is on and which anchors com.apple has.
+// is on and which anchors com.apple has that filter anything. The helper's
+// empty anchors are left out: macOS lists them until the next reboot.
 func pfSnapshot(t *testing.T) string {
 	t.Helper()
 	info, err := exec.Command(pfctlPath, "-s", "info").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	anchors, err := exec.Command(pfctlPath, "-a", pfAnchorParent, "-s", "Anchors").Output()
+	anchors, err := pfAnchors(execPfctl{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	status, _, _ := strings.Cut(string(info), "\n")
 	status, _, _ = strings.Cut(status, " for ")
-	return status + "\n" + string(anchors)
+	out := status + "\n"
+	for _, a := range anchors {
+		if strings.HasPrefix(a, pfAnchorPrefix) {
+			empty, err := pfAnchorEmpty(execPfctl{}, a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if empty {
+				continue
+			}
+		}
+		out += a + "\n"
+	}
+	return out
 }

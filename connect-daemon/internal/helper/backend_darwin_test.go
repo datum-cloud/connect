@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -23,11 +24,14 @@ import (
 )
 
 // fakePf is pf as pfctl shows it: an enable count held by tokens, a main
-// ruleset, and anchors with their rules.
+// ruleset, and anchors with their rules and table. As macOS does, it keeps
+// listing an anchor once a load or a flush has named it, even when the
+// anchor is empty.
 type fakePf struct {
 	mu        sync.Mutex
 	enabled   bool
 	tokens    map[string]bool
+	pids      map[string]string // the pid pf lists for each token
 	next      int
 	mainRules string
 	anchors   map[string]string
@@ -39,6 +43,7 @@ type fakePf struct {
 func newFakePf() *fakePf {
 	return &fakePf{
 		tokens:    map[string]bool{},
+		pids:      map[string]string{},
 		next:      7000,
 		mainRules: "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n",
 		anchors:   map[string]string{"com.apple/200.AirDrop": "pass in quick on awdl0 all\n"},
@@ -57,10 +62,17 @@ func (p *fakePf) run(args []string, input string) (string, string, error) {
 	switch {
 	case key == "-E":
 		p.next++
-		token := fmt.Sprint(p.next)
+		token := fmt.Sprint(13853764920121300000 + uint64(p.next))
 		p.tokens[token] = true
+		p.pids[token] = fmt.Sprint(40000 + p.next)
 		p.enabled = true
 		return "", "pf enabled\nToken : " + token + "\n", nil
+	case key == "-s References":
+		out := "TOKENS:\nPID      Process Name                 TOKEN                    TIMESTAMP\n"
+		for _, token := range slices.Sorted(maps.Keys(p.tokens)) {
+			out += fmt.Sprintf("%-8s %-28s %-24s 0 days 00:00:01\n", p.pids[token], "pfctl", token)
+		}
+		return out, "", nil
 	case args[0] == "-X":
 		if !p.tokens[args[1]] {
 			return "", "", errors.New("pfctl: DIOCSTOPREF: Invalid argument")
@@ -81,10 +93,32 @@ func (p *fakePf) run(args []string, input string) (string, string, error) {
 		p.anchors[args[1]] = input
 		return "", "", nil
 	case len(args) == 4 && args[0] == "-a" && args[2] == "-F":
-		if args[3] == "rules" {
-			delete(p.anchors, args[1])
+		rules, table := splitAnchor(p.anchors[args[1]])
+		switch args[3] {
+		case "rules":
+			p.anchors[args[1]] = table
+		case "Tables":
+			p.anchors[args[1]] = rules
+		default:
+			return "", "", fmt.Errorf("fakePf: unexpected flush %q", key)
 		}
 		return "", "", nil
+	case len(args) == 4 && args[0] == "-a" && args[2] == "-s" && args[1] != pfAnchorParent:
+		text, ok := p.anchors[args[1]]
+		if !ok {
+			return "", "", errors.New("pfctl: DIOCGETRULES: Invalid argument")
+		}
+		rules, table := splitAnchor(text)
+		switch args[3] {
+		case "rules":
+			return rules, "", nil
+		case "Tables":
+			if table != "" {
+				return "routes\n", "", nil
+			}
+			return "", "", nil
+		}
+		return "", "", fmt.Errorf("fakePf: unexpected show %q", key)
 	case key == "-a com.apple -s Anchors":
 		var out strings.Builder
 		for _, a := range slices.Sorted(maps.Keys(p.anchors)) {
@@ -95,11 +129,33 @@ func (p *fakePf) run(args []string, input string) (string, string, error) {
 	return "", "", fmt.Errorf("fakePf: unexpected call %q", key)
 }
 
+// splitAnchor splits an anchor's text into its rules and its table.
+func splitAnchor(text string) (rules, table string) {
+	for _, line := range strings.SplitAfter(text, "\n") {
+		if strings.HasPrefix(line, "table ") {
+			table += line
+		} else {
+			rules += line
+		}
+	}
+	return rules, table
+}
+
+// anchor returns the text of an anchor and whether it filters anything:
+// an anchor pf still lists with no rules and no table is a removed one.
 func (p *fakePf) anchor(name string) (string, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	rules, ok := p.anchors[name]
-	return rules, ok
+	text := p.anchors[name]
+	return text, text != ""
+}
+
+// listed reports whether pfctl lists the anchor, empty or not.
+func (p *fakePf) listed(name string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.anchors[name]
+	return ok
 }
 
 func (p *fakePf) on() bool {
@@ -412,7 +468,7 @@ func TestDarwinBackendSweep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := b.saveToken(old); err != nil {
+	if err := b.saveToken(old, pf.pids[old]); err != nil {
 		t.Fatal(err)
 	}
 	gone := pfAnchor("u1000", "utun1500")
@@ -428,7 +484,7 @@ func TestDarwinBackendSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, ok := pf.anchor(gone); ok {
-		t.Error("the anchor of a utun that is gone stays")
+		t.Error("the anchor of a utun that is gone still filters")
 	}
 	if rules, _ := pf.anchor(open); rules != pfDropRules("utun1501") {
 		t.Errorf("anchor of an open utun = %q, want the drop rules", rules)
@@ -456,6 +512,107 @@ func TestDarwinBackendSweep(t *testing.T) {
 	// Once the old utun goes, so do its anchor and the reference.
 	host.setExists("utun1501", false)
 	waitFor(t, func() bool { _, ok := pf.anchor(open); return !ok && !pf.on() })
+}
+
+// TestDarwinBackendSweepLeavesEmptyAnchors checks that the sweep leaves
+// alone the empty anchors macOS keeps listing after a flush: an interface
+// of the same name now is not a session's, and must not be filtered.
+func TestDarwinBackendSweepLeavesEmptyAnchors(t *testing.T) {
+	b, pf, host := newTestDarwinBackend(t)
+	reused := pfAnchor("u1000", "utun1600")
+	gone := pfAnchor("u1000", "utun1601")
+	pf.anchors[reused] = ""
+	pf.anchors[gone] = ""
+	host.setExists("utun1600", true)
+
+	if err := b.Remove("dc0123456789"); err != nil {
+		t.Fatal(err)
+	}
+	if rules, _ := pf.anchor(reused); rules != "" {
+		t.Errorf("an empty anchor whose interface exists now was loaded with %q", rules)
+	}
+	for _, call := range pf.calls {
+		if strings.Contains(call, " -F ") || strings.Contains(call, " -f ") {
+			t.Errorf("the sweep changed an empty anchor: %q", call)
+		}
+	}
+	if len(b.lingering) != 0 || pf.on() {
+		t.Errorf("lingering %v, pf on %v after a sweep of empty anchors", b.lingering, pf.on())
+	}
+
+	// A session can still take a unit that has an empty anchor.
+	host.setExists("utun1600", false)
+	b.assigned["dc0123456789"] = "utun1601"
+	if err := b.Nftables(attachmentRuleset("dc0123456789", nil)); err != nil {
+		t.Fatal(err)
+	}
+	if rules, _ := pf.anchor(gone); rules != pfDropRules("utun1601") {
+		t.Errorf("anchor of a new session on a unit with an empty anchor = %q", rules)
+	}
+	if err := b.Nftables(attachmentRemoval("dc0123456789")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := pf.anchor(gone); ok || !pf.listed(gone) {
+		t.Errorf("after the session the anchor filters %v, listed %v; want empty and still listed", ok, pf.listed(gone))
+	}
+}
+
+// TestDarwinBackendSweepChecksTokenHolder checks that a helper gives
+// back its predecessor's pf reference only while pf lists the token with
+// the pid it was taken with: a token given back before the crash can be
+// handed to another program.
+func TestDarwinBackendSweepChecksTokenHolder(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		recordPID func(pf *fakePf, token string) string
+		listedPID func(pf *fakePf, token string) string
+		release   bool
+	}{
+		{"same holder", func(pf *fakePf, tok string) string { return pf.pids[tok] }, nil, true},
+		{"another holder", func(pf *fakePf, tok string) string { return pf.pids[tok] }, func(*fakePf, string) string { return "1" }, false},
+		{"no pid recorded", func(*fakePf, string) string { return "" }, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, pf, _ := newTestDarwinBackend(t)
+			token, err := pfEnable(pf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := b.saveToken(token, tc.recordPID(pf, token)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.listedPID != nil {
+				pf.pids[token] = tc.listedPID(pf, token)
+			}
+			if err := b.Remove("dc0123456789"); err != nil {
+				t.Fatal(err)
+			}
+			if released := !pf.tokens[token]; released != tc.release {
+				t.Errorf("token released %v, want %v", released, tc.release)
+			}
+			if _, err := os.Stat(filepath.Join(b.stateDir, tokenFile)); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the predecessor's token file stays: %v", err)
+			}
+		})
+	}
+}
+
+func TestDarwinBackendRecordsTokenHolder(t *testing.T) {
+	b, pf, _ := newTestDarwinBackend(t)
+	if err := b.Nftables(attachmentRuleset("dc0123456789", nil)); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(b.stateDir, tokenFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec tokenRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Token != b.token || rec.PID == "" || rec.PID != pf.pids[b.token] {
+		t.Errorf("token record %+v; pf lists %s with pid %s", rec, b.token, pf.pids[b.token])
+	}
 }
 
 func TestDarwinBackendIgnoresTokenOfAnotherBoot(t *testing.T) {
