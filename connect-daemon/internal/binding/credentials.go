@@ -344,6 +344,10 @@ type FileTokenSource struct {
 	expires time.Time
 	retryAt time.Time
 	lastErr error
+	// refused is the token endpoint's refusal of the credential the file
+	// holds, returned until retryAt without asking again. It is nil while
+	// a token is still valid.
+	refused error
 	// unsaved is set while creds holds a rotated refresh token the file does
 	// not; saveErr is why, and nextSave when the save is tried again.
 	unsaved  bool
@@ -412,7 +416,18 @@ func (s *FileTokenSource) Err() error {
 func (s *FileTokenSource) Invalidate() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.token, s.expires, s.retryAt = "", time.Time{}, time.Time{}
+	s.token, s.expires, s.retryAt, s.refused = "", time.Time{}, time.Time{}, nil
+}
+
+// Retry lets the next Token ask the token endpoint again at once after a
+// refusal, as when a person runs up again. A token that is still valid is
+// kept.
+func (s *FileTokenSource) Retry() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.refused != nil {
+		s.refused, s.retryAt = nil, time.Time{}
+	}
 }
 
 // Token returns the cached token while it is valid for 30 more seconds and
@@ -434,8 +449,14 @@ func (s *FileTokenSource) Token(ctx context.Context) (string, error) {
 	if valid && (s.expires.After(now.Add(tokenRefreshMargin)) || now.Before(s.retryAt)) {
 		return s.token, nil
 	}
+	if s.refused != nil && now.Before(s.retryAt) {
+		// The endpoint refused this credential a moment ago, and the file
+		// still holds it: asking again at once would get the same answer.
+		return "", s.refused
+	}
 	token, err := s.exchange(ctx, now)
 	if err == nil {
+		s.refused = nil
 		return token, nil
 	}
 	s.lastErr = err
@@ -447,6 +468,10 @@ func (s *FileTokenSource) Token(ctx context.Context) (string, error) {
 			s.log.Warn("dropped the rotated refresh token the token endpoint refused", "credentials_file", s.path)
 		}
 		s.creds, s.unsaved, s.saveErr = nil, false, nil
+		s.retryAt = now.Add(exchangeRetryDelay)
+		if !valid {
+			s.refused = err
+		}
 	}
 	if valid {
 		// The token works until it expires; try the exchange again soon.
@@ -488,10 +513,13 @@ func (s *FileTokenSource) reload() error {
 	if s.unsaved {
 		s.log.Warn("the credentials file holds another credential now; dropped the rotated refresh token that was not saved", "credentials_file", s.path)
 	}
+	changed := id != s.fileID
 	s.creds, s.stamp, s.fileID = creds, stamp, id
 	s.unsaved, s.saveErr = false, nil
-	// The cached token is the old credential's.
-	s.token, s.expires, s.retryAt = "", time.Time{}, time.Time{}
+	if changed {
+		// The cached token and the last refusal are the old credential's.
+		s.token, s.expires, s.retryAt, s.refused = "", time.Time{}, time.Time{}, nil
+	}
 	return nil
 }
 

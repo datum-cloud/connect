@@ -703,6 +703,7 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 	if tokens != nil {
 		// The first exchange, before anything is created: a file the token
 		// endpoint refuses fails here with its own message.
+		tokens.Retry()
 		if _, err := tokens.Token(ctx); err != nil {
 			d.projectError(id, "credentials", err)
 			return localapi.ProjectStatus{}, credentialsError(err)

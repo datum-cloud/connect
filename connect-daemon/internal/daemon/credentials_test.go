@@ -231,6 +231,12 @@ func TestCredentialsRefusalIsInTheStatus(t *testing.T) {
 		t.Errorf("status while refused: %q at %q", status.LastError, status.LastErrorStage)
 	}
 	endpoint.refuse.Store(false)
+	// A refusal is not asked about again for a few seconds; Invalidate
+	// stands in for that wait.
+	if _, err := tokens.Token(ctx); err == nil {
+		t.Fatal("the refused credential was sent again at once")
+	}
+	tokens.Invalidate()
 	if _, err := tokens.Token(ctx); err != nil {
 		t.Fatal(err)
 	}

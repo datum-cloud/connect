@@ -414,6 +414,55 @@ func TestFileTokenSourceKeepsAnUnsavedRotatedTokenThroughFailures(t *testing.T) 
 	e.noSecrets(t)
 }
 
+// TestFileTokenSourceSpacesExchangesAfterARefusal checks that a refused
+// credential is not sent again on every use: a token that is still valid
+// keeps being returned, and once it expires the refusal is the answer
+// without another request until the delay has passed.
+func TestFileTokenSourceSpacesExchangesAfterARefusal(t *testing.T) {
+	e := newSourceEnv(t)
+	e.token(t)
+	e.server.set(func(s *tokenServer) { s.status = http.StatusBadRequest })
+	e.clock.advance(time.Hour - 20*time.Second)
+	for i := range 4 {
+		if got := e.token(t); got != "access-1" {
+			t.Fatalf("use %d after the refusal: token %q, want the valid one", i, got)
+		}
+	}
+	if n := len(e.server.exchanges()); n != 2 {
+		t.Errorf("%d exchanges while the refused token is valid, want 2", n)
+	}
+	if !errors.Is(e.source.Err(), ErrCredentialsRefused) {
+		t.Errorf("Err %v", e.source.Err())
+	}
+	// The token expires: one more request, then the refusal is repeated
+	// from memory until the delay has passed.
+	e.clock.advance(20 * time.Second)
+	for i := range 4 {
+		if token, err := e.source.Token(context.Background()); token != "" || !errors.Is(err, ErrCredentialsRefused) {
+			t.Fatalf("use %d after expiry: token %q, err %v", i, token, err)
+		}
+	}
+	if n := len(e.server.exchanges()); n != 3 {
+		t.Errorf("%d exchanges after expiry, want 3", n)
+	}
+	// Retry asks again at once.
+	e.source.Retry()
+	if _, err := e.source.Token(context.Background()); !errors.Is(err, ErrCredentialsRefused) {
+		t.Fatalf("err after Retry %v", err)
+	}
+	if n := len(e.server.exchanges()); n != 4 {
+		t.Errorf("%d exchanges after Retry, want 4", n)
+	}
+	e.clock.advance(exchangeRetryDelay)
+	e.server.set(func(s *tokenServer) { s.status = http.StatusOK })
+	if got := e.token(t); got == "" || got == "access-1" {
+		t.Errorf("token once the endpoint accepts the file again: %q", got)
+	}
+	if n := len(e.server.exchanges()); n != 5 {
+		t.Errorf("%d exchanges after recovery, want 5", n)
+	}
+}
+
 // TestFileTokenSourceUsesAValidTokenWhenAnExchangeFails checks that a token
 // that has not expired is used while the exchange to replace it fails, and
 // that the failure is reported.
