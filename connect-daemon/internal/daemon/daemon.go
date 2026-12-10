@@ -542,6 +542,7 @@ func (d *Daemon) startAttachment(id, network string, p *project, initial *bindin
 		cancel:   cancel,
 		done:     make(chan struct{}),
 		first:    make(chan struct{}),
+		retry:    make(chan struct{}, 1),
 	}
 	a.st.plan = initial
 	go a.run(ctx, initial)
@@ -859,6 +860,9 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 	running := d.project(id).attachments[network]
 	d.mu.Unlock()
 	if running != nil {
+		if err := d.helperReady(ctx, running, interactive); err != nil {
+			return localapi.Network{}, err
+		}
 		return running.status(), nil
 	}
 
@@ -931,7 +935,7 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 		}
 		d.mu.Unlock()
 		a.stop()
-		if first.phase == phaseSetupRequired {
+		if first.phase.blocked() {
 			return localapi.Network{}, localapi.SetupRequired()
 		}
 		return localapi.Network{}, localapi.NewError(http.StatusBadGateway, "",
@@ -940,6 +944,32 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 	case <-ctx.Done():
 	}
 	return a.status(), nil
+}
+
+// helperReady is the check a join of a network that is already joined
+// makes. An attachment that waits for the helper, because the helper is
+// not installed, not running, too old or holds no approval that covers the
+// plan, answers localapi.SetupRequired as a first join does, so the plugin
+// walks the administrator through the setup. Once the helper is ready the
+// attachment is told to try again at once.
+func (d *Daemon) helperReady(ctx context.Context, a *attachment, interactive bool) error {
+	s := a.snapshot()
+	if !s.phase.blocked() {
+		return nil
+	}
+	status, err := d.helper.Inspect(ctx)
+	if err != nil {
+		d.log.Warn("the network helper cannot be inspected", "err", err)
+		return localapi.SetupRequired()
+	}
+	if s.plan != nil {
+		want, err := approvalFor(a.iface, *s.plan, d.forwardNetworks, d.siteNetworks)
+		if err == nil && !joinApproved(status, want, interactive) {
+			return localapi.SetupRequired()
+		}
+	}
+	a.wake()
+	return nil
 }
 
 // Leave detaches the device from a network: the intent is forgotten first,

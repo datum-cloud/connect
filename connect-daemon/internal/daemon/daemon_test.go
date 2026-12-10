@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.datum.net/connect-go"
 
@@ -98,6 +99,79 @@ func TestJoinWithAndWithoutApproval(t *testing.T) {
 func sameNetwork(a, b localapi.Network) bool {
 	a.Resolver, b.Resolver = nil, nil
 	return reflect.DeepEqual(a, b)
+}
+
+// TestJoinOfANetworkBlockedOnTheHelper: a network that is joined already
+// but waits for the helper, because the helper is not installed or not
+// running, is too old or holds no approval for it, answers a join with
+// network_setup_required, as a first join does, so the plugin runs its
+// setup. Once the helper is ready a join wakes the attachment at once.
+func TestJoinOfANetworkBlockedOnTheHelper(t *testing.T) {
+	unreachable := fmt.Errorf("%w at /run/x.sock: connect: no such file or directory", helper.ErrUnreachable)
+	tooOld := &helper.Error{Code: helper.CodeVersion, Message: "protocol version 1"}
+	tests := []struct {
+		name  string
+		block func(e *env, iface string)
+		ready func(e *env, iface string)
+		state string
+	}{
+		{
+			name:  "helper not installed or not running",
+			block: func(e *env, _ string) { e.helper.openErr, e.helper.inspectErr = unreachable, unreachable },
+			ready: func(e *env, _ string) { e.helper.openErr, e.helper.inspectErr = nil, nil },
+			state: localapi.StateHelperUnavailable,
+		},
+		{
+			name:  "helper too old",
+			block: func(e *env, _ string) { e.helper.openErr, e.helper.inspectErr = tooOld, tooOld },
+			ready: func(e *env, _ string) { e.helper.openErr, e.helper.inspectErr = nil, nil },
+			state: localapi.StateHelperUnavailable,
+		},
+		{
+			name:  "approval missing",
+			block: func(e *env, iface string) { e.helper.revoke(iface) },
+			ready: func(e *env, _ string) { e.network(testPlan("net-a", 1)) },
+			state: localapi.StateApprovalRequired,
+		},
+		{
+			name: "approval too narrow",
+			block: func(e *env, iface string) {
+				narrow, _ := approvalFor(iface, testPlan("net-a", 1), nil, nil)
+				narrow.Routes = prefixes("fd20:0:1:1::/64")
+				e.helper.approve(narrow)
+			},
+			ready: func(e *env, _ string) { e.network(testPlan("net-a", 1)) },
+			state: localapi.StateApprovalRequired,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.up()
+			iface := e.network(testPlan("net-a", 1))
+			e.join("net-a")
+			e.d.Close()
+
+			// The next start finds the helper blocked and waits an hour
+			// between attempts.
+			tt.block(e, iface)
+			e.backoff = Backoff{Initial: time.Hour, Max: time.Hour}
+			e.start()
+			got := e.waitState("net-a", tt.state)
+			if got.LastError == "" || got.LastErrorStage == "" {
+				t.Errorf("a blocked network says nothing of why: %+v", got)
+			}
+			if _, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{Interactive: true}); apiCode(err) != localapi.CodeNetworkSetupRequired {
+				t.Fatalf("Join of a blocked network: %v, want %s", err, localapi.CodeNetworkSetupRequired)
+			}
+
+			tt.ready(e, iface)
+			if _, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{Interactive: true}); err != nil {
+				t.Fatalf("Join once the helper is ready: %v", err)
+			}
+			e.waitState("net-a", localapi.StateConnected)
+		})
+	}
 }
 
 func TestJoinErrors(t *testing.T) {

@@ -137,9 +137,16 @@ daemon. The status of each network says where it is:
 | --- | --- |
 | `connected` | The tunnel is up and the network is applied to the host. |
 | `reconnecting` | The first attempt is in progress, or the last one failed and a retry follows. `last_error` and `last_error_stage` say why. |
-| `approval_required` | The helper holds no approval for the network. |
+| `approval_required` | The helper holds no approval that covers the network's plan. |
+| `helper_unavailable` | Nothing serves the helper's socket, or the helper is too old for this daemon. |
 | `inactive` with `last_error_stage: binding` | The control plane withdrew the binding. The daemon keeps watching and attaches again when it returns. |
 | `inactive` | The project is down. |
+
+For the last two, `status` and `up` name the command to run:
+`datumctl connect join NETWORK`. A join of a network that is joined already
+but waits for the helper answers `network_setup_required`, as a first join
+does, so the plugin runs its one-`sudo` setup. Once the helper holds the
+approval, that join makes the attachment try again at once.
 
 Retries back off from 1 second to 1 minute. A change to the binding's
 gateway, VPC, address or routes restarts that one attachment. A change to

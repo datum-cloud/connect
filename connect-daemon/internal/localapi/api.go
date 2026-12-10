@@ -64,6 +64,9 @@ const (
 	StateInactive         = "inactive"
 	StateReconnecting     = "reconnecting"
 	StateApprovalRequired = "approval_required"
+	// StateHelperUnavailable: the network helper is not running or is too
+	// old for this daemon. An administrator has to install or upgrade it.
+	StateHelperUnavailable = "helper_unavailable"
 )
 
 // Actions a setup plan reports in "approval_action". The plugin picks its

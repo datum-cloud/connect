@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -178,10 +179,12 @@ type fakeHelper struct {
 	approvals  []helper.Approval
 	policy     *helper.Policy
 	inspectErr error
-	warning    string
-	log        []string
-	sessions   map[string]*fakeSession
-	opens      map[string]int
+	// openErr, when set, is what Open answers.
+	openErr  error
+	warning  string
+	log      []string
+	sessions map[string]*fakeSession
+	opens    map[string]int
 }
 
 func newFakeHelper() *fakeHelper {
@@ -241,6 +244,9 @@ func (h *fakeHelper) Open(_ context.Context, iface string, want *helper.Approval
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.opens[iface]++
+	if h.openErr != nil {
+		return nil, h.openErr
+	}
 	// The helper's own decision between exact approvals and the policy.
 	cfg := helper.Config{Version: helper.ConfigVersion, AllowedUID: testUID, Networks: h.approvals, Policy: h.policy}
 	approval, byPolicy, _, err := cfg.Grant(iface, want)
@@ -626,6 +632,8 @@ type env struct {
 	// and siteInterval its SiteInterval.
 	forward, sites []netip.Prefix
 	siteInterval   time.Duration
+	// backoff, when set, replaces the short test backoff.
+	backoff Backoff
 	// configs are the ResolverConfigs the daemon built resolvers from.
 	mu      sync.Mutex
 	configs []ResolverConfig
@@ -678,7 +686,7 @@ func (e *env) start() {
 		},
 		RunTunnel: e.tunnels.run,
 		UID:       testUID,
-		Backoff:   Backoff{Initial: 5 * time.Millisecond, Max: 20 * time.Millisecond},
+		Backoff:   cmp.Or(e.backoff, Backoff{Initial: 5 * time.Millisecond, Max: 20 * time.Millisecond}),
 		JoinWait:  5 * time.Second,
 		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 

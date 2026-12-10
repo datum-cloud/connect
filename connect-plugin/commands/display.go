@@ -250,6 +250,8 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 				state = "waiting to reconnect"
 			case network.State == "approval_required":
 				state = "administrator approval required"
+			case network.State == "helper_unavailable":
+				state = "network helper not running or out of date"
 			case !network.Running && network.Mode == "gateway" && network.State == "inactive":
 				state = "approved, not attached locally"
 			case !network.Running && network.LastError != "":
@@ -268,6 +270,12 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 				lifetime = "persistent managed attachment"
 			}
 			fmt.Fprintf(&out, "Network %s: %s, %s on %s (%s).\n", network.Network, state, network.Address, interfaceName, lifetime)
+			switch network.State {
+			case "approval_required":
+				fmt.Fprintf(&out, "  To approve it, run on this device: datumctl connect join %s\n", network.Network)
+			case "helper_unavailable":
+				fmt.Fprintf(&out, "  To install or upgrade the helper, run on this device: datumctl connect join %s\n", network.Network)
+			}
 			if network.Mode == "gateway" && network.Gateway != "" {
 				if network.GatewayLocation != "" {
 					fmt.Fprintf(&out, "  VPC gateway: %s (%s)\n", network.Gateway, network.GatewayLocation)

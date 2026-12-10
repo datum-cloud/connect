@@ -47,6 +47,8 @@ type goJoinRun struct {
 	document   []byte
 	uid        uint32
 	manualArgs []any
+	// upgrade and replace are what the last Go helper setup was asked.
+	upgrade, replace bool
 }
 
 func runGoJoin(t *testing.T, guided bool, plan string, manual string) goJoinRun {
@@ -62,9 +64,10 @@ func runGoJoin(t *testing.T, guided bool, plan string, manual string) goJoinRun 
 		run.rustCalls++
 		return nil
 	}
-	ensureGoNetworking = func(_ *cobra.Command, _, _ string, uid uint32, document []byte, _, _ bool) error {
+	ensureGoNetworking = func(_ *cobra.Command, _, _ string, uid uint32, document []byte, upgrade, replace bool) error {
 		run.goCalls++
 		run.uid, run.document = uid, document
+		run.upgrade, run.replace = upgrade, replace
 		return nil
 	}
 	goHelperManualCommand = func(uid uint32, document []byte, executable string, replace, current bool) string {
@@ -284,5 +287,34 @@ func TestLeaveRemovesTheBindingOnlyWhenAsked(t *testing.T) {
 	}
 	if len(deletes) != 2 || deletes[0] != "" || deletes[1] != "true" {
 		t.Errorf("remove_binding sent %q", deletes)
+	}
+}
+
+// TestGoDaemonRejoinOfABlockedNetworkRunsTheSetup: the daemon answers a join
+// of a network that is joined already but waits for the helper with
+// network_setup_required, and the plan's action says what the helper
+// lacks. Each runs the one setup, asked to upgrade or replace only when
+// the plan says so, and then joins.
+func TestGoDaemonRejoinOfABlockedNetworkRunsTheSetup(t *testing.T) {
+	uid := goTestUID(t)
+	document := goPolicyDocument(uid)
+	for _, tt := range []struct {
+		why, action      string
+		upgrade, replace bool
+	}{
+		{"helper not installed or not running", "install", false, false},
+		{"helper too old", "upgrade", true, false},
+		{"approval missing", "add", false, false},
+		{"approval too narrow", "replace", false, true},
+	} {
+		t.Run(tt.why, func(t *testing.T) {
+			run := runGoJoin(t, true, goPlan(uid, tt.action, document), "")
+			if run.err != nil || run.goCalls != 1 || run.rustCalls != 0 {
+				t.Fatalf("join: %v, Go setups %d, Rust setups %d\n%s", run.err, run.goCalls, run.rustCalls, run.stderr)
+			}
+			if run.upgrade != tt.upgrade || run.replace != tt.replace {
+				t.Errorf("setup asked upgrade=%v replace=%v, want %v %v", run.upgrade, run.replace, tt.upgrade, tt.replace)
+			}
+		})
 	}
 }
