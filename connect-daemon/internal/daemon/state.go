@@ -89,10 +89,16 @@ type sessionState struct {
 }
 
 // credentialsState is a credentials file reference: the file's absolute
-// path and the Datum API its credential is for.
+// path, and the Datum API and token endpoint its credential was for when
+// the user ran up. The daemon refuses the file once it names another API
+// or token endpoint, until the user runs up with it again.
 type credentialsState struct {
 	Path        string `json:"path"`
 	APIEndpoint string `json:"api_endpoint"`
+	// TokenURI is empty in a state saved before the token endpoint was
+	// fixed, or imported from a Rust state that names none. The daemon then
+	// fixes the token endpoint of the first file it reads, and saves it.
+	TokenURI string `json:"token_uri,omitempty"`
 }
 
 // configured reports whether the project has a way to read the API.

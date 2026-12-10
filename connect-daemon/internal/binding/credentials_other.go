@@ -9,6 +9,10 @@ func readOwnerOnly(path string) ([]byte, fileStamp, error) {
 	return nil, fileStamp{}, invalidFile("credentials files need a Unix daemon")
 }
 
+// readTokenCopy finds no copy: without a readable credentials file there is
+// nothing to use one for.
+func readTokenCopy(string) ([]byte, error) { return nil, errNoCopy }
+
 func statStamp(string) (fileStamp, error) {
 	return fileStamp{}, errors.New("binding: credentials files need a Unix daemon")
 }

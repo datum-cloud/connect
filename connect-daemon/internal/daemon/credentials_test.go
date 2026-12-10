@@ -571,3 +571,208 @@ func TestUpKeepsTheNewCopyWhenTheOldSourceRotates(t *testing.T) {
 		t.Errorf("the restarted daemon sent %q, want the second file's rotated token", got)
 	}
 }
+
+// savedCredentials reads the test project's file reference from the state
+// file on disk.
+func savedCredentials(t *testing.T, e *env) *credentialsState {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(e.dir, "daemon", "connectd.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state fileState
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatal(err)
+	}
+	if p := state.Projects[testProject]; p != nil {
+		return p.Credentials
+	}
+	return nil
+}
+
+// TestUpFixesTheTokenEndpoint checks that up saves the file's token
+// endpoint, and that a file replaced with one naming another endpoint is
+// refused, after a restart too, without anything sent there, until up
+// names the file again.
+func TestUpFixesTheTokenEndpoint(t *testing.T) {
+	ctx := context.Background()
+	first, other := newFakeTokenEndpoint(t), newFakeTokenEndpoint(t)
+	path := credentialsFile(t, first, testProject)
+	e := newEnv(t)
+	if _, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", CredentialsFile: path}); err != nil {
+		t.Fatal(err)
+	}
+	if got := savedCredentials(t, e); got == nil || got.TokenURI != first.URL+"/token" {
+		t.Fatalf("saved %+v, want the file's token endpoint", got)
+	}
+
+	// The same refresh token, sent elsewhere.
+	data, _ := json.Marshal(map[string]string{
+		"type": "connector", "project_id": testProject, "api_endpoint": "https://api.example.test",
+		"token_uri": other.URL + "/token", "client_id": "client", "refresh_token": testSecret,
+	})
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused := func(when string) {
+		t.Helper()
+		tokens := e.lastConfig().Tokens
+		tokens.Invalidate()
+		if _, err := tokens.Token(ctx); err == nil || !strings.Contains(err.Error(), "nothing was sent to the new endpoint") {
+			t.Errorf("%s: %v, want the file refused", when, err)
+		}
+		status, _ := e.d.Status(ctx, testProject)
+		if status.LastErrorStage != "credentials" || !strings.Contains(status.LastError, "nothing was sent to the new endpoint") {
+			t.Errorf("%s: status %q at %q", when, status.LastError, status.LastErrorStage)
+		}
+	}
+	refused("running")
+	e.d.Close()
+	e.start()
+	refused("after a restart")
+	// An up that does not name the file keeps the saved endpoint.
+	if _, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto"}); err == nil {
+		t.Error("up without the file took the new token endpoint")
+	}
+	if n := other.exchanges.Load(); n != 0 {
+		t.Fatalf("the new token endpoint was sent %d requests", n)
+	}
+
+	// up with the file takes the new endpoint.
+	if _, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", CredentialsFile: path}); err != nil {
+		t.Fatal(err)
+	}
+	if got := savedCredentials(t, e); got == nil || got.TokenURI != other.URL+"/token" {
+		t.Errorf("saved %+v after up with the file", got)
+	}
+	if other.exchanges.Load() == 0 {
+		t.Error("up with the file did not use its token endpoint")
+	}
+}
+
+// TestTokenEndpointFixedAfterAnUpgrade checks the rule for a project set
+// up before the token endpoint was fixed: the first file the daemon reads
+// fixes it, it is saved at once, and a file naming another endpoint is
+// refused from then on, after a restart too.
+func TestTokenEndpointFixedAfterAnUpgrade(t *testing.T) {
+	ctx := context.Background()
+	for _, how := range []string{"restart", "up"} {
+		t.Run(how, func(t *testing.T) {
+			first, other := newFakeTokenEndpoint(t), newFakeTokenEndpoint(t)
+			path := credentialsFile(t, first, testProject)
+			e := newEnv(t)
+			if _, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", CredentialsFile: path}); err != nil {
+				t.Fatal(err)
+			}
+			// Rewrite the state as an earlier build saved it.
+			e.d.Close()
+			statePath := filepath.Join(e.dir, "daemon", "connectd.json")
+			data, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var state fileState
+			if err := json.Unmarshal(data, &state); err != nil {
+				t.Fatal(err)
+			}
+			if state.Projects[testProject].Credentials.TokenURI != first.URL+"/token" {
+				t.Fatalf("the state names no token endpoint: %s", data)
+			}
+			state.Projects[testProject].Credentials.TokenURI = ""
+			old, _ := json.Marshal(state)
+			if err := os.WriteFile(statePath, old, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			e.start()
+			if got := savedCredentials(t, e); got == nil || got.TokenURI != "" {
+				t.Fatalf("saved %+v, want no token endpoint", got)
+			}
+			switch how {
+			case "restart":
+				if _, err := e.lastConfig().Tokens.Token(ctx); err != nil {
+					t.Fatal(err)
+				}
+			case "up":
+				if _, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := savedCredentials(t, e); got == nil || got.TokenURI != first.URL+"/token" {
+				t.Fatalf("saved %+v, want the first file's token endpoint", got)
+			}
+			data, _ = json.Marshal(map[string]string{
+				"type": "connector", "project_id": testProject, "api_endpoint": "https://api.example.test",
+				"token_uri": other.URL + "/token", "client_id": "client", "refresh_token": testSecret,
+			})
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				tokens := e.lastConfig().Tokens
+				tokens.Invalidate()
+				if _, err := tokens.Token(ctx); err == nil || !strings.Contains(err.Error(), "nothing was sent to the new endpoint") {
+					t.Errorf("err %v, want the file refused", err)
+				}
+				e.d.Close()
+				e.start()
+			}
+			if n := other.exchanges.Load(); n != 0 {
+				t.Errorf("the new token endpoint was sent %d requests", n)
+			}
+		})
+	}
+}
+
+// TestUpFixesTheTokenEndpointItRead checks that up fixes the token
+// endpoint of the file it checked, not of a file swapped in before the
+// first exchange.
+func TestUpFixesTheTokenEndpointItRead(t *testing.T) {
+	ctx := context.Background()
+	first, other := newFakeTokenEndpoint(t), newFakeTokenEndpoint(t)
+	path := credentialsFile(t, first, testProject)
+	e := newEnv(t)
+	e.mu.Lock()
+	e.onResolver = func() {
+		data, _ := json.Marshal(map[string]string{
+			"type": "connector", "project_id": testProject, "api_endpoint": "https://api.example.test",
+			"token_uri": other.URL + "/token", "client_id": "client", "refresh_token": testSecret,
+		})
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Error(err)
+		}
+	}
+	e.mu.Unlock()
+	_, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", CredentialsFile: path})
+	var api *localapi.Error
+	if !errors.As(err, &api) || api.Status != http.StatusBadRequest || !strings.Contains(api.Message, "nothing was sent to the new endpoint") {
+		t.Errorf("up: %v, want the swapped file refused", err)
+	}
+	if n := other.exchanges.Load(); n != 0 {
+		t.Errorf("the swapped-in token endpoint was sent %d requests", n)
+	}
+}
+
+// TestPinTokenURIKeepsAFixedEndpoint checks that a source's pin never
+// replaces a token endpoint up saved, nor lands on a project that reads
+// the API another way now.
+func TestPinTokenURIKeepsAFixedEndpoint(t *testing.T) {
+	ctx := context.Background()
+	first := newFakeTokenEndpoint(t)
+	path := credentialsFile(t, first, testProject)
+	e := newEnv(t)
+	if _, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", CredentialsFile: path}); err != nil {
+		t.Fatal(err)
+	}
+	ref := *savedCredentials(t, e)
+	e.d.pinTokenURI(testProject, credentialsState{Path: ref.Path, APIEndpoint: ref.APIEndpoint}, "https://auth.example.test/token")
+	if got := savedCredentials(t, e); got == nil || *got != ref {
+		t.Errorf("saved %+v, want %+v", got, ref)
+	}
+	if _, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "oidc", Session: testSession}); err != nil {
+		t.Fatal(err)
+	}
+	e.d.pinTokenURI(testProject, credentialsState{Path: ref.Path, APIEndpoint: ref.APIEndpoint}, "https://auth.example.test/token")
+	if got := savedCredentials(t, e); got != nil {
+		t.Errorf("a pin brought back the file reference: %+v", got)
+	}
+}

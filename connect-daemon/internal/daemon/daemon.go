@@ -399,9 +399,12 @@ func (d *Daemon) projectConfig(id, connector string, key ed25519.PrivateKey, ses
 		Logger: d.log.With("project", id),
 	}
 	if creds != nil {
+		ref := *creds
 		tokens, err := binding.NewFileTokenSource(binding.FileTokenConfig{
 			Path: creds.Path, TokenCopyDir: d.store.tokenCopyDir(id), Project: id,
-			APIEndpoint: creds.APIEndpoint, Logger: cfg.Logger,
+			APIEndpoint: creds.APIEndpoint, TokenURI: creds.TokenURI,
+			PinTokenURI: func(tokenURI string) error { return d.pinTokenURI(id, ref, tokenURI) },
+			Logger:      cfg.Logger,
 		})
 		if err != nil {
 			return ResolverConfig{}, nil, err
@@ -411,6 +414,29 @@ func (d *Daemon) projectConfig(id, connector string, key ed25519.PrivateKey, ses
 	}
 	cfg.HelperPath, cfg.Session, cfg.APIEndpoint = session.HelperPath, session.Session, session.APIEndpoint
 	return cfg, nil, nil
+}
+
+// pinTokenURI saves the token endpoint a credentials file source fixed for
+// a project whose saved file reference has none, as one saved before the
+// endpoint was fixed. It changes nothing when the project reads the API
+// another way now, or its reference already names a token endpoint: only
+// up replaces one. Its error is a save that failed, which the source tries
+// again. d.mu is not held.
+func (d *Daemon) pinTokenURI(id string, creds credentialsState, tokenURI string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	saved := d.saved(id)
+	if saved == nil || saved.Credentials == nil || saved.Credentials.TokenURI != "" ||
+		saved.Credentials.Path != creds.Path || saved.Credentials.APIEndpoint != creds.APIEndpoint {
+		return nil
+	}
+	saved.Credentials.TokenURI = tokenURI
+	if err := d.commit(id, saved); err != nil {
+		d.log.Warn("could not save the token endpoint of the credentials file; trying again", "project", id, "err", err)
+		return err
+	}
+	d.log.Info("saved the token endpoint of the credentials file", "project", id)
+	return nil
 }
 
 // clients builds a project's Resolver and ControlPlane.
@@ -734,6 +760,11 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 		return localapi.ProjectStatus{}, d.projectError(id, "enrollment", err)
 	}
 
+	if creds != nil && creds.TokenURI == "" && tokens != nil {
+		// A file reference saved before the token endpoint was fixed: the
+		// source fixed the one of the file it just exchanged, so save that.
+		creds.TokenURI = tokens.TokenURI()
+	}
 	d.mu.Lock()
 	p := d.project(id)
 	unchanged := p.resolver != nil && saved.Connector == connector && sameAuthentication(saved, session, creds)
@@ -797,7 +828,8 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 //     caller's session.
 //
 // A file is checked here, so a file the daemon cannot use is refused before
-// anything is saved. Only its path and API endpoint are kept.
+// anything is saved. Only its path, API endpoint and token endpoint are
+// kept.
 func (d *Daemon) upAuthentication(id string, request localapi.UpRequest, saved *projectState) (*sessionState, *credentialsState, error) {
 	source := request.CredentialsFile
 	if source == "" && request.Auth == "auto" && !saved.configured() {
@@ -817,7 +849,7 @@ func (d *Daemon) upAuthentication(id string, request localapi.UpRequest, saved *
 				fmt.Sprintf("The credentials file is for project %s, not %s.", creds.ProjectID, id))
 			return nil, nil, d.projectError(id, "credentials", err)
 		}
-		return nil, &credentialsState{Path: source, APIEndpoint: creds.APIEndpoint}, nil
+		return nil, &credentialsState{Path: source, APIEndpoint: creds.APIEndpoint, TokenURI: creds.TokenURI}, nil
 	}
 	offered := request.Session
 	switch {

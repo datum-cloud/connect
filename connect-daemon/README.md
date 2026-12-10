@@ -332,8 +332,16 @@ The service definition carries the file's path, never its contents, and the
 daemon uses the file for a project that has no saved login. `datumctl
 connect up --credentials-file PATH` names a file for one project instead,
 and `up --auth oidc` replaces a file with your `datumctl` login. The
-daemon's state saves the path and the API endpoint, so a restart reattaches
-with the same file.
+daemon's state saves the path, the API endpoint and the token endpoint, so
+a restart reattaches with the same file.
+
+The daemon refuses a file that later names another API endpoint or token
+endpoint, and sends nothing to the new one, until you run
+`datumctl connect up --credentials-file PATH` again. A project set up with
+an earlier release has no saved token endpoint: the daemon takes the one of
+the first file it reads after the upgrade, saves it at once, and refuses
+any other from then on. A project imported from the Rust daemon takes the
+token endpoint of the Rust daemon's copy of the file.
 
 The daemon reads the file again when it holds another credential, and
 after the token endpoint refuses it, so you rotate a credential by replacing
@@ -350,14 +358,32 @@ with another file removes the old file's copy once it succeeds, and
 `up --auth oidc` removes them all. The daemon gives up a rotated token
 only when the token endpoint answers `invalid_grant`: then it removes the
 copy and tries your file's token once, so a file you issued again works.
-Any other refusal keeps the copy. A rotated token that cannot be saved
-stays in memory, is saved again a minute later, and is reported in
+Any other refusal keeps the copy. When `invalid_grant` leaves nothing to
+fall back to, the daemon asks again after 5 seconds, then twice as long
+each time, up to every 5 minutes. A file that holds another credential,
+`up`, or a successful exchange starts over at 5 seconds. Other refusals
+are asked about again every 5 seconds. A rotated token that cannot be
+saved stays in memory, is saved again a minute later, and is reported in
 `status` until then.
+
+The daemon writes a copy only into a directory of its own user that is
+not a symbolic link, and makes that directory 0700 first. It also removes
+a copy it did not write: a symbolic link, anything
+but a regular file, another user's file, a file group or others may write,
+or contents that are not a copy. A copy it cannot open or read, as when its
+mode denies the daemon's user, is kept and reported in `status`, and the
+daemon reads it again every 5 seconds. Meanwhile it does not use your
+file's token, which the endpoint may no longer take; fix the copy's
+permissions with `chmod 600`. A copy group or others may only read is used
+and made 0600.
 
 After a rotation, your file holds a token the endpoint no longer takes, so
 the Rust daemon of an earlier release can no longer use it. To go back to
 that release, issue the credentials file again.
-Logs and errors carry no secret, token or endpoint answer. A failed exchange is in
+Logs and errors carry no secret, token or endpoint answer. Of a refusal
+they keep the HTTP status and, when the endpoint names one, a standard
+OAuth error code such as `invalid_grant`; any other code shows as
+`nonstandard_error`. A failed exchange is in
 `status` as `last_error` with `last_error_stage: credentials`.
 
 On Linux the user service starts at boot only when the user lingers:

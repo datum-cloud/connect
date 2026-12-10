@@ -68,9 +68,9 @@ var ErrCredentialsFile = errors.New("binding: the credentials file cannot be use
 var ErrCredentialsRefused = errors.New("binding: the token endpoint refused the credentials file")
 
 // ExchangeError is a token endpoint's answer other than 2xx. It holds the
-// status and, for a 400, the OAuth error code (RFC 6749 section 5.2) when
-// the body names a plain one. Nothing else of the body is kept: it can echo
-// the credential.
+// status and, for a 400, the OAuth error code when the body names one of
+// RFC 6749 section 5.2, or otherOAuthError for any other. Nothing else of
+// the body is kept: it can echo the credential.
 type ExchangeError struct {
 	Status int
 	Code   string
@@ -103,22 +103,37 @@ func invalidGrant(err error) bool {
 // code.
 const errorBodyMax = 4 << 10
 
+// oauthErrorCodes are the error codes RFC 6749 section 5.2 defines for the
+// token endpoint. The JWT bearer grant (RFC 7523 section 3.1) answers with
+// the same codes, and the daemon uses no grant that defines others.
+var oauthErrorCodes = map[string]bool{
+	"invalid_request":        true,
+	"invalid_client":         true,
+	"invalid_grant":          true,
+	"unauthorized_client":    true,
+	"unsupported_grant_type": true,
+	"invalid_scope":          true,
+}
+
+// otherOAuthError stands for an error code the token endpoint answered that
+// is not one of oauthErrorCodes. The code itself is never kept: an endpoint
+// could echo the credential there.
+const otherOAuthError = "nonstandard_error"
+
 // oauthErrorCode returns the error member of an OAuth error body when it is
-// a short code of letters, digits and underscores, and "" for anything
-// else, so no other part of the body is ever kept.
+// one of oauthErrorCodes, otherOAuthError for any other string, and "" when
+// the body has none, so no other part of the body is ever kept.
 func oauthErrorCode(body []byte) string {
 	var answer struct {
-		Error string `json:"error"`
+		Error any `json:"error"`
 	}
-	if json.Unmarshal(body, &answer) != nil || answer.Error == "" || len(answer.Error) > 64 {
+	if json.Unmarshal(body, &answer) != nil || answer.Error == nil {
 		return ""
 	}
-	for _, r := range answer.Error {
-		if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
-			return ""
-		}
+	if code, ok := answer.Error.(string); ok && oauthErrorCodes[code] {
+		return code
 	}
-	return answer.Error
+	return otherOAuthError
 }
 
 // Refused reports whether the endpoint refused the credential, rather than
@@ -337,6 +352,22 @@ type FileTokenConfig struct {
 	// tokens. A file that names another one is refused, since the tokens
 	// would go to an API the daemon was not set up for.
 	APIEndpoint string
+	// TokenURI is the token endpoint fixed when the user ran up. A file
+	// that names another one is refused before anything is sent to it,
+	// since the refresh token or the signed assertion would go there. When
+	// it is empty, as for a project set up before the endpoint was fixed,
+	// the source fixes the token endpoint of the first file it reads, and
+	// refuses another one after that.
+	TokenURI string
+	// PinTokenURI, when set, is called once the source has fixed the token
+	// endpoint because TokenURI was empty, so the daemon can save it. It is
+	// called at the end of the Token call that read the file, without the
+	// source's lock held, so it may call into the daemon. The source holds
+	// to the endpoint from the moment it read it, saved or not. When it
+	// returns an error the endpoint is not saved, and a later Token call
+	// tries again: an endpoint held in memory alone is lost at a restart,
+	// and the next file read would fix whatever endpoint it names.
+	PinTokenURI func(tokenURI string) error
 	// HTTPClient replaces the client that calls the token endpoint.
 	HTTPClient *http.Client
 	// Logger receives the source's logs. Nil means slog.Default.
@@ -374,7 +405,9 @@ type FileTokenConfig struct {
 // daemon has committed to this source. Only an invalid_grant answer to the
 // copy's token makes the source remove the copy and try the file's own
 // token, once, since the operator may have issued the same file again.
-// Any other refusal keeps the copy. A rotated token that cannot be saved is
+// Any other refusal keeps the copy, and so does a copy that cannot be read,
+// which the source reads again later without using the file's own token
+// meanwhile (see loadCopy). A rotated token that cannot be saved is
 // kept in memory, reported by Err, and saved on a later use. The secret is
 // never logged and never in an error.
 type FileTokenSource struct {
@@ -382,11 +415,18 @@ type FileTokenSource struct {
 	copyDir     string
 	project     string
 	apiEndpoint string
+	pin         func(string) error
 	http        *http.Client
 	log         *slog.Logger
 	now         func() time.Time
 
 	mu sync.Mutex
+	// tokenURI is the fixed token endpoint, "" until the first file is read
+	// when none was given. pinned is set when the source fixed it and pin
+	// has not saved it yet, and pinRetryAt is when pin is next tried.
+	tokenURI   string
+	pinned     bool
+	pinRetryAt time.Time
 	// creds is nil until the file is read, and after the token endpoint
 	// refused it. Its refresh token can be a rotated one, newer than the
 	// file's.
@@ -416,11 +456,21 @@ type FileTokenSource struct {
 	// holds, returned until retryAt without asking again. It is nil while
 	// a token is still valid.
 	refused error
+	// deadDelay is the spacing after the last invalid_grant that left
+	// nothing to fall back to, doubled by each one up to
+	// deadCredentialMaxDelay. It is reset by a successful exchange, a file
+	// that holds another credential, and Retry.
+	deadDelay time.Duration
 	// unsaved is set while creds holds a rotated refresh token the copy does
 	// not; saveErr is why, and nextSave when the save is tried again.
 	unsaved  bool
 	saveErr  error
 	nextSave time.Time
+	// copyErr is the *CopyReadError of the last attempt to read the copy,
+	// returned until copyRetryAt without reading it again. creds is nil
+	// meanwhile.
+	copyErr     error
+	copyRetryAt time.Time
 }
 
 const (
@@ -429,6 +479,14 @@ const (
 	exchangeRetryDelay = 5 * time.Second
 	// saveRetryDelay spaces the attempts to save a rotated refresh token.
 	saveRetryDelay = time.Minute
+	// deadCredentialMaxDelay caps the spacing of exchanges after
+	// invalid_grant left nothing to fall back to. The credential will not
+	// work again until the operator replaces the file or runs up, which
+	// the source notices at once, so the wait only bounds how late it
+	// notices a fix made at the identity provider instead. Five minutes
+	// keeps that short while cutting a dead credential's requests from 720
+	// an hour to 12.
+	deadCredentialMaxDelay = 5 * time.Minute
 )
 
 // NewFileTokenSource returns a source for the file. It only checks the
@@ -446,7 +504,11 @@ func NewFileTokenSource(cfg FileTokenConfig) (*FileTokenSource, error) {
 	}
 	s := &FileTokenSource{
 		path: cfg.Path, copyDir: cfg.TokenCopyDir, project: cfg.Project, apiEndpoint: cfg.APIEndpoint,
-		http: cfg.HTTPClient, log: cfg.Logger, now: cfg.Now,
+		pin: cfg.PinTokenURI, http: cfg.HTTPClient, log: cfg.Logger, now: cfg.Now,
+		tokenURI: cfg.TokenURI,
+	}
+	if s.tokenURI != "" && checkEndpoint(s.tokenURI) != nil {
+		return nil, errors.New("binding: the fixed token endpoint must be an https URL (http only on loopback) without credentials, query or fragment")
 	}
 	if s.http == nil {
 		s.http = &http.Client{
@@ -491,25 +553,64 @@ func (s *FileTokenSource) Invalidate() {
 }
 
 // Retry lets the next Token ask the token endpoint again at once after a
-// refusal, as when a person runs up again. A token that is still valid is
-// kept.
+// refusal, as when a person runs up again, and starts the spacing of a
+// credential refused with invalid_grant over at 5 seconds. A token that is
+// still valid is kept.
 func (s *FileTokenSource) Retry() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.refused != nil {
 		s.refused, s.retryAt = nil, time.Time{}
 	}
+	s.copyRetryAt, s.deadDelay = time.Time{}, 0
 }
 
 // Token returns the cached token while it is valid for 30 more seconds and
 // the file holds the same credential, and otherwise exchanges the
 // credential for a new one.
 func (s *FileTokenSource) Token(ctx context.Context) (string, error) {
+	token, err := s.lockedToken(ctx)
+	s.mu.Lock()
+	pinned := ""
+	if s.pinned && s.pin != nil && !s.now().Before(s.pinRetryAt) {
+		// One caller at a time: the next try is a delay away whether this
+		// one saves it or not.
+		pinned, s.pinRetryAt = s.tokenURI, s.now().Add(saveRetryDelay)
+	}
+	s.mu.Unlock()
+	if pinned != "" && s.pin(pinned) == nil {
+		s.mu.Lock()
+		if s.tokenURI == pinned {
+			s.pinned = false
+		}
+		s.mu.Unlock()
+	}
+	return token, err
+}
+
+// TokenURI is the token endpoint the source holds to, or "" while it has
+// none: it was given none and has not read the file yet.
+func (s *FileTokenSource) TokenURI() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tokenURI
+}
+
+// lockedToken is Token under s.mu.
+func (s *FileTokenSource) lockedToken(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	if err := s.reload(); err != nil {
+	if err := s.reload(now); err != nil {
 		s.lastErr = err
+		var copyErr *CopyReadError
+		if errors.As(err, &copyErr) {
+			// The cached token is of the same credential: a new one drops it.
+			if s.token != "" && s.expires.After(now) {
+				return s.token, nil
+			}
+			return "", err
+		}
 		s.log.Warn("could not read the credentials file", "credentials_file", s.path, "err", err)
 		return "", err
 	}
@@ -537,17 +638,36 @@ func (s *FileTokenSource) Token(ctx context.Context) (string, error) {
 		s.creds.refreshToken = s.fileRefresh
 		// loadCopy removes the copy while it holds the refused token, and
 		// returns a newer one another source of the same credential saved.
-		if newer, ok := s.loadCopy(s.creds); ok {
-			s.creds.refreshToken = newer
+		// A copy that cannot be read may hold that newer one: the file's
+		// token is not sent, and the copy is read again later.
+		newer, copyErr := s.loadCopy(s.creds)
+		switch {
+		case copyErr != nil:
+			s.creds = nil
+			s.copyErr, s.copyRetryAt = copyErr, now.Add(exchangeRetryDelay)
+			token, err = "", copyErr
+		default:
+			if newer != "" {
+				s.creds.refreshToken = newer
+			}
+			token, err = s.exchange(ctx, now)
 		}
-		token, err = s.exchange(ctx, now)
 	}
 	if err == nil {
-		s.refused = nil
+		s.refused, s.deadDelay = nil, 0
 		return token, nil
 	}
 	s.lastErr = err
 	s.log.Warn("could not exchange the credentials file for a Datum API token", "credentials_file", s.path, "err", err)
+	delay := exchangeRetryDelay
+	if invalidGrant(err) {
+		// invalid_grant here leaves nothing to fall back to: the file's own
+		// token, or the copy's after the file's, was refused as dead. It
+		// will not come back by itself, so each such refusal waits twice
+		// as long as the last.
+		s.deadDelay = min(max(2*s.deadDelay, exchangeRetryDelay), deadCredentialMaxDelay)
+		delay = s.deadDelay
+	}
 	if errors.Is(err, ErrCredentialsRefused) {
 		// Read the file again next time: the operator may have fixed it. A
 		// rotated token that is not saved yet stays in memory instead, as the
@@ -555,14 +675,14 @@ func (s *FileTokenSource) Token(ctx context.Context) (string, error) {
 		if !s.unsaved {
 			s.creds = nil
 		}
-		s.retryAt = now.Add(exchangeRetryDelay)
+		s.retryAt = now.Add(delay)
 		if !valid {
 			s.refused = err
 		}
 	}
 	if valid {
 		// The token works until it expires; try the exchange again soon.
-		s.retryAt = now.Add(exchangeRetryDelay)
+		s.retryAt = now.Add(delay)
 		return s.token, nil
 	}
 	s.token, s.expires = "", time.Time{}
@@ -572,12 +692,17 @@ func (s *FileTokenSource) Token(ctx context.Context) (string, error) {
 // reload reads the file when no credential is in memory or the file's stamp
 // changed, and keeps the credential in memory, with any rotated refresh
 // token, while the file holds the same one. A credential read anew takes
-// the copy's rotated token when the copy is bound to it. s.mu is held.
-func (s *FileTokenSource) reload() error {
+// the copy's rotated token when the copy is bound to it; when the copy
+// cannot be read, no credential is taken and the copy's *CopyReadError is
+// returned until it can, at most every exchangeRetryDelay. s.mu is held.
+func (s *FileTokenSource) reload(now time.Time) error {
 	if s.creds != nil {
 		if stamp, err := statStamp(s.path); err == nil && stamp == s.stamp {
 			return nil
 		}
+	}
+	if s.copyErr != nil && now.Before(s.copyRetryAt) {
+		return s.copyErr
 	}
 	creds, stamp, err := loadCredentials(s.path)
 	if err != nil {
@@ -588,6 +713,15 @@ func (s *FileTokenSource) reload() error {
 	}
 	if s.apiEndpoint != "" && strings.TrimRight(creds.APIEndpoint, "/") != strings.TrimRight(s.apiEndpoint, "/") {
 		return invalidFile("its api_endpoint changed since `datumctl connect up`; run up again with the file to use the new endpoint")
+	}
+	switch {
+	case s.tokenURI == "":
+		// Set up before the token endpoint was fixed: fix this file's.
+		s.tokenURI, s.pinned = creds.TokenURI, true
+		s.log.Info("fixed the token endpoint of the credentials file", "credentials_file", s.path, "token_uri", creds.TokenURI)
+	case creds.TokenURI != s.tokenURI:
+		return invalidFile("its token_uri is %s, not the %s it had at `datumctl connect up`; nothing was sent to the new endpoint; run up again with the file to use it",
+			creds.TokenURI, s.tokenURI)
 	}
 	id := creds.identity()
 	if s.creds != nil && id == s.fileID {
@@ -601,18 +735,23 @@ func (s *FileTokenSource) reload() error {
 	if s.unsaved {
 		s.log.Warn("the credentials file holds another credential now; dropped the rotated refresh token that was not saved", "credentials_file", s.path)
 	}
-	changed := id != s.fileID
+	if id != s.fileID {
+		// The cached token and the last refusal are the old credential's.
+		s.token, s.expires, s.retryAt, s.refused, s.deadDelay = "", time.Time{}, time.Time{}, nil, 0
+	}
+	s.creds, s.fileID = nil, id
+	s.unsaved, s.saveErr = false, nil
 	s.fileRefresh, s.binding = creds.refreshToken, copyBinding(creds)
 	s.copyPath = filepath.Join(s.copyDir, copyName(s.binding))
-	if rotated, ok := s.loadCopy(creds); ok {
+	rotated, err := s.loadCopy(creds)
+	if err != nil {
+		s.copyErr, s.copyRetryAt = err, now.Add(exchangeRetryDelay)
+		return err
+	}
+	if rotated != "" {
 		creds.refreshToken = rotated
 	}
-	s.creds, s.stamp, s.fileID = creds, stamp, id
-	s.unsaved, s.saveErr = false, nil
-	if changed {
-		// The cached token and the last refusal are the old credential's.
-		s.token, s.expires, s.retryAt, s.refused = "", time.Time{}, time.Time{}, nil
-	}
+	s.creds, s.stamp, s.copyErr = creds, stamp, nil
 	return nil
 }
 
@@ -730,42 +869,78 @@ func copyName(binding [32]byte) string {
 	return copyPrefix + "." + hex.EncodeToString(binding[:8]) + copySuffix
 }
 
+// errNoCopy is readTokenCopy's answer when there is no copy.
+var errNoCopy = errors.New("binding: no rotated refresh token copy")
+
+// badCopyError is a file at the copy's path that the daemon did not write
+// as a copy, so its contents cannot be trusted.
+type badCopyError struct{ reason string }
+
+func (e *badCopyError) Error() string {
+	return "binding: the rotated refresh token copy cannot be trusted: " + e.reason
+}
+
+// CopyReadError reports a rotated refresh token copy the daemon could not
+// read, for a reason that says nothing about what it holds: its mode denies
+// the daemon's user, or opening or reading it failed. The copy is kept and
+// the credentials file's own refresh token is not used, since the copy may
+// hold the only refresh token the token endpoint still takes. The daemon
+// tries again a few seconds later.
+type CopyReadError struct{ Err error }
+
+func (e *CopyReadError) Error() string {
+	return fmt.Sprintf("binding: the rotated refresh token copy cannot be read, so it is kept and read again shortly (fix its permissions with chmod 600 if this persists): %v", e.Err)
+}
+
+func (e *CopyReadError) Unwrap() error { return e.Err }
+
 // loadCopy returns the rotated refresh token of the copy of creds, the
-// credential just read from the file. Only that credential's copy is read.
-// A copy that breaks the file rules or is not JSON is removed; one of a
-// version this daemon does not know is left as it is. s.mu is held.
-func (s *FileTokenSource) loadCopy(creds *Credentials) (string, bool) {
+// credential just read from the file, or "" when there is no copy to use.
+// Only that credential's copy is read.
+//
+// The copy is removed only when it is proven useless: it is not a copy the
+// daemon wrote (see readTokenCopy), it is not JSON of the copy's shape, or
+// it holds the token the endpoint answered invalid_grant for. A copy of a
+// version this daemon does not know, or bound to another credential, is
+// left as it is and not used. A copy that cannot be read is kept, and its
+// *CopyReadError returned: the caller must not fall back to the file's own
+// token, which the endpoint may have retired. s.mu is held.
+func (s *FileTokenSource) loadCopy(creds *Credentials) (string, error) {
 	if creds.Type != "connector" {
-		return "", false
+		return "", nil
 	}
-	data, _, err := readOwnerOnly(s.copyPath)
-	if err != nil {
-		if _, statErr := os.Lstat(s.copyPath); statErr != nil {
-			return "", false // no copy
-		}
-		s.log.Warn("removed a rotated refresh token copy that cannot be used", "token_copy", s.copyPath, "err", err)
+	data, err := readTokenCopy(s.copyPath)
+	var bad *badCopyError
+	switch {
+	case errors.Is(err, errNoCopy):
+		return "", nil
+	case errors.As(err, &bad):
+		s.log.Warn("removed a rotated refresh token copy that cannot be trusted", "token_copy", s.copyPath, "err", err)
 		s.removeCopy()
-		return "", false
+		return "", nil
+	case err != nil:
+		s.log.Warn("kept a rotated refresh token copy that cannot be read", "token_copy", s.copyPath, "err", err)
+		return "", err
 	}
 	var saved tokenCopy
 	if json.Unmarshal(data, &saved) != nil {
 		s.log.Warn("removed a rotated refresh token copy that is not valid", "token_copy", s.copyPath)
 		s.removeCopy()
-		return "", false
+		return "", nil
 	}
 	binding := s.binding
 	switch {
 	case saved.Version != tokenCopyVersion:
 		s.log.Warn("ignored a rotated refresh token copy of an unknown version", "token_copy", s.copyPath, "version", saved.Version)
-		return "", false
+		return "", nil
 	case saved.RefreshToken == "" || saved.Binding != hex.EncodeToString(binding[:]):
 		s.log.Warn("ignored a rotated refresh token copy that is not bound to the credentials file", "credentials_file", s.path, "token_copy", s.copyPath)
-		return "", false
+		return "", nil
 	case sha256.Sum256([]byte(saved.RefreshToken)) == s.refusedCopy:
 		s.removeCopy()
-		return "", false
+		return "", nil
 	}
-	return saved.RefreshToken, true
+	return saved.RefreshToken, nil
 }
 
 // removeCopy removes the credential's copy. A symbolic link there is
