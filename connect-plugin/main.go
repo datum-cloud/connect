@@ -108,7 +108,7 @@ func writeError(w io.Writer, cmd *cobra.Command, err error) {
 // rootHelp is the root command's help on goos. Where the daemon does not
 // run, it says so first.
 func rootHelp(goos string) (string, string) {
-	long := "Connect this device to your project's VPC networks.\n\nStart with up in an interactive user terminal for guided setup.\nConnect asks before installing a background service, uses datumctl login and\nyour current project, and enrolls this device. Then join a network.\nScripts and privileged services require explicit setup and authorization."
+	long := "Connect this device to your project's VPC networks.\n\nStart with up in an interactive user terminal for guided setup.\nConnect asks before installing a background service, uses datumctl login and\nyour current project, and enrolls this device. Then join a network.\nScripts require explicit setup and authorization.\nConnect runs on macOS and Linux."
 	example := "  # Enroll this device, or reconnect it\n  datumctl connect up\n\n  # Join a VPC network, and leave it\n  datumctl connect join NETWORK\n  datumctl connect leave NETWORK\n\n  # Use the project selected in your datumctl context, or pass --project PROJECT\n  datumctl connect status"
 	if err := commands.UnsupportedPlatform(goos); err != nil {
 		long = err.Error() + "\n\n" + long
