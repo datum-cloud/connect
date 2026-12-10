@@ -277,7 +277,7 @@ func TestConfigGrant(t *testing.T) {
 
 func TestMergePolicy(t *testing.T) {
 	p := testPolicy()
-	withPolicy := Config{Version: ConfigVersion, AllowedUID: testUID, Policy: &p}
+	withPolicy := Config{Version: ConfigVersion, AllowedUID: testConfig().AllowedUID, Policy: &p}
 
 	merged, changed, err := Merge(Config{}, withPolicy, false)
 	if err != nil || !changed || !merged.Policy.equal(&p) {
@@ -295,7 +295,7 @@ func TestMergePolicy(t *testing.T) {
 
 	wider := testPolicy()
 	wider.MaxActive = 16
-	widerCfg := Config{Version: ConfigVersion, AllowedUID: testUID, Policy: &wider}
+	widerCfg := Config{Version: ConfigVersion, AllowedUID: testConfig().AllowedUID, Policy: &wider}
 	if _, _, err := Merge(added, widerCfg, false); err == nil {
 		t.Fatal("a different policy replaced the existing one without -replace")
 	}
@@ -306,14 +306,14 @@ func TestMergePolicy(t *testing.T) {
 
 	// Someone else's file is never merged into.
 	other := withPolicy
-	other.AllowedUID = testUID + 1
+	other.AllowedUID = testConfig().AllowedUID + 1
 	if _, _, err := Merge(merged, other, true); err == nil {
 		t.Fatal("merged a policy for another user")
 	}
 
 	bad := testPolicy()
 	bad.RouteRanges = prefixes("2000::/3")
-	if _, _, err := Merge(merged, Config{Version: ConfigVersion, AllowedUID: testUID, Policy: &bad}, true); err == nil {
+	if _, _, err := Merge(merged, Config{Version: ConfigVersion, AllowedUID: testConfig().AllowedUID, Policy: &bad}, true); err == nil {
 		t.Fatal("merged a policy for global routes")
 	}
 
