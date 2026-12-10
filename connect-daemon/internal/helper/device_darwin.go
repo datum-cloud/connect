@@ -3,6 +3,7 @@ package helper
 import (
 	"fmt"
 	"os"
+	"slices"
 
 	"golang.org/x/sys/unix"
 	wgtun "golang.zx2c4.com/wireguard/tun"
@@ -37,29 +38,33 @@ func wrapDevice(fd, mtu int) (connect.Device, error) {
 }
 
 // directTransportOnly drops, before they reach the host, packets with an
-// IPv6 extension header or of any version or protocol other than IPv6 with
-// TCP, UDP or ICMPv6.
+// IPv6 extension header, of any version or protocol other than IPv6 with
+// TCP, UDP or ICMPv6, and ICMPv6 messages of a type the filter does not
+// admit.
 //
 // On Linux the helper's nftables filter drops these in the kernel. pf,
 // which filters the utun interface on macOS, walks past hop-by-hop,
 // destination options and authentication headers to the protocol after
-// them and has no rule that matches the headers themselves, so this check
-// stands in for that part of the filter. It guards against a gateway or a
-// peer in the network sending them, not against this process: the kernel
-// filter alone does that.
+// them and has no rule that matches the headers themselves, and cannot
+// match ICMPv6 type 255 (see pfICMPv6TypeAny), so this check stands in for
+// that part of the filter. It guards against a gateway or a peer in the
+// network sending them, not against this process: the kernel filter alone
+// does that.
 type directTransportOnly struct {
 	wgtun.Device
 }
 
 // directTransport reports whether pkt is an IPv6 packet whose next header
-// is TCP (6), UDP (17) or ICMPv6 (58).
+// is TCP (6), UDP (17), or ICMPv6 (58) of an admitted type.
 func directTransport(pkt []byte) bool {
 	if len(pkt) < 40 || pkt[0]>>4 != 6 {
 		return false
 	}
 	switch pkt[6] {
-	case unix.IPPROTO_TCP, unix.IPPROTO_UDP, unix.IPPROTO_ICMPV6:
+	case unix.IPPROTO_TCP, unix.IPPROTO_UDP:
 		return true
+	case unix.IPPROTO_ICMPV6:
+		return len(pkt) > 40 && slices.Contains(admittedICMPv6Types, int(pkt[40]))
 	}
 	return false
 }

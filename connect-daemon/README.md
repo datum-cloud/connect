@@ -708,15 +708,20 @@ What differs from Linux:
   lacks `anchor "com.apple/*"`, no session opens.
 - **Limits of the pf filter.** pf reads past hop-by-hop, destination
   options and authentication headers, so the anchor cannot drop a packet
-  for carrying one; the daemon drops those before they reach the utun
-  instead. Another rule's `keep state` can admit a packet that matches its
+  for carrying one, and cannot match ICMPv6 type 255; the daemon drops
+  those before they reach the utun instead. Another rule's `keep state` can admit a packet that matches its
   state before the anchor sees it; macOS's default ruleset keeps no state.
   `pfctl -d`, or loading a main ruleset without the `com.apple` reference,
   turns the filter off until the helper's next change, which then fails
   and ends the network.
+- **Empty anchors stay listed.** When a session ends the helper empties
+  its anchor, rules and table. macOS keeps listing an emptied anchor in
+  `pfctl -a com.apple -s Anchors` until the next reboot, and no `pfctl`
+  command removes it. An empty anchor filters nothing.
 - **After a crash** the restarted helper gives back its predecessor's pf
-  reference, removes the anchors of utun interfaces that are gone, and sets
-  those still open to drop everything until they close.
+  reference, empties the anchors of utun interfaces that are gone, and sets
+  those still open to drop everything until they close. It leaves empty
+  anchors alone.
 
 ## Debugging one tunnel without the control plane
 

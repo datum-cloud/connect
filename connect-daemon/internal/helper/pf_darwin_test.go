@@ -44,7 +44,7 @@ func TestPfAdmitRules(t *testing.T) {
 		t.Errorf("table = %q, want %q", lines[0], want)
 	}
 	protocols := complement([]int{1, 6, 17, 58}, true)
-	types := complement([]int{1, 2, 3, 4, 128, 129}, false)
+	types := complement([]int{1, 2, 3, 4, 128, 129, 255}, false)
 	want := []string{
 		"block drop in quick on utun1234 inet all",
 		"block drop in quick on utun1234 inet6 all fragment",
@@ -66,7 +66,9 @@ func TestPfAdmitRules(t *testing.T) {
 		slices.Contains(protocols, "17") || slices.Contains(protocols, "58") || !slices.Contains(protocols, "255") {
 		t.Errorf("blocked protocols = %v", protocols)
 	}
-	if len(types) != 250 || !slices.Contains(types, "0") || !slices.Contains(types, "134") || slices.Contains(types, "128") {
+	// pf reads "icmp6-type 255" as every ICMPv6 type; see pfICMPv6TypeAny.
+	if len(types) != 249 || !slices.Contains(types, "0") || !slices.Contains(types, "134") || slices.Contains(types, "128") ||
+		slices.Contains(types, "255") {
 		t.Errorf("blocked ICMPv6 types = %v", types)
 	}
 }
@@ -137,6 +139,9 @@ func pfBlocks(t *testing.T, rules string, p pfPacket) bool {
 			match = p.ipv6 && own.Contains(p.src)
 		case strings.HasPrefix(body, "inet6 proto icmp6 icmp6-type { "):
 			list := strings.TrimSuffix(strings.TrimPrefix(body, "inet6 proto icmp6 icmp6-type { "), " }")
+			if slices.Contains(set(list), pfICMPv6TypeAny) {
+				t.Fatalf("rule %q: pf reads icmp6-type %d as every ICMPv6 type", line, pfICMPv6TypeAny)
+			}
 			// pf skips rules with an ICMP type for fragments.
 			match = p.ipv6 && !p.fragment && p.proto == 58 && slices.Contains(set(list), p.icmpType)
 		case strings.HasPrefix(body, "inet6 proto { "):
@@ -175,9 +180,20 @@ func admitted(a admission, p pfPacket) bool {
 	return false
 }
 
+// pfAdmitted is what the anchor should admit: what the Linux filter
+// admits, and also ICMPv6 type 255 where it admits an echo request, since
+// pf cannot match that type. The daemon's device drops it instead (see
+// TestDirectTransportOnly).
+func pfAdmitted(a admission, p pfPacket) bool {
+	if p.proto == 58 && p.icmpType == pfICMPv6TypeAny {
+		p.icmpType = 128
+	}
+	return admitted(a, p)
+}
+
 // TestPfRulesMatchTheLinuxFilter checks, packet by packet, that the
-// anchor's rules drop exactly what the Linux filter drops, and nothing on
-// another interface.
+// anchor's rules drop exactly what the Linux filter drops, but for the
+// one ICMPv6 type pf cannot match, and nothing on another interface.
 func TestPfRulesMatchTheLinuxFilter(t *testing.T) {
 	rules := pfRules("utun1234", &testAdmission)
 	drop := pfRules("utun1234", nil)
@@ -208,7 +224,7 @@ func TestPfRulesMatchTheLinuxFilter(t *testing.T) {
 							}
 							for _, typ := range icmpTypes {
 								p := pfPacket{iface, ipv6, src, dst, proto, typ, fragment}
-								want := iface == "utun1234" && !admitted(testAdmission, p)
+								want := iface == "utun1234" && !pfAdmitted(testAdmission, p)
 								if got := pfBlocks(t, rules, p); got != want {
 									t.Fatalf("%+v: blocked = %v, want %v", p, got, want)
 								}
@@ -349,6 +365,31 @@ func TestPfLoadAndFlushNameTheirAnchor(t *testing.T) {
 	}
 }
 
+func TestPfAnchorEmpty(t *testing.T) {
+	anchor := pfAnchor("u501", "utun1234")
+	for _, tc := range []struct {
+		name, rules, tables string
+		empty               bool
+	}{
+		{"flushed", "", "", true},
+		{"flushed, blank lines", "\n", "\n", true},
+		{"rules", "block drop in quick on utun1234 all\n", "", false},
+		{"only a table", "", "routes\n", false},
+	} {
+		p := &scriptedPfctl{answers: map[string][3]string{
+			"-a " + anchor + " -s rules":  {tc.rules, "No ALTQ support in kernel\n", ""},
+			"-a " + anchor + " -s Tables": {tc.tables, "No ALTQ support in kernel\n", ""},
+		}}
+		if empty, err := pfAnchorEmpty(p, anchor); err != nil || empty != tc.empty {
+			t.Errorf("%s: pfAnchorEmpty = %v, %v; want %v", tc.name, empty, err, tc.empty)
+		}
+	}
+	p := &scriptedPfctl{answers: map[string][3]string{}}
+	if _, err := pfAnchorEmpty(p, "com.apple/250.ApplicationFirewall"); err == nil || len(p.calls) != 0 {
+		t.Errorf("pfAnchorEmpty read another program's anchor: %v, calls %v", err, p.calls)
+	}
+}
+
 func TestPfAnchors(t *testing.T) {
 	p := &scriptedPfctl{answers: map[string][3]string{
 		"-a com.apple -s Anchors": {"  com.apple/000.datum-connect.u501.utun1234\n  com.apple/200.AirDrop\n  250.ApplicationFirewall\n\n", "", ""},
@@ -427,6 +468,50 @@ func TestPfctlParsesEveryRuleset(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestPfctlReadsEveryICMPv6Type has the real pfctl parse the admitting
+// rules and checks that it reads every ICMPv6 type the anchor blocks as
+// that type: a type pfctl reads as "any type" would drop the admitted
+// messages too, and "pfctl -n" would accept it without a warning.
+func TestPfctlReadsEveryICMPv6Type(t *testing.T) {
+	if _, err := os.Stat(pfctlPath); err != nil {
+		t.Skipf("no %s: %v", pfctlPath, err)
+	}
+	const utun = "utun1001"
+	cmd := exec.Command(pfctlPath, "-n", "-v", "-a", pfAnchor("u501", utun), "-f", "-")
+	cmd.Stdin = strings.NewReader(pfRules(utun, &testAdmission))
+	cmd.Env = []string{"LC_ALL=C"}
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("pfctl -n -v: %v", err)
+	}
+	// pfctl prints the types it has a name for by name.
+	names := map[string]string{
+		"groupqry": "130", "grouprep": "131", "groupterm": "132", "routersol": "133",
+		"routeradv": "134", "neighbrsol": "135", "neighbradv": "136", "redir": "137",
+		"routrrenum": "138", "wrureq": "139", "wrurep": "140", "mtraceresp": "200", "mtrace": "201",
+	}
+	typeRE := regexp.MustCompile(`^block drop in quick on ` + utun + ` inet6 proto ipv6-icmp all icmp6-type ([0-9a-z]+)$`)
+	var got []string
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.Contains(line, "ipv6-icmp") {
+			continue
+		}
+		m := typeRE.FindStringSubmatch(line)
+		if m == nil {
+			t.Errorf("pfctl read an ICMPv6 rule without a type, which drops every ICMPv6 message: %q", line)
+			continue
+		}
+		if name, ok := names[m[1]]; ok {
+			m[1] = name
+		}
+		got = append(got, m[1])
+	}
+	if want := pfBlockedICMPv6Types(); !slices.Equal(got, want) {
+		t.Errorf("pfctl read the blocked ICMPv6 types as %v, want %v", got, want)
 	}
 }
 

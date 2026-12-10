@@ -69,6 +69,10 @@ import (
 //     headers to the protocol after them, so a rule cannot drop a packet
 //     for having one. pf itself drops packets with a routing header. The
 //     daemon's device drops the rest (see directTransportOnly).
+//   - pf cannot match ICMPv6 type 255 (see pfICMPv6TypeAny), so the
+//     anchor admits it. The daemon's device drops it.
+//   - pf keeps an anchor listed after it is emptied, until the next
+//     reboot (see pfFlush). An empty anchor filters nothing.
 //   - pf checks a packet against its state table before its rules. A
 //     state that another part of the ruleset created, such as a "pass out
 //     ... keep state" rule for a connection of the host's, admits the
@@ -181,8 +185,21 @@ func pfRules(utun string, admit *admission) string {
 	// IPv4 is blocked by the "inet all" rule above either way.
 	rule("inet6 proto { %s }", strings.Join(complement(append([]int{1}, admittedProtocols...), true), " "))
 	rule("proto 1 all")
-	rule("inet6 proto icmp6 icmp6-type { %s }", strings.Join(complement(admittedICMPv6Types, false), " "))
+	rule("inet6 proto icmp6 icmp6-type { %s }", strings.Join(pfBlockedICMPv6Types(), " "))
 	return b.String()
+}
+
+// pfICMPv6TypeAny is the one ICMPv6 type pfctl cannot write in a rule. pf
+// keeps a rule's ICMP type plus one in a byte, with zero for no type, so
+// "icmp6-type 255" becomes a rule for every ICMPv6 message, which would
+// drop the admitted ones too. The daemon's device drops type 255 instead
+// (see directTransportOnly).
+const pfICMPv6TypeAny = 255
+
+// pfBlockedICMPv6Types are the ICMPv6 types the anchor blocks: every type
+// but the admitted ones and pfICMPv6TypeAny.
+func pfBlockedICMPv6Types() []string {
+	return complement(append([]int{pfICMPv6TypeAny}, admittedICMPv6Types...), false)
 }
 
 // pfctl runs pfctl. Tests replace it.
@@ -281,9 +298,16 @@ func pfLoad(p pfctl, anchor, rules string) error {
 	return err
 }
 
-// pfFlush empties one of the helper's anchors, which pf then forgets.
-// Every flush names the anchor: a flush without one would clear the main
-// ruleset.
+// pfFlush empties one of the helper's anchors: its rules first, so its
+// table is no longer referenced, then its table. Every flush names the
+// anchor: a flush without one would clear the main ruleset.
+//
+// An empty anchor filters nothing, but macOS keeps listing it until the
+// next reboot: the kernel counts references to an anchor, and loading or
+// flushing one with pfctl leaves references that are never given back, so
+// the count never returns to zero and the anchor is never freed. No pfctl
+// command removes it. So the helper takes an anchor with no rules and no
+// table as removed (see pfAnchorEmpty), whether or not pf still lists it.
 func pfFlush(p pfctl, anchor string) error {
 	if !strings.HasPrefix(anchor, pfAnchorPrefix) {
 		return fmt.Errorf("helper: refusing to flush anchor %q", anchor)
@@ -291,6 +315,24 @@ func pfFlush(p pfctl, anchor string) error {
 	_, _, rerr := p.run([]string{"-a", anchor, "-F", "rules"}, "")
 	_, _, terr := p.run([]string{"-a", anchor, "-F", "Tables"}, "")
 	return errors.Join(rerr, terr)
+}
+
+// pfAnchorEmpty reports whether one of the helper's anchors has no rules
+// and no table, which is all that is left of a removed anchor.
+func pfAnchorEmpty(p pfctl, anchor string) (bool, error) {
+	if !strings.HasPrefix(anchor, pfAnchorPrefix) {
+		return false, fmt.Errorf("helper: refusing to read anchor %q", anchor)
+	}
+	for _, what := range []string{"rules", "Tables"} {
+		stdout, _, err := p.run([]string{"-a", anchor, "-s", what}, "")
+		if err != nil {
+			return false, err
+		}
+		if strings.TrimSpace(stdout) != "" {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // pfAnchors lists the anchors under com.apple.

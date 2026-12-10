@@ -307,9 +307,10 @@ func (b *darwinBackend) deleteToken() {
 }
 
 // sweep deals, once, with what a helper that died left: it gives back the
-// pf reference it held, removes the anchors of interfaces that are gone,
+// pf reference it held, empties the anchors of interfaces that are gone,
 // and makes the anchors of interfaces still open drop everything until
-// they go. b.mu is held.
+// they go. Anchors that are already empty are left as they are. b.mu is
+// held.
 func (b *darwinBackend) sweep() error {
 	if b.swept {
 		return nil
@@ -336,6 +337,17 @@ func (b *darwinBackend) sweep() error {
 	for _, anchor := range anchors {
 		utun, ok := pfAnchorUtun(b.namespace, anchor)
 		if !ok || b.lingering[utun] {
+			continue
+		}
+		// pf keeps listing an anchor after it is emptied (see pfFlush).
+		// An empty one is a removed filter: its utun, if one of that name
+		// exists now, is not a session's, so it is left alone.
+		empty, err := pfAnchorEmpty(b.deps.pf, anchor)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if empty {
 			continue
 		}
 		if !b.deps.exists(utun) {
@@ -370,7 +382,7 @@ func (b *darwinBackend) linger(utun string) {
 	}
 }
 
-// watch removes the anchors of lingering interfaces once they are gone.
+// watch empties the anchors of lingering interfaces once they are gone.
 func (b *darwinBackend) watch() {
 	for {
 		time.Sleep(b.deps.pollEvery)
