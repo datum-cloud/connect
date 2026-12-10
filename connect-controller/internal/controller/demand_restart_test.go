@@ -126,3 +126,57 @@ func TestDemandRestartPlacementStaysSelectable(t *testing.T) {
 		t.Fatalf("new binding found no ready placement: %v %v", target, err)
 	}
 }
+
+// Restarts do not extend the bound: with no report at all, Ready ends 60s
+// after the last real verification however often the process restarts.
+func TestDemandCrashLoopDoesNotCarryForever(t *testing.T) {
+	world, _ := servedWorld(t)
+	last := world.clock
+	var ready bool
+	for cycle := range 10 {
+		world.restart()
+		world.sweep(25)
+		_, ready = world.gatewayReady()
+		if elapsed := world.clock.Sub(last); elapsed >= 62*time.Second && ready {
+			t.Fatalf("cycle %d: still Ready %v after the last real verification", cycle, elapsed)
+		}
+	}
+	if ready {
+		t.Fatal("ready after a crash loop with no report")
+	}
+	world.requireRoutes("crash loop")
+}
+
+// A restart after a long outage finds a verification older than 60s and
+// carries nothing.
+func TestDemandRestartAfterLongOutageNotReady(t *testing.T) {
+	world, _ := servedWorld(t)
+	world.clock = world.clock.Add(90 * time.Second)
+	world.restart()
+	world.sweep(1)
+	world.requireReady(false, "verification older than the window")
+	world.requireRoutes("long outage")
+}
+
+// Ready for another generation, revision or certificate is not carried.
+func TestDemandRestartDoesNotCarryStaleState(t *testing.T) {
+	for name, stale := range map[string]func(*connectv1alpha1.ConnectEndpoint){
+		"generation":  func(e *connectv1alpha1.ConnectEndpoint) { e.Status.Conditions[0].ObservedGeneration = e.Generation - 1 },
+		"revision":    func(e *connectv1alpha1.ConnectEndpoint) { e.Status.Revision = 0 },
+		"certificate": func(e *connectv1alpha1.ConnectEndpoint) { e.Status.CertificateRevision = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			world, _ := servedWorld(t)
+			endpoint := world.endpoint()
+			stale(endpoint)
+			if err := world.store.Status().Update(world.ctx, endpoint); err != nil {
+				t.Fatal(err)
+			}
+			world.restart()
+			world.sweep(1)
+			if ready := endpoints.Ready(world.endpoint(), world.clock, 5*time.Minute); ready {
+				t.Fatal("stale Ready carried")
+			}
+		})
+	}
+}

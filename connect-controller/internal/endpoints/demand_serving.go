@@ -35,6 +35,9 @@ const (
 	// window: the member rewrites its report at least every 30s, so a member
 	// that is still serving reports again well inside it.
 	demandCarryFor = time.Minute
+	// demandCarriedReason marks Ready=True kept without a counted report. The
+	// carry gate accepts only the reason Serving, which a real report writes.
+	demandCarriedReason = "ServingCarried"
 )
 
 type demandTrack struct {
@@ -73,7 +76,7 @@ func (tracker *demandTracker) get(uid types.UID) *demandTrack {
 // the previous process had verified. The decision is taken once, the first
 // time the process looks at the endpoint: the persisted Ready condition must
 // then be Ready=True/Serving for the current generation and verified within
-// demandCarryFor. It lasts demandCarryFor from then, and ends for good at the
+// demandCarryFor. It lasts until demandCarryFor after that verification, and ends for good at the
 // first authenticated report this process counts (observed), so evidence
 // that the endpoint is not serving takes effect at once. No such state is
 // ever restored later in the process's life.
@@ -93,12 +96,13 @@ func (tracker *demandTracker) carrying(uid types.UID, endpoint *connect.ConnectE
 		condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready")
 		verified := endpoint.Status.VerifiedAt
 		if endpoint.Spec.Lifecycle == "Active" && condition != nil && condition.Status == metav1.ConditionTrue && condition.Reason == "Serving" && condition.ObservedGeneration == endpoint.Generation && endpoint.Status.Revision > 0 && endpoint.Status.CertificateRevision != "" && endpoint.Status.NotAfter != nil && endpoint.Status.NotAfter.After(now.Add(margin)) && verified != nil && !verified.After(now) && now.Sub(verified.Time) < demandCarryFor {
-			track.carryUntil = now.Add(demandCarryFor)
+			track.carryUntil = verified.Add(demandCarryFor)
 		}
 	}
 	return !track.observed && now.Before(track.carryUntil)
 }
 
+// observedEvidence ends the carry; a report for another revision ends it early on purpose (conservative).
 func (tracker *demandTracker) observedEvidence(uid types.UID) {
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
@@ -246,7 +250,7 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		endpoint.Status.PreviousServing = &connect.ServingCertificate{Generation: endpoint.Generation, Revision: endpoint.Status.Revision, CertificateRevision: endpoint.Status.CertificateRevision, NotAfter: *endpoint.Status.NotAfter}
 	}
 	condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready")
-	fresh := condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == endpoint.Generation && endpoint.Status.VerifiedAt != nil && !endpoint.Status.VerifiedAt.After(now) && now.Sub(endpoint.Status.VerifiedAt.Time) < demandVerifyRefresh
+	fresh := condition != nil && condition.Status == metav1.ConditionTrue && condition.Reason == "Serving" && condition.ObservedGeneration == endpoint.Generation && endpoint.Status.VerifiedAt != nil && !endpoint.Status.VerifiedAt.After(now) && now.Sub(endpoint.Status.VerifiedAt.Time) < demandVerifyRefresh
 	if !fresh || record {
 		setReady(endpoint, true, "Serving")
 		verified := metav1.NewTime(now)
@@ -265,11 +269,15 @@ func (s *Service) carryingReady(endpoint *connect.ConnectEndpoint) bool {
 }
 
 // refreshCarried keeps a carried endpoint inside Ready's verification window.
-// Ready stays as it was, so its transition time is unchanged.
+// Ready stays True, so its transition time is unchanged, but its reason
+// becomes ServingCarried: only a real report writes Serving, and only Serving
+// can be carried by a later process, so restarts never extend the bound.
 func (s *Service) refreshCarried(ctx context.Context, endpoint *connect.ConnectEndpoint, now time.Time) error {
-	if endpoint.Status.VerifiedAt != nil && now.Sub(endpoint.Status.VerifiedAt.Time) < demandVerifyRefresh {
+	condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready")
+	if condition != nil && condition.Reason == demandCarriedReason && endpoint.Status.VerifiedAt != nil && now.Sub(endpoint.Status.VerifiedAt.Time) < demandVerifyRefresh {
 		return nil
 	}
+	setReady(endpoint, true, demandCarriedReason)
 	verified := metav1.NewTime(now)
 	endpoint.Status.VerifiedAt = &verified
 	return s.Reconciler.Project.Status().Update(ctx, endpoint)
