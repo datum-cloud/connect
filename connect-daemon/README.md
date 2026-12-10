@@ -447,8 +447,10 @@ this device's public key.
    request has `create_gateway`; see "A project with no gateway" below.
 4. The Connector is created if it is missing, as on `up`, and a missing
    binding is created as `binding-…` (see `binding.Name`) with `gatewayRef`,
-   `connectorRef` and `networkRef`. A `--gateway` other than the one an
-   existing binding names is a conflict, and nothing is changed.
+   `connectorRef`, `networkRef` and, when the join could measure one,
+   `preferredLocation` (see "The nearest location" below). A `--gateway`
+   other than the one an existing binding names is a conflict, and nothing is
+   changed.
 5. The join waits up to 4 minutes for the binding's `Ready` condition at its
    current generation. A binding whose `Accepted` condition is `False` for
    any reason but `ConnectorNotReady` fails at once with that reason. When
@@ -491,6 +493,60 @@ the network has left the host, the answer is 200 with the reason in
 A client of this API must read that field; the status code alone does not
 say the binding was removed.
 
+### The nearest location
+
+One managed gateway runs in several Locations. A join asks to be served from
+the one with the shortest connection time from this device, so that traffic
+does not cross the world when a closer Location is ready.
+
+The daemon lists the project's `ConnectGatewayPlacement`s and keeps those of
+the chosen gateway (`spec.gatewayRef`) that are `Ready`, name a
+`spec.locationRef` and have a `status.hostname`. For each it times a TCP
+connect to `hostname:443`, three times, and keeps the least. It resolves the
+name first and times only the connect; it closes the connection at once and
+sends nothing else: no TLS, no HTTP, no credential. The Locations are probed
+in parallel, a connect is cut off after 1 second, and the whole measurement
+after 2 seconds, using what it has by then. The fastest Location wins; equal
+times go to the lower name. A Location the binding already prefers is kept
+when it is within the larger of 10 ms and 20% of the fastest, so small jitter
+does not move a device. With one ready Location there is nothing to compare
+and no probe is made.
+
+The result is the binding's `spec.preferredLocation`, the only field of an
+existing binding a join changes:
+
+- A new binding is created with it.
+- An existing binding is measured again at each join. When the result differs
+  from the binding's value it is set with a JSON merge patch
+  (`application/merge-patch+json`) of just that field, carrying the
+  `resourceVersion` it read as a lock. A 409 is read again and sent once
+  more. The patch changes the binding's generation, so the join waits for
+  `Ready` at the new generation, and the controller moves the binding only
+  once the new Location is ready to serve it. The attachment is rebuilt when
+  the binding's status changes.
+- A first join creates the gateway, so no Location is ready when the binding
+  is made. The wait for the binding measures once, when the gateway reports
+  `Ready`, and patches then.
+
+This is done when a device joins. Nothing measures in the background: a device
+that moves is served from the Location it was given until it joins again. The
+join does nothing new on the tunnel.
+
+Measuring never fails a join. With no ready Location, or when no connect
+succeeds, or when the placements cannot be listed, the binding is created
+without a preference, or left as it is, and the platform chooses. A control
+plane that does not know the field, a role that cannot update bindings, or a
+binding that was deleted answers the patch with a 403, 404 or 422: the join
+logs it and goes on with the binding as it is. A change to a binding needs
+`connectnetworkbindings.patch`, which the Connect admin role has.
+
+The Location a binding is served from is its `status.location`. The local API
+sends it as `gateway_location` next to `gateway_resource` in a network's status
+and join response and in the setup plan; it is left out (`null` in the plan)
+when the control plane reports none, and the plugin prints it after the
+gateway name. The join's log line carries the preference as
+`preferred_location`.
+
 ### A project with no gateway
 
 When the project has no managed gateway for the network and the device has no
@@ -530,9 +586,10 @@ spec:
 ```
 
 It runs in every Location that has a region, and needs one of them Ready.
-The platform serves each device from one of its ready locations, not
-necessarily the nearest. The join then carries on as above with the Connector
-and the binding. The field has no effect when a managed gateway or the
+The join then carries on as above with the Connector and the binding. The
+gateway has no ready Location yet, so the binding is created without a
+preference and the wait asks for the nearest one once the gateway is Ready
+(see "The nearest location"). The field has no effect when a managed gateway or the
 binding exists, and it never replaces a gateway chosen with `gateway`. The
 setup plan does not take it: a join makes the binding before the plan is
 read.
