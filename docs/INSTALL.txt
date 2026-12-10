@@ -9,6 +9,11 @@ preview over an existing production plugin or daemon without planning migration.
 Windows uses explicit privileged service setup; see docs/headless-preview.md
 in the matching source release for Windows requirements.
 
+On macOS and Linux the daemon in this archive is the Go daemon. It joins
+managed VPC networks (section 7) and nothing else: it does not share or
+dial services (sections 3 and 4), connect peer networks, or create a
+gateway. Windows still ships the Rust daemon with those features.
+
 Quick install on macOS or Linux
 -------------------------------
 Paste this into bash. It detects the operating system and CPU, installs the
@@ -248,9 +253,9 @@ section 8 and docs/headless-preview.md.
 
    A project administrator must install the Connect API/controller, configure
    compatible Connector and ConnectGateway classes, and create the VPC Network.
-   The Connect service supplies a Ready default ConnectGatewayClass. On the
-   first join, Connect selects the nearest Datum location and creates the
-   ConnectGateway automatically. Your account must be allowed to enroll a
+   The Go daemon joins through a managed ConnectGateway that serves the
+   Network and creates none; when several serve it, choose one with
+   `join NETWORK --gateway GATEWAY`. Your account must be allowed to enroll a
    Connector and create ConnectGateway and ConnectNetworkBinding resources.
    The instance must listen on the target port, and VPC firewall rules must
    allow the connection. This preview does not create the VPC Network for you.
@@ -275,9 +280,9 @@ section 8 and docs/headless-preview.md.
    the VPC firewall still controls access to workloads. This is private VPC
    access, not public HTTP ingress.
 
-   The local interface and routes are ephemeral. Run `datumctl connect join`
-   again after a daemon restart. To disconnect and remove this device's binding,
-   run:
+   The Go daemon attaches its joined networks again after a restart. To
+   disconnect, run the command below. It keeps this device's binding for the
+   next join; add --remove-binding to delete it as well:
 
      datumctl connect leave staging-vpc --project my-project
 

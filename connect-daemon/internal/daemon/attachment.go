@@ -34,9 +34,16 @@ const (
 	// keeps watching and comes back when the binding does.
 	phaseWithdrawn
 	// phaseSetupRequired: the helper holds no approval that covers the
-	// network. An administrator has to approve it.
+	// network's plan. An administrator has to approve it.
 	phaseSetupRequired
+	// phaseHelperUnavailable: nothing serves the helper's socket, or the
+	// helper is too old. An administrator has to install or upgrade it.
+	phaseHelperUnavailable
 )
+
+// blocked reports whether the phase waits for an administrator to set up
+// the helper.
+func (p phase) blocked() bool { return p == phaseSetupRequired || p == phaseHelperUnavailable }
 
 // Stages an attachment reports in last_error_stage.
 const (
@@ -96,9 +103,20 @@ type attachment struct {
 	first      chan struct{}
 	firstOnce  sync.Once
 	firstState snapshot
+	// retry cuts a wait between attempts short, after an administrator
+	// set up the helper.
+	retry chan struct{}
 
 	mu sync.Mutex
 	st snapshot
+}
+
+// wake makes a waiting attachment try again now.
+func (a *attachment) wake() {
+	select {
+	case a.retry <- struct{}{}:
+	default:
+	}
 }
 
 func (a *attachment) id() string { return a.project + "/" + a.network }
@@ -166,6 +184,10 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 			continue
 		}
 		a.update(func(s *snapshot) { s.plan = plan })
+		// A binding the daemon did not create, such as one an upgrade from
+		// the Rust daemon brought along, chose a gateway too: keep it for
+		// the next time the binding is created.
+		a.d.rememberGateway(a.project, a.network, plan.Gateway)
 
 		changed, attached, err := a.session(ctx, *plan, events)
 		a.update(func(s *snapshot) {
@@ -196,6 +218,10 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 			timer.Stop()
 			return
 		case <-timer.C:
+		case <-a.retry:
+			timer.Stop()
+			delay = a.d.backoff.Initial
+			continue
 		case ev := <-events:
 			timer.Stop()
 			plan = a.accept(ev)
@@ -231,11 +257,39 @@ func (a *attachment) fail(err error) {
 	switch {
 	case errors.Is(err, helper.ErrNotApproved):
 		next, stage = phaseSetupRequired, stageApproval
+	case errors.Is(err, helper.ErrUnreachable), errors.Is(err, helper.ErrVersion):
+		next, stage = phaseHelperUnavailable, stageHelper
 	case errors.Is(err, helper.ErrRefused), errors.Is(err, tunnel.ErrRouteNotAllowed):
 		stage = stageApply
+		// A refusal is the gateway's doing when the approval covers the
+		// plan, and the approval's when it does not: then an administrator
+		// has to widen it.
+		if !a.approvalCovers() {
+			next = phaseSetupRequired
+		}
 	}
 	a.update(func(s *snapshot) { s.phase, s.err, s.stage = next, err.Error(), stage })
 	a.outcome()
+}
+
+// approvalCovers reports whether the helper holds an approval that covers
+// the attachment's plan. It answers true when it cannot tell.
+func (a *attachment) approvalCovers() bool {
+	s := a.snapshot()
+	if s.plan == nil {
+		return true
+	}
+	want, err := approvalFor(a.iface, *s.plan, a.d.forwardNetworks, a.d.siteNetworks)
+	if err != nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	status, err := a.d.helper.Inspect(ctx)
+	if err != nil {
+		return true
+	}
+	return joinApproved(status, want, false)
 }
 
 // errHelperLost reports that the helper's connection ended under a running
@@ -261,7 +315,7 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 	defer a.d.release(plan.Authority, a.id())
 
 	openCtx, cancelOpen := context.WithTimeout(ctx, a.d.helperTimeout)
-	sess, err := a.d.helper.Open(openCtx, a.iface)
+	sess, err := a.d.helper.Open(openCtx, a.iface, openRequest(a.iface, plan, a.d.forwardNetworks, a.d.siteNetworks))
 	cancelOpen()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -473,6 +527,8 @@ func (a *attachment) status() localapi.Network {
 		n.State, n.Running = localapi.StateInactive, false
 	case phaseSetupRequired:
 		n.State = localapi.StateApprovalRequired
+	case phaseHelperUnavailable:
+		n.State = localapi.StateHelperUnavailable
 	}
 	if s.site != nil {
 		n.Site = s.site.status()

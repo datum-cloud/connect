@@ -242,8 +242,21 @@ func hostEnvironment(env []string) []string {
 	return result
 }
 
+// deviceNameHint is the name a device that has none is enrolled under,
+// derived from the hostname by deviceNameFromHostname.
 func deviceNameHint() string {
 	hostname, _ := os.Hostname()
+	return deviceNameFromHostname(hostname)
+}
+
+// deviceNameFromHostname turns a hostname into the name_hint sent to
+// either daemon: lowercase, a trailing ".local" dropped, every
+// character other than a-z and 0-9 replaced by "-", "-" trimmed from both
+// ends, cut to 63 characters, and "device" when nothing is left. It is a
+// pure function of the hostname, so a device enrolls under the same name
+// every time; a name another device's key already holds is refused, never
+// suffixed.
+func deviceNameFromHostname(hostname string) string {
 	hostname = strings.TrimSuffix(strings.ToLower(hostname), ".local")
 	var value strings.Builder
 	for _, c := range hostname {

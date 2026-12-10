@@ -84,8 +84,12 @@ func (s *Server) openSite(sess *session, req SiteRequest) (*siteSession, *Error)
 		s.log().Error("read approvals", "err", err)
 		return nil, errorf(CodeNotApproved, "the approvals cannot be read; an administrator must repair them")
 	}
-	current, ok := cfg.Lookup(name)
-	if !ok || !current.equal(sess.approval) {
+	// Site routing turns the host into a router, so only an exact approval
+	// of this network grants it, never the policy.
+	if sess.byPolicy {
+		return nil, errorf(CodeNotApproved, "site routing for %s needs an administrator's approval of the network itself; the policy never grants it", name)
+	}
+	if !s.current(cfg, sess) {
 		return nil, errorf(CodeNotApproved, "the approval for %s changed; open the network again", name)
 	}
 	approved := sess.approval.Site
@@ -133,6 +137,11 @@ func (s *Server) openSite(sess *session, req SiteRequest) (*siteSession, *Error)
 // in opened as it goes so closeSite removes exactly what exists.
 func (s *Server) createSite(opened *siteSession) error {
 	setup := opened.setup
+	// As for an attachment: the name must be free, or held by a leftover
+	// of this helper, before a filter that matches it goes in.
+	if err := s.Backend.Remove(setup.Link.Name); err != nil {
+		return fmt.Errorf("claim the interface name: %w", err)
+	}
 	if err := s.Backend.Nftables(setup.Ruleset); err != nil {
 		return fmt.Errorf("install the packet filter: %w", err)
 	}
@@ -303,7 +312,9 @@ func (s *Server) removeLeftoverSite(name string) {
 			stored = true
 		}
 	}
-	if err := s.Backend.Remove(name); err != nil {
+	if err := s.Backend.Remove(name); errors.Is(err, ErrInterfaceInUse) {
+		s.log().Info("a site interface of this name is in use by another user; leaving it", "interface", name)
+	} else if err != nil {
 		s.log().Warn("remove leftover site interface", "interface", name, "err", err)
 		s.restoreForwarding(record, stored)
 		return

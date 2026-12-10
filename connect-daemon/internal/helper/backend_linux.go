@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/vishvananda/netlink"
 
@@ -25,17 +26,56 @@ func NewKernelBackend(stateDir string) (Backend, error) {
 	if stateDir == "" {
 		return nil, errors.New("helper: the kernel backend needs a state directory")
 	}
-	return kernelBackend{stateDir: stateDir}, nil
+	namespace := stateNamespace(stateDir)
+	return kernelBackend{stateDir: stateDir, namespace: namespace, alias: interfaceAlias(namespace)}, nil
 }
 
 type kernelBackend struct {
 	stateDir string
+	// namespace is part of the name of every nftables table this backend
+	// loads, so helpers of different users never share a table.
+	namespace string
+	// alias marks every interface this backend creates as its own; see
+	// Leftovers.
+	alias string
+}
+
+// interfaceAlias is the alias the helper of a state namespace gives each
+// attachment interface it creates. Only root can set an alias.
+func interfaceAlias(namespace string) string {
+	return "datum-connect-network " + namespace
+}
+
+// Leftovers returns the TUN interfaces of the attachment naming whose alias
+// is this helper's. An interface of another user's helper has another
+// alias, and one of another program has none of this form.
+func (b kernelBackend) Leftovers() ([]string, error) {
+	links, err := netlink.LinkList()
+	if err != nil {
+		return nil, fmt.Errorf("helper: list interfaces: %w", err)
+	}
+	return markedInterfaces(links, b.alias), nil
+}
+
+// markedInterfaces returns the names of the links that are TUN interfaces
+// of the attachment naming with the alias.
+func markedInterfaces(links []netlink.Link, alias string) []string {
+	var names []string
+	for _, link := range links {
+		attrs := link.Attrs()
+		if isTUN(link) && attrs.Alias == alias && policyInterface.MatchString(attrs.Name) {
+			names = append(names, attrs.Name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 func (b kernelBackend) Create(name string, mtu int) (Interface, error) {
-	// A TUN interface of this name with no session behind it is left over
-	// from a helper that died while the daemon kept its descriptor. Delete
-	// it rather than attach to it.
+	// A TUN interface of this name that carries this helper's mark and has
+	// no session behind it is left over from a helper that died while the
+	// daemon kept its descriptor. Delete it rather than attach to it. An
+	// interface of another helper or another program fails the call.
 	if err := b.Remove(name); err != nil {
 		return nil, err
 	}
@@ -54,6 +94,13 @@ func (b kernelBackend) Create(name string, mtu int) (Interface, error) {
 	if err == nil {
 		err = harden(name)
 	}
+	if err == nil {
+		// The mark that lets a helper started after a crash find the
+		// interface when nothing else names it.
+		if err = netlink.LinkSetAlias(link, b.alias); err != nil {
+			err = fmt.Errorf("mark the interface: %w", err)
+		}
+	}
 	if err != nil {
 		dev.Close()
 		if link != nil {
@@ -61,10 +108,14 @@ func (b kernelBackend) Create(name string, mtu int) (Interface, error) {
 		}
 		return nil, fmt.Errorf("helper: create %s: %w", name, err)
 	}
-	return &kernelInterface{dev: dev, name: name, index: link.Attrs().Index}, nil
+	return &kernelInterface{dev: dev, name: name, index: link.Attrs().Index, alias: b.alias}, nil
 }
 
-func (kernelBackend) Remove(name string) error {
+// Remove deletes the interface only when this helper created it. Interface
+// names come from the project and network, not from the user, so two users
+// of one machine can hold the same name, and a name alone never shows whose
+// the interface is.
+func (b kernelBackend) Remove(name string) error {
 	link, err := netlink.LinkByName(name)
 	if errors.As(err, new(netlink.LinkNotFoundError)) {
 		return nil
@@ -72,8 +123,8 @@ func (kernelBackend) Remove(name string) error {
 	if err != nil {
 		return fmt.Errorf("helper: look up %s: %w", name, err)
 	}
-	if !isTUN(link) {
-		return fmt.Errorf("helper: %s exists and is not a TUN interface; refusing to touch it", name)
+	if err := ownedLink(link, b.alias); err != nil {
+		return err
 	}
 	if err := netlink.LinkDel(link); err != nil {
 		return fmt.Errorf("helper: delete leftover %s: %w", name, err)
@@ -97,10 +148,26 @@ func (kernelBackend) ClearDNS(ctx context.Context, name string) error {
 	return hostdns.Clear(ctx, name)
 }
 
+// ownedLink reports whether link is an interface the helper with the alias
+// created and may delete. Its error matches ErrInterfaceInUse when the
+// interface is a TUN interface that another helper or another program
+// holds.
+func ownedLink(link netlink.Link, alias string) error {
+	name := link.Attrs().Name
+	if !isTUN(link) {
+		return fmt.Errorf("helper: %s exists and is not a TUN interface; refusing to touch it", name)
+	}
+	if link.Attrs().Alias != alias {
+		return fmt.Errorf("helper: %s was not created by this helper; refusing to touch it: %w", name, ErrInterfaceInUse)
+	}
+	return nil
+}
+
 type kernelInterface struct {
 	dev   connect.Device
 	name  string
 	index int
+	alias string
 }
 
 func (i *kernelInterface) Name() string   { return i.name }
@@ -120,7 +187,7 @@ func (i *kernelInterface) Close() error {
 		return errors.Join(closeErr, fmt.Errorf("helper: look up %s: %w", i.name, err))
 	}
 	// The index could have been reused if the interface was already gone.
-	if link.Attrs().Name != i.name || !isTUN(link) {
+	if link.Attrs().Name != i.name || ownedLink(link, i.alias) != nil {
 		return closeErr
 	}
 	if err := netlink.LinkDel(link); err != nil && !errors.As(err, new(netlink.LinkNotFoundError)) {

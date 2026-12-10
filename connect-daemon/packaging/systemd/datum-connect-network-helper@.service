@@ -5,10 +5,15 @@
 #   systemctl enable --now datum-connect-network-helper@1000.service
 #
 # The helper runs as root with two capabilities and no network access of its
-# own. It holds no cloud credentials. It reads its approvals from
+# own. It holds no cloud credentials. It reads its approvals, and the
+# standing policy for networks without one, from
 # /var/lib/datum-connect-network-<uid>/networks.json, which an administrator
 # writes with "connect-network-helper approve -uid <uid>", and serves
 # connectd.sock in the same directory to that user alone.
+#
+# The datumctl connect plugin installs the helper under
+# /usr/libexec/datum-connect/<uid>/ by its SHA-256 and points the instance
+# at it with a drop-in that replaces ExecStart.
 
 [Unit]
 Description=Datum Connect network helper for user %i

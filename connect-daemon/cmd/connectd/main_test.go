@@ -24,3 +24,16 @@ func TestRunPicksTheMode(t *testing.T) {
 		}
 	}
 }
+
+// The plugin reads the release from --version, and refuses an executable
+// whose output does not start with the daemon's name.
+func TestVersion(t *testing.T) {
+	if got := versionLine(); got != "datum-connectd "+version {
+		t.Errorf("versionLine = %q", got)
+	}
+	for _, arg := range []string{"--version", "-version", "version"} {
+		if code := run([]string{arg}); code != 0 {
+			t.Errorf("%s: exit %d", arg, code)
+		}
+	}
+}

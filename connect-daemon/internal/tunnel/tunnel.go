@@ -60,8 +60,9 @@ type Config struct {
 	// Device is the TUN device packets are forwarded on. Run never closes
 	// it.
 	Device connect.Device
-	// Interface is the device's interface name. It is used in logs, and
-	// RunRoot creates the interface under it.
+	// Interface is the device's interface name. RunRoot creates the
+	// interface under it. Logger names it, not Run: the daemon's logger
+	// carries it already, and slog would repeat the key.
 	Interface string
 	// Host applies the networks the gateway assigns and clears them.
 	Host Host
@@ -118,7 +119,7 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 	}
 	host := checked{Host: cfg.Host, routes: cfg.AllowedRoutes}
-	return supervise(cancel, done, client.Events(), host, notify, log.With("interface", cfg.Interface))
+	return supervise(cancel, done, client.Events(), host, notify, log)
 }
 
 // RunRoot is Run for a process that holds CAP_NET_ADMIN itself: it creates

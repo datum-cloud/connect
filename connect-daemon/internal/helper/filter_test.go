@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"go.datum.net/connect-daemon/internal/site"
 )
 
 func TestAttachmentRulesetDropsEverythingUntilApplied(t *testing.T) {
@@ -149,5 +151,52 @@ func TestOutermost(t *testing.T) {
 		if got := outermost(tt.in); !slices.Equal(got, tt.want) {
 			t.Errorf("outermost(%v) = %v, want %v", tt.in, got, tt.want)
 		}
+	}
+}
+
+// The Linux backend loads every table under its helper's namespace, so two
+// users of one machine who join the same network never share a table.
+func TestNamespacedRuleset(t *testing.T) {
+	const name = "dc0123456789"
+	admit := admissionFor(testNetwork())
+	iface := site.Interface{
+		Name:    "ds0123456789",
+		Address: site.InterfaceAddress,
+		Peer:    site.InterfacePeer,
+		MTU:     1260,
+		Local:   prefixes("192.168.1.0/24"),
+	}
+	for _, ruleset := range []string{
+		attachmentRuleset(name, nil),
+		attachmentRuleset(name, &admit),
+		attachmentRemoval(name),
+		iface.Setup().Ruleset,
+		site.RulesetRemoval(iface.Name),
+	} {
+		got, err := namespacedRuleset(ruleset, "u1000")
+		if err != nil {
+			t.Fatalf("%q: %v", ruleset, err)
+		}
+		if want := strings.ReplaceAll(ruleset, "table inet datum_connect_", "table inet datum_connect_u1000_"); got != want {
+			t.Errorf("got:\n%s\nwant:\n%s", got, want)
+		}
+		if strings.Count(got, "datum_connect_u1000_") != strings.Count(ruleset, "datum_connect_") {
+			t.Errorf("a table kept its shared name:\n%s", got)
+		}
+		other, err := namespacedRuleset(ruleset, "u1001")
+		if err != nil || other == got {
+			t.Errorf("two users share the tables of %q: %v", ruleset, err)
+		}
+	}
+	for name, ruleset := range map[string]string{
+		"another table":         "table inet filter\ndelete table inet filter\n",
+		"another table deleted": "table inet datum_connect_dc0123456789\ndelete table inet filter\n",
+	} {
+		if got, err := namespacedRuleset(ruleset, "u1000"); err == nil {
+			t.Errorf("%s: loaded as %q", name, got)
+		}
+	}
+	if _, err := namespacedRuleset(attachmentRemoval(name), ""); err == nil {
+		t.Error("a ruleset without a namespace was accepted")
 	}
 }

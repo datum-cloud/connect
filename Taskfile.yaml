@@ -5,9 +5,13 @@ version: '3'
 vars:
   RUST_PROJECT: connect-lib
   GO_PROJECT: connect-plugin
+  DAEMON_PROJECT: connect-daemon
   PLUGIN_BINARY: datumctl-connect
   DAEMON_PACKAGE: datum-connect-daemon
   DAEMON_BINARY: datum-connectd
+  HELPER_BINARY: datum-connect-network-helper
+  # The Go daemon and helper, built under the names a release ships them as.
+  DAEMON_OUT: '{{.ROOT_DIR}}/dist/dev'
   PLUGIN_DIR: '{{.ROOT_DIR}}/bin'
   PLUGIN_INSTALL_DIR: '$HOME/.datumctl/plugins'
 
@@ -23,6 +27,7 @@ vars:
   RELEASE_FLAGS: --release
 
   E2E_SCRIPT: '{{.ROOT_DIR}}/scripts/daemon-e2e.py'
+  UPGRADE_E2E_SCRIPT: '{{.ROOT_DIR}}/scripts/go-daemon-upgrade-e2e.py'
 
 # ─── Tasks ──────────────────────────────────────────────────────────────────
 
@@ -38,9 +43,10 @@ tasks:
   # ════════════════════════════════════════════════════════════════════════
 
   build:
-    desc: "Build the Go plugin and Rust binary (debug)"
+    desc: "Build the Go plugin, the Go daemon and helper, and the Rust binary (debug)"
     cmds:
       - task: build:go
+      - task: build:daemon
       - task: build:rust
 
   build:go:
@@ -49,6 +55,14 @@ tasks:
       - go build {{.GO_BUILD_FLAGS}} -ldflags '{{.GO_LDFLAGS}}' -o {{.PLUGIN_BINARY}} .
     dir: '{{.ROOT_DIR}}/{{.GO_PROJECT}}'
 
+  build:daemon:
+    desc: "Build the Go daemon and network helper as datum-connectd and datum-connect-network-helper"
+    cmds:
+      - mkdir -p {{.DAEMON_OUT}}
+      - CGO_ENABLED=0 go build {{.GO_BUILD_FLAGS}} -ldflags '{{.GO_LDFLAGS}}' -o {{.DAEMON_OUT}}/{{.DAEMON_BINARY}} ./cmd/connectd
+      - CGO_ENABLED=0 go build {{.GO_BUILD_FLAGS}} -ldflags '{{.GO_LDFLAGS}}' -o {{.DAEMON_OUT}}/{{.HELPER_BINARY}} ./cmd/connect-network-helper
+    dir: '{{.ROOT_DIR}}/{{.DAEMON_PROJECT}}'
+
   build:rust:
     desc: "Build the Rust binary (debug)"
     cmds:
@@ -56,9 +70,10 @@ tasks:
     dir: '{{.ROOT_DIR}}/{{.RUST_PROJECT}}'
 
   build:release:
-    desc: "Build the Go plugin and Rust binary (release)"
+    desc: "Build the Go plugin, the Go daemon and helper, and the Rust binary (release)"
     cmds:
       - task: build:go
+      - task: build:daemon
       - task: build:rust:release
 
   build:rust:release:
@@ -72,15 +87,28 @@ tasks:
   # ════════════════════════════════════════════════════════════════════════
 
   install:
-    desc: "Build and install both binaries to the managed plugins directory"
+    desc: "Build and install the plugin and the Go daemon and helper to the managed plugins directory"
     cmds:
-      - task: build
+      - task: build:go
+      - task: build:daemon
       - task: install:go
       - task: install:daemon
 
   install:daemon:
-    desc: "Install the persistent daemon alongside the plugin"
+    desc: "Install the Go daemon and helper alongside the plugin, as a macOS or Linux release does"
     cmds:
+      - mkdir -p {{.PLUGIN_INSTALL_DIR}}
+      - cp {{.DAEMON_OUT}}/{{.DAEMON_BINARY}} {{.PLUGIN_INSTALL_DIR}}/{{.DAEMON_BINARY}}.new
+      - chmod 755 {{.PLUGIN_INSTALL_DIR}}/{{.DAEMON_BINARY}}.new
+      - mv {{.PLUGIN_INSTALL_DIR}}/{{.DAEMON_BINARY}}.new {{.PLUGIN_INSTALL_DIR}}/{{.DAEMON_BINARY}}
+      - cp {{.DAEMON_OUT}}/{{.HELPER_BINARY}} {{.PLUGIN_INSTALL_DIR}}/{{.HELPER_BINARY}}.new
+      - chmod 755 {{.PLUGIN_INSTALL_DIR}}/{{.HELPER_BINARY}}.new
+      - mv {{.PLUGIN_INSTALL_DIR}}/{{.HELPER_BINARY}}.new {{.PLUGIN_INSTALL_DIR}}/{{.HELPER_BINARY}}
+
+  install:daemon:rust:
+    desc: "Install the Rust daemon alongside the plugin instead, as a Windows release does"
+    cmds:
+      - task: build:rust
       - mkdir -p {{.PLUGIN_INSTALL_DIR}}
       - cp {{.CARGO_TARGET_DIR}}/debug/{{.DAEMON_BINARY}} {{.PLUGIN_INSTALL_DIR}}/{{.DAEMON_BINARY}}.new
       - chmod 755 {{.PLUGIN_INSTALL_DIR}}/{{.DAEMON_BINARY}}.new
@@ -95,25 +123,23 @@ tasks:
       - chmod +x {{.PLUGIN_INSTALL_DIR}}/{{.PLUGIN_BINARY}}
 
   install:release:
-    desc: "Build (release) and install both binaries"
+    desc: "Build and install the plugin and the Go daemon and helper as a release ships them"
     dir: '{{.ROOT_DIR}}/{{.GO_PROJECT}}'
     cmds:
-      - task: build:release
-      - mkdir -p {{.PLUGIN_INSTALL_DIR}}
-      - cp {{.PLUGIN_BINARY}} {{.PLUGIN_INSTALL_DIR}}/{{.PLUGIN_BINARY}}.new && mv {{.PLUGIN_INSTALL_DIR}}/{{.PLUGIN_BINARY}}.new {{.PLUGIN_INSTALL_DIR}}/{{.PLUGIN_BINARY}}
-      - chmod +x {{.PLUGIN_INSTALL_DIR}}/{{.PLUGIN_BINARY}}
-      - cp {{.CARGO_TARGET_DIR}}/release/{{.DAEMON_BINARY}} {{.PLUGIN_INSTALL_DIR}}/{{.DAEMON_BINARY}}.new
-      - chmod 755 {{.PLUGIN_INSTALL_DIR}}/{{.DAEMON_BINARY}}.new
-      - mv {{.PLUGIN_INSTALL_DIR}}/{{.DAEMON_BINARY}}.new {{.PLUGIN_INSTALL_DIR}}/{{.DAEMON_BINARY}}
+      - task: build:go
+      - task: build:daemon
+      - task: install:go
+      - task: install:daemon
 
   # ════════════════════════════════════════════════════════════════════════
   #  Test
   # ════════════════════════════════════════════════════════════════════════
 
   test:
-    desc: "Run all tests (Go tests + Rust unit tests)"
+    desc: "Run all tests (plugin, Go daemon and Rust unit tests)"
     cmds:
       - task: test:go
+      - task: test:daemon
       - task: test:rust
 
   test:go:
@@ -121,6 +147,13 @@ tasks:
     cmds:
       - go test ./... -count=1 -timeout 60s
     dir: '{{.ROOT_DIR}}/{{.GO_PROJECT}}'
+
+  test:daemon:
+    desc: "Run the Go daemon's unit tests with the race detector"
+    cmds:
+      - go vet ./...
+      - go test -race -count=1 -timeout 5m ./...
+    dir: '{{.ROOT_DIR}}/{{.DAEMON_PROJECT}}'
 
   test:rust:
     desc: "Run Rust unit tests"
@@ -136,6 +169,12 @@ tasks:
         silent: false
       - cmd: 'python3 {{.E2E_SCRIPT}} --daemon {{.CARGO_TARGET_DIR}}/debug/{{.DAEMON_BINARY}} --plugin {{.ROOT_DIR}}/{{.GO_PROJECT}}/{{.PLUGIN_BINARY}} --oidc'
         silent: false
+
+  test:e2e:daemon:
+    desc: "Check the Go daemon takes over a Rust daemon's state directory (no control plane)"
+    cmds:
+      - task: build:daemon
+      - python3 {{.UPGRADE_E2E_SCRIPT}} --daemon {{.DAEMON_OUT}}/{{.DAEMON_BINARY}}
 
   test:masque-interop:
     desc: "Run an independent masque-go client through standard H3 and the real Connect UDP transport"
@@ -156,13 +195,14 @@ tasks:
     desc: "Remove all build artifacts"
     cmds:
       - rm -f {{.ROOT_DIR}}/{{.GO_PROJECT}}/{{.PLUGIN_BINARY}}
+      - rm -rf {{.DAEMON_OUT}}
       - rm -rf {{.ROOT_DIR}}/{{.RUST_PROJECT}}/target
 
   clean:all:
     desc: "Remove build artifacts, installed binaries, and tmp files"
     cmds:
       - task: clean
-      - rm -f $HOME/.datumctl/plugins/{{.PLUGIN_BINARY}} $HOME/.datumctl/plugins/{{.DAEMON_BINARY}}
+      - rm -f $HOME/.datumctl/plugins/{{.PLUGIN_BINARY}} $HOME/.datumctl/plugins/{{.DAEMON_BINARY}} $HOME/.datumctl/plugins/{{.HELPER_BINARY}}
       - rm -rf {{.ROOT_DIR}}/tmp
 
   # ════════════════════════════════════════════════════════════════════════

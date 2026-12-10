@@ -39,12 +39,25 @@ const (
 	CodeCredentialsRequired = "credentials_required"
 	// CodeNetworkNotFound points the user at `datumctl get networks`.
 	CodeNetworkNotFound = "network_not_found"
+	// CodeQuotaExceeded reports that project quota refused to create the
+	// Connector or a binding. The Rust daemon backs off on it.
+	CodeQuotaExceeded = "quota_exceeded"
 	// CodeNetworkNotConfigured is the code of a setup request for a network
 	// the daemon has no plan for.
 	CodeNetworkNotConfigured = "network_not_configured"
 	// CodeNotSupported is the code of an endpoint this daemon does not
 	// implement. The Rust daemon has no such code.
 	CodeNotSupported = "not_supported"
+	// CodeGatewayRequired is the code of a join that more than one managed
+	// gateway could serve: the message names them and the --gateway flag
+	// that chooses one. The Rust daemon has no such code.
+	CodeGatewayRequired = "gateway_required"
+	// CodeGatewayNotFound is the code of a join whose chosen gateway cannot
+	// serve the network. The message names the ones that can.
+	CodeGatewayNotFound = "gateway_not_found"
+	// CodeGatewayConflict: the network's binding attaches through another
+	// gateway than the one asked for. Removing the binding frees the choice.
+	CodeGatewayConflict = "gateway_conflict"
 )
 
 // States a network reports in its "state" field. The plugin words its status
@@ -54,6 +67,9 @@ const (
 	StateInactive         = "inactive"
 	StateReconnecting     = "reconnecting"
 	StateApprovalRequired = "approval_required"
+	// StateHelperUnavailable: the network helper is not running or is too
+	// old for this daemon. An administrator has to install or upgrade it.
+	StateHelperUnavailable = "helper_unavailable"
 )
 
 // Actions a setup plan reports in "approval_action". The plugin picks its
@@ -82,20 +98,43 @@ type Backend interface {
 	// Status reports a project's state. A project the daemon does not know
 	// has the zero ProjectStatus.
 	Status(ctx context.Context, project string) (ProjectStatus, error)
-	// Up connects the device to a project and restores its attachments.
+	// Up enrolls the device in a project, creating its Connector when it is
+	// new, connects it and restores its attachments.
 	Up(ctx context.Context, request UpRequest) (ProjectStatus, error)
 	// Down disconnects the project and keeps its saved intent.
 	Down(ctx context.Context, project string) (ProjectStatus, error)
 	// Setup returns what joining the network installs on the host and what
-	// the privileged helper still has to be told to approve. It changes
-	// nothing.
-	Setup(ctx context.Context, project, network string) (SetupPlan, error)
-	// Join attaches the device to the network. When the helper has not
-	// approved the attachment, it returns SetupRequired. Interactive is true
-	// when the caller can walk an administrator through an approval.
-	Join(ctx context.Context, project, network string, interactive bool) (Network, error)
-	// Leave detaches the device and clears the saved intent to attach.
-	Leave(ctx context.Context, project, network string) (LeaveResult, error)
+	// the privileged helper still has to be told to approve. Like Join it
+	// creates the network's binding when there is none; it changes nothing
+	// on the host.
+	// Gateway is the ConnectGateway a binding the call creates attaches
+	// through, or empty to use the one saved or the only one.
+	Setup(ctx context.Context, project, network, gateway string) (SetupPlan, error)
+	// Join creates the network's binding when there is none, waits until it
+	// is Ready and attaches the device to the network. When the helper has
+	// not approved the attachment, it returns SetupRequired.
+	Join(ctx context.Context, project, network string, options JoinOptions) (Network, error)
+	// Leave detaches the device and clears the saved intent to attach. It
+	// leaves the network's binding in place unless RemoveBinding is set.
+	Leave(ctx context.Context, project, network string, options LeaveOptions) (LeaveResult, error)
+}
+
+// JoinOptions are the choices of a join besides the network.
+type JoinOptions struct {
+	// Interactive is true when the caller can walk an administrator through
+	// an approval.
+	Interactive bool
+	// Gateway is the ConnectGateway to attach through when the join creates
+	// the network's binding, or empty to use the one saved for the network
+	// or the project's only managed gateway for it.
+	Gateway string
+}
+
+// LeaveOptions are the choices of a leave besides the network.
+type LeaveOptions struct {
+	// RemoveBinding also deletes the device's ConnectNetworkBinding for the
+	// network. Without it the binding stays, and a later join reuses it.
+	RemoveBinding bool
 }
 
 // Error is a failure with a place in the wire contract.

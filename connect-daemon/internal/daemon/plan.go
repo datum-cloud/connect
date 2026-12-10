@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strings"
 
 	"go.datum.net/connect-daemon/internal/binding"
 	"go.datum.net/connect-daemon/internal/helper"
@@ -153,18 +154,88 @@ func peerSentinel(plan binding.Plan) netip.Prefix {
 	return netip.Prefix{}
 }
 
-// rustManagedPolicy is ManagedPolicy::managed_vpc_default of the Rust helper
-// (connect-lib/ip-adapter/src/helper.rs). The plugin refuses a managed plan
-// without a policy, so the plan carries it, but the Go helper does not read
-// it: it works from exact approvals.
-func rustManagedPolicy() localapi.ManagedPolicy {
-	ula := []netip.Prefix{netip.MustParsePrefix("fc00::/7")}
-	return localapi.ManagedPolicy{
-		ClientOnly: true, AddressRanges: ula, RouteRanges: ula,
-		MinimumRoutePrefix: 16, MinimumMTU: 1280, MaximumMTU: 1500,
-		InterfacePrefix: "dc", InterfaceBehavior: "ephemeral_exclusive",
-		MaximumActiveAttachments: 8, MaximumRoutesPerAttachment: 32, DenyConnectRouteOverlap: true,
+// heldFor returns the approval the helper would open the network under,
+// deciding as the helper does (helper.Config.Grant): an exact approval that
+// covers want, else the administrator's policy, else any exact approval of
+// the interface. byPolicy says the policy granted it. ok is false when
+// nothing would.
+func heldFor(status helper.Status, want helper.Approval) (held helper.Approval, byPolicy, ok bool) {
+	cfg := helper.Config{Version: helper.ConfigVersion, AllowedUID: status.AllowedUID, Networks: status.Networks, Policy: status.Policy}
+	held, byPolicy, _, err := cfg.Grant(want.Interface, &want)
+	return held, byPolicy, err == nil
+}
+
+// joinApproved reports whether the helper holds what a join of want needs:
+// an approval, exact or by policy, of the address, routes and MTU. A caller
+// that can walk an administrator through an approval also needs the
+// approved DNS and site routing to be the plan's; the policy never grants
+// site routing.
+func joinApproved(status helper.Status, want helper.Approval, interactive bool) bool {
+	held, _, ok := heldFor(status, want)
+	if !ok || len(approvalGap(held, want)) > 0 {
+		return false
 	}
+	return !interactive || (sameDNS(held, want) && siteCovered(held, want))
+}
+
+// openRequest is the network an attachment asks the helper to open: the
+// plan's approval, for the administrator's policy to grant when no exact
+// approval covers it. Nil, when the plan cannot be approved at all, opens
+// by the interface name alone.
+func openRequest(iface string, plan binding.Plan, local, permitted []netip.Prefix) *helper.Approval {
+	want, err := approvalFor(iface, plan, local, permitted)
+	if err != nil {
+		return nil
+	}
+	return &want
+}
+
+// proposedPolicy is the policy the plan asks an administrator for when the
+// helper holds none: helper.DefaultPolicy, with the network's private DNS
+// domains.
+func proposedPolicy(want helper.Approval) helper.Policy {
+	var domains []string
+	if want.DNS != nil {
+		domains = want.DNS.Domains
+	}
+	return helper.DefaultPolicy(domains)
+}
+
+// managedPolicy shows a policy in the Rust helper's ManagedPolicy shape,
+// which the plugin displays and checks.
+func managedPolicy(p helper.Policy) localapi.ManagedPolicy {
+	return localapi.ManagedPolicy{
+		ClientOnly:                 true,
+		AddressRanges:              slices.Clone(p.AddressRanges),
+		RouteRanges:                slices.Clone(p.RouteRanges),
+		MinimumRoutePrefix:         uint8(p.MinRouteBits),
+		MinimumMTU:                 uint16(p.MinMTU),
+		MaximumMTU:                 uint16(p.MaxMTU),
+		InterfacePrefix:            "dc",
+		InterfaceBehavior:          "ephemeral_exclusive",
+		MaximumActiveAttachments:   uint8(p.MaxActive),
+		MaximumRoutesPerAttachment: uint8(p.MaxRoutes),
+		DenyConnectRouteOverlap:    true,
+	}
+}
+
+// helperDocument is what the plan asks the administrator to approve, as
+// `connect-network-helper approve` reads it: the proposed policy when the
+// helper holds none, and the network itself when the policy, held or
+// proposed, does not grant all of it. Site routing and private DNS outside
+// the policy's domains are such cases.
+func helperDocument(uid uint32, want helper.Approval, status helper.Status, inspectErr error) (helper.Config, helper.Policy) {
+	doc := helper.Config{Version: helper.ConfigVersion, AllowedUID: uid, Networks: []helper.Approval{}}
+	policy := proposedPolicy(want)
+	if inspectErr == nil && status.Policy != nil {
+		policy = *status.Policy
+	} else {
+		doc.Policy = &policy
+	}
+	if _, withheld, err := policy.Grant(want); err != nil || withheld != "" || want.Site != nil {
+		doc.Networks = append(doc.Networks, want)
+	}
+	return doc, policy
 }
 
 // setupPlan builds the plan of a setup request from the binding's plan and
@@ -175,7 +246,8 @@ func setupPlan(iface string, plan binding.Plan, local, permitted []netip.Prefix,
 		return localapi.SetupPlan{}, localapi.NewError(http.StatusBadRequest, "",
 			fmt.Sprintf("Network %s cannot be approved for the network helper: %v", plan.Network, err))
 	}
-	document, err := json.Marshal(helper.Config{Version: helper.ConfigVersion, AllowedUID: uid, Networks: []helper.Approval{want}})
+	doc, policy := helperDocument(uid, want, status, inspectErr)
+	document, err := json.Marshal(doc)
 	if err != nil {
 		return localapi.SetupPlan{}, fmt.Errorf("daemon: encode the helper approval: %w", err)
 	}
@@ -190,7 +262,7 @@ func setupPlan(iface string, plan binding.Plan, local, permitted []netip.Prefix,
 			Routes:          slices.Clone(plan.AllowedRoutes),
 		},
 		HelperSocket:   socket,
-		HelperConfig:   localapi.HelperConfig{AllowedUID: uid, ManagedPolicy: rustManagedPolicy()},
+		HelperConfig:   localapi.HelperConfig{AllowedUID: uid, ManagedPolicy: managedPolicy(policy)},
 		HelperApproval: document,
 	}
 	// The plugin shows a site approval only with networks on both sides,
@@ -206,7 +278,8 @@ func setupPlan(iface string, plan binding.Plan, local, permitted []netip.Prefix,
 			AdvertiseRoutes: slices.Clone(s.LocalNetworks),
 		}
 	}
-	held, ok := lookupApproval(status, iface)
+	held, _, ok := heldFor(status, want)
+	_, exact := lookupApproval(status, iface)
 	switch {
 	case errors.Is(inspectErr, helper.ErrVersion):
 		result.ApprovalAction = localapi.ActionUpgrade
@@ -223,8 +296,15 @@ func setupPlan(iface string, plan binding.Plan, local, permitted []netip.Prefix,
 			changes = append(changes, "site routing")
 		}
 		result.ApprovalAction = localapi.ActionUnchanged
-		if len(changes) > 0 {
+		switch {
+		case len(changes) == 0:
+		case exact:
 			result.ApprovalAction = localapi.ActionReplace
+			result.ApprovalChanges = changes
+		default:
+			// The policy covers the network but not all of it, and the
+			// helper holds no approval of the network to replace.
+			result.ApprovalAction = localapi.ActionAdd
 			result.ApprovalChanges = changes
 		}
 	}
@@ -238,12 +318,12 @@ func resolveError(project, network, connector string, err error) error {
 	var ambiguous *binding.AmbiguousGatewayError
 	switch {
 	case errors.As(err, &ambiguous):
-		return localapi.NewError(http.StatusNotFound, localapi.CodeNetworkNotFound,
-			fmt.Sprintf("Connector %s has no ConnectNetworkBinding for network %s, and this daemon does not create one. %v", connector, network, err))
+		return localapi.NewError(http.StatusConflict, localapi.CodeGatewayRequired, strings.TrimPrefix(ambiguous.Error(), "binding: "))
 	case errors.Is(err, binding.ErrBindingNotFound):
+		// The binding was made Ready a moment ago, so it was deleted since.
 		return localapi.NewError(http.StatusNotFound, localapi.CodeNetworkNotFound,
-			fmt.Sprintf("Connector %s has no ConnectNetworkBinding for network %s in project %s. This daemon does not create bindings: the ConnectNetworkBinding %s, with connectorRef %s and networkRef %s, must exist before the join.",
-				connector, network, project, binding.Name(network, connector), connector, network))
+			fmt.Sprintf("Connector %s has no ConnectNetworkBinding %s for network %s in project %s any more; it was deleted during the join. Join again to create it.",
+				connector, binding.Name(network, connector), network, project))
 	case errors.As(err, &notReady), errors.Is(err, binding.ErrNotOwned),
 		errors.Is(err, binding.ErrUnsupported), errors.Is(err, binding.ErrInvalidStatus):
 		return localapi.NewError(http.StatusConflict, "", err.Error())
@@ -252,4 +332,80 @@ func resolveError(project, network, connector string, err error) error {
 			"The Datum API refused the saved datumctl login session. Run `datumctl login`, then `datumctl connect up`.")
 	}
 	return localapi.NewError(http.StatusBadGateway, "", fmt.Sprintf("Could not read the network's binding from the Datum API: %v", err))
+}
+
+// upError turns a failure to enroll or re-read the device's Connector into
+// the API error the plugin shows. The texts of a name conflict are the Rust
+// daemon's.
+func upError(project, connector string, enrolled bool, err error) error {
+	var owned *binding.OwnershipError
+	switch {
+	case errors.As(err, &owned) && !enrolled:
+		return localapi.NewError(http.StatusConflict, "",
+			fmt.Sprintf("Device name %s is already owned by another Connector. Nothing was adopted. Choose a different name with datumctl connect up --name YOUR-DEVICE --project %s.", connector, project))
+	case errors.As(err, &owned):
+		return localapi.NewError(http.StatusConflict, "", "persisted Connector identity no longer matches the control plane")
+	case errors.Is(err, binding.ErrConnectorNotFound):
+		return localapi.NewError(http.StatusBadGateway, "",
+			fmt.Sprintf("Connector %s of this device no longer exists in project %s. Deleting a Connector revokes the device, so it is not created again.", connector, project))
+	}
+	return controlError(project, "", connector, err)
+}
+
+// controlError turns a failure to create or delete the device's objects into
+// the API error the plugin shows. The status codes are the Rust daemon's
+// (cloud_error in connect-lib/daemon/src/runtime.rs): 403 quota_exceeded for
+// a quota denial, 404 network_not_found for a missing Network, 409 for an
+// object that is not this device's, 501 for a project that cannot serve the
+// request as it is set up, and 502 for any other refusal or failure. Unlike
+// the Rust daemon's 501, a network that several managed gateways could serve
+// is 409 gateway_required, and a chosen gateway that cannot serve it 400
+// gateway_not_found: the user can resolve both with --gateway.
+func controlError(project, network, connector string, err error) error {
+	var (
+		quota       *binding.QuotaError
+		owned       *binding.OwnershipError
+		unavailable *binding.UnavailableError
+		ambiguous   *binding.AmbiguousGatewayError
+		missing     *binding.GatewayNotFoundError
+		conflict    *binding.GatewayConflictError
+		duplicate   *binding.DuplicateBindingError
+		invalid     *binding.ValidationError
+		api         *binding.APIError
+	)
+	switch {
+	case errors.As(err, &quota):
+		return localapi.NewError(http.StatusForbidden, localapi.CodeQuotaExceeded, quota.Error())
+	case errors.Is(err, binding.ErrNetworkNotFound):
+		return localapi.NewError(http.StatusNotFound, localapi.CodeNetworkNotFound,
+			fmt.Sprintf("Network %q was not found in this project.", network))
+	case errors.As(err, &owned):
+		return localapi.NewError(http.StatusConflict, "", strings.TrimPrefix(owned.Error(), "binding: "))
+	case errors.As(err, &ambiguous):
+		// The user chooses: a conflict the plugin shows with the flag that
+		// resolves it, not a limit of the daemon.
+		return localapi.NewError(http.StatusConflict, localapi.CodeGatewayRequired, strings.TrimPrefix(ambiguous.Error(), "binding: "))
+	case errors.As(err, &missing):
+		return localapi.NewError(http.StatusBadRequest, localapi.CodeGatewayNotFound, strings.TrimPrefix(missing.Error(), "binding: "))
+	case errors.As(err, &conflict):
+		return localapi.NewError(http.StatusConflict, localapi.CodeGatewayConflict, strings.TrimPrefix(conflict.Error(), "binding: "))
+	case errors.As(err, &duplicate):
+		return localapi.NewError(http.StatusConflict, "", strings.TrimPrefix(duplicate.Error(), "binding: "))
+	case errors.As(err, &unavailable):
+		return localapi.NewError(http.StatusNotImplemented, "", unavailable.Message)
+	case errors.Is(err, binding.ErrBindingChanged):
+		return localapi.NewError(http.StatusBadGateway, "",
+			fmt.Sprintf("The ConnectNetworkBinding %s changed while it was being deleted, so it was not deleted. Run leave again.", binding.Name(network, connector)))
+	case errors.As(err, &invalid):
+		return localapi.NewError(http.StatusBadGateway, "", invalid.Error())
+	case errors.As(err, &api) && api.Status == http.StatusUnauthorized:
+		return localapi.NewError(http.StatusForbidden, localapi.CodeCredentialsRequired,
+			"The Datum API refused the saved datumctl login session. Run `datumctl login`, then `datumctl connect up`.")
+	case errors.As(err, &api) && api.Status == http.StatusForbidden:
+		return localapi.NewError(http.StatusBadGateway, "",
+			fmt.Sprintf("The Datum API denied the request for %s (HTTP 403): the datumctl login session lacks permission for it in project %s.", api.Resource, project))
+	case errors.As(err, &api):
+		return localapi.NewError(http.StatusBadGateway, "", fmt.Sprintf("control plane rejected the request for %s (HTTP %d)", api.Resource, api.Status))
+	}
+	return localapi.NewError(http.StatusBadGateway, "", fmt.Sprintf("Could not update the project's control plane: %v", err))
 }

@@ -6,8 +6,10 @@
 // The two talk over a unix socket. The helper serves one local user, whom it
 // identifies by the socket's peer credentials, and only inside what a
 // root-owned approval file allows: a named interface, the prefixes an
-// address may come from, the prefixes a route may fall in, and an MTU limit.
-// Nothing the daemon sends can widen an approval, and no request writes one.
+// address may come from, the prefixes a route may fall in, and an MTU limit,
+// or a standing policy that bounds the same things for any network that
+// fits it. Nothing the daemon sends can widen an approval or the policy,
+// and no request writes either.
 //
 // A session is one connection. The daemon opens an approved network, and the
 // helper creates the TUN interface and passes its file descriptor back with
@@ -39,8 +41,10 @@ import (
 // Version 2 added Response.Warning and the DNS member of the approvals an
 // inspect returns. Version 3 added OpOpenSite with Request.Site and
 // Response.Site, the Site member of approvals and ActiveSession.Site.
-// Messages are decoded strictly, so an older peer could not read them.
-const Version = 3
+// Version 4 added Request.Approval to OpOpen, the network a policy may
+// grant, with Status.Policy and ActiveSession.Policy. Messages are decoded
+// strictly, so an older peer could not read them.
+const Version = 4
 
 // MaxFrame is the largest message body either side accepts, in bytes.
 const MaxFrame = 256 << 10
@@ -65,10 +69,16 @@ const (
 
 // Request is a message from the daemon. Interface is set for OpOpen only,
 // Network for OpApply only and Site for OpOpenSite only.
+//
+// Approval may accompany OpOpen: the narrowest approval of the network the
+// daemon means to attach, for the administrator's policy to grant when no
+// exact approval covers it. It names the same interface. It never widens
+// an exact approval, and the policy grants no more of it than it covers.
 type Request struct {
 	Version   int          `json:"version"`
 	Op        Op           `json:"op"`
 	Interface string       `json:"interface,omitempty"`
+	Approval  *Approval    `json:"approval,omitempty"`
 	Network   *Network     `json:"network,omitempty"`
 	Site      *SiteRequest `json:"site,omitempty"`
 }
@@ -103,20 +113,24 @@ type SessionInfo struct {
 	MTU       int    `json:"mtu"`
 }
 
-// Status is what the helper holds: the approvals on disk and the sessions
-// that are open.
+// Status is what the helper holds: the approvals and policy on disk and
+// the sessions that are open.
 type Status struct {
 	AllowedUID uint32          `json:"allowed_uid"`
 	Networks   []Approval      `json:"networks"`
+	Policy     *Policy         `json:"policy,omitempty"`
 	Active     []ActiveSession `json:"active"`
 }
 
 // ActiveSession is one open session. Network is nil until one is applied,
-// and Site is empty unless the session opened its site interface.
+// Site is empty unless the session opened its site interface, and Policy is
+// set when the administrator's policy granted the session rather than an
+// exact approval.
 type ActiveSession struct {
 	Interface string   `json:"interface"`
 	Network   *Network `json:"network,omitempty"`
 	Site      string   `json:"site,omitempty"`
+	Policy    bool     `json:"policy,omitempty"`
 }
 
 // Network is connect.Network on the wire.
@@ -141,13 +155,14 @@ const (
 	CodeInvalid = "invalid_request"
 	// CodeVersion means the two sides speak different protocol versions.
 	CodeVersion = "version_mismatch"
-	// CodeNotApproved means no approval names the requested interface, or
-	// the approval changed while the session was open.
+	// CodeNotApproved means no approval names the requested interface and
+	// the policy does not grant it, or the approval changed while the
+	// session was open.
 	CodeNotApproved = "not_approved"
 	// CodeRefused means the network is outside what the approval allows.
 	CodeRefused = "refused"
 	// CodeBusy means another session holds the interface or an overlapping
-	// route.
+	// route, or the policy's limit of networks at once is reached.
 	CodeBusy = "busy"
 	// CodeFailed means the kernel refused the change.
 	CodeFailed = "failed"
@@ -190,19 +205,22 @@ func (r Request) check() *Error {
 	}
 	switch r.Op {
 	case OpInspect, OpClear:
-		if r.Interface != "" || r.Network != nil || r.Site != nil {
+		if r.Interface != "" || r.Approval != nil || r.Network != nil || r.Site != nil {
 			return errorf(CodeInvalid, "%s takes no arguments", r.Op)
 		}
 	case OpOpen:
 		if r.Interface == "" || r.Network != nil || r.Site != nil {
-			return errorf(CodeInvalid, "open takes an interface and nothing else")
+			return errorf(CodeInvalid, "open takes an interface, optionally the network's approval, and nothing else")
+		}
+		if r.Approval != nil && r.Approval.Interface != r.Interface {
+			return errorf(CodeInvalid, "open names one interface and asks for another")
 		}
 	case OpApply:
-		if r.Interface != "" || r.Network == nil || r.Site != nil {
+		if r.Interface != "" || r.Approval != nil || r.Network == nil || r.Site != nil {
 			return errorf(CodeInvalid, "apply takes a network and nothing else")
 		}
 	case OpOpenSite:
-		if r.Interface != "" || r.Network != nil || r.Site == nil {
+		if r.Interface != "" || r.Approval != nil || r.Network != nil || r.Site == nil {
 			return errorf(CodeInvalid, "open_site takes the site's networks and nothing else")
 		}
 	default:

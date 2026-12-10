@@ -3,8 +3,8 @@
 `connectd` is the Datum Connect daemon written in Go on the
 [connect-go](https://github.com/datum-cloud/connect-go) SDK. It is the
 replacement for the Rust daemon in `connect-lib`. Today it covers one path:
-joining project networks through managed gateways on Linux, optionally as a
-site router for the LAN behind the machine.
+joining project networks through managed gateways on Linux and macOS, and
+on Linux optionally as a site router for the LAN behind the machine.
 
 ## What exists
 
@@ -18,8 +18,12 @@ never runs as root.
   and the join setup plan
 - holds the Connector's device key and signs a key token (`dck1.…`) for every
   connection attempt
+- creates the device's `Connector` on `up` and a network's
+  `ConnectNetworkBinding` on `join`, and deletes the binding on
+  `leave --remove-binding`,
+  with the user's `datumctl` login session
 - reads each network's `ConnectNetworkBinding` from the Datum API with the
-  user's `datumctl` login session, and re-reads it every 30 seconds
+  same session, and re-reads it every 30 seconds
 - keeps one CONNECT-IP tunnel per joined network up, over HTTP/3 with a
   fallback to HTTP/2
 - remembers the project and the joined networks, and attaches them again
@@ -33,8 +37,111 @@ creates the IPv4 interface a site router needs. It does only what a
 root-owned approval file allows, and it holds no key and no cloud
 credential.
 
-The daemon reads the control plane and never writes to it. It does not
-create a Connector, a gateway or a binding, and `leave` does not delete one.
+The daemon writes to the control plane what the Rust daemon writes for a
+managed gateway, described under "Up, join and leave" below. It never creates
+a gateway and never assigns an address: the control plane assigns each
+Connector's addresses.
+
+## Install and join with the plugin
+
+Release archives for Linux and macOS, on amd64 and arm64, hold three
+programs: the `datumctl connect` plugin, this daemon as `datum-connectd`, and
+the helper as `datum-connect-network-helper`. Windows archives still carry
+the Rust daemon.
+
+1. Install the plugin as `docs/INSTALL.txt` describes, and sign in with
+   `datumctl login`.
+2. Run `datumctl connect up --project PROJECT`. The plugin installs
+   `datum-connectd` as a user service (systemd on Linux, launchd on macOS),
+   starts it, and the daemon creates the device's `Connector`.
+3. Run `datumctl connect join NETWORK --project PROJECT` in a terminal. The
+   first join shows what the helper would approve, usually the one-time
+   policy below, and asks once for the administrator password. One `sudo`
+   command then installs the helper, has it approve the document and check
+   its approval file, and starts it. The plugin then retries the join.
+
+Where the plugin puts the helper:
+
+| | Linux | macOS |
+| --- | --- | --- |
+| Executable | `/usr/libexec/datum-connect/<uid>/connect-network-helper-<sha256>`, mode 0700 | `/Library/PrivilegedHelperTools/datum-connect/connect-network-helper`, mode 0755 |
+| Service | systemd instance `datum-connect-network-helper@<uid>.service`, with a drop-in naming the executable | launchd job `net.datum.connect.network-helper.<uid>` in `/Library/LaunchDaemons` |
+| State | `/var/lib/datum-connect-network-<uid>` | `/private/var/db/datum-connect-network-<uid>` |
+
+Root owns each of these paths, and no other user can write to them. The
+plugin downloads the helper from the plugin's own release and checks it
+against the release's `checksums.txt`. Use `--helper-executable PATH` to
+install a local build instead. The plugin first runs the helper's `version`
+as you and refuses a helper of another protocol.
+
+A helper of another build replaces the installed one only with
+`--upgrade-helper`, because the restart disconnects active networks. If the
+new helper does not start, the previous one comes back. On macOS every
+user's job runs the same executable, so another user's helper picks up the
+new build at its next restart.
+
+A join that may not prompt, such as one from a script or with JSON output,
+changes nothing. When the installed helper is current, or the join names
+`--helper-executable`, it prints the exact `sudo` command an administrator
+runs, with the approval document inline, and the join succeeds once that
+command has run. Otherwise it says to run the join once in a terminal.
+With a current helper the command runs the installed, root-owned helper's
+own `approve`. Otherwise it runs the plugin's root side, which checks the
+helper's SHA-256 before installing it. When the plugin is not in a
+directory only root can change, the command copies the plugin to a
+root-only directory, checks the copy against the plugin's SHA-256 it
+prints, and runs the copy, so the administrator never runs a program the
+user could swap. If the plugin changed since, the command says so, removes
+its copy and exits non-zero.
+
+`datumctl connect daemon helper uninstall --uid UID`, run with `sudo`,
+stops and removes the user's helper: on macOS the launchd job, on Linux the
+systemd instance, its drop-in and the helper executables under
+`/usr/libexec/datum-connect/UID/`. It removes a Rust helper's service and
+executable too. Run again, it finds nothing and succeeds. The approvals
+stay in the state directory unless you pass `--remove-approvals`. The
+systemd template unit and the macOS helper executable stay, since other
+users' helpers use them.
+
+A setup that replaces the Rust helper removes the Rust helper's service
+and its executable (`helper-<sha256>` in the same root-owned directory) in
+the same `sudo` step.
+
+## Upgrade from the Rust daemon
+
+`datumctl connect join`, `up` or `install` from a plugin of this release
+replaces an installed Rust user service with this daemon. The service keeps
+its name and state directory, and the device keeps its Connector key. The
+plugin keeps `--repo`, `--port`, `--log-file`, `--forward-networks` and
+`--site-networks`, drops the Rust-only flags with a notice, and refuses to
+upgrade a service started with `--credentials-file`.
+
+On Linux the user unit is wanted by `default.target`, so it starts at
+login, restarts a failed daemon after 2 seconds, and stops after 5 starts
+within a minute. The upgrade rewrites a unit an earlier install wrote
+(`multi-user.target`, a 120 second restart delay) to that form and enables
+it again, even when the daemon itself is current; then a running daemon
+is not restarted. `datumctl connect daemon
+uninstall` stops the daemon before it removes the service.
+
+On its first start the daemon imports the Rust daemon's `daemon/state.json`
+into `daemon/connectd.json`:
+
+- each project's `desired_up` and joined managed networks
+- the Connector's name and UID, so the next `up` only re-reads that
+  Connector and never creates one
+- the datumctl login session, when the Rust daemon used one
+
+The import never writes `state.json`, a key or a credential. It records the
+SHA-256 of the `state.json` it imported in `daemon/rust-import.json`, and
+imports again only when that file changes. Shared services, dials and peer
+networks are logged and skipped.
+
+The imported networks attach through the Go helper, which holds none of
+the Rust helper's approvals. Until it does, they report `approval_required`.
+Run `datumctl connect join NETWORK` for one of them. The plugin installs the
+Go helper, removes the Rust helper's service for your user (its approvals
+file stays), and the approved policy then covers the other networks too.
 
 ## How an attachment behaves
 
@@ -46,9 +153,16 @@ daemon. The status of each network says where it is:
 | --- | --- |
 | `connected` | The tunnel is up and the network is applied to the host. |
 | `reconnecting` | The first attempt is in progress, or the last one failed and a retry follows. `last_error` and `last_error_stage` say why. |
-| `approval_required` | The helper holds no approval for the network. |
+| `approval_required` | The helper holds no approval that covers the network's plan. |
+| `helper_unavailable` | Nothing serves the helper's socket, or the helper is too old for this daemon. |
 | `inactive` with `last_error_stage: binding` | The control plane withdrew the binding. The daemon keeps watching and attaches again when it returns. |
 | `inactive` | The project is down. |
+
+For the last two, `status` and `up` name the command to run:
+`datumctl connect join NETWORK`. A join of a network that is joined already
+but waits for the helper answers `network_setup_required`, as a first join
+does, so the plugin runs its one-`sudo` setup. Once the helper holds the
+approval, that join makes the attachment try again at once.
 
 Retries back off from 1 second to 1 minute. A change to the binding's
 gateway, VPC, address or routes restarts that one attachment. A change to
@@ -75,8 +189,9 @@ go build -o connectd ./cmd/connectd
 go build -o connect-network-helper ./cmd/connect-network-helper
 ```
 
-The helper needs Linux. `connectd` builds on macOS and Windows as well, but
-there is no helper for it to use there.
+The helper runs on Linux and macOS. `connectd` builds on Windows as well,
+but there is no helper for it to use there. See [macOS](#macos) for what
+differs on a Mac.
 
 ## Run both by hand
 
@@ -104,7 +219,7 @@ Flags, all optional:
 | --- | --- |
 | `-state-dir` | `$DATUM_CONNECT_DIR`, else `$XDG_STATE_HOME/datumctl/connect/daemon`, else `~/.local/state/datumctl/connect/daemon` |
 | `-port` | `47780` |
-| `-helper-socket` | `/var/lib/datum-connect-network-<uid>/connectd.sock` |
+| `-helper-socket` | `/var/lib/datum-connect-network-<uid>/connectd.sock`, or on macOS `/private/var/db/datum-connect-network-<uid>/connectd.sock` |
 | `-log-file` | none; the log goes to standard error |
 | `-debug` | off |
 | `-forward-networks` | `$DATUM_CONNECT_FORWARD_NETWORKS`, else none; see Site routing |
@@ -116,7 +231,8 @@ daemon (`--repo`, `--port`, `--log-file`) start this daemon too.
 
 The systemd units in `packaging/systemd/` run the same two commands:
 `datum-connect-network-helper@<uid>.service` as a system service and
-`connectd.service` as a user service.
+`connectd.service` as a user service. On macOS the launchd job in
+`packaging/launchd/` runs the helper.
 
 ## Drive it with curl
 
@@ -149,17 +265,81 @@ curl -s -H "$auth" -H 'Content-Type: application/json' \
   "$api/v1/networks?project=$project" -d '{"network":"'"$network"'"}'
 curl -s -H "$auth" "$api/v1/status?project=$project"
 curl -s -X DELETE -H "$auth" "$api/v1/networks/$network?project=$project"
+# Add &remove_binding=true to delete the binding as well. A join may name
+# the gateway a new binding uses: {"network":"...","gateway":"..."}.
 curl -s -X POST -H "$auth" "$api/v1/down?project=$project"
 ```
 
 `name` is the Connector's resource name. Leave it out and the daemon uses
 the name it saved earlier, then the name the Rust daemon enrolled the device
-under, then `connect-` and the first 40 hex digits of the device's public
-key. `up` enrolls nothing: the Connector must exist in the project with this
-device's public key, which `status` prints as `connector.public_key`.
+under, then the plugin's `name_hint`, then `connect-` and the first 40 hex
+digits of the device's public key.
 
-`join` needs the network's `ConnectNetworkBinding` to exist already. Without
-one it answers `network_not_found` and names the binding it looked for.
+## Up, join and leave
+
+These follow the Rust daemon's managed gateway path.
+
+`up` enrolls a new device. Unless the project has a `Connector` of the name
+already, it creates one whose `spec.publicKey` is the device's public key in
+lowercase hex, which `status` prints as `connector.public_key`, and whose
+`spec.classRef` is the one Ready `ConnectorClass` that lists `masque-v1`. It
+then waits up to 60 seconds for the Connector to be Ready. A Connector of the
+name with another key is a conflict, and nothing is adopted. Once enrolled,
+`up` only re-reads the Connector: a Connector an administrator deleted is not
+created again, and the name cannot change. A saved name is enrolled even
+without a saved UID, as an earlier build or an import may leave it; `up`
+then takes the UID from the Connector of that name, and only when it holds
+this device's public key.
+
+`join` and the setup plan then make sure of the network's binding:
+
+1. The project must have the `Network`, or the answer is
+   `network_not_found`.
+2. The device's binding for the network is the one whose `connectorRef`
+   and `networkRef` name this Connector and the network, whatever its name,
+   so a binding an administrator created by hand is used. Two such bindings
+   are an error that names them. A binding of another Connector is never
+   used.
+3. Without a binding, the gateway is the one the join names with
+   `--gateway`, else the one saved for the network from an earlier join,
+   else the project's only `ConnectGateway` with
+   `contractVersion: managed-network-v1` that serves the network. With
+   several and no choice the join answers 409 `gateway_required`, naming
+   them and the flag; a `--gateway` that cannot serve the network answers
+   400 `gateway_not_found`. A saved gateway that no longer serves the
+   network is passed over. The gateway the binding names is saved in
+   `connectd.json` under `gateways`, also for a binding the upgrade from the
+   Rust daemon brought along, and outlives a leave. A `--gateway` other
+   than the one the binding names, attached or not, answers 409
+   `gateway_conflict` and changes nothing; `leave --remove-binding` frees
+   the choice.
+4. The Connector is created if it is missing, as on `up`, and a missing
+   binding is created as `binding-…` (see `binding.Name`) with `gatewayRef`,
+   `connectorRef` and `networkRef`. A `--gateway` other than the one an
+   existing binding names is a conflict, and nothing is changed.
+5. The join waits up to 4 minutes for the binding's `Ready` condition at its
+   current generation. A binding whose `Accepted` condition is `False` for
+   any reason but `ConnectorNotReady` fails at once with that reason.
+
+Running `up` or `join` again changes nothing when the objects exist. A
+create that project quota refuses answers 403 with `quota_exceeded`.
+
+`leave` forgets the network and removes it from the host. It leaves the
+binding in the control plane, unlike the Rust daemon, which deletes it on
+every leave, so a later `join` finds and reuses it and creates nothing.
+`leave --remove-binding` (`DELETE /v1/networks/NETWORK?remove_binding=true`)
+also deletes it, while the project is up, with its `uid` and
+`resourceVersion` as preconditions, so a binding replaced or changed in the
+meantime is left alone and the leave says to run it again. It never deletes
+another Connector's binding. `control_plane_binding_removed` says whether a
+binding was deleted. While the project is down nothing is deleted.
+
+Unlike the Rust daemon, `join` never creates a gateway. When the project has
+no managed gateway the Rust daemon creates a `legacy-v1` one in the nearest
+location, but the control plane publishes no transport for a binding to a
+legacy gateway, so this daemon could not attach through it. An administrator
+creates the managed gateway and the connection policy that lets the
+Connector use it.
 
 ## Approve a network
 
@@ -174,10 +354,54 @@ sudo ./connect-network-helper approve -uid "$(id -u)" < approval.json
 ```
 
 The plan's `approval_action` says where the helper stands: `install` when it
-cannot be reached, `add` when it has no approval for the interface,
-`unchanged` when its approval covers the network, and `replace` when it does
-not, with `approval_changes` naming what differs. A `replace` needs
-`approve -replace`, so an approval is never widened without being asked for.
+cannot be reached, `add` when nothing it holds covers the network,
+`unchanged` when an approval or its policy covers the network, and `replace`
+when its approval of the network does not, with `approval_changes` naming
+what differs. A `replace` needs `approve -replace`, so an approval is never
+widened without being asked for.
+
+### The policy
+
+`helper_approval` is a policy rather than a network when the helper holds
+no policy yet. An administrator approves it once, and from then on the
+helper opens any network that fits it with no approval of its own. It is the
+Go form of the Rust helper's `managed_policy`, and bounds the same things:
+
+```json
+{
+  "version": 1,
+  "allowed_uid": 1000,
+  "networks": [],
+  "policy": {
+    "address_ranges": ["fc00::/7"],
+    "minimum_address_prefix": 96,
+    "route_ranges": ["fc00::/7"],
+    "minimum_route_prefix": 16,
+    "maximum_routes_per_attachment": 32,
+    "minimum_mtu": 1280,
+    "maximum_mtu": 1500,
+    "maximum_active_attachments": 8,
+    "dns_domains": ["datum.internal"]
+  }
+}
+```
+
+When the daemon opens a network it sends the network's narrowest approval,
+the same one the plan shows. The helper uses an exact approval of the
+interface when one covers it. Otherwise the policy grants it when the
+interface is `dc` and ten hex digits, the one assigned prefix lies in
+`address_ranges` and is no wider than `minimum_address_prefix`, every route
+lies in `route_ranges` and is no wider than `minimum_route_prefix`, the MTU
+fits, and fewer than `maximum_active_attachments` networks hold the policy
+open. The session is then held to exactly what the daemon asked for, with
+the packet filter of any other session. Private DNS comes with it only for
+domains in `dns_domains` or below them; otherwise the network attaches
+without it and `status` says why.
+
+A policy never grants site routing. A network with a `site` member, or one
+the policy does not cover, still needs an approval of its own, and the plan
+then carries that network. Remove the policy with `revoke -uid UID -policy`.
+A session it granted can apply nothing more once it is gone.
 
 An approval looks like this:
 
@@ -206,14 +430,22 @@ the network still attaches, and the network's `warnings` in `status` say
 which domains to point at which resolver by hand.
 
 Other helper commands: `show -uid UID` prints the approvals, `check -uid
-UID` validates the file, and `revoke -uid UID -interface NAME` removes one.
+UID` validates the file, `revoke -uid UID -interface NAME` removes one, and
+`version` prints the protocol version without root.
 
 ## The packet filter on each interface
 
 The daemon holds the interface's descriptor, so it can write any packet into
 the host. The helper therefore loads one nftables table per interface, named
-`datum_connect_<interface>`, whose rules match only packets that arrived on
-that interface. The host needs the `nftables` package: the helper runs
+`datum_connect_<namespace>_<interface>`, whose rules match only packets that
+arrived on that interface. The namespace is the helper's, `u` and the user
+ID by default, so two users of one machine never share a table.
+
+Two users who join the same network get the same interface name, since the
+name comes from the project and network. The helper deletes only an
+interface that carries its own mark, so the second user's join is refused
+with "in use by another user of this machine" and the first user's
+interface and filter are left alone. The host needs the `nftables` package: the helper runs
 `/usr/sbin/nft` or `/sbin/nft` and nothing else, and without it, or without
 nf_tables in the kernel, no session opens.
 
@@ -228,7 +460,7 @@ transaction, clearing the network sets it back to dropping everything, and
 the table is deleted only after the interface is gone. Look at it with:
 
 ```sh
-sudo nft list table inet datum_connect_dcf94d11d731
+sudo nft list table inet datum_connect_u1000_dcf94d11d731
 ```
 
 ## Site routing
@@ -292,7 +524,7 @@ fewer networks than the approval lists, never more.
 
 When the session opens its site interface the helper:
 
-- loads the table `datum_connect_ds…` before the interface exists. It
+- loads the table `datum_connect_<namespace>_ds…` before the interface exists. It
   admits into the host only IPv4 from 192.0.0.1 to the local networks as
   TCP, UDP, ICMP echo request, destination unreachable and time exceeded,
   and from the remote networks to the local networks as TCP, UDP and ICMP
@@ -358,7 +590,7 @@ network.
    restart the helper and check they are gone and the LAN interface's
    `forwarding` is back to its earlier value.
 4. LAN forwarding through a real gateway. Make the VM a Connector of a
-   staging project, with a second interface on a LAN that has another host,
+   test project, with a second interface on a LAN that has another host,
    for example 192.168.1.20. Advertise 192.168.1.0/24 for the Connector,
    start `connectd serve -forward-networks 192.168.1.0/24`, approve the plan
    and join. From a workload in the project's VPC, reach the host through
@@ -373,8 +605,8 @@ network.
    LAN, then from a host there reach a host on 10.0.5.0/24. `status` shows
    `site_networks` and `site_counters.from_site` and `to_site` rising.
 6. Spoofing through a real session. While joined, `nft list table inet
-   datum_connect_dc…` shows the admitted routes and address, and
-   `nft list table inet datum_connect_ds…` the site rules. Revoke the site
+   datum_connect_<namespace>_dc…` shows the admitted routes and address, and
+   `nft list table inet datum_connect_<namespace>_ds…` the site rules. Revoke the site
    from the advertisement and check that `forwarded_networks` empties within
    30 seconds and new connections from the VPC fail.
 
@@ -394,10 +626,110 @@ Rust daemon enrolled keeps its key, and the two daemons cannot run on one
 state directory at once. The Rust daemon's own `daemon/state.json` is read
 for the Connector name and never written.
 
-The helper keeps `/var/lib/datum-connect-network-<uid>/networks.json`, owned
-by root, and serves `connectd.sock` in the same directory. While a site
+The helper keeps `/var/lib/datum-connect-network-<uid>/networks.json`
+(`/private/var/db/...` on macOS), owned by root, and serves `connectd.sock` in the same directory. While a site
 interface is open it also keeps `forwarding-ds<digits>.json` there, the
-forwarding settings it changed and their old values.
+forwarding settings it changed and their old values, and while the policy
+holds networks open, `policy-interfaces.json`, their interface names, so a
+helper restarted after a crash can remove them. On Linux the helper also
+gives each interface it creates the alias `datum-connect-network u<uid>`,
+and a restarted helper removes every `dc…` TUN interface with its own
+alias, and that interface's table, whatever the record says. Another
+user's interfaces carry another alias and another program's none. When the
+record cannot be read it is kept, and the helper serves only once that
+sweep worked.
+
+## Names
+
+Every name the daemon, the helper and the plugin choose is a pure function
+of the inputs below, with no random part, clock or counter. An object found
+under another name, such as a binding an administrator made, is reused under
+that name; these are only the names of what they create.
+
+| Name | Derived from |
+| --- | --- |
+| Connector | `--name`, else the name saved for the project, else the hostname (lowercase, `.local` dropped, other characters than a-z and 0-9 made `-`, trimmed, at most 63, `device` if empty), else `connect-` and the first 40 hex digits of the public key. One that holds another key is refused, not suffixed. |
+| ConnectNetworkBinding | `binding-` and the first 16 hex digits of SHA-256(network, 0, Connector). The gateway is not an input: a Connector holds one binding per network. |
+| Attachment interface | `dc` and the first 10 hex digits of SHA-256(project, 0, network) |
+| Site interface and its nft table | `ds` and the attachment's digits; table `datum_connect_<namespace>_<interface>` |
+| Helper namespace | `u<uid>` for the default state directory, else `s` and 8 hex digits of SHA-256 of its path |
+| macOS utun | `utun` and 1000 + FNV-1a(namespace `/` interface) mod 4096, then the next free unit |
+| macOS pf anchor | `com.apple/000.datum-connect.<namespace>.<utun>` |
+| Helper jobs | launchd `net.datum.connect.network-helper.<uid>`; systemd `datum-connect-network-helper@<uid>.service` |
+| Helper executable | macOS a fixed path; Linux `<libexec>/datum-connect/<uid>/connect-network-helper-<sha256>` |
+
+Temporary files that are written and renamed into place take random names;
+none outlives the write.
+
+## macOS
+
+The helper runs on macOS for attachments only. Site routing needs Linux:
+`approve` and `check` refuse an approval with a site, and the helper
+refuses any site request. Host split DNS is not set on a Mac either; the
+network's `warnings` in `status` say which domains to point at which
+resolver.
+
+The plugin installs the helper and its launchd job on the first join, as
+described in "Install and join with the plugin". To do it by hand instead,
+build both binaries as above, install the helper where only root can change
+it, and load the launchd job for your user:
+
+```sh
+sudo mkdir -p /Library/PrivilegedHelperTools/datum-connect
+sudo install -m 0755 connect-network-helper /Library/PrivilegedHelperTools/datum-connect/
+sed "s/UID/$(id -u)/g" packaging/launchd/net.datum.connect.network-helper.UID.plist |
+  sudo tee "/Library/LaunchDaemons/net.datum.connect.network-helper.$(id -u).plist" >/dev/null
+sudo launchctl bootstrap system "/Library/LaunchDaemons/net.datum.connect.network-helper.$(id -u).plist"
+```
+
+The job starts the helper once the approval file exists, so approve a
+network as on Linux and the helper comes up. Its state directory is
+`/private/var/db/datum-connect-network-<uid>`: the approval file, the
+socket, and `pf-token.json`, the helper's reference on pf's enable count.
+Its log is `/private/var/log/datum-connect-network-helper-<uid>.log`.
+
+What differs from Linux:
+
+- **Interface names.** macOS names a utun interface itself, `utun` and a
+  number. The helper keeps the approved `dc…` name everywhere the daemon
+  and the approval file see it, and gives each session a utun unit from
+  1000 up. `ifconfig` shows the utun name, and the anchors below list the
+  units the helper uses.
+- **The packet filter is a pf anchor**, not an nftables table, with the
+  same policy: drop everything until a network is applied, then admit only
+  what the Linux filter admits, and never forward. Each interface has the
+  anchor `com.apple/000.datum-connect.u<uid>.<utun>`. Look at the anchors
+  and their rules with:
+
+  ```sh
+  sudo pfctl -a com.apple -s Anchors
+  sudo pfctl -a com.apple/000.datum-connect.u501.utun1234 -s rules
+  ```
+
+  pf evaluates the anchor through the `anchor "com.apple/*"` line of
+  macOS's own `/etc/pf.conf`. The helper never reads, changes or reloads
+  the main ruleset, and never runs `pfctl -d`, `-F all` or `-f
+  /etc/pf.conf`. It turns pf on with `pfctl -E`, a reference that it gives
+  back with `pfctl -X` when its last anchor goes, so pf stays as it was for
+  everyone else. If pf cannot be turned on, or the loaded main ruleset
+  lacks `anchor "com.apple/*"`, no session opens.
+- **Limits of the pf filter.** pf reads past hop-by-hop, destination
+  options and authentication headers, so the anchor cannot drop a packet
+  for carrying one, and cannot match ICMPv6 type 255; the daemon drops
+  those before they reach the utun instead. Another rule's `keep state` can admit a packet that matches its
+  state before the anchor sees it; macOS's default ruleset keeps no state.
+  `pfctl -d`, or loading a main ruleset without the `com.apple` reference,
+  turns the filter off until the helper's next change, which then fails
+  and ends the network.
+- **Empty anchors stay listed.** When a session ends the helper empties
+  its anchor, rules and table. macOS keeps listing an emptied anchor in
+  `pfctl -a com.apple -s Anchors` until the next reboot, and no `pfctl`
+  command removes it. An empty anchor filters nothing.
+- **After a crash** the restarted helper gives back its predecessor's pf
+  reference, if `pfctl -s References` still lists that token for the
+  process that took it in this boot, empties the anchors of utun interfaces that are gone, and sets
+  those still open to drop everything until they close. It leaves empty
+  anchors alone.
 
 ## Debugging one tunnel without the control plane
 
@@ -418,23 +750,25 @@ failed, 2 bad flags, 3 the gateway keeps refusing the key, 4 another session
 took over the Connector, 5 the gateway does not support the SDK's contract
 version.
 
-## What is still missing
+## What is not supported
 
-- The `datumctl connect` plugin cannot finish a first `join` against this
-  daemon. It installs the Rust helper from the plan's `helper_config`, and
-  that helper uses a different approval file and socket. Until the plugin
-  learns to pipe `helper_approval` to `connect-network-helper approve`,
-  approve networks by hand as shown above. The plugin's other managed
-  commands use API shapes this daemon serves, but none has been run against
-  it end to end.
-- Enrollment. The daemon does not create the Connector or the binding.
+- Sharing services, dialing Connectors, ping, peer networks, scoped daemon
+  tokens and the audit log. The API answers these with `not_supported`, and
+  the upgrade from the Rust daemon skips them.
 - Credentials files and service accounts. Only a datumctl login session
-  works, so the daemon cannot run as root or as a system service.
-- Site routing has not run against a real gateway or a real LAN. The
-  kernel tests and the VM plan above are how to check it.
-- Sharing services, dialing Connectors, ping, scoped daemon tokens and the
-  audit log. The API answers these with `not_supported`.
+  works, so the daemon cannot run as root or as a system service, and the
+  plugin does not upgrade a Rust service that uses a credentials file.
+- Windows. Windows releases keep the Rust daemon.
+- Site routing and host split DNS on macOS.
 - Direct peer tunnels over iroh.
-- A helper for macOS and Windows.
 - Reacting to the host changing networks. A tunnel on a dead path is found
   by its own timeouts.
+- Re-reading the Connector when the daemon restarts, as the Rust daemon
+  does. A restarted daemon reattaches from its saved state, and each
+  attachment's watch withdraws a network whose binding was removed. `up`
+  does re-read it.
+
+Not yet run on a real host: the plugin's helper setup on Linux and on macOS,
+the upgrade of an installed Rust service, site routing against a real
+gateway and LAN (the kernel tests and the VM plan above check it), and a
+tagged release.

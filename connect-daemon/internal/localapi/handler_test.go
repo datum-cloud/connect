@@ -28,6 +28,7 @@ type fakeBackend struct {
 	calls       []string
 	up          UpRequest
 	interactive bool
+	gateway     string
 	entered     chan struct{}
 	release     chan struct{}
 	active      atomic.Int32
@@ -50,12 +51,14 @@ func (f *fakeBackend) Down(_ context.Context, project string) (ProjectStatus, er
 	return f.status, f.err
 }
 
-func (f *fakeBackend) Setup(_ context.Context, project, network string) (SetupPlan, error) {
+func (f *fakeBackend) Setup(_ context.Context, project, network, gateway string) (SetupPlan, error) {
 	f.calls = append(f.calls, "setup "+project+" "+network)
+	f.gateway = gateway
 	return f.plan, f.err
 }
 
-func (f *fakeBackend) Join(_ context.Context, project, network string, interactive bool) (Network, error) {
+func (f *fakeBackend) Join(_ context.Context, project, network string, options JoinOptions) (Network, error) {
+	interactive := options.Interactive
 	if f.entered != nil {
 		if f.active.Add(1) > 1 {
 			f.overlapped.Store(true)
@@ -67,11 +70,16 @@ func (f *fakeBackend) Join(_ context.Context, project, network string, interacti
 	}
 	f.calls = append(f.calls, "join "+project+" "+network)
 	f.interactive = interactive
+	f.gateway = options.Gateway
 	return f.joined, f.err
 }
 
-func (f *fakeBackend) Leave(_ context.Context, project, network string) (LeaveResult, error) {
-	f.calls = append(f.calls, "leave "+project+" "+network)
+func (f *fakeBackend) Leave(_ context.Context, project, network string, options LeaveOptions) (LeaveResult, error) {
+	call := "leave " + project + " " + network
+	if options.RemoveBinding {
+		call += " remove-binding"
+	}
+	f.calls = append(f.calls, call)
 	return f.left, f.err
 }
 
@@ -297,6 +305,35 @@ func TestJoin(t *testing.T) {
 	}
 }
 
+// A join and a setup may name the gateway a new binding attaches through.
+func TestJoinAndSetupCarryTheGateway(t *testing.T) {
+	backend := &fakeBackend{joined: connectedNetwork()}
+	recorder := do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks?project=p1", token: testToken,
+		body: `{"network":"staging-vpc","gateway":"gw-east"}`})
+	expect(t, recorder, http.StatusOK, connectedNetworkJSON)
+	if backend.gateway != "gw-east" {
+		t.Errorf("join gateway = %q", backend.gateway)
+	}
+	backend = &fakeBackend{}
+	do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks/staging-vpc/setup?project=p1&gateway=gw-east", token: testToken})
+	if backend.gateway != "gw-east" {
+		t.Errorf("setup gateway = %q", backend.gateway)
+	}
+	for _, target := range []string{"/v1/networks/staging-vpc/setup?project=p1&gateway=GW_East"} {
+		backend = &fakeBackend{}
+		recorder := do(newTestHandler(t, backend), request{method: "POST", target: target, token: testToken})
+		if recorder.Code != http.StatusBadRequest || len(backend.calls) != 0 {
+			t.Errorf("%s: %d, calls %v", target, recorder.Code, backend.calls)
+		}
+	}
+	backend = &fakeBackend{}
+	recorder = do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks?project=p1", token: testToken,
+		body: `{"network":"staging-vpc","gateway":"GW_East"}`})
+	if recorder.Code != http.StatusBadRequest || len(backend.calls) != 0 {
+		t.Errorf("invalid gateway: %d, calls %v", recorder.Code, backend.calls)
+	}
+}
+
 func TestJoinSetupRequired(t *testing.T) {
 	// api.rs:1409. The plugin starts guided setup on this code,
 	// connect-plugin/commands/networking.go:414, reading the envelope in
@@ -317,6 +354,9 @@ func TestBackendErrors(t *testing.T) {
 		"project down": {ProjectDown(), 409, `{"code":"project_down","error":"Project must be connected before joining a network"}`},
 		// api.rs:1337-1340.
 		"project not configured": {ProjectNotConfigured(), 404, `{"code":"project_not_configured","error":"Connect is not set up for this project"}`},
+		// cloud_error in runtime.rs: a quota denial keeps its code.
+		"quota": {NewError(http.StatusForbidden, CodeQuotaExceeded, "project quota exceeded for /x; delete unused resources or request a higher limit"), 403,
+			`{"code":"quota_exceeded","error":"project quota exceeded for /x; delete unused resources or request a higher limit"}`},
 		// An error without a code has a null one, error.rs:44-51.
 		"no code": {NewError(http.StatusServiceUnavailable, "", "try later"), 503, `{"code":null,"error":"try later"}`},
 		// A wrapped *Error keeps its place in the contract.
@@ -465,6 +505,17 @@ func TestLeave(t *testing.T) {
 
 	expect(t, do(newTestHandler(t, &fakeBackend{}), request{method: "DELETE", target: "/v1/networks/a.b-c?project=p1", token: testToken}),
 		http.StatusOK, `{"control_plane_binding_removed":false,"left":true,"network":"a.b-c"}`)
+
+	// Only remove_binding=true asks for the binding to be deleted.
+	backend = &fakeBackend{}
+	do(newTestHandler(t, backend), request{method: "DELETE", target: "/v1/networks/staging-vpc?project=p1&remove_binding=true", token: testToken})
+	if len(backend.calls) != 1 || backend.calls[0] != "leave p1 staging-vpc remove-binding" {
+		t.Errorf("leave with remove_binding: calls = %v", backend.calls)
+	}
+	backend = &fakeBackend{}
+	if recorder := do(newTestHandler(t, backend), request{method: "DELETE", target: "/v1/networks/staging-vpc?project=p1&remove_binding=yes", token: testToken}); recorder.Code != http.StatusBadRequest || len(backend.calls) != 0 {
+		t.Errorf("remove_binding=yes: %d, calls %v", recorder.Code, backend.calls)
+	}
 
 	// A network named "prepare" is still a network to leave, as in axum.
 	expect(t, do(newTestHandler(t, &fakeBackend{}), request{method: "DELETE", target: "/v1/networks/prepare?project=p1", token: testToken}),

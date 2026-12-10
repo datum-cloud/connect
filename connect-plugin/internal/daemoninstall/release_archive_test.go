@@ -5,6 +5,7 @@ package daemoninstall
 import (
 	"bytes"
 	"context"
+	"debug/buildinfo"
 	"io"
 	"net/http"
 	"os"
@@ -64,5 +65,20 @@ func TestReleaseArchiveInstallContract(t *testing.T) {
 	}
 	if requests != 2 {
 		t.Fatalf("expected two requests and cached reuse, got %d", requests)
+	}
+	helper, err := i.AcquireHelper(context.Background(), version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// macOS and Linux archives carry the Go daemon and helper. Their build
+	// information names the main packages without running them.
+	for path, want := range map[string]string{
+		executable: "go.datum.net/connect-daemon/cmd/connectd",
+		helper:     "go.datum.net/connect-daemon/cmd/connect-network-helper",
+	} {
+		info, err := buildinfo.ReadFile(path)
+		if err != nil || info.Path != want {
+			t.Errorf("%s is not built from %s: %v", filepath.Base(path), want, err)
+		}
 	}
 }

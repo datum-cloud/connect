@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Datum Connect network helper for one local user, as a launchd daemon.
+
+  launchd has no instance templates, so there is one job per user. Replace
+  every UID below with the numeric user ID whose connectd the helper serves
+  (id -u), save the result as
+  /Library/LaunchDaemons/net.datum.connect.network-helper.<uid>.plist,
+  owned by root:wheel with mode 0644, and load it:
+
+    launchctl bootstrap system /Library/LaunchDaemons/net.datum.connect.network-helper.<uid>.plist
+
+  launchd refuses a daemon plist that anyone but root can write.
+
+  The helper runs as root, which a LaunchDaemon does by default, and holds
+  no cloud credentials. It reads its approvals from
+  /private/var/db/datum-connect-network-<uid>/networks.json, which an
+  administrator writes with "connect-network-helper approve -uid <uid>",
+  and serves connectd.sock in the same directory to that user alone.
+
+  KeepAlive with PathState stands in for the systemd unit's
+  ConditionPathExists: launchd starts the helper once the approval file
+  exists, restarts it whenever it exits while the file is there, and leaves
+  it stopped after "revoke" removes the last approval and the file. A
+  restarted helper removes the pf anchors its predecessor left for utun
+  interfaces that are gone before it serves anyone.
+
+  The executable lives in /Library/PrivilegedHelperTools, the directory
+  macOS keeps for root-owned helpers. Every directory on the path must be
+  owned by root and not writable by anyone else.
+
+  The helper filters each utun interface with a pf anchor under
+  com.apple/, which the stock /etc/pf.conf evaluates. It refuses to open an
+  interface when pf does not evaluate that anchor, so a host whose pf.conf
+  dropped the com.apple anchor needs it back. See the macOS section of
+  connect-daemon/README.md.
+
+  The helper logs JSON to standard error. launchd writes it to the file
+  below, which grows until it is rotated; add an entry under
+  /etc/newsyslog.d to rotate it.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>net.datum.connect.network-helper.UID</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Library/PrivilegedHelperTools/datum-connect/connect-network-helper</string>
+		<string>serve</string>
+		<string>-uid</string>
+		<string>UID</string>
+	</array>
+	<key>KeepAlive</key>
+	<dict>
+		<key>PathState</key>
+		<dict>
+			<key>/private/var/db/datum-connect-network-UID/networks.json</key>
+			<true/>
+		</dict>
+	</dict>
+	<!-- Seconds between restarts. A helper that cannot start, for example
+	     over a bad approval file, retries no faster than this. -->
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>ProcessType</key>
+	<string>Adaptive</string>
+	<key>StandardErrorPath</key>
+	<string>/private/var/log/datum-connect-network-helper-UID.log</string>
+</dict>
+</plist>

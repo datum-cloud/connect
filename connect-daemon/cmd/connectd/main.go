@@ -3,6 +3,11 @@
 //
 //	connectd serve [flags]    run the daemon (the default)
 //	connectd tunnel [flags]   run one tunnel as root from flags, for debugging
+//	connectd --version        print "datum-connectd VERSION"
+//
+// Releases ship this binary as datum-connectd, the name of the Rust daemon it
+// replaces, so the service definitions the plugin installed and its upgrade
+// checks keep working. --version prints the same form as the Rust daemon.
 //
 // serve runs as an ordinary user. It serves the local API the `datumctl
 // connect` plugin drives, holds the Connector key, reads the project's
@@ -48,6 +53,7 @@ import (
 	"go.datum.net/connect-go/masque"
 
 	"go.datum.net/connect-daemon/internal/daemon"
+	"go.datum.net/connect-daemon/internal/helper"
 	"go.datum.net/connect-daemon/internal/localapi"
 	"go.datum.net/connect-daemon/internal/site"
 	"go.datum.net/connect-daemon/internal/tunnel"
@@ -62,11 +68,26 @@ const (
 	exitIncompatible = 5 // tunnel: the gateway does not support the SDK's contract version
 )
 
+// version is the release, set by the release build with
+// -ldflags "-X main.version=vX.Y.Z".
+var version = "v0.0.0-dev"
+
+// versionLine is what --version prints. The plugin reads the release from
+// it, in the form the Rust daemon prints: the executable name and version.
+func versionLine() string { return "datum-connectd " + version }
+
 func main() { os.Exit(run(os.Args[1:])) }
 
 // run picks the mode. No subcommand means serve, so the flags a service
 // manager passes work with or without the word.
 func run(args []string) int {
+	if len(args) == 1 {
+		switch args[0] {
+		case "--version", "-version", "version":
+			fmt.Println(versionLine())
+			return 0
+		}
+	}
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
 		case "serve":
@@ -89,7 +110,7 @@ func runServe(args []string) int {
 	// The plugin's service definition passes the Rust daemon's flag names.
 	fs.StringVar(&stateDir, "repo", stateDir, "alias of -state-dir")
 	port := fs.Uint("port", localapi.DefaultPort, "loopback TCP port of the local API")
-	helperSocket := fs.String("helper-socket", "", "the root network helper's socket (default: connectd.sock in /var/lib/datum-connect-network-UID)")
+	helperSocket := fs.String("helper-socket", "", "the root network helper's socket (default: connectd.sock in "+helper.StateDirTemplate()+")")
 	logFile := fs.String("log-file", "", "also append the log to this file")
 	debug := fs.Bool("debug", false, "log at debug level")
 	forwardFlag := fs.String("forward-networks", os.Getenv("DATUM_CONNECT_FORWARD_NETWORKS"),
@@ -139,6 +160,14 @@ func runServe(args []string) int {
 		level = slog.LevelDebug
 	}
 	log := slog.New(slog.NewJSONHandler(out, &slog.HandlerOptions{Level: level}))
+	log.Info("starting", "version", version)
+
+	// A device upgraded from the Rust daemon keeps its projects and joined
+	// networks. The import never changes what the Rust daemon left, so a
+	// failure leaves the daemon to start without it.
+	if _, err := daemon.ImportRustState(stateDir, log); err != nil {
+		log.Warn("could not import the Rust daemon's state; starting without it", "err", err)
+	}
 
 	core, err := daemon.New(daemon.Options{
 		StateDir: stateDir, HelperSocket: *helperSocket, Logger: log,
@@ -206,7 +235,7 @@ func runTunnel(args []string) int {
 		VPC:       *vpc,
 		Interface: *ifname,
 		HTTP:      masque.HTTP(*httpVersion),
-		Logger:    log,
+		Logger:    log.With("interface", *ifname),
 	}
 	var err error
 	if cfg.Key, err = readKey(*keyFile); err != nil {

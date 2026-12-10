@@ -34,6 +34,10 @@ type Client struct {
 	anyOS bool
 }
 
+// ErrUnreachable is what a request returns when nothing serves the
+// helper's socket: the helper is not installed or not running.
+var ErrUnreachable = errors.New("helper: cannot reach the network helper")
+
 // dial connects to the helper and checks who serves the socket.
 func (c *Client) dial(ctx context.Context) (*net.UnixConn, error) {
 	if c.Socket == "" {
@@ -42,7 +46,7 @@ func (c *Client) dial(ctx context.Context) (*net.UnixConn, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", c.Socket)
 	if err != nil {
-		return nil, fmt.Errorf("helper: cannot reach the network helper at %s: %w", c.Socket, err)
+		return nil, fmt.Errorf("%w at %s: %w", ErrUnreachable, c.Socket, err)
 	}
 	uc := conn.(*net.UnixConn)
 	uid, err := peerUID(uc)
@@ -121,11 +125,26 @@ func (c *Client) Inspect(ctx context.Context) (Status, error) {
 // The session lasts until Close. If this process dies first, the helper
 // sees the connection end and removes the interface all the same.
 func (c *Client) Open(ctx context.Context, network string) (*Session, error) {
+	return c.OpenNetwork(ctx, network, nil)
+}
+
+// OpenNetwork is Open with the network the daemon means to attach: its
+// narrowest approval, which the administrator's policy may grant when no
+// exact approval covers it. The policy never grants site routing, and
+// grants private DNS only for the domains it lists; Warning after Apply
+// says when DNS was left out. want must name the interface network, or be
+// nil, which is Open.
+func (c *Client) OpenNetwork(ctx context.Context, network string, want *Approval) (*Session, error) {
 	conn, err := c.dial(ctx)
 	if err != nil {
 		return nil, err
 	}
-	resp, fds, err := exchange(conn, Request{Op: OpOpen, Interface: network})
+	req := Request{Op: OpOpen, Interface: network}
+	if want != nil {
+		w := *want
+		req.Approval = &w
+	}
+	resp, fds, err := exchange(conn, req)
 	if err != nil {
 		conn.Close()
 		return nil, err

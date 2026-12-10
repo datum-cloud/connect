@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,7 +23,11 @@ import (
 	"go.datum.net/datumctl-plugins/connect/internal/daemonservice"
 )
 
-var ensureNetworking = daemonservice.EnsureNetworking
+var (
+	ensureNetworking      = daemonservice.EnsureNetworking
+	ensureGoNetworking    = daemonservice.EnsureGoNetworking
+	goHelperManualCommand = daemonservice.GoHelperManualCommand
+)
 
 type networkPlan struct {
 	Network         string                           `json:"network"`
@@ -33,7 +39,12 @@ type networkPlan struct {
 	HelperConfig    daemonservice.HelperApprovals    `json:"helper_config"`
 	ManagedApproval *daemonservice.InterfaceApproval `json:"managed_approval,omitempty"`
 	SiteApproval    *daemonservice.InterfaceApproval `json:"site_approval,omitempty"`
-	Binding         struct {
+	// HelperApproval is the Go daemon's approval document for its own
+	// helper, which `connect-network-helper approve` reads. The Rust daemon
+	// sends none.
+	HelperApproval json.RawMessage `json:"helper_approval,omitempty"`
+	HelperSocket   string          `json:"helper_socket"`
+	Binding        struct {
 		Peer            string        `json:"peer"`
 		Address         string        `json:"assigned_address"`
 		PeerAddress     string        `json:"peer_address"`
@@ -161,6 +172,139 @@ func writeNetworkApproval(out io.Writer, plan networkPlan, peer string) {
 		fmt.Fprintf(out, "  Traffic to peer: %s\n", formatNetworkRules(plan.Binding.Outbound))
 	}
 	writeApprovalChange(out, plan)
+}
+
+// goDaemon reports whether the plan is the Go daemon's, whose helper is
+// set up from HelperApproval.
+func (plan networkPlan) goDaemon() bool { return len(plan.HelperApproval) > 0 }
+
+// validateGoPlan checks the Go daemon's plan before anything is shown or
+// elevated: the network asked about, an approval document for this user,
+// and an exact approval, if any, of the displayed interface only.
+func validateGoPlan(plan networkPlan, network string) (daemonservice.GoHelperDocument, error) {
+	if plan.Network != network {
+		return daemonservice.GoHelperDocument{}, fmt.Errorf("daemon returned an ambiguous networking approval plan")
+	}
+	doc, err := daemonservice.ParseGoHelperDocument(plan.HelperApproval, uint32(os.Geteuid()))
+	if err != nil {
+		return doc, err
+	}
+	if doc.AllowedUID != plan.HelperConfig.AllowedUID {
+		return doc, fmt.Errorf("daemon returned an approval for another user; nothing was elevated")
+	}
+	for _, network := range doc.Networks {
+		if network.InterfaceName != plan.Binding.Interface {
+			return doc, fmt.Errorf("daemon approval differs from displayed attachment; nothing was elevated")
+		}
+	}
+	return doc, nil
+}
+
+// hostOS is the system the daemon and its helper run on, the plugin's own.
+var hostOS = runtime.GOOS
+
+// writeHostDNSNote says, on macOS, that the helper does not set up the
+// host's resolver for the private DNS names it approves.
+func writeHostDNSNote(out io.Writer) {
+	if hostOS == "darwin" {
+		fmt.Fprintln(out, "    On macOS the host's DNS is not set up for these names: the resolver is")
+		fmt.Fprintln(out, "    reachable through the network, but you must query it or configure it yourself.")
+	}
+}
+
+// writeGoNetworkApproval shows the administrator everything the document
+// approves, read from the document itself.
+func writeGoNetworkApproval(out io.Writer, plan networkPlan, doc daemonservice.GoHelperDocument) {
+	fmt.Fprintln(out, "\nNetwork access")
+	fmt.Fprintf(out, "  Network: %s\n", plan.Network)
+	if plan.Gateway != "" {
+		fmt.Fprintf(out, "  VPC gateway: %s\n", plan.Gateway)
+	}
+	if len(plan.Binding.Routes) > 0 {
+		fmt.Fprintln(out, "  Routes through the VPC gateway:")
+		for _, route := range plan.Binding.Routes {
+			fmt.Fprintf(out, "    - %s\n", route)
+		}
+	}
+	if p := doc.Policy; p != nil {
+		fmt.Fprintln(out, "\nOne-time networking policy for this user:")
+		fmt.Fprintf(out, "  User: current user (uid %d)\n", doc.AllowedUID)
+		fmt.Fprintf(out, "  Addresses: %s (/%d or narrower for each network)\n", strings.Join(p.AddressRanges, ", "), p.MinAddressBits)
+		fmt.Fprintf(out, "  Routes: %s (/%d or narrower, up to %d for each network)\n", strings.Join(p.RouteRanges, ", "), p.MinRouteBits, p.MaxRoutes)
+		fmt.Fprintf(out, "  MTU: %d-%d; networks at once: up to %d\n", p.MinMTU, p.MaxMTU, p.MaxActive)
+		if len(p.DNSDomains) > 0 {
+			fmt.Fprintf(out, "  Private DNS: names under %s, through a resolver the network routes\n", strings.Join(p.DNSDomains, ", "))
+			writeHostDNSNote(out)
+		} else {
+			fmt.Fprintln(out, "  Private DNS: none")
+		}
+		fmt.Fprintln(out, "  Interfaces: one per network, removed when it leaves; never site routing")
+		fmt.Fprintln(out, "Later joins inside this policy will not ask for an administrator password.")
+	}
+	for _, network := range doc.Networks {
+		fmt.Fprintln(out, "\nApproval for this network only:")
+		fmt.Fprintf(out, "  Interface: %s\n", network.InterfaceName)
+		fmt.Fprintf(out, "  Addresses: %s\n", strings.Join(network.AddressPrefixes, ", "))
+		if len(network.Routes) > 0 {
+			fmt.Fprintf(out, "  Routes: %s\n", strings.Join(network.Routes, ", "))
+		}
+		fmt.Fprintf(out, "  MTU: up to %d\n", network.MTU)
+		if network.DNS != nil {
+			fmt.Fprintf(out, "  Private DNS: names under %s through %s\n", strings.Join(network.DNS.Domains, ", "), network.DNS.Resolver)
+			writeHostDNSNote(out)
+		}
+		if site := network.Site; site != nil {
+			fmt.Fprintln(out, "  Site routing:")
+			fmt.Fprintf(out, "    Hosts on this device's networks: %s\n", strings.Join(site.LocalNetworks, ", "))
+			if len(site.RemoteNetworks) > 0 {
+				fmt.Fprintf(out, "    May reach networks behind other Connectors: %s\n", strings.Join(site.RemoteNetworks, ", "))
+			}
+			fmt.Fprintln(out, "    This device becomes a router for them. Connect turns on IPv4 forwarding")
+			fmt.Fprintln(out, "    for the site interface and the interfaces that reach those hosts, and")
+			fmt.Fprintln(out, "    turns it back off when the network leaves. Your firewall must still let")
+			fmt.Fprintln(out, "    the forwarded traffic through, and the other networks must be routed")
+			fmt.Fprintln(out, "    to this device.")
+		}
+	}
+	fmt.Fprintln(out, "  VPC firewall rules still control access to workloads.")
+	writeApprovalChange(out, plan)
+}
+
+// scriptedSetupError is what a join that may not prompt says when the Go
+// daemon's helper needs an approval: the exact command an administrator
+// runs, when there is one, or how to get one.
+func scriptedSetupError(cmd *cobra.Command, opts *options, client *connectapi.Client, project, network, gateway, executable string, replaceApproval bool) error {
+	refused := fmt.Errorf("networking needs local administrator approval. Run this join interactively on the daemon's device; scripts and remote API clients never elevate")
+	if !localDaemonURL(opts.baseURL) || os.Geteuid() <= 0 {
+		return refused
+	}
+	data, err := client.Request(cmd.Context(), http.MethodPost, setupPath(network, gateway), project, nil)
+	if err != nil {
+		return refused
+	}
+	var plan networkPlan
+	if json.Unmarshal(data, &plan) != nil || !plan.goDaemon() {
+		return refused
+	}
+	if _, err := validateGoPlan(plan, network); err != nil {
+		return err
+	}
+	current := plan.ApprovalAction == "add" || plan.ApprovalAction == "replace"
+	command := goHelperManualCommand(plan.HelperConfig.AllowedUID, plan.HelperApproval, executable, replaceApproval || plan.ApprovalAction == "replace", current)
+	if command == "" {
+		return fmt.Errorf("networking for %s needs administrator approval on this device, and this join may not prompt, so nothing was changed.\nRun `datumctl connect join %s` once in a terminal on this device: it installs the network helper and asks for the administrator password once. Or rerun this join with --helper-executable PATH to print the exact command", network, network)
+	}
+	return fmt.Errorf("networking for %s needs administrator approval on this device, and this join may not prompt, so nothing was changed.\nReview what it approves, then run as an administrator and retry the join:\n\n%s", network, command)
+}
+
+// setupPath is the daemon's setup plan endpoint for network, asking for a
+// binding through gateway when one is chosen.
+func setupPath(network, gateway string) string {
+	path := "/v1/networks/" + url.PathEscape(network) + "/setup"
+	if gateway != "" {
+		path += "?gateway=" + url.QueryEscape(gateway)
+	}
+	return path
 }
 
 func writeApprovalChange(out io.Writer, plan networkPlan) {
@@ -323,12 +467,12 @@ func hasSubnetRoutes(network networkDisplay) bool {
 }
 
 func newJoin(opts *options) *cobra.Command {
-	var peer, executable string
+	var peer, executable, gateway string
 	var tcp, udp []string
 	var routes, advertise []string
 	var ping, upgrade, replaceApproval, wait, noWait bool
 	var waitTimeout time.Duration
-	cmd := &cobra.Command{Use: "join NETWORK", Short: "Join a VPC gateway or direct Connector", Long: "Join NETWORK through a gateway in the nearest Datum location. If the project has no gateway there, Connect creates one using the operator's default gateway class. Connect creates or reuses this device's ConnectNetworkBinding. The first managed VPC join asks for one-time Administrator approval of a constrained client networking policy; later compliant VPC joins do not prompt.\n\nIf the project does not manage NETWORK through a VPC gateway, pass --peer and explicit traffic permissions for direct Connector setup. Both peers use the same network name and approve each other. Routed direct attachments wait for the peer by default.\n\nSuccessful managed VPC attachments reconnect when the daemon or project resumes. Plans outside the managed policy fail closed. Direct peer and route-advertising attachments remain ephemeral and require exact approval. Scripts never prompt or elevate.", Example: "  datumctl connect join staging-vpc\n  datumctl connect join friend --peer laptop --allow-tcp 22", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: "join NETWORK", Short: "Join a VPC gateway or direct Connector", Long: "Join NETWORK, a project network. The daemon uses this device's ConnectNetworkBinding for the network, whatever its name, or creates one through the project's managed gateway, and attaches through the gateway the binding names; it creates no gateway. When more than one managed gateway can serve the network, choose one with --gateway; the daemon remembers the choice for later joins of the network.\n\nThe first join asks for one-time administrator approval of a networking policy for your user. Later joins of networks inside that policy do not prompt. A network outside the policy, or one that makes this device a site router for its LAN, asks for an approval of its own. Site routing is never covered by the policy.\n\nJoined networks reconnect when the daemon or project resumes. Scripts never prompt or elevate: when an approval is needed, they print the exact command for an administrator to run.\n\n--peer and the traffic flags set up a direct Connector attachment, which needs a daemon that supports direct peers.", Example: "  datumctl connect join staging-vpc\n  datumctl connect join staging-vpc --gateway GATEWAY\n  datumctl connect join friend --peer laptop --allow-tcp 22", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if wait && noWait {
 			return fmt.Errorf("choose either --wait or --no-wait")
 		}
@@ -364,6 +508,9 @@ func newJoin(opts *options) *cobra.Command {
 		}
 		if ping {
 			rules = append(rules, networkRule{Protocol: "icmp_echo"})
+		}
+		if gateway != "" && peer != "" {
+			return fmt.Errorf("--gateway chooses a managed VPC gateway; it cannot be combined with --peer")
 		}
 		if peer != "" && len(rules) == 0 {
 			return fmt.Errorf("choose permitted traffic with --allow-tcp PORT, --allow-udp PORT, or --allow-ping; IP access is not granted implicitly")
@@ -404,7 +551,11 @@ func newJoin(opts *options) *cobra.Command {
 		join := func() (json.RawMessage, error) {
 			// An interactive join is told about an approval the daemon would
 			// otherwise do without, such as a site router's.
-			return client.Request(cmd.Context(), http.MethodPost, "/v1/networks", project, map[string]any{"network": args[0], "interactive": guidedSetupEnabled(cmd, opts)})
+			body := map[string]any{"network": args[0], "interactive": guidedSetupEnabled(cmd, opts)}
+			if gateway != "" {
+				body["gateway"] = gateway
+			}
+			return client.Request(cmd.Context(), http.MethodPost, "/v1/networks", project, body)
 		}
 		var result json.RawMessage
 		if !upgrade {
@@ -414,9 +565,9 @@ func newJoin(opts *options) *cobra.Command {
 		needsSetup := errors.As(err, &apiError) && apiError.Code == "network_setup_required"
 		if upgrade || needsSetup {
 			if !guidedSetupEnabled(cmd, opts) {
-				return fmt.Errorf("networking needs local administrator approval. Run this join interactively on the daemon's device; scripts and remote API clients never elevate")
+				return scriptedSetupError(cmd, opts, client, project, args[0], gateway, executable, replaceApproval)
 			}
-			data, planErr := client.Request(cmd.Context(), http.MethodPost, "/v1/networks/"+url.PathEscape(args[0])+"/setup", project, nil)
+			data, planErr := client.Request(cmd.Context(), http.MethodPost, setupPath(args[0], gateway), project, nil)
 			if planErr != nil {
 				return friendlyError(cmd, opts, project, planErr)
 			}
@@ -424,15 +575,26 @@ func newJoin(opts *options) *cobra.Command {
 			if err := json.Unmarshal(data, &plan); err != nil {
 				return err
 			}
-			if err := validateNetworkPlan(plan, args[0]); err != nil {
-				return err
+			var goDocument daemonservice.GoHelperDocument
+			if plan.goDaemon() {
+				if goDocument, err = validateGoPlan(plan, args[0]); err != nil {
+					return err
+				}
+				writeGoNetworkApproval(cmd.ErrOrStderr(), plan, goDocument)
+			} else {
+				if err := validateNetworkPlan(plan, args[0]); err != nil {
+					return err
+				}
+				writeNetworkApproval(cmd.ErrOrStderr(), plan, peer)
 			}
-			writeNetworkApproval(cmd.ErrOrStderr(), plan, peer)
 			replaceRequested := replaceApproval || plan.ApprovalAction == "replace"
 			upgradeRequested := upgrade || plan.ApprovalAction == "upgrade"
 			question := "Install the privileged helper and approve managed VPC networking for this user?"
 			if !plan.ManagedGateway {
 				question = "Install the privileged helper and approve this exact attachment?"
+			}
+			if plan.goDaemon() && goDocument.Policy == nil {
+				question = "Install the privileged helper and approve this network?"
 			}
 			if upgradeRequested {
 				question = "Upgrade the helper? Active IP attachments will disconnect; services and local ports stay running."
@@ -444,11 +606,18 @@ func newJoin(opts *options) *cobra.Command {
 			if err := confirmSetup(cmd, question); err != nil {
 				return err
 			}
-			if err := ensureNetworking(cmd, cmd.Root().Version, executable, plan.HelperConfig, upgradeRequested, replaceRequested); err != nil {
+			attempts := 30
+			if plan.goDaemon() {
+				if err := ensureGoNetworking(cmd, cmd.Root().Version, executable, plan.HelperConfig.AllowedUID, plan.HelperApproval, upgradeRequested, replaceRequested); err != nil {
+					return err
+				}
+				// systemd starts the helper after sudo returns.
+				attempts = 100
+			} else if err := ensureNetworking(cmd, cmd.Root().Version, executable, plan.HelperConfig, upgradeRequested, replaceRequested); err != nil {
 				return err
 			}
 			// launchd/systemd acknowledging Start is not yet helper readiness.
-			for attempt := 0; attempt < 30; attempt++ {
+			for attempt := 0; attempt < attempts; attempt++ {
 				result, err = join()
 				if err == nil || !errors.As(err, &apiError) || apiError.Code != "network_setup_required" {
 					break
@@ -491,6 +660,7 @@ func newJoin(opts *options) *cobra.Command {
 	cmd.Flags().StringSliceVar(&udp, "allow-udp", nil, "Approved destination UDP ports (subnet mode: client to subnet; host mode: both directions)")
 	cmd.Flags().BoolVar(&ping, "allow-ping", false, "Permit ping (subnet mode: client to subnet; host mode: both directions)")
 	cmd.Flags().StringVar(&executable, "helper-executable", "", "Explicit local helper build instead of downloading this plugin's release")
+	cmd.Flags().StringVar(&gateway, "gateway", "", "Managed ConnectGateway to join through when more than one can serve the network; the daemon remembers it for later joins")
 	cmd.Flags().BoolVar(&upgrade, "upgrade-helper", false, "Approve matching-helper upgrade; active IP attachments disconnect")
 	cmd.Flags().BoolVar(&replaceApproval, "replace-helper-approval", false, "Replace a changed administrator approval for this network; active IP attachments disconnect")
 	cmd.Flags().BoolVar(&wait, "wait", false, "Wait for the peer to connect after joining")

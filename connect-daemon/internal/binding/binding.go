@@ -6,8 +6,11 @@
 // connect except a credential. Resolve reads that status into a Plan, and
 // Watch re-reads it and reports when the Plan changes or is withdrawn.
 //
-// The package only reads. It never creates a Connector, a gateway or a
-// binding, and it never asks the credential broker for a credential.
+// A Resolver only reads. A Writer creates this device's Connector and its
+// bindings, and deletes a binding on leave, the way the Rust daemon does for
+// a managed gateway. Neither creates a gateway, allocates an address or asks
+// the credential broker for a credential: the control plane assigns
+// addresses, and the device signs its own key token.
 package binding
 
 import (
@@ -23,6 +26,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"go.datum.net/connect-daemon/keytoken"
@@ -91,8 +95,9 @@ func (e *NotReadyError) Error() string {
 
 // AmbiguousGatewayError reports that the Connector has no binding for the
 // network and the project has more than one managed gateway that could serve
-// it, so nothing picks one. Creating a binding with an explicit gatewayRef
-// resolves it. It matches ErrBindingNotFound.
+// it, so nothing picks one. Joining with a chosen gateway, or a binding an
+// administrator creates with an explicit gatewayRef, resolves it. It matches
+// ErrBindingNotFound.
 type AmbiguousGatewayError struct {
 	// Network is the network that was asked for.
 	Network string
@@ -101,8 +106,8 @@ type AmbiguousGatewayError struct {
 }
 
 func (e *AmbiguousGatewayError) Error() string {
-	return fmt.Sprintf("binding: multiple managed ConnectGateways exist for network %q: %s; create a ConnectNetworkBinding with explicit gatewayRef, connectorRef and networkRef to choose one",
-		e.Network, strings.Join(e.Gateways, ", "))
+	return fmt.Sprintf("binding: more than one managed ConnectGateway can serve network %q: %s; choose one with `datumctl connect join %s --gateway GATEWAY`",
+		e.Network, strings.Join(e.Gateways, ", "), e.Network)
 }
 
 // Is makes the error match ErrBindingNotFound: there is no binding either way.
@@ -259,6 +264,11 @@ type Resolver struct {
 	// nudgeGap is the least time between two re-reads that Refresh asked for.
 	nudgeGap time.Duration
 	nudge    chan struct{}
+
+	// names maps a network to the name of the binding last found for it,
+	// which Resolve reads first. mu guards it.
+	mu    sync.Mutex
+	names map[string]string
 }
 
 // New returns a Resolver. It makes no request.
@@ -280,6 +290,7 @@ func New(cfg Config) (*Resolver, error) {
 		staleAfter: cfg.StaleAfter,
 		nudgeGap:   5 * time.Second,
 		nudge:      make(chan struct{}, 1),
+		names:      map[string]string{},
 	}
 	if r.log == nil {
 		r.log = slog.Default()
@@ -298,14 +309,21 @@ func New(cfg Config) (*Resolver, error) {
 
 // Name returns the name of the ConnectNetworkBinding that attaches connector
 // to network: "binding-" and the first 16 hex digits of the SHA-256 of the
-// network name, a zero byte and the Connector name.
+// network name, a zero byte and the Connector name. It is the Rust daemon's
+// derivation. The gateway is left out on purpose: a Connector holds one
+// binding per network, whichever gateway serves it, so the name must not
+// change when the gateway does. A binding found under another name is
+// reused under that name (findBinding); this name is only what a new one
+// is created as.
 func Name(network, connector string) string {
 	sum := sha256.Sum256([]byte(network + "\x00" + connector))
 	return "binding-" + hex.EncodeToString(sum[:8])
 }
 
 // ConnectorName returns the resource name a Connector has when it was not
-// given one: "connect-" and the first 40 hex digits of its public key.
+// given one: "connect-" and the first 40 hex digits of its public key, as
+// the Rust daemon derives it. A Connector of that name that holds another
+// key is refused, never renamed or suffixed.
 func ConnectorName(key ed25519.PublicKey) string {
 	return "connect-" + hex.EncodeToString(key)[:40]
 }
@@ -314,8 +332,10 @@ func ConnectorName(key ed25519.PublicKey) string {
 // reads. Other members are ignored so the control plane can add to them.
 
 type objectMeta struct {
-	Name       string `json:"name"`
-	Generation int64  `json:"generation"`
+	Name            string `json:"name"`
+	UID             string `json:"uid,omitempty"`
+	ResourceVersion string `json:"resourceVersion,omitempty"`
+	Generation      int64  `json:"generation,omitempty"`
 }
 
 type condition struct {
@@ -367,13 +387,15 @@ type resolverIntent struct {
 }
 
 type gatewayList struct {
-	Items []struct {
-		Metadata objectMeta `json:"metadata"`
-		Spec     struct {
-			ContractVersion string `json:"contractVersion"`
-			NetworkRef      string `json:"networkRef"`
-		} `json:"spec"`
-	} `json:"items"`
+	Items []gatewayItem `json:"items"`
+}
+
+type gatewayItem struct {
+	Metadata objectMeta `json:"metadata"`
+	Spec     struct {
+		ContractVersion string `json:"contractVersion"`
+		NetworkRef      string `json:"networkRef"`
+	} `json:"spec"`
 }
 
 type advertisementList struct {
@@ -398,32 +420,35 @@ type advertisementList struct {
 }
 
 // Resolve reads the binding that attaches the Connector to network and
-// returns its Plan.
+// returns its Plan. The binding is the one whose connectorRef and
+// networkRef name them, whatever its name (see findBinding).
 //
 // The error matches ErrBindingNotFound when there is no binding, and is an
 // *AmbiguousGatewayError when in addition more than one managed gateway
 // could serve the network. It is a *NotReadyError when the control plane has
 // not made the binding Ready for its current generation. It matches
 // ErrNotOwned, ErrUnsupported or ErrInvalidStatus when the binding cannot be
-// used, and ErrRefused when the API refuses the credential. Any other error
-// is a failure to reach or read the API.
+// used, a *DuplicateBindingError among them, and ErrRefused when the API
+// refuses the credential. Any other error is a failure to reach or read the
+// API.
 func (r *Resolver) Resolve(ctx context.Context, network string) (Plan, error) {
 	if !validName(network) {
 		return Plan{}, errors.New("binding: the network name is not a valid resource name")
 	}
-	name := Name(network, r.connector)
-	var object bindingObject
-	found, err := r.api.get(ctx, resource("connectnetworkbindings", name), &object)
+	r.mu.Lock()
+	hint := r.names[network]
+	r.mu.Unlock()
+	found, ok, err := findBinding(ctx, r.api, r.connector, network, hint)
 	if err != nil {
 		return Plan{}, err
 	}
-	if !found {
-		return Plan{}, r.notFound(ctx, network, name)
+	if !ok {
+		return Plan{}, r.notFound(ctx, network, Name(network, r.connector))
 	}
-	if object.Spec.ConnectorRef != r.connector ||
-		(object.Spec.NetworkRef != "" && object.Spec.NetworkRef != network) {
-		return Plan{}, fmt.Errorf("%w: %s", ErrNotOwned, name)
-	}
+	r.mu.Lock()
+	r.names[network] = found.name
+	r.mu.Unlock()
+	name, object := found.name, found.object
 	if err := ready(name, object.Metadata.Generation, object.Status.Conditions); err != nil {
 		return Plan{}, err
 	}

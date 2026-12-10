@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -411,10 +412,14 @@ func TestOverlaps(t *testing.T) {
 }
 
 func TestPaths(t *testing.T) {
-	if got := ConfigPath(1000); got != "/var/lib/datum-connect-network-1000/networks.json" {
+	dir := "/var/lib/datum-connect-network-1000"
+	if runtime.GOOS == "darwin" {
+		dir = "/private/var/db/datum-connect-network-1000"
+	}
+	if got := ConfigPath(1000); got != dir+"/networks.json" {
 		t.Error(got)
 	}
-	if got := SocketPath(1000); got != "/var/lib/datum-connect-network-1000/connectd.sock" {
+	if got := SocketPath(1000); got != dir+"/connectd.sock" {
 		t.Error(got)
 	}
 }

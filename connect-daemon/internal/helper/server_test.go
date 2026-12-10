@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -53,6 +54,17 @@ type fakeBackend struct {
 	records map[string][]byte
 	// failOn fails the call whose log entry it names.
 	failOn map[string]error
+	// marked are the interfaces Leftovers reports, and markedErr its error.
+	// Leftovers is not logged: every start calls it.
+	marked    []string
+	markedErr error
+}
+
+func (b *fakeBackend) Leftovers() ([]string, error) {
+	b.mu.Lock()
+	marked, err := slices.Clone(b.marked), b.markedErr
+	b.mu.Unlock()
+	return marked, err
 }
 
 func newFakeBackend() *fakeBackend {
@@ -433,7 +445,9 @@ func roundTrip(t *testing.T, conn *net.UnixConn, req any) Response {
 
 func wantClosed(t *testing.T, conn *net.UnixConn) {
 	t.Helper()
-	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+	// Linux resets a socket closed with unread data, which is the case
+	// when the helper refuses a peer before reading its request.
+	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
 		t.Fatalf("connection still open: read error %v", err)
 	}
 }
@@ -502,6 +516,7 @@ func TestSessionLifecycle(t *testing.T) {
 	want := []string{
 		"remove dc0123456789",
 		"nft remove dc0123456789",
+		"remove dc0123456789",
 		"nft drop dc0123456789",
 		"create dc0123456789 1280",
 		"apply dc0123456789 fd20:0:4c::6:0:1",

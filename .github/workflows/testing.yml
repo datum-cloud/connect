@@ -17,7 +17,10 @@ on:
       - 'scripts/stage-wintun.py'
       - 'scripts/windows-service-smoke.ps1'
       - 'scripts/daemon-e2e.py'
+      - 'scripts/go-daemon-upgrade-e2e.py'
       - 'scripts/fixtures/**'
+      - 'connect-plugin/.goreleaser.yaml'
+      - '.github/workflows/release.yml'
   pull_request:
     paths:
       - 'connect-plugin/**/*.go'
@@ -34,7 +37,10 @@ on:
       - 'scripts/stage-wintun.py'
       - 'scripts/windows-service-smoke.ps1'
       - 'scripts/daemon-e2e.py'
+      - 'scripts/go-daemon-upgrade-e2e.py'
       - 'scripts/fixtures/**'
+      - 'connect-plugin/.goreleaser.yaml'
+      - '.github/workflows/release.yml'
 
 permissions:
   contents: read
@@ -86,6 +92,50 @@ jobs:
         run: go test -race -count=1 -timeout 5m ./...
       - name: Build
         run: go build ./cmd/...
+      # scripts/daemon-e2e.py drives shared services, dials and credential
+      # files, which only the Rust daemon has, so the Go daemon has its own
+      # process check: taking over a Rust daemon's state directory.
+      - name: Verify the Go daemon takes over a Rust state directory
+        # Independent of the unit tests, so it reports even when they fail.
+        if: ${{ !cancelled() }}
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=v0.0.0-ci" -o "$RUNNER_TEMP/datum-connectd" ./cmd/connectd
+          python3 ../scripts/go-daemon-upgrade-e2e.py --daemon "$RUNNER_TEMP/datum-connectd"
+
+  # The release builds the Go daemon and helper with goreleaser. Check the
+  # configuration and build them as a snapshot, without publishing.
+  release-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: connect-daemon/go.mod
+          cache-dependency-path: |
+            connect-plugin/go.sum
+            connect-daemon/go.sum
+      - name: Check the configuration
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: check
+          workdir: connect-plugin
+      - name: Build the Go daemon and helper
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: build --snapshot --clean --id datum-connectd --id datum-connect-network-helper
+          workdir: connect-plugin
+      - name: Check the daemon's version and build
+        run: |
+          daemon=connect-plugin/dist/datum-connectd_linux_amd64_v1/datum-connectd
+          "$daemon" --version | grep -q '^datum-connectd v'
+          go version -m "$daemon" | grep -q 'path[[:space:]]*go.datum.net/connect-daemon/cmd/connectd'
+          go version -m "$daemon" | grep -q 'CGO_ENABLED=0'
 
   windows-gnu-link:
     runs-on: ubuntu-latest

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -55,13 +56,24 @@ type fileState struct {
 type projectState struct {
 	// DesiredUp is whether the user asked for the project to be connected.
 	DesiredUp bool `json:"desired_up"`
-	// Connector is the Connector's resource name.
+	// Connector is the Connector's resource name. It is saved only once the
+	// control plane had the Connector with this device's key, so a saved name
+	// means the device is enrolled.
 	Connector string `json:"connector,omitempty"`
+	// ConnectorUID is the Connector's UID as `up` last read it. A state from
+	// an earlier build, or imported without one, has a name and no UID; the
+	// next `up` reads it from the Connector of that name with this device's
+	// key, and never creates the Connector.
+	ConnectorUID string `json:"connector_uid,omitempty"`
 	// Session names the datumctl login the daemon reads the API with. It
 	// is a reference: datumctl keeps the tokens.
 	Session *sessionState `json:"session,omitempty"`
 	// Networks are the joined networks, sorted.
 	Networks []string `json:"networks"`
+	// Gateways maps a network to the ConnectGateway its binding last named.
+	// It outlives a leave, so that joining again creates the binding
+	// through the same gateway without asking.
+	Gateways map[string]string `json:"gateways,omitempty"`
 }
 
 // sessionState is a datumctl login session reference.
@@ -74,6 +86,7 @@ type sessionState struct {
 func (p *projectState) clone() *projectState {
 	c := *p
 	c.Networks = slices.Clone(p.Networks)
+	c.Gateways = maps.Clone(p.Gateways)
 	if p.Session != nil {
 		session := *p.Session
 		c.Session = &session
@@ -88,6 +101,7 @@ func (p *projectState) clone() *projectState {
 //	DIR/daemon/connectd.json                   this daemon's state file
 //	DIR/daemon/projects/PROJECT/connector.key  the Connector's device key
 //	DIR/daemon/state.json                      the Rust daemon's state, read only
+//	DIR/daemon/rust-import.json                which state.json was imported; see migrate.go
 type store struct {
 	dir  string // DIR/daemon
 	lock *os.File

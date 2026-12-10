@@ -9,29 +9,21 @@ permissions:
   contents: write
 
 jobs:
-  rust-cross:
+  # The Rust daemon ships for Windows only, until the Windows daemon is
+  # decided. macOS and Linux ship the Go daemon, which goreleaser builds.
+  # Removing the Rust daemon means deleting this job, the staging step that
+  # copies its output and the "Rust (Windows)" files in .goreleaser.yaml.
+  rust-windows:
     strategy:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-            name: linux-amd64
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-            name: linux-arm64
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            name: darwin-amd64
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            name: darwin-arm64
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            name: windows-amd64.exe
+            name: windows-amd64
           - target: aarch64-pc-windows-msvc
             os: windows-latest
-            name: windows-arm64.exe
+            name: windows-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
@@ -40,31 +32,24 @@ jobs:
         uses: dtolnay/rust-toolchain@1.98.0
         with:
           targets: ${{ matrix.target }}
-      - name: Install native Linux TLS build dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
-      - name: Build Rust binary
+      - name: Build the Rust daemon
         env:
           DATUM_CONNECT_RELEASE_VERSION: ${{ github.ref_name }}
-        run: cargo build --locked --release -p datum-connect-daemon -p datum-connect-network-helper --target ${{ matrix.target }}
+        run: cargo build --locked --release -p datum-connect-daemon --target ${{ matrix.target }}
         working-directory: connect-lib
-      - name: Rename binary with platform suffix
+      - name: Stage the daemon under its platform directory
         run: |
-          mkdir -p dist/rust-bin
-          cp connect-lib/target/${{ matrix.target }}/release/datum-connectd${{ contains(matrix.target, 'windows') && '.exe' || '' }} \
-            dist/rust-bin/datum-connectd-${{ matrix.name }}
-          if [[ '${{ matrix.target }}' != *windows* ]]; then
-            cp connect-lib/target/${{ matrix.target }}/release/datum-connect-network-helper dist/rust-bin/datum-connect-network-helper-${{ matrix.name }}
-          fi
+          mkdir -p dist/rust/${{ matrix.name }}
+          cp connect-lib/target/${{ matrix.target }}/release/datum-connectd.exe dist/rust/${{ matrix.name }}/datum-connectd.exe
         shell: bash
-      - name: Upload Rust binary
+      - name: Upload the Rust daemon
         uses: actions/upload-artifact@v4
         with:
           name: rust-${{ matrix.name }}
-          path: dist/rust-bin/*
+          path: dist/rust
 
   goreleaser:
-    needs: rust-cross
+    needs: rust-windows
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -77,29 +62,28 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version-file: connect-plugin/go.mod
+          # The daemon module needs the newer Go; it builds the plugin too.
+          go-version-file: connect-daemon/go.mod
+          cache-dependency-path: |
+            connect-plugin/go.sum
+            connect-daemon/go.sum
       - name: Verify CLI and installer before publishing
         run: go test ./...
-      - name: Download all Rust binaries
+      - name: Verify the Go daemon before publishing
+        run: go test ./...
+        working-directory: connect-daemon
+      - name: Download the Rust Windows daemons
         uses: actions/download-artifact@v4
         with:
-          path: /tmp/rust-artifacts
-      - name: Stage Rust binaries for goreleaser
+          pattern: rust-windows-*
+          # Relative to the workspace, not the job's working directory:
+          # goreleaser reads ../dist/rust from connect-plugin.
+          path: dist/rust
+          merge-multiple: true
+      - name: Check the staged Rust Windows daemons
         run: |
-          mkdir -p ../dist/rust
-          find /tmp/rust-artifacts -type f -exec cp {} ../dist/rust/ \;
-          for platform in linux darwin windows; do
-            for arch in amd64 arm64; do
-              suffix=""
-              if [ "$platform" = windows ]; then suffix=".exe"; fi
-              mkdir -p "../dist/rust/$platform-$arch"
-              cp "../dist/rust/datum-connectd-$platform-$arch$suffix" "../dist/rust/$platform-$arch/datum-connectd$suffix"
-              if [ "$platform" != windows ]; then
-                chmod 755 "../dist/rust/$platform-$arch/datum-connectd"
-                cp "../dist/rust/datum-connect-network-helper-$platform-$arch" "../dist/rust/$platform-$arch/datum-connect-network-helper"
-                chmod 755 "../dist/rust/$platform-$arch/datum-connect-network-helper"
-              fi
-            done
+          for arch in amd64 arm64; do
+            test -s "../dist/rust/windows-$arch/datum-connectd.exe"
           done
       - name: Install Syft CLI
         run: curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sudo sh -s -- -b /usr/local/bin

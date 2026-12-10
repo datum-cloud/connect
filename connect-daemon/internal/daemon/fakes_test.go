@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -175,11 +177,14 @@ func (r *fakeResolver) refreshed() int {
 type fakeHelper struct {
 	mu         sync.Mutex
 	approvals  []helper.Approval
+	policy     *helper.Policy
 	inspectErr error
-	warning    string
-	log        []string
-	sessions   map[string]*fakeSession
-	opens      map[string]int
+	// openErr, when set, is what Open answers.
+	openErr  error
+	warning  string
+	log      []string
+	sessions map[string]*fakeSession
+	opens    map[string]int
 }
 
 func newFakeHelper() *fakeHelper {
@@ -232,23 +237,32 @@ func (h *fakeHelper) Inspect(context.Context) (helper.Status, error) {
 	if h.inspectErr != nil {
 		return helper.Status{}, h.inspectErr
 	}
-	return helper.Status{AllowedUID: testUID, Networks: slices.Clone(h.approvals)}, nil
+	return helper.Status{AllowedUID: testUID, Networks: slices.Clone(h.approvals), Policy: h.policy}, nil
 }
 
-func (h *fakeHelper) Open(_ context.Context, iface string) (Session, error) {
+func (h *fakeHelper) Open(_ context.Context, iface string, want *helper.Approval) (Session, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.opens[iface]++
-	i := slices.IndexFunc(h.approvals, func(a helper.Approval) bool { return a.Interface == iface })
-	if i < 0 {
-		return nil, &helper.Error{Code: helper.CodeNotApproved, Message: "no administrator approval names interface " + iface}
+	if h.openErr != nil {
+		return nil, h.openErr
+	}
+	// The helper's own decision between exact approvals and the policy.
+	cfg := helper.Config{Version: helper.ConfigVersion, AllowedUID: testUID, Networks: h.approvals, Policy: h.policy}
+	approval, byPolicy, _, err := cfg.Grant(iface, want)
+	if err != nil {
+		return nil, &helper.Error{Code: helper.CodeNotApproved, Message: err.Error()}
 	}
 	if h.sessions[iface] != nil {
 		return nil, &helper.Error{Code: helper.CodeBusy, Message: "interface " + iface + " already has a session"}
 	}
-	s := &fakeSession{h: h, iface: iface, approval: h.approvals[i], done: make(chan struct{}), dev: newFakeDevice(iface)}
+	s := &fakeSession{h: h, iface: iface, approval: approval, done: make(chan struct{}), dev: newFakeDevice(iface)}
 	h.sessions[iface] = s
-	h.log = append(h.log, "open "+iface)
+	if byPolicy {
+		h.log = append(h.log, "open "+iface+" by policy")
+	} else {
+		h.log = append(h.log, "open "+iface)
+	}
 	return s, nil
 }
 
@@ -511,11 +525,111 @@ func (f *fakeTunnels) run(ctx context.Context, cfg tunnel.Config) error {
 	return err
 }
 
+// fakeControl is a project's control plane as the writer sees it: it
+// records what was asked and answers with the errors a test sets.
+type fakeControl struct {
+	mu        sync.Mutex
+	connector string
+	uid       string
+	// ensureErr and refreshErr fail EnsureConnector and RefreshConnector.
+	ensureErr, refreshErr error
+	// bindErrs fails EnsureBinding per network.
+	bindErrs map[string]error
+	// bindings are the networks with a binding. RemoveBinding deletes one.
+	bindings  map[string]bool
+	gateways  map[string]string // the gateway each binding names
+	removeErr error
+	log       []string
+}
+
+func newFakeControl() *fakeControl {
+	return &fakeControl{uid: "uid-1", bindErrs: map[string]error{}, bindings: map[string]bool{}}
+}
+
+func (c *fakeControl) record(call string) {
+	c.log = append(c.log, call)
+}
+
+func (c *fakeControl) calls() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.log)
+}
+
+func (c *fakeControl) EnsureConnector(context.Context) (binding.ConnectorIdentity, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.record("ensure-connector " + c.connector)
+	if c.ensureErr != nil {
+		return binding.ConnectorIdentity{}, c.ensureErr
+	}
+	return binding.ConnectorIdentity{Name: c.connector, UID: c.uid}, nil
+}
+
+func (c *fakeControl) RefreshConnector(context.Context) (binding.ConnectorIdentity, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.record("refresh-connector " + c.connector)
+	if c.refreshErr != nil {
+		return binding.ConnectorIdentity{}, c.refreshErr
+	}
+	return binding.ConnectorIdentity{Name: c.connector, UID: c.uid}, nil
+}
+
+// EnsureBinding records the call, with the gateway chosen as
+// "ensure-binding NETWORK via GATEWAY" (and "!" when explicit). A new binding
+// names the chosen gateway, or "gw"; an existing one keeps its own.
+func (c *fakeControl) EnsureBinding(_ context.Context, network string, choice binding.GatewayChoice) (binding.Joined, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	call := "ensure-binding " + network
+	if choice.Name != "" {
+		call += " via " + choice.Name
+		if choice.Explicit {
+			call += "!"
+		}
+	}
+	c.record(call)
+	if err := c.bindErrs[network]; err != nil {
+		return binding.Joined{}, err
+	}
+	if c.gateways == nil {
+		c.gateways = map[string]string{}
+	}
+	created := !c.bindings[network]
+	// The writer's rule: an existing binding keeps its gateway, and an
+	// explicit other one is a conflict.
+	if !created && choice.Explicit && choice.Name != c.gateways[network] {
+		return binding.Joined{}, &binding.GatewayConflictError{Network: network, Binding: binding.Name(network, c.connector), Gateway: c.gateways[network], Chosen: choice.Name}
+	}
+	if created {
+		c.gateways[network] = "gw"
+		if choice.Name != "" {
+			c.gateways[network] = choice.Name
+		}
+	}
+	c.bindings[network] = true
+	return binding.Joined{Binding: binding.Name(network, c.connector), Gateway: c.gateways[network], Created: created}, nil
+}
+
+func (c *fakeControl) RemoveBinding(_ context.Context, network string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.record("remove-binding " + network)
+	if c.removeErr != nil {
+		return false, c.removeErr
+	}
+	had := c.bindings[network]
+	delete(c.bindings, network)
+	return had, nil
+}
+
 // env is a daemon over fakes.
 type env struct {
 	t        *testing.T
 	dir      string
 	resolver *fakeResolver
+	control  *fakeControl
 	helper   *fakeHelper
 	tunnels  *fakeTunnels
 	d        *Daemon
@@ -523,6 +637,8 @@ type env struct {
 	// and siteInterval its SiteInterval.
 	forward, sites []netip.Prefix
 	siteInterval   time.Duration
+	// backoff, when set, replaces the short test backoff.
+	backoff Backoff
 	// configs are the ResolverConfigs the daemon built resolvers from.
 	mu      sync.Mutex
 	configs []ResolverConfig
@@ -530,7 +646,7 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	e := &env{t: t, dir: t.TempDir(), resolver: newFakeResolver(), helper: newFakeHelper(), tunnels: newFakeTunnels()}
+	e := &env{t: t, dir: t.TempDir(), resolver: newFakeResolver(), control: newFakeControl(), helper: newFakeHelper(), tunnels: newFakeTunnels()}
 	e.start()
 	return e
 }
@@ -540,7 +656,7 @@ func newEnv(t *testing.T) *env {
 func newSiteEnv(t *testing.T, forward, sites []netip.Prefix) *env {
 	t.Helper()
 	e := &env{
-		t: t, dir: t.TempDir(), resolver: newFakeResolver(), helper: newFakeHelper(), tunnels: newFakeTunnels(),
+		t: t, dir: t.TempDir(), resolver: newFakeResolver(), control: newFakeControl(), helper: newFakeHelper(), tunnels: newFakeTunnels(),
 		forward: forward, sites: sites, siteInterval: 5 * time.Millisecond,
 	}
 	e.start()
@@ -564,9 +680,18 @@ func (e *env) start() {
 			}
 			return e.resolver, nil
 		},
+		NewControlPlane: func(cfg ResolverConfig) (ControlPlane, error) {
+			if len(cfg.PublicKey) != ed25519.PublicKeySize {
+				return nil, errors.New("binding: the Connector public key must be an Ed25519 public key")
+			}
+			e.control.mu.Lock()
+			e.control.connector = cfg.Connector
+			e.control.mu.Unlock()
+			return e.control, nil
+		},
 		RunTunnel: e.tunnels.run,
 		UID:       testUID,
-		Backoff:   Backoff{Initial: 5 * time.Millisecond, Max: 20 * time.Millisecond},
+		Backoff:   cmp.Or(e.backoff, Backoff{Initial: 5 * time.Millisecond, Max: 20 * time.Millisecond}),
 		JoinWait:  5 * time.Second,
 		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
 
@@ -615,7 +740,7 @@ func (e *env) network(plan binding.Plan) string {
 
 func (e *env) join(network string) localapi.Network {
 	e.t.Helper()
-	joined, err := e.d.Join(context.Background(), testProject, network, false)
+	joined, err := e.d.Join(context.Background(), testProject, network, localapi.JoinOptions{})
 	if err != nil {
 		e.t.Fatalf("Join(%s): %v", network, err)
 	}

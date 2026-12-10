@@ -128,7 +128,7 @@ func TestSiteFailureLeavesTheAttachmentUp(t *testing.T) {
 	e.helper.approve(approval)
 
 	// An interactive join asks for the site approval first.
-	if _, err := e.d.Join(context.Background(), testProject, "net-a", true); apiCode(err) != localapi.CodeNetworkSetupRequired {
+	if _, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{Interactive: true}); apiCode(err) != localapi.CodeNetworkSetupRequired {
 		t.Fatalf("interactive join without the site approval: %v", err)
 	}
 	joined := e.join("net-a")
@@ -152,7 +152,7 @@ func TestSiteLeaveCleansUp(t *testing.T) {
 	e.join("net-a")
 	sess := e.helper.session(iface)
 	siteDev := sess.siteDevice()
-	if _, err := e.d.Leave(context.Background(), testProject, "net-a"); err != nil {
+	if _, err := e.d.Leave(context.Background(), testProject, "net-a", localapi.LeaveOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if !siteDev.isClosed() || !sess.dev.isClosed() || e.helper.session(iface) != nil {
@@ -266,7 +266,7 @@ func TestSiteSetupPlan(t *testing.T) {
 	iface := InterfaceName(testProject, "net-a")
 	siteName := "ds" + strings.TrimPrefix(iface, "dc")
 
-	got, err := e.d.Setup(ctx, testProject, "net-a")
+	got, err := e.d.Setup(ctx, testProject, "net-a", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +283,11 @@ func TestSiteSetupPlan(t *testing.T) {
 	}
 	const document = `{"version":1,"allowed_uid":1000,"networks":[{"interface_name":"dcf94d11d731",` +
 		`"address_prefixes":["fd20:0:1::6:0:0/96"],"routes":["fd20:0:1::/48"],"mtu":1280,` +
-		`"site":{"interface_name":"dsf94d11d731","local_networks":["192.168.1.0/24"],"remote_networks":["10.0.5.0/24"],"mtu":1260}}]}`
+		`"site":{"interface_name":"dsf94d11d731","local_networks":["192.168.1.0/24"],"remote_networks":["10.0.5.0/24"],"mtu":1260}}],` +
+		// The policy for later networks rides along, but site routing is
+		// only ever the network's own approval.
+		`"policy":{"address_ranges":["fc00::/7"],"minimum_address_prefix":96,"route_ranges":["fc00::/7"],"minimum_route_prefix":16,` +
+		`"maximum_routes_per_attachment":32,"minimum_mtu":1280,"maximum_mtu":1500,"maximum_active_attachments":8}}`
 	if string(got.HelperApproval) != document {
 		t.Errorf("helper approval\n got %s\nwant %s", got.HelperApproval, document)
 	}
@@ -296,7 +300,7 @@ func TestSiteSetupPlan(t *testing.T) {
 	without := approved.Networks[0]
 	without.Site = nil
 	e.helper.approve(without)
-	if got, err := e.d.Setup(ctx, testProject, "net-a"); err != nil || got.ApprovalAction != localapi.ActionReplace ||
+	if got, err := e.d.Setup(ctx, testProject, "net-a", ""); err != nil || got.ApprovalAction != localapi.ActionReplace ||
 		!slices.Equal(got.ApprovalChanges, []string{"site routing"}) {
 		t.Errorf("without site routing: %q %q %v", got.ApprovalAction, got.ApprovalChanges, err)
 	}
@@ -305,7 +309,7 @@ func TestSiteSetupPlan(t *testing.T) {
 	wider.Site = &helper.SiteApproval{Interface: siteName, LocalNetworks: prefixes("192.168.0.0/16"),
 		RemoteNetworks: prefixes("10.0.0.0/8"), MTU: 1260}
 	e.helper.approve(wider)
-	if got, err := e.d.Setup(ctx, testProject, "net-a"); err != nil || got.ApprovalAction != localapi.ActionUnchanged {
+	if got, err := e.d.Setup(ctx, testProject, "net-a", ""); err != nil || got.ApprovalAction != localapi.ActionUnchanged {
 		t.Errorf("wider site routing: %q %q %v", got.ApprovalAction, got.ApprovalChanges, err)
 	}
 }
@@ -314,7 +318,7 @@ func TestSiteSetupPlanForTheLANAlone(t *testing.T) {
 	e := newSiteEnv(t, siteLAN, nil)
 	e.up()
 	e.resolver.set(testPlan("net-a", 1))
-	got, err := e.d.Setup(context.Background(), testProject, "net-a")
+	got, err := e.d.Setup(context.Background(), testProject, "net-a", "")
 	if err != nil {
 		t.Fatal(err)
 	}
