@@ -1,0 +1,146 @@
+version: '3'
+
+# ─── Variables ──────────────────────────────────────────────────────────────
+
+vars:
+  GO_PROJECT: connect-plugin
+  DAEMON_PROJECT: connect-daemon
+  PLUGIN_BINARY: datumctl-connect
+  DAEMON_BINARY: datum-connectd
+  HELPER_BINARY: datum-connect-network-helper
+  # The Go daemon and helper, built under the names a release ships them as.
+  DAEMON_OUT: '{{.ROOT_DIR}}/dist/dev'
+  PLUGIN_DIR: '{{.ROOT_DIR}}/bin'
+  PLUGIN_INSTALL_DIR: '$HOME/.datumctl/plugins'
+
+  GO_BUILD_FLAGS: -trimpath
+
+  GIT_COMMIT:
+    sh: git rev-parse --short HEAD
+  DEV_VERSION: v0.1.0+{{.GIT_COMMIT}}
+  GO_LDFLAGS: -X main.version={{.DEV_VERSION}}
+
+  UPGRADE_E2E_SCRIPT: '{{.ROOT_DIR}}/scripts/go-daemon-upgrade-e2e.py'
+
+# ─── Tasks ──────────────────────────────────────────────────────────────────
+
+tasks:
+
+  default:
+    cmds:
+      - task --list
+    silent: true
+
+  # ════════════════════════════════════════════════════════════════════════
+  #  Build
+  # ════════════════════════════════════════════════════════════════════════
+
+  build:
+    desc: "Build the Go plugin and the Go daemon and helper"
+    cmds:
+      - task: build:go
+      - task: build:daemon
+
+  build:go:
+    desc: "Build the Go plugin binary"
+    cmds:
+      - go build {{.GO_BUILD_FLAGS}} -ldflags '{{.GO_LDFLAGS}}' -o {{.PLUGIN_BINARY}} .
+    dir: '{{.ROOT_DIR}}/{{.GO_PROJECT}}'
+
+  build:daemon:
+    desc: "Build the Go daemon and network helper as datum-connectd and datum-connect-network-helper"
+    cmds:
+      - mkdir -p {{.DAEMON_OUT}}
+      - CGO_ENABLED=0 go build {{.GO_BUILD_FLAGS}} -ldflags '{{.GO_LDFLAGS}}' -o {{.DAEMON_OUT}}/{{.DAEMON_BINARY}} ./cmd/connectd
+      - CGO_ENABLED=0 go build {{.GO_BUILD_FLAGS}} -ldflags '{{.GO_LDFLAGS}}' -o {{.DAEMON_OUT}}/{{.HELPER_BINARY}} ./cmd/connect-network-helper
+    dir: '{{.ROOT_DIR}}/{{.DAEMON_PROJECT}}'
+
+  # ════════════════════════════════════════════════════════════════════════
+  #  Install
+  # ════════════════════════════════════════════════════════════════════════
+
+  install:
+    desc: "Build and install the plugin and the Go daemon and helper to the managed plugins directory"
+    cmds:
+      - task: build:go
+      - task: build:daemon
+      - task: install:go
+      - task: install:daemon
+
+  install:daemon:
+    desc: "Install the Go daemon and helper alongside the plugin, as a macOS or Linux release does"
+    cmds:
+      - mkdir -p {{.PLUGIN_INSTALL_DIR}}
+      - cp {{.DAEMON_OUT}}/{{.DAEMON_BINARY}} {{.PLUGIN_INSTALL_DIR}}/{{.DAEMON_BINARY}}.new
+      - chmod 755 {{.PLUGIN_INSTALL_DIR}}/{{.DAEMON_BINARY}}.new
+      - mv {{.PLUGIN_INSTALL_DIR}}/{{.DAEMON_BINARY}}.new {{.PLUGIN_INSTALL_DIR}}/{{.DAEMON_BINARY}}
+      - cp {{.DAEMON_OUT}}/{{.HELPER_BINARY}} {{.PLUGIN_INSTALL_DIR}}/{{.HELPER_BINARY}}.new
+      - chmod 755 {{.PLUGIN_INSTALL_DIR}}/{{.HELPER_BINARY}}.new
+      - mv {{.PLUGIN_INSTALL_DIR}}/{{.HELPER_BINARY}}.new {{.PLUGIN_INSTALL_DIR}}/{{.HELPER_BINARY}}
+
+  install:go:
+    desc: "Copy the Go plugin binary to $HOME/.datumctl/plugins"
+    dir: '{{.ROOT_DIR}}/{{.GO_PROJECT}}'
+    cmds:
+      - mkdir -p {{.PLUGIN_INSTALL_DIR}}
+      - cp {{.PLUGIN_BINARY}} {{.PLUGIN_INSTALL_DIR}}/{{.PLUGIN_BINARY}}.new && mv {{.PLUGIN_INSTALL_DIR}}/{{.PLUGIN_BINARY}}.new {{.PLUGIN_INSTALL_DIR}}/{{.PLUGIN_BINARY}}
+      - chmod +x {{.PLUGIN_INSTALL_DIR}}/{{.PLUGIN_BINARY}}
+
+  install:release:
+    desc: "Build and install the plugin and the Go daemon and helper as a release ships them"
+    dir: '{{.ROOT_DIR}}/{{.GO_PROJECT}}'
+    cmds:
+      - task: build:go
+      - task: build:daemon
+      - task: install:go
+      - task: install:daemon
+
+  # ════════════════════════════════════════════════════════════════════════
+  #  Test
+  # ════════════════════════════════════════════════════════════════════════
+
+  test:
+    desc: "Run all tests (plugin and Go daemon)"
+    cmds:
+      - task: test:go
+      - task: test:daemon
+
+  test:go:
+    desc: "Run Go unit tests"
+    cmds:
+      - go test ./... -count=1 -timeout 60s
+    dir: '{{.ROOT_DIR}}/{{.GO_PROJECT}}'
+
+  test:daemon:
+    desc: "Run the Go daemon's unit tests with the race detector"
+    cmds:
+      - go vet ./...
+      - go test -race -count=1 -timeout 5m ./...
+    dir: '{{.ROOT_DIR}}/{{.DAEMON_PROJECT}}'
+
+  test:e2e:daemon:
+    desc: "Check the Go daemon takes over an earlier release's daemon state directory (no control plane)"
+    cmds:
+      - task: build:daemon
+      - python3 {{.UPGRADE_E2E_SCRIPT}} --daemon {{.DAEMON_OUT}}/{{.DAEMON_BINARY}}
+
+  # ════════════════════════════════════════════════════════════════════════
+  #  Clean
+  # ════════════════════════════════════════════════════════════════════════
+
+  clean:
+    desc: "Remove all build artifacts"
+    cmds:
+      - rm -f {{.ROOT_DIR}}/{{.GO_PROJECT}}/{{.PLUGIN_BINARY}}
+      - rm -rf {{.DAEMON_OUT}}
+
+  clean:all:
+    desc: "Remove build artifacts, installed binaries, and tmp files"
+    cmds:
+      - task: clean
+      - rm -f $HOME/.datumctl/plugins/{{.PLUGIN_BINARY}} $HOME/.datumctl/plugins/{{.DAEMON_BINARY}} $HOME/.datumctl/plugins/{{.HELPER_BINARY}}
+      - rm -rf {{.ROOT_DIR}}/tmp
+
+  # ════════════════════════════════════════════════════════════════════════
+  #  Utility
+  # ════════════════════════════════════════════════════════════════════════

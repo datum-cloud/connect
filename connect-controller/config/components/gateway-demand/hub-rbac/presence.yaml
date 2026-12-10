@@ -1,0 +1,14 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: connect-gateway-demand-presence
+rules:
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get, create]
+  - apiGroups: [connect.datumapis.com]
+    resources: [connectgatewayplacements]
+    verbs: [get, create, delete]
+  - apiGroups: [networking.datumapis.com]
+    resources: [networkbindings]
+    verbs: [list, watch, create, delete]

@@ -1,0 +1,156 @@
+# GoReleaser config for the datumctl-connect plugin.
+#
+# Release a version by pushing a semver tag (vX.Y.Z). The workflow runs
+# goreleaser, which builds the plugin and publishes archives + checksums.txt
+# to a GitHub release. Manual PATH installation and trust are documented in INSTALL.txt.
+#
+# The macOS and Linux archives bundle the Go plugin binary
+# (datumctl-connect), the Go daemon (connect-daemon/cmd/connectd) under the
+# name datum-connectd, which installed services and the plugin's upgrade
+# check expect, and the Go network helper
+# (connect-daemon/cmd/connect-network-helper).
+#
+# Connect does not support Windows yet. The Windows archives hold only the
+# plugin, which says so for every command that needs the daemon, so a
+# datumctl install on Windows gets that message instead of a missing asset.
+#
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+version: 2
+
+project_name: datumctl-connect
+
+# Releases are created as drafts and never marked "latest"; a tag with a
+# prerelease suffix (vX.Y.Z-preview.N) is published as a prerelease.
+release:
+  draft: true
+  prerelease: auto
+  make_latest: false
+  header: |
+    Datum Connect is a background networking agent for your Datum projects. It
+    keeps this device's Connector identity and attaches the machine to the
+    project's managed networks.
+
+    On macOS and Linux this release ships the new Connect daemon written in Go.
+    An existing installation is upgraded in place by the plugin: the service
+    keeps its name, the device keeps its Connector key, and joined networks
+    are attached again once the network helper approves them. A service that
+    authenticates with a credentials file keeps it. Connect does not support
+    Windows yet.
+
+    Each archive contains the datumctl plugin and matching daemon. With datumctl
+    already installed, paste this into bash on macOS or Linux:
+
+    ```sh
+    bash -c 'set -e; v={{ .Tag }}; os=$(uname -s); case "$os" in Darwin|Linux) ;; *) echo "unsupported OS: $os" >&2; exit 1;; esac; arch=$(uname -m); case "$arch" in x86_64|amd64) arch=x86_64;; arm64|aarch64) arch=arm64;; *) echo "unsupported architecture: $arch" >&2; exit 1;; esac; asset="datumctl-connect_${os}_${arch}.tar.gz"; mkdir -p "$HOME/.local/bin"; curl -fsSL "https://github.com/datum-cloud/connect/releases/download/$v/$asset" | tar -xz -C "$HOME/.local/bin" datumctl-connect datum-connectd datum-connect-network-helper; export PATH="$HOME/.local/bin:$PATH"; datumctl plugin trust connect; datumctl connect version'
+    ```
+
+    Join a project network:
+
+    ```sh
+    datumctl connect join NETWORK --project PROJECT
+    ```
+
+    Add the install directory to your persistent `PATH` if needed. Read
+    INSTALL.txt for detailed installation, VPC access, and troubleshooting.
+    Checksums are not publisher signatures. macOS notarization is not included.
+  extra_files:
+    - glob: ../docs/INSTALL.txt
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: datumctl-connect
+    main: .
+    binary: datumctl-connect
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - "-X main.version=v{{.Version}}"
+
+  # The Go daemon, shipped under the name an earlier release's daemon used
+  # so installed services and the plugin's upgrade check find it. It prints
+  # "datum-connectd v{{.Version}}" for --version.
+  - id: datum-connectd
+    dir: ../connect-daemon
+    main: ./cmd/connectd
+    binary: datum-connectd
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - "-s -w -X main.version=v{{.Version}}"
+
+  # The root network helper for the Go daemon.
+  - id: datum-connect-network-helper
+    dir: ../connect-daemon
+    main: ./cmd/connect-network-helper
+    binary: datum-connect-network-helper
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - "-s -w -X main.version=v{{.Version}}"
+
+archives:
+  - id: datumctl-connect
+    ids:
+      - datumctl-connect
+      - datum-connectd
+      - datum-connect-network-helper
+    # Windows archives hold only the plugin; the daemon and helper are not
+    # built for Windows.
+    allow_different_binary_count: true
+    name_template: >-
+      {{ .ProjectName }}_
+      {{- title .Os }}_
+      {{- if eq .Arch "amd64" }}x86_64
+      {{- else if eq .Arch "386" }}i386
+      {{- else }}{{ .Arch }}{{ end }}
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files:
+      - src: ../docs/INSTALL.txt
+        dst: .
+        strip_parent: true
+      - src: ../LICENSE
+        dst: .
+        strip_parent: true
+
+checksum:
+  name_template: checksums.txt
+
+sboms:
+  - artifacts: archive
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"

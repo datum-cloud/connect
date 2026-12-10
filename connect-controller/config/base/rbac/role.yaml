@@ -1,0 +1,96 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: connect-manager
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  - secrets
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - compute.datumapis.com
+  resources:
+  - workloads
+  verbs:
+  - create
+  - delete
+  - get
+  - patch
+  - update
+- apiGroups:
+  - connect.datumapis.com
+  resources:
+  - connectconnectionpolicies
+  - connectgatewayclasses
+  - connectgatewayplacements
+  - connectgateways
+  - connectnetworkbindings
+  - connectoradvertisements
+  - connectorclasses
+  - connectors
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - connect.datumapis.com
+  resources:
+  - connectconnectionpolicies/status
+  - connectgatewayclasses/status
+  - connectgatewayplacements/status
+  - connectgateways/status
+  - connectnetworkbindings/status
+  - connectoradvertisements/status
+  - connectorclasses/status
+  - connectors/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - ipam.miloapis.com
+  resources:
+  - ipclaims
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - watch
+- apiGroups:
+  - locations.miloapis.com
+  resources:
+  - locations
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - networking.datumapis.com
+  resources:
+  - networkcontexts
+  - networks
+  verbs:
+  - get
+  - list
+  - watch

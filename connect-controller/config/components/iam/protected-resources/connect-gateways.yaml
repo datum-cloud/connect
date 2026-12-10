@@ -1,0 +1,28 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: ProtectedResource
+metadata:
+  name: connect.datumapis.com-connectgateway
+spec:
+  serviceRef:
+    name: connect.datumapis.com
+  kind: ConnectGateway
+  plural: connectgateways
+  singular: connectgateway
+  permissions:
+  - list
+  - get
+  - create
+  - update
+  - patch
+  - delete
+  - watch
+  - updateStatus
+  subresources:
+  - name: status
+    permissions:
+    - get
+    - update
+    - patch
+  parentResources:
+  - apiGroup: resourcemanager.miloapis.com
+    kind: Project

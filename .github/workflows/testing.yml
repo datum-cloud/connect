@@ -1,0 +1,158 @@
+name: testing
+
+on:
+  push:
+    paths:
+      - 'connect-plugin/**/*.go'
+      - 'connect-plugin/go.mod'
+      - 'connect-plugin/go.sum'
+      - 'connect-controller/**'
+      - 'connect-daemon/**'
+      - '.github/workflows/testing.yml'
+      - 'scripts/go-daemon-upgrade-e2e.py'
+      - 'connect-plugin/.goreleaser.yaml'
+      - '.github/workflows/release.yml'
+  pull_request:
+    paths:
+      - 'connect-plugin/**/*.go'
+      - 'connect-plugin/go.mod'
+      - 'connect-plugin/go.sum'
+      - 'connect-controller/**'
+      - 'connect-daemon/**'
+      - '.github/workflows/testing.yml'
+      - 'scripts/go-daemon-upgrade-e2e.py'
+      - 'connect-plugin/.goreleaser.yaml'
+      - '.github/workflows/release.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  connect-controller:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: connect-controller
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: connect-controller/go.mod
+          cache-dependency-path: connect-controller/go.sum
+      - name: Install pinned envtest assets
+        run: |
+          assets=$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.2 use 1.37.0 -p path)
+          test -x "$assets/kube-apiserver"
+          echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
+      - name: Test
+        run: go test -race -count=1 -timeout 5m ./...
+      - name: Build
+        run: go build ./cmd/...
+      - name: Render deployment
+        run: |
+          kubectl kustomize config/default >/dev/null
+          kubectl kustomize config/components/managed-endpoints/crd >/dev/null
+          kubectl kustomize config/components/managed-endpoints/admission >/dev/null
+          kubectl kustomize config/components/managed-endpoints/iam >/dev/null
+
+  connect-daemon:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: connect-daemon
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: connect-daemon/go.mod
+          cache-dependency-path: connect-daemon/go.sum
+      - name: Format
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race -count=1 -timeout 5m ./...
+      - name: Build
+        run: go build ./cmd/...
+      # A process check of the upgrade path: the Go daemon takes over the
+      # state directory an earlier release's daemon left.
+      - name: Verify the Go daemon takes over a Rust state directory
+        # Independent of the unit tests, so it reports even when they fail.
+        if: ${{ !cancelled() }}
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=v0.0.0-ci" -o "$RUNNER_TEMP/datum-connectd" ./cmd/connectd
+          python3 ../scripts/go-daemon-upgrade-e2e.py --daemon "$RUNNER_TEMP/datum-connectd"
+
+  # The release builds the Go daemon and helper with goreleaser. Check the
+  # configuration and build them as a snapshot, without publishing.
+  release-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: connect-daemon/go.mod
+          cache-dependency-path: |
+            connect-plugin/go.sum
+            connect-daemon/go.sum
+      - name: Check the configuration
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: check
+          workdir: connect-plugin
+      - name: Build the Go daemon and helper
+        uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: build --snapshot --clean --id datum-connectd --id datum-connect-network-helper
+          workdir: connect-plugin
+      - name: Check the daemon's version and build
+        run: |
+          daemon=connect-plugin/dist/datum-connectd_linux_amd64_v1/datum-connectd
+          "$daemon" --version | grep -q '^datum-connectd v'
+          go version -m "$daemon" | grep -q 'path[[:space:]]*go.datum.net/connect-daemon/cmd/connectd'
+          go version -m "$daemon" | grep -q 'CGO_ENABLED=0'
+
+  # The plugin's tests on the other platforms it is built for. On Windows
+  # they check that every daemon command says Connect does not support
+  # Windows yet.
+  native-platforms:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: connect-plugin/go.mod
+          cache-dependency-path: connect-plugin/go.sum
+      - name: Test the plugin
+        run: go test ./...
+        working-directory: connect-plugin
+
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: connect-plugin/go.mod
+          cache-dependency-path: connect-plugin/go.sum
+      - name: Verify dependencies
+        run: go mod verify
+        working-directory: connect-plugin
+      - name: Build
+        run: go build ./...
+        working-directory: connect-plugin
+      - name: Test
+        run: go test -timeout 5m ./...
+        working-directory: connect-plugin
