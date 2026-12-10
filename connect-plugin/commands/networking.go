@@ -232,6 +232,7 @@ func writeGoNetworkApproval(out io.Writer, plan networkPlan, doc daemonservice.G
 			// and keeps every range it held.
 			fmt.Fprintln(out, "\nWider networking policy for this user, replacing the one it holds:")
 			fmt.Fprintln(out, "  It keeps every range of the current policy and adds this network's.")
+			fmt.Fprintln(out, "  The shortest route and the DNS names below apply to every range, the current ones included.")
 		} else {
 			fmt.Fprintln(out, "\nOne-time networking policy for this user:")
 		}

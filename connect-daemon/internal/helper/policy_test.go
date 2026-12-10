@@ -497,3 +497,80 @@ func TestPolicyWithNetworkOverTheLimit(t *testing.T) {
 		t.Fatalf("WithNetwork over the limit: %v", err)
 	}
 }
+
+// A policy replaces the held one only when it grants everything that one
+// grants. The daemon writes the request, so a request built against an
+// earlier policy, or a hostile one, must not take ranges away from
+// networks already joined.
+func TestMergeReplacesAPolicyOnlyWithOneThatKeepsIt(t *testing.T) {
+	first := policyWant()
+	first.DNS.Domains = []string{"internal.example"}
+	second := Approval{
+		Interface:       "dc9876543210",
+		AddressPrefixes: prefixes("fd30:0:1::6:0:0/96"),
+		Routes:          prefixes("fd30::/32"),
+		MTU:             1280,
+	}
+	third := Approval{
+		Interface:       "dc1111111111",
+		AddressPrefixes: prefixes("fd40:0:1::6:0:0/96"),
+		Routes:          prefixes("fd40::/32"),
+		MTU:             1280,
+	}
+	config := func(p Policy) Config { return Config{Version: ConfigVersion, AllowedUID: 1000, Policy: &p} }
+	held := NetworkPolicy(first)
+	withSecond, err := held.WithNetwork(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withThird, err := held.WithNetwork(third)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The widened policy replaces the held one.
+	merged, changed, err := Merge(config(held), config(withSecond), true)
+	if err != nil || !changed || !merged.Policy.equal(&withSecond) {
+		t.Fatalf("Merge of a widened policy = %+v, %v, %v", merged.Policy, changed, err)
+	}
+	// A proposal built before that approval no longer keeps the policy:
+	// approving it would drop the second network's ranges.
+	if _, _, err := Merge(merged, config(withThird), true); err == nil || !strings.Contains(err.Error(), "does not keep") {
+		t.Errorf("Merge of a stale proposal = %v, want a refusal", err)
+	}
+	// Nor does the first network's policy alone, or an unrelated one.
+	for name, narrower := range map[string]Policy{"narrower": held, "unrelated": NetworkPolicy(third)} {
+		if _, _, err := Merge(merged, config(narrower), true); err == nil {
+			t.Errorf("%s: the policy replaced one it does not keep", name)
+		}
+	}
+
+	// Each bound counts.
+	for name, change := range map[string]func(*Policy){
+		"address range":   func(p *Policy) { p.AddressRanges = p.AddressRanges[1:] },
+		"route range":     func(p *Policy) { p.RouteRanges = p.RouteRanges[1:] },
+		"minimum address": func(p *Policy) { p.MinAddressBits++ },
+		"minimum route":   func(p *Policy) { p.MinRouteBits++ },
+		"routes":          func(p *Policy) { p.MaxRoutes-- },
+		"minimum MTU":     func(p *Policy) { p.MinMTU++ },
+		"maximum MTU":     func(p *Policy) { p.MaxMTU-- },
+		"active":          func(p *Policy) { p.MaxActive-- },
+		"DNS domains":     func(p *Policy) { p.DNSDomains = nil },
+	} {
+		tighter := withSecond
+		tighter.AddressRanges = slices.Clone(tighter.AddressRanges)
+		tighter.RouteRanges = slices.Clone(tighter.RouteRanges)
+		change(&tighter)
+		if tighter.keeps(withSecond) {
+			t.Errorf("%s: a tighter policy keeps the held one", name)
+		}
+	}
+	if !withSecond.keeps(held) || !withSecond.keeps(withSecond) {
+		t.Error("a widened policy does not keep the one it widened")
+	}
+	parent := withSecond
+	parent.DNSDomains = []string{"example"}
+	if !parent.keeps(withSecond) {
+		t.Error("a parent DNS domain does not keep its subdomains")
+	}
+}

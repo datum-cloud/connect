@@ -252,6 +252,32 @@ func (p *Policy) equal(o *Policy) bool {
 		p.MaxActive == o.MaxActive && slices.Equal(p.DNSDomains, o.DNSDomains)
 }
 
+// keeps reports whether p grants every network o grants: each range of o
+// lies inside one of p's, each DNS domain of o is one of p's or below one,
+// and no bound of p is tighter than o's.
+func (p Policy) keeps(o Policy) bool {
+	for _, r := range o.AddressRanges {
+		if !inside(p.AddressRanges, r) {
+			return false
+		}
+	}
+	for _, r := range o.RouteRanges {
+		if !inside(p.RouteRanges, r) {
+			return false
+		}
+	}
+	for _, d := range o.DNSDomains {
+		if !slices.ContainsFunc(p.DNSDomains, func(held string) bool {
+			return d == held || strings.HasSuffix(d, "."+held)
+		}) {
+			return false
+		}
+	}
+	return p.MinAddressBits <= o.MinAddressBits && p.MinRouteBits <= o.MinRouteBits &&
+		p.MaxRoutes >= o.MaxRoutes && p.MinMTU <= o.MinMTU && p.MaxMTU >= o.MaxMTU &&
+		p.MaxActive >= o.MaxActive
+}
+
 // Grant checks the network the daemon asks to attach against the policy
 // and returns the approval its session runs under: the request itself,
 // without site routing, which a policy never grants, and without private

@@ -158,7 +158,7 @@ func TestGoDaemonWidenedPolicyReplacesTheHeldOne(t *testing.T) {
 	if !run.replace || run.upgrade {
 		t.Errorf("helper setup asked replace %v, upgrade %v", run.replace, run.upgrade)
 	}
-	for _, want := range []string{"Wider networking policy for this user", "keeps every range of the current policy", "fd20:0:1::/48, fd20:0:2::/48",
+	for _, want := range []string{"Wider networking policy for this user", "keeps every range of the current policy", "apply to every range, the current ones included", "fd20:0:1::/48, fd20:0:2::/48",
 		"policy route ranges changed", "Widen the networking policy to cover this network? Networks already joined stay connected."} {
 		if !strings.Contains(run.stderr, want) {
 			t.Errorf("display lacks %q:\n%s", want, run.stderr)

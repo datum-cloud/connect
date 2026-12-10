@@ -439,7 +439,12 @@ that network: its address and route ranges added to the held ones, a range
 inside another listed once, the shorter of the two `minimum_route_prefix`
 values, and its DNS domains added. Every network the held policy grants,
 the wider one grants too, so approving it with `approve -replace`
-disconnects nothing. A policy holds at most 8 address ranges and 8 route
+disconnects nothing. The helper checks this itself: a policy replaces the
+held one only when it grants everything the held one grants, so a plan
+prepared before the policy last changed is refused and the join is run
+again. The `minimum_route_prefix` and the DNS domains belong to the whole
+policy, so after widening they apply to the ranges held before as well. A
+policy holds at most 8 address ranges and 8 route
 ranges. When the widened policy would hold more, the plan fails and
 proposes nothing: approve that network exactly, or prune the policy by
 removing it with `revoke -uid UID -policy`, after which the next join
@@ -473,7 +478,8 @@ The next `datumctl connect join NETWORK` then proposes a policy for that
 network alone, and each other joined network asks once to widen it. Until
 they do, they report `approval_required`. An administrator may also write
 a policy by hand, as wide as the helper's limits allow, and approve it with
-`approve -replace`.
+`approve -replace` when it keeps everything the held policy grants. A
+narrower policy replaces a held one only after `revoke -uid UID -policy`.
 
 An approval looks like this:
 
