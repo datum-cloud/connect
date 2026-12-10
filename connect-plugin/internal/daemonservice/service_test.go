@@ -2,11 +2,13 @@ package daemonservice
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -171,5 +173,27 @@ func TestCopyCredentialRejectsUnknownType(t *testing.T) {
 	}
 	if err := copyCredential(source, filepath.Join(dir, "out.json")); err == nil {
 		t.Fatal("expected validation error")
+	}
+}
+
+func TestUninstallStopsTheDaemonFirst(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		svc       *helperTestService
+		want      []string
+		wantError bool
+	}{
+		{"running", &helperTestService{status: service.StatusRunning}, []string{"status", "stop", "uninstall"}, false},
+		{"stopped", &helperTestService{status: service.StatusStopped}, []string{"status", "uninstall"}, false},
+		{"failed state", &helperTestService{statusErr: errors.New("service in failed state"), fail: "stop"}, []string{"status", "stop", "uninstall"}, false},
+		{"not installed", &helperTestService{statusErr: service.ErrNotInstalled}, []string{"status"}, true},
+		{"stop refused", &helperTestService{status: service.StatusRunning, fail: "stop"}, []string{"status", "stop"}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := stopAndUninstall(tt.svc)
+			if (err != nil) != tt.wantError || !slices.Equal(tt.svc.events, tt.want) {
+				t.Errorf("stopAndUninstall = %v, events %q; want %q", err, tt.svc.events, tt.want)
+			}
+		})
 	}
 }

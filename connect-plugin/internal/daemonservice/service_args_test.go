@@ -127,9 +127,9 @@ func TestServiceArgumentsBackToTheRustDaemon(t *testing.T) {
 	}
 }
 
-// systemdUnit is a user unit as kardianos/service writes it for the Rust
+// testSystemdUnit is a user unit as kardianos/service writes it for the Rust
 // daemon with a local IP config.
-const systemdUnit = `[Unit]
+const testSystemdUnit = `[Unit]
 Description=Local Datum Connect networking daemon
 ConditionFileIsExecutable=/home/u/.local/state/datumctl/connect/runtime/v1/datum-connectd
 
@@ -146,7 +146,7 @@ WantedBy=default.target
 `
 
 func TestRewriteSystemdArgumentsForTheGoDaemon(t *testing.T) {
-	_, replaced, err := replaceSystemdExecutable([]byte(systemdUnit), "/home/u/runtime/v2 new/datum-connectd")
+	_, replaced, err := replaceSystemdExecutable([]byte(testSystemdUnit), "/home/u/runtime/v2 new/datum-connectd")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +175,7 @@ func TestRewriteSystemdArgumentsForTheGoDaemon(t *testing.T) {
 }
 
 func TestRewriteSystemdRefusesACredentialsService(t *testing.T) {
-	unit := strings.Replace(systemdUnit, `"--local-ip-config"`, `"--credentials-file"`, 1)
+	unit := strings.Replace(testSystemdUnit, `"--local-ip-config"`, `"--credentials-file"`, 1)
 	if _, _, err := rewriteServiceArguments("linux", []byte(unit), goDaemon); !errors.Is(err, errUpgradeCredentialsFile) {
 		t.Fatalf("err = %v", err)
 	}

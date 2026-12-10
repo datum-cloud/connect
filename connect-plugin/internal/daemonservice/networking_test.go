@@ -102,8 +102,15 @@ func TestPolicyOnlyApprovalSerializesEmptyApprovalList(t *testing.T) {
 
 type helperTestService struct {
 	service.Service
-	events []string
-	fail   string
+	events    []string
+	fail      string
+	status    service.Status
+	statusErr error
+}
+
+func (s *helperTestService) Status() (service.Status, error) {
+	s.events = append(s.events, "status")
+	return s.status, s.statusErr
 }
 
 func (s *helperTestService) call(event string) error {

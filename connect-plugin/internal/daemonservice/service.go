@@ -55,7 +55,27 @@ func InstallCommand() *cobra.Command {
 }
 
 func UninstallCommand() *cobra.Command {
-	return lifecycleCommand("uninstall", "Uninstall the Datum Connect daemon service", func(s service.Service) error { return s.Uninstall() })
+	return lifecycleCommand("uninstall", "Stop and uninstall the Datum Connect daemon service", stopAndUninstall)
+}
+
+// stopAndUninstall stops the daemon before it removes the service. systemd
+// leaves a running unit running when its file is removed, so the daemon
+// would outlive its uninstall.
+func stopAndUninstall(s service.Service) error {
+	status, err := s.Status()
+	switch {
+	case errors.Is(err, service.ErrNotInstalled):
+		return err
+	case err != nil:
+		// A state Status cannot name, such as systemd's failed: stopping
+		// does no harm, and a failure to stop is not the uninstall's.
+		_ = s.Stop()
+	case status == service.StatusRunning:
+		if err := s.Stop(); err != nil {
+			return fmt.Errorf("stop the daemon before uninstalling it: %w", err)
+		}
+	}
+	return s.Uninstall()
 }
 func StartCommand() *cobra.Command {
 	return lifecycleCommand("start", "Start the Datum Connect daemon service", func(s service.Service) error { return s.Start() })
@@ -610,7 +630,7 @@ func makeService(system bool, executable string, port uint16, credentials, local
 	if runtime.GOOS == "linux" {
 		cfg.Dependencies = []string{"After=network-online.target", "Wants=network-online.target"}
 		cfg.Option["Restart"] = "on-failure"
-		cfg.Option["RestartSec"] = "5"
+		cfg.Option["SystemdScript"] = systemdUnit(system)
 	}
 	svc, err := service.New(nil, cfg)
 	if err != nil {

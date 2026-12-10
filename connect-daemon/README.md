@@ -115,6 +115,13 @@ plugin keeps `--repo`, `--port`, `--log-file`, `--forward-networks` and
 `--site-networks`, drops the Rust-only flags with a notice, and refuses to
 upgrade a service started with `--credentials-file`.
 
+On Linux the user unit is wanted by `default.target`, so it starts at
+login, restarts a failed daemon after 2 seconds, and stops after 5 starts
+within a minute. The upgrade rewrites a unit an earlier install wrote
+(`multi-user.target`, a 120 second restart delay) to that form and enables
+it again, even when the daemon itself is current. `datumctl connect daemon
+uninstall` stops the daemon before it removes the service.
+
 On its first start the daemon imports the Rust daemon's `daemon/state.json`
 into `daemon/connectd.json`:
 

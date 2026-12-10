@@ -83,7 +83,12 @@ func EnsureCurrentUser(ctx context.Context, version, executable string, timeout 
 	} else if !force {
 		currentVersion, versionErr := daemonExecutableVersion(oldExecutable)
 		if versionErr == nil && currentVersion == version {
-			return true, false, nil
+			if !unitNeedsCorrection(definition) {
+				return true, false, nil
+			}
+			// The daemon is current but its unit is not: rewrite the unit
+			// around the same executable.
+			executable = oldExecutable
 		}
 	}
 	if executable == "" {
@@ -92,7 +97,7 @@ func EnsureCurrentUser(ctx context.Context, version, executable string, timeout 
 			return true, false, err
 		}
 	}
-	if sameFilePath(oldExecutable, executable) {
+	if sameFilePath(oldExecutable, executable) && !unitNeedsCorrection(definition) {
 		return true, false, nil
 	}
 	if err := upgradeUserService(ctx, svc, executable, timeout, progress); err != nil {
@@ -137,6 +142,9 @@ func upgradeUserService(ctx context.Context, svc service.Service, executable str
 	if err != nil {
 		return fmt.Errorf("cannot safely upgrade the existing Connect service: %w", err)
 	}
+	if runtime.GOOS == "linux" {
+		newConfig = correctSystemdUnit(newConfig, false)
+	}
 	if !sameFilePath(oldExecutable, executable) {
 		target := executableKind(executable)
 		var notices []string
@@ -148,7 +156,7 @@ func upgradeUserService(ctx context.Context, svc service.Service, executable str
 			fmt.Fprintf(progress, "Connect service: %s.\n", notice)
 		}
 	}
-	if sameFilePath(oldExecutable, executable) {
+	if sameFilePath(oldExecutable, executable) && bytes.Equal(newConfig, oldConfig) {
 		if status != service.StatusRunning {
 			if err := svc.Start(); err != nil {
 				return fmt.Errorf("start the existing Connect service: %w", err)
@@ -179,6 +187,11 @@ func upgradeUserService(ctx context.Context, svc service.Service, executable str
 	}
 	if err := reloadUserServiceManager(); err != nil {
 		return rollbackServiceUpgrade(path, oldConfig, info.Mode().Perm(), svc, status, fmt.Errorf("reload the service manager: %w", err))
+	}
+	// A corrected [Install] section takes effect when the unit is enabled
+	// again: the link moves from multi-user.target to default.target.
+	if err := reenableUserService(oldConfig, newConfig); err != nil {
+		return rollbackServiceUpgrade(path, oldConfig, info.Mode().Perm(), svc, status, fmt.Errorf("enable the corrected service: %w", err))
 	}
 	if err := svc.Start(); err != nil {
 		return rollbackServiceUpgrade(path, oldConfig, info.Mode().Perm(), svc, status, fmt.Errorf("start the upgraded Connect service: %w", err))
@@ -363,6 +376,29 @@ func reloadUserServiceManager() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return exec.CommandContext(ctx, "systemctl", "--user", "daemon-reload").Run()
+}
+
+// unitNeedsCorrection reports whether a user service definition is a
+// systemd unit correctSystemdUnit would change.
+func unitNeedsCorrection(definition []byte) bool {
+	return runtime.GOOS == "linux" && !bytes.Equal(correctSystemdUnit(definition, false), definition)
+}
+
+// reenableUserService enables the user unit again when its WantedBy
+// changed.
+func reenableUserService(before, after []byte) error {
+	if runtime.GOOS != "linux" || installSection(before) == installSection(after) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "systemctl", "--user", "reenable", serviceName+".service").Run()
+}
+
+// installSection is the [Install] section of a unit.
+func installSection(unit []byte) string {
+	_, section, _ := strings.Cut(string(unit), "[Install]")
+	return section
 }
 
 func sameFilePath(left, right string) bool {
