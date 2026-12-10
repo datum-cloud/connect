@@ -12,6 +12,23 @@ so the controller refuses to start with `--managed-endpoints`. Use
 `--gateway-demand` instead; see
 [`config/components/gateway-demand`](config/components/gateway-demand/README.md).
 
+In demand mode a managed gateway can run in several Locations, with one
+`ConnectGatewayPlacement` each, and each `ConnectNetworkBinding` is served from
+one of them. By default the binding keeps the placement named in
+`status.selectedPlacementRef` while it is Ready, and otherwise takes the first
+Ready placement by Location name. A device can ask for a Location with
+`spec.preferredLocation` (a Location name). That is a hint: it is honoured only
+when the gateway has a Ready placement there, and it can be changed at any
+time. A name the gateway has no placement for is ignored and logged by the
+controller, and the binding behaves as if it were unset. When a preferred
+placement is Ready the binding moves there from wherever it is, but only once
+the key at the new placement is Ready; until then it stays Ready on the
+placement it is on, and the controller tries again on the next reconcile. A new
+binding that is not served yet waits up to 60 seconds for its preferred
+placement; after that it is served from the first Ready placement if its key
+there is Ready, and moves to the preferred one later by the same rule.
+`status.location` names the Location the Ready binding is served from.
+
 Legacy managed bindings without `spec.networkRef` inherit only their gateway's
 nonempty `spec.networkRef`; reconciliation pins that name on the binding. A
 policy without `spec.networkRefs` is evaluated against each matching gateway's
