@@ -296,7 +296,8 @@ func (s *Server) restoreForwarding(record forwardingRecord, stored bool) {
 
 // removeLeftoverSite removes what a helper that died left of the site
 // interface named name: the forwarding it turned on, the link and then the
-// packet filter.
+// packet filter. When another user's helper holds an interface of that
+// name, only the packet filter goes; the forwarding and its record stay.
 func (s *Server) removeLeftoverSite(name string) {
 	var record forwardingRecord
 	stored := false
@@ -312,14 +313,23 @@ func (s *Server) removeLeftoverSite(name string) {
 			stored = true
 		}
 	}
-	if err := s.Backend.Remove(name); errors.Is(err, ErrInterfaceInUse) {
-		s.log().Info("a site interface of this name is in use by another user; leaving it", "interface", name)
-	} else if err != nil {
+	switch err := s.Backend.Remove(name); {
+	case errors.Is(err, ErrInterfaceInUse):
+		// Another user's helper holds a live site interface of this name,
+		// which may route through the same LAN interfaces the record lists.
+		// Turning their forwarding off would cut that site off, so the
+		// settings and the record stay, for a later start to restore once
+		// the name is free.
+		s.log().Info("a site interface of this name is in use by another user; leaving it and the forwarding it may need", "interface", name)
+	case err != nil:
 		s.log().Warn("remove leftover site interface", "interface", name, "err", err)
 		s.restoreForwarding(record, stored)
 		return
+	default:
+		s.restoreForwarding(record, stored)
 	}
-	s.restoreForwarding(record, stored)
+	// The filter removed here is this helper's own: the backend keeps each
+	// helper's tables apart.
 	if err := s.Backend.Nftables(site.RulesetRemoval(name)); err != nil {
 		s.log().Warn("remove leftover site packet filter", "interface", name, "err", err)
 	}

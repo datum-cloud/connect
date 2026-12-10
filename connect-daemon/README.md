@@ -541,7 +541,10 @@ When the session opens its site interface the helper:
 It undoes all of it when the session ends, and a helper that starts after a
 crash undoes what the record lists. A forwarding setting is put back only
 when it is still 1 and `net.ipv4.conf.all.forwarding` is not 1, so a change
-the administrator made in the meantime stays.
+the administrator made in the meantime stays. When another user's helper
+holds a site interface of the same name at that start, the settings and the
+record stay as they are, since that user's site may need them, and a later
+start puts them back once the name is free.
 
 What the administrator still does:
 
