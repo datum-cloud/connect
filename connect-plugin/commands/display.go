@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"strings"
-	"time"
 
 	"github.com/spf13/cobra"
 )
@@ -264,20 +263,6 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 	}
 	_, err := io.WriteString(w, out.String())
 	return err
-}
-
-func packetAge(timestamp *uint64) string {
-	if timestamp == nil || *timestamp == 0 {
-		return "never"
-	}
-	age := time.Since(time.UnixMilli(int64(*timestamp)))
-	if age < 0 {
-		return "clock skew"
-	}
-	if age < time.Second {
-		return "just now"
-	}
-	return fmt.Sprintf("%s ago", age.Truncate(time.Second))
 }
 
 func displayProjectFlag(cmd *cobra.Command) string {
