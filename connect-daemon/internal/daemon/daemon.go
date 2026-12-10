@@ -395,7 +395,7 @@ func (d *Daemon) projectConfig(id, connector string, key ed25519.PrivateKey, ses
 		tokens, err := binding.NewFileTokenSource(binding.FileTokenConfig{
 			Path: creds.Path, TokenCopyDir: d.store.tokenCopyDir(id), Project: id,
 			APIEndpoint: creds.APIEndpoint, TokenURI: creds.TokenURI,
-			PinTokenURI: func(tokenURI string) { d.pinTokenURI(id, ref, tokenURI) },
+			PinTokenURI: func(tokenURI string) error { return d.pinTokenURI(id, ref, tokenURI) },
 			Logger:      cfg.Logger,
 		})
 		if err != nil {
@@ -412,21 +412,23 @@ func (d *Daemon) projectConfig(id, connector string, key ed25519.PrivateKey, ses
 // a project whose saved file reference has none, as one saved before the
 // endpoint was fixed. It changes nothing when the project reads the API
 // another way now, or its reference already names a token endpoint: only
-// up replaces one. d.mu is not held.
-func (d *Daemon) pinTokenURI(id string, creds credentialsState, tokenURI string) {
+// up replaces one. Its error is a save that failed, which the source tries
+// again. d.mu is not held.
+func (d *Daemon) pinTokenURI(id string, creds credentialsState, tokenURI string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	saved := d.saved(id)
 	if saved == nil || saved.Credentials == nil || saved.Credentials.TokenURI != "" ||
 		saved.Credentials.Path != creds.Path || saved.Credentials.APIEndpoint != creds.APIEndpoint {
-		return
+		return nil
 	}
 	saved.Credentials.TokenURI = tokenURI
 	if err := d.commit(id, saved); err != nil {
-		d.log.Warn("could not save the token endpoint of the credentials file", "project", id, "err", err)
-		return
+		d.log.Warn("could not save the token endpoint of the credentials file; trying again", "project", id, "err", err)
+		return err
 	}
 	d.log.Info("saved the token endpoint of the credentials file", "project", id)
+	return nil
 }
 
 // clients builds a project's Resolver and ControlPlane.

@@ -1742,7 +1742,7 @@ func TestFileTokenSourceRefusesAnotherTokenEndpoint(t *testing.T) {
 				var pins []string
 				cfg := FileTokenConfig{
 					Path: path, TokenCopyDir: t.TempDir(), Project: "p1", APIEndpoint: testAPI,
-					PinTokenURI: func(uri string) { pins = append(pins, uri) },
+					PinTokenURI: func(uri string) error { pins = append(pins, uri); return nil },
 					Logger:      slog.New(slog.DiscardHandler),
 				}
 				if fixed {
@@ -1769,7 +1769,8 @@ func TestFileTokenSourceRefusesAnotherTokenEndpoint(t *testing.T) {
 				for range 2 {
 					source.Invalidate()
 					_, err := source.Token(context.Background())
-					if !errors.Is(err, ErrCredentialsFile) || !strings.Contains(err.Error(), "token_uri changed") {
+					if !errors.Is(err, ErrCredentialsFile) || !strings.Contains(err.Error(), "nothing was sent to the new endpoint") ||
+						!strings.Contains(err.Error(), other.URL+"/token") || !strings.Contains(err.Error(), first.URL+"/token") {
 						t.Errorf("err %v, want the file refused", err)
 					}
 				}
@@ -2044,5 +2045,60 @@ func TestWriteOwnerOnlyRefusesAnotherUsersDirectory(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Errorf("the directory holds %d files", len(entries))
+	}
+}
+
+// A token endpoint the daemon could not save is held in memory only, and a
+// restart would fix whatever endpoint the file names then. The source
+// tries the save again, a delay apart, until it works.
+func TestFileTokenSourceSavesTheFixedEndpointAgainAfterAFailure(t *testing.T) {
+	server := newTokenServer(t)
+	path := connectorFile(t, t.TempDir(), server.URL+"/token", "refresh-0", nil)
+	now := time.Now()
+	var calls []string
+	failing := true
+	source, err := NewFileTokenSource(FileTokenConfig{
+		Path: path, TokenCopyDir: t.TempDir(), Project: "p1", APIEndpoint: testAPI,
+		PinTokenURI: func(uri string) error {
+			calls = append(calls, uri)
+			if failing {
+				return errors.New("disk full")
+			}
+			return nil
+		},
+		Logger: slog.New(slog.DiscardHandler),
+		Now:    func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := func() {
+		t.Helper()
+		if _, err := source.Token(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token()
+	token()
+	if len(calls) != 1 {
+		t.Fatalf("saves %v, want one try before the delay", calls)
+	}
+	now = now.Add(saveRetryDelay)
+	token()
+	if len(calls) != 2 {
+		t.Fatalf("saves %v, want a second try after the delay", calls)
+	}
+	failing = false
+	now = now.Add(saveRetryDelay)
+	token()
+	now = now.Add(saveRetryDelay)
+	token()
+	if len(calls) != 3 {
+		t.Errorf("saves %v, want none after one that worked", calls)
+	}
+	for _, uri := range calls {
+		if uri != server.URL+"/token" {
+			t.Errorf("saved %q", uri)
+		}
 	}
 }

@@ -363,8 +363,11 @@ type FileTokenConfig struct {
 	// endpoint because TokenURI was empty, so the daemon can save it. It is
 	// called at the end of the Token call that read the file, without the
 	// source's lock held, so it may call into the daemon. The source holds
-	// to the endpoint from the moment it read it, saved or not.
-	PinTokenURI func(tokenURI string)
+	// to the endpoint from the moment it read it, saved or not. When it
+	// returns an error the endpoint is not saved, and a later Token call
+	// tries again: an endpoint held in memory alone is lost at a restart,
+	// and the next file read would fix whatever endpoint it names.
+	PinTokenURI func(tokenURI string) error
 	// HTTPClient replaces the client that calls the token endpoint.
 	HTTPClient *http.Client
 	// Logger receives the source's logs. Nil means slog.Default.
@@ -412,7 +415,7 @@ type FileTokenSource struct {
 	copyDir     string
 	project     string
 	apiEndpoint string
-	pin         func(string)
+	pin         func(string) error
 	http        *http.Client
 	log         *slog.Logger
 	now         func() time.Time
@@ -420,9 +423,10 @@ type FileTokenSource struct {
 	mu sync.Mutex
 	// tokenURI is the fixed token endpoint, "" until the first file is read
 	// when none was given. pinned is set when the source fixed it and pin
-	// was not called for it yet.
-	tokenURI string
-	pinned   bool
+	// has not saved it yet, and pinRetryAt is when pin is next tried.
+	tokenURI   string
+	pinned     bool
+	pinRetryAt time.Time
 	// creds is nil until the file is read, and after the token endpoint
 	// refused it. Its refresh token can be a rotated one, newer than the
 	// file's.
@@ -568,12 +572,18 @@ func (s *FileTokenSource) Token(ctx context.Context) (string, error) {
 	token, err := s.lockedToken(ctx)
 	s.mu.Lock()
 	pinned := ""
-	if s.pinned {
-		pinned, s.pinned = s.tokenURI, false
+	if s.pinned && s.pin != nil && !s.now().Before(s.pinRetryAt) {
+		// One caller at a time: the next try is a delay away whether this
+		// one saves it or not.
+		pinned, s.pinRetryAt = s.tokenURI, s.now().Add(saveRetryDelay)
 	}
 	s.mu.Unlock()
-	if pinned != "" && s.pin != nil {
-		s.pin(pinned)
+	if pinned != "" && s.pin(pinned) == nil {
+		s.mu.Lock()
+		if s.tokenURI == pinned {
+			s.pinned = false
+		}
+		s.mu.Unlock()
 	}
 	return token, err
 }
@@ -710,7 +720,8 @@ func (s *FileTokenSource) reload(now time.Time) error {
 		s.tokenURI, s.pinned = creds.TokenURI, true
 		s.log.Info("fixed the token endpoint of the credentials file", "credentials_file", s.path, "token_uri", creds.TokenURI)
 	case creds.TokenURI != s.tokenURI:
-		return invalidFile("its token_uri changed since `datumctl connect up`; nothing was sent to the new endpoint; run up again with the file to use it")
+		return invalidFile("its token_uri is %s, not the %s it had at `datumctl connect up`; nothing was sent to the new endpoint; run up again with the file to use it",
+			creds.TokenURI, s.tokenURI)
 	}
 	id := creds.identity()
 	if s.creds != nil && id == s.fileID {

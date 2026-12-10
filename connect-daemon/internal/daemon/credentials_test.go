@@ -618,11 +618,11 @@ func TestUpFixesTheTokenEndpoint(t *testing.T) {
 		t.Helper()
 		tokens := e.lastConfig().Tokens
 		tokens.Invalidate()
-		if _, err := tokens.Token(ctx); err == nil || !strings.Contains(err.Error(), "token_uri changed") {
+		if _, err := tokens.Token(ctx); err == nil || !strings.Contains(err.Error(), "nothing was sent to the new endpoint") {
 			t.Errorf("%s: %v, want the file refused", when, err)
 		}
 		status, _ := e.d.Status(ctx, testProject)
-		if status.LastErrorStage != "credentials" || !strings.Contains(status.LastError, "token_uri changed") {
+		if status.LastErrorStage != "credentials" || !strings.Contains(status.LastError, "nothing was sent to the new endpoint") {
 			t.Errorf("%s: status %q at %q", when, status.LastError, status.LastErrorStage)
 		}
 	}
@@ -710,7 +710,7 @@ func TestTokenEndpointFixedAfterAnUpgrade(t *testing.T) {
 			for range 2 {
 				tokens := e.lastConfig().Tokens
 				tokens.Invalidate()
-				if _, err := tokens.Token(ctx); err == nil || !strings.Contains(err.Error(), "token_uri changed") {
+				if _, err := tokens.Token(ctx); err == nil || !strings.Contains(err.Error(), "nothing was sent to the new endpoint") {
 					t.Errorf("err %v, want the file refused", err)
 				}
 				e.d.Close()
@@ -744,7 +744,7 @@ func TestUpFixesTheTokenEndpointItRead(t *testing.T) {
 	e.mu.Unlock()
 	_, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", CredentialsFile: path})
 	var api *localapi.Error
-	if !errors.As(err, &api) || api.Status != http.StatusBadRequest || !strings.Contains(api.Message, "token_uri changed") {
+	if !errors.As(err, &api) || api.Status != http.StatusBadRequest || !strings.Contains(api.Message, "nothing was sent to the new endpoint") {
 		t.Errorf("up: %v, want the swapped file refused", err)
 	}
 	if n := other.exchanges.Load(); n != 0 {
