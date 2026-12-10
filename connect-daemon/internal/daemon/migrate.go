@@ -98,7 +98,8 @@ type RustImport struct {
 
 // RustImportError is the error of an import that failed. Reason is a short
 // account of what failed, for the daemon's status: it holds no file
-// contents, no path and nothing secret. Err is the full error, for the log.
+// contents, no path and nothing secret. It is empty when the state was
+// carried over and only the record of the import failed. Err is the full error, for the log.
 type RustImportError struct {
 	Reason string
 	Err    error
@@ -112,7 +113,7 @@ func importFailed(reason string, err error) error {
 }
 
 // RustImportFailure returns the reason to show in status for an error of
-// ImportRustState.
+// ImportRustState. It is empty for an error that left nothing unimported.
 func RustImportFailure(err error) string {
 	var failed *RustImportError
 	if errors.As(err, &failed) {
@@ -325,7 +326,10 @@ func (s *store) saveMarker(digest string, now time.Time) error {
 		return err
 	}
 	if err := writePrivate(s.markerPath(), append(data, '\n')); err != nil {
-		return importFailed("the import could not be recorded", fmt.Errorf("daemon: record the Rust state import: %w", err))
+		// The state is saved or was this daemon's own already, so nothing
+		// is missing for status to report. The next start reads the Rust
+		// state again and tries the record again.
+		return importFailed("", fmt.Errorf("daemon: record the Rust state import: %w", err))
 	}
 	return nil
 }

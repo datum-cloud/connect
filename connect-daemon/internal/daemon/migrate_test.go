@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.datum.net/connect-daemon/internal/binding"
 	"go.datum.net/connect-daemon/internal/helper"
@@ -307,6 +309,13 @@ func TestStatusReportsAFailedImportUntilUp(t *testing.T) {
 	if status, _ := e.d.Status(ctx, "other"); status.RustImportFailure != "" {
 		t.Errorf("status after up still reports the import failure: %q", status.RustImportFailure)
 	}
+	// A project the daemon knows reports a failed import as well.
+	e.d.Close()
+	e.rustImportFailure = reason
+	e.start()
+	if status, err := e.d.Status(ctx, testProject); err != nil || status.RustImportFailure != reason || !status.Enrolled {
+		t.Errorf("status of a known project: %+v, %v", status, err)
+	}
 	// The up saved this daemon's own state, which wins over Rust state that
 	// was never imported: the next start does not fail on it again.
 	e.d.Close()
@@ -424,5 +433,28 @@ func TestMigratedUpRereadsConnector(t *testing.T) {
 	}
 	if slices.ContainsFunc(e.control.calls(), func(c string) bool { return strings.HasPrefix(c, "ensure-connector") }) {
 		t.Errorf("a missing Connector was created: %q", e.control.calls())
+	}
+}
+
+// A record of the import that cannot be written loses no state, so status
+// has nothing to report: the reason is empty and the full error is kept
+// for the log.
+func TestImportRecordFailureIsNotAFailedImport(t *testing.T) {
+	// A file where the state directory should be: the record cannot be
+	// written below it.
+	blocked := filepath.Join(t.TempDir(), "blocked")
+	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := &store{dir: blocked}
+	err := s.saveMarker("digest", time.Unix(0, 0))
+	if err == nil {
+		t.Fatal("the record was written below a file")
+	}
+	if got := RustImportFailure(err); got != "" {
+		t.Errorf("reason %q, want none", got)
+	}
+	if got := RustImportFailure(errors.New("other")); got == "" {
+		t.Error("an unknown import error has no reason")
 	}
 }
