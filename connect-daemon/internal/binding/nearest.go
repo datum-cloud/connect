@@ -22,6 +22,9 @@ const (
 	probeBudget = 2 * time.Second
 	// probeDialTimeout bounds one connect.
 	probeDialTimeout = time.Second
+	// maxCandidates caps how many Locations are probed, so that a long list
+	// of placements cannot fan out without bound.
+	maxCandidates = 16
 	// stayWithin and stayFraction say how much slower than the fastest
 	// Location the current one may be and still be kept: the larger of
 	// stayWithin and stayFraction of the fastest time.
@@ -149,6 +152,7 @@ func probeHost(host string) bool {
 // larger of 10 ms and 20% of the fastest time, it is kept, so that jitter
 // does not move a device.
 func (p prober) nearest(ctx context.Context, candidates []candidate, current string) measurement {
+	candidates = capCandidates(candidates, current)
 	result := measurement{Candidates: len(candidates)}
 	switch len(candidates) {
 	case 0:
@@ -215,4 +219,19 @@ func choose(times map[string]time.Duration, current string) string {
 		}
 	}
 	return fastest
+}
+
+// capCandidates keeps at most maxCandidates, chosen by sorted Location name,
+// and always the current preference when it is one of them.
+func capCandidates(candidates []candidate, current string) []candidate {
+	if len(candidates) <= maxCandidates {
+		return candidates
+	}
+	sorted := slices.Clone(candidates)
+	slices.SortFunc(sorted, func(a, b candidate) int { return strings.Compare(a.Location, b.Location) })
+	kept := sorted[:maxCandidates]
+	if i := slices.IndexFunc(sorted, func(c candidate) bool { return c.Location == current }); i >= maxCandidates {
+		kept = append(slices.Clone(kept[:maxCandidates-1]), sorted[i])
+	}
+	return kept
 }

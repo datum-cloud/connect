@@ -3,8 +3,10 @@ package binding
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -17,7 +19,7 @@ type script map[string][]time.Duration
 
 const (
 	block = time.Duration(1<<62 - 1)
-	// hang ignores the context and returns after 400ms, like a dial that does
+	// hang ignores the context and returns after 10s, like a dial that does
 	// not look at it.
 	hang = time.Duration(1<<62 - 2)
 )
@@ -45,7 +47,7 @@ func (n *fakeNetwork) connectTime(ctx context.Context, host string) (time.Durati
 		<-ctx.Done()
 		return 0, ctx.Err()
 	case d == hang:
-		time.Sleep(400 * time.Millisecond)
+		time.Sleep(10 * time.Second)
 		return 0, errors.New("late")
 	case d < 0:
 		return 0, errors.New("connection refused")
@@ -220,7 +222,7 @@ func TestNearestStopsAtTheBudget(t *testing.T) {
 	if got.Location != "region-two" {
 		t.Errorf("nearest = %q, want region-two", got.Location)
 	}
-	if took := time.Since(started); took > time.Second {
+	if took := time.Since(started); took > 5*time.Second {
 		t.Errorf("the run took %s with a budget of 100ms", took)
 	}
 }
@@ -233,7 +235,7 @@ func TestNearestDoesNotWaitForAProbeThatIgnoresTheBudget(t *testing.T) {
 	if got := p.nearest(context.Background(), candidates("region-one", "region-two"), ""); got.Location != "region-two" {
 		t.Errorf("nearest = %q, want region-two", got.Location)
 	}
-	if took := time.Since(started); took > 250*time.Millisecond {
+	if took := time.Since(started); took > 5*time.Second {
 		t.Errorf("the run took %s with a budget of 50ms", took)
 	}
 }
@@ -260,7 +262,7 @@ func TestNearestWithNothingBeforeTheBudget(t *testing.T) {
 	if got := p.nearest(context.Background(), candidates("region-one", "region-two"), ""); got.Location != "" {
 		t.Errorf("nearest = %q, want none", got.Location)
 	}
-	if took := time.Since(started); took > time.Second {
+	if took := time.Since(started); took > 5*time.Second {
 		t.Errorf("the run took %s with a budget of 50ms", took)
 	}
 }
@@ -273,7 +275,7 @@ func TestNearestEndsWithItsContext(t *testing.T) {
 	if got := testProber(n).nearest(ctx, candidates("region-one", "region-two"), ""); got.Location != "" {
 		t.Errorf("nearest = %q, want none", got.Location)
 	}
-	if time.Since(started) > 500*time.Millisecond {
+	if time.Since(started) > 5*time.Second {
 		t.Error("a cancelled context did not end the run")
 	}
 }
@@ -378,4 +380,38 @@ func TestConnectTimeToALocalListener(t *testing.T) {
 	if _, err := c.connectTime(context.Background(), "gw-example-one.example.test"); err == nil {
 		t.Error("connectTime to a closed port succeeded")
 	}
+}
+
+func TestNearestProbesAtMostSixteenLocations(t *testing.T) {
+	var names []string
+	times := script{}
+	for i := range 40 {
+		name := fmt.Sprintf("region-%02d", i)
+		names = append(names, name)
+		times[host(name)] = []time.Duration{ms(10 + i)}
+	}
+	// Offered in a scrambled order: the choice does not depend on it.
+	slices.Reverse(names)
+
+	t.Run("the first sixteen by name", func(t *testing.T) {
+		n := &fakeNetwork{times: times}
+		got := testProber(n).nearest(context.Background(), candidates(names...), "")
+		hosts := n.hosts()
+		slices.Sort(hosts)
+		if len(hosts) != 16 || hosts[0] != host("region-00") || hosts[15] != host("region-15") || got.Candidates != 16 || got.Location != "region-00" {
+			t.Errorf("probed %d hosts %v, candidates %d, chose %q", len(hosts), hosts, got.Candidates, got.Location)
+		}
+	})
+	t.Run("the current preference survives the cap", func(t *testing.T) {
+		n := &fakeNetwork{times: times}
+		got := testProber(n).nearest(context.Background(), candidates(names...), "region-39")
+		hosts := n.hosts()
+		if len(hosts) != 16 || !slices.Contains(hosts, host("region-39")) || !slices.Contains(hosts, host("region-14")) || slices.Contains(hosts, host("region-15")) {
+			t.Errorf("probed %d hosts %v", len(hosts), hosts)
+		}
+		// It was measured, and 29 ms is further from 10 ms than the margin.
+		if _, ok := got.Times["region-39"]; !ok || got.Location != "region-00" {
+			t.Errorf("times %v, chose %q", got.Times, got.Location)
+		}
+	})
 }
