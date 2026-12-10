@@ -903,7 +903,7 @@ func TestUp(t *testing.T) {
 			{"no login at all", localapi.UpRequest{Project: testProject, Auth: "auto"}, localapi.CodeCredentialsRequired, http.StatusBadRequest},
 			{"stored without a saved login", localapi.UpRequest{Project: testProject, Auth: "stored", Session: testSession}, localapi.CodeCredentialsRequired, http.StatusBadRequest},
 			{"oidc without a session", localapi.UpRequest{Project: testProject, Auth: "oidc"}, localapi.CodeCredentialsRequired, http.StatusBadRequest},
-			{"credentials file", localapi.UpRequest{Project: testProject, Auth: "auto", CredentialsFile: "/etc/sa.json"}, localapi.CodeNotSupported, http.StatusNotImplemented},
+			{"missing credentials file", localapi.UpRequest{Project: testProject, Auth: "auto", CredentialsFile: "/nonexistent/sa.json"}, "", http.StatusBadRequest},
 			{"session the resolver refuses", localapi.UpRequest{Project: testProject, Auth: "auto", Session: &localapi.DatumctlSession{Session: "s", APIEndpoint: "https://api.example.com"}}, "", http.StatusBadRequest},
 		}
 		for _, tt := range tests {

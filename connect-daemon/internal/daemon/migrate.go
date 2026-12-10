@@ -21,6 +21,11 @@ import (
 // carries that intent into this daemon's own state file, so the upgraded
 // daemon attaches the same networks again once the helper approves them.
 //
+// A project the Rust daemon read the API for with a credentials file keeps
+// it: the import refers to the Rust daemon's copy of the file,
+// DIR/daemon/projects/PROJECT/credentials.json, which holds the latest
+// rotated refresh token, and copies no secret.
+//
 // The import only reads what the Rust daemon left. It never writes or
 // removes state.json, a credentials file, a Connector key or a token, so the
 // Rust daemon can be started again on the same directory and finds what it
@@ -66,9 +71,10 @@ type rustManagedNetwork struct {
 }
 
 // rustCredentials is the part of the Rust daemon's
-// DIR/daemon/projects/PROJECT/credentials.json the import reads. Only a
-// datumctl session descriptor is usable here; it names the login and holds
-// no secret.
+// DIR/daemon/projects/PROJECT/credentials.json the import reads: a datumctl
+// session descriptor, which names the login and holds no secret, or the
+// type and API endpoint of a renewable credential. The import reads no
+// secret field.
 type rustCredentials struct {
 	Type        string `json:"type"`
 	ProjectID   string `json:"project_id"`
@@ -206,10 +212,13 @@ func (s *store) importProject(id string, rust rustProject, existing *projectStat
 		// re-reads it and never creates one.
 		next.Connector, next.ConnectorUID = rust.Connector.Name, rust.Connector.UID
 	}
-	session, notice := s.rustSession(id)
-	if session != nil {
-		next.Session = session
-	} else if notice != "" && rust.DesiredUp {
+	session, creds, notice := s.rustAuthentication(id)
+	switch {
+	case session != nil:
+		next.Session, next.Credentials = session, nil
+	case creds != nil:
+		next.Session, next.Credentials = nil, creds
+	case notice != "" && rust.DesiredUp:
 		notices = append(notices, notice)
 	}
 
@@ -246,35 +255,43 @@ func (s *store) importProject(id string, rust rustProject, existing *projectStat
 		notices = append(notices, fmt.Sprintf("project %s: %s are not supported by this daemon and were ignored; the Rust state keeps them",
 			id, strings.Join(dropped, ", ")))
 	}
-	if next.DesiredUp && next.Session == nil {
-		notices = append(notices, fmt.Sprintf("project %s: no datumctl login session is saved for it; run `datumctl connect up` to connect it", id))
+	if next.DesiredUp && !next.configured() {
+		notices = append(notices, fmt.Sprintf("project %s: no datumctl login session or credentials file is saved for it; run `datumctl connect up` to connect it", id))
 	}
 	return next, notices
 }
 
-// rustSession returns the datumctl login session the Rust daemon saved for
-// the project, or nil and why not. The file is only read.
-func (s *store) rustSession(id string) (*sessionState, string) {
-	data, err := readFileLimited(filepath.Join(s.dir, "projects", id, "credentials.json"), 1<<20)
+// rustAuthentication returns how the Rust daemon read the API for the
+// project: a datumctl login session, or a reference to its copy of a
+// credentials file. Otherwise it returns why not. The file is only read.
+func (s *store) rustAuthentication(id string) (*sessionState, *credentialsState, string) {
+	path := filepath.Join(s.dir, "projects", id, "credentials.json")
+	data, err := readFileLimited(path, 1<<20)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, ""
+		return nil, nil, ""
 	}
 	if err != nil {
-		return nil, fmt.Sprintf("project %s: the saved credentials cannot be read", id)
+		return nil, nil, fmt.Sprintf("project %s: the saved credentials cannot be read", id)
 	}
 	var creds rustCredentials
 	if json.Unmarshal(data, &creds) != nil {
-		return nil, fmt.Sprintf("project %s: the saved credentials cannot be parsed", id)
+		return nil, nil, fmt.Sprintf("project %s: the saved credentials cannot be parsed", id)
 	}
-	if creds.Type != "datumctl_session" {
-		// A Connector or service-account credential file. This daemon reads
-		// the Datum API with a datumctl login only. The file stays.
-		return nil, fmt.Sprintf("project %s: saved credentials of type %q are not supported by this daemon, which uses a datumctl login session", id, creds.Type)
+	switch creds.Type {
+	case "datumctl_session":
+		if creds.ProjectID != id || !filepath.IsAbs(creds.HelperPath) || strings.TrimSpace(creds.Session) == "" || creds.APIEndpoint == "" {
+			return nil, nil, fmt.Sprintf("project %s: the saved datumctl session is incomplete", id)
+		}
+		return &sessionState{HelperPath: creds.HelperPath, Session: creds.Session, APIEndpoint: creds.APIEndpoint}, nil, ""
+	case "connector", "datum_service_account":
+		// The file is checked in full when the daemon first reads it, and
+		// a failure is in the project's status.
+		if creds.ProjectID != id || creds.APIEndpoint == "" {
+			return nil, nil, fmt.Sprintf("project %s: the saved credentials are for another project or name no API endpoint", id)
+		}
+		return nil, &credentialsState{Path: path, APIEndpoint: creds.APIEndpoint}, ""
 	}
-	if creds.ProjectID != id || !filepath.IsAbs(creds.HelperPath) || strings.TrimSpace(creds.Session) == "" || creds.APIEndpoint == "" {
-		return nil, fmt.Sprintf("project %s: the saved datumctl session is incomplete", id)
-	}
-	return &sessionState{HelperPath: creds.HelperPath, Session: creds.Session, APIEndpoint: creds.APIEndpoint}, ""
+	return nil, nil, fmt.Sprintf("project %s: saved credentials of type %q are not supported by this daemon", id, creds.Type)
 }
 
 func (s *store) loadMarker() (rustImport, error) {

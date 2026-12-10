@@ -27,6 +27,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -120,6 +121,10 @@ type ResolverConfig struct {
 	HelperPath  string
 	Session     string
 	APIEndpoint string
+	// Tokens, when set, is the token source to read the API with instead
+	// of the datumctl session: a credentials file's. The resolver and the
+	// control plane share it, so a rotated refresh token is used once.
+	Tokens binding.TokenSource
 	// Logger receives the resolver's logs.
 	Logger *slog.Logger
 }
@@ -139,6 +144,10 @@ type Options struct {
 	HelperSocket string
 	// Helper replaces the client of the helper at HelperSocket.
 	Helper Helper
+	// DefaultCredentialsFile is the credentials file `up` uses for a
+	// project that has no way to read the API yet and names none, as the
+	// Rust daemon's --credentials-file. Empty means none.
+	DefaultCredentialsFile string
 	// NewResolver replaces the resolver that reads the Datum API with a
 	// datumctl login session.
 	NewResolver func(ResolverConfig) (Resolver, error)
@@ -187,6 +196,8 @@ type Daemon struct {
 	backoff       Backoff
 	joinWait      time.Duration
 	helperTimeout time.Duration
+	// defaultCredentials is Options.DefaultCredentialsFile.
+	defaultCredentials string
 
 	forwardNetworks []netip.Prefix
 	siteNetworks    []netip.Prefix
@@ -213,6 +224,9 @@ type project struct {
 	key      ed25519.PrivateKey
 	resolver Resolver // nil while the project is down
 	control  ControlPlane
+	// tokens is the credentials file source the project reads the API
+	// with, or nil when it uses a datumctl session.
+	tokens *binding.FileTokenSource
 	// attachments are the running attachments by network.
 	attachments map[string]*attachment
 	lastError   string
@@ -246,6 +260,8 @@ func New(options Options) (*Daemon, error) {
 		joinWait:      options.JoinWait,
 		helperTimeout: 30 * time.Second,
 		state:         state,
+
+		defaultCredentials: options.DefaultCredentialsFile,
 
 		forwardNetworks: slices.Clone(options.ForwardNetworks),
 		siteNetworks:    slices.Clone(options.SiteNetworks),
@@ -327,7 +343,7 @@ func (s helperSession) OpenSite(local, remote []netip.Prefix) (connect.Device, e
 // datumctlResolver builds the resolver that reads the Datum API with tokens
 // from a datumctl login session. It makes no request.
 func datumctlResolver(cfg ResolverConfig) (Resolver, error) {
-	tokens, err := binding.NewHelperTokenSource(cfg.HelperPath, cfg.Session)
+	tokens, err := tokenSource(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -344,7 +360,7 @@ func datumctlResolver(cfg ResolverConfig) (Resolver, error) {
 // device's objects with tokens from a datumctl login session. It makes no
 // request.
 func datumctlControlPlane(cfg ResolverConfig) (ControlPlane, error) {
-	tokens, err := binding.NewHelperTokenSource(cfg.HelperPath, cfg.Session)
+	tokens, err := tokenSource(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -356,6 +372,36 @@ func datumctlControlPlane(cfg ResolverConfig) (ControlPlane, error) {
 		Tokens:    tokens,
 		Logger:    cfg.Logger,
 	})
+}
+
+// tokenSource is cfg.Tokens, or else a source for the datumctl session.
+func tokenSource(cfg ResolverConfig) (binding.TokenSource, error) {
+	if cfg.Tokens != nil {
+		return cfg.Tokens, nil
+	}
+	return binding.NewHelperTokenSource(cfg.HelperPath, cfg.Session)
+}
+
+// projectConfig is the ResolverConfig of a project that reads the API with
+// either a datumctl session or a credentials file, and the file's token
+// source when it is one. It reads nothing.
+func (d *Daemon) projectConfig(id, connector string, key ed25519.PrivateKey, session *sessionState, creds *credentialsState) (ResolverConfig, *binding.FileTokenSource, error) {
+	cfg := ResolverConfig{
+		Project: id, Connector: connector, PublicKey: key.Public().(ed25519.PublicKey),
+		Logger: d.log.With("project", id),
+	}
+	if creds != nil {
+		tokens, err := binding.NewFileTokenSource(binding.FileTokenConfig{
+			Path: creds.Path, Project: id, APIEndpoint: creds.APIEndpoint, Logger: cfg.Logger,
+		})
+		if err != nil {
+			return ResolverConfig{}, nil, err
+		}
+		cfg.APIEndpoint, cfg.Tokens = creds.APIEndpoint, tokens
+		return cfg, tokens, nil
+	}
+	cfg.HelperPath, cfg.Session, cfg.APIEndpoint = session.HelperPath, session.Session, session.APIEndpoint
+	return cfg, nil, nil
 }
 
 // clients builds a project's Resolver and ControlPlane.
@@ -491,8 +537,8 @@ func (d *Daemon) resume(id string) error {
 	d.mu.Lock()
 	saved := d.saved(id)
 	d.mu.Unlock()
-	if saved == nil || saved.Session == nil || saved.Connector == "" {
-		return errors.New("no login session is saved for the project; run `datumctl connect up`")
+	if saved == nil || !saved.configured() || saved.Connector == "" {
+		return errors.New("no login session or credentials file is saved for the project; run `datumctl connect up`")
 	}
 	key, err := d.store.connectorKey(id)
 	if err != nil {
@@ -501,18 +547,20 @@ func (d *Daemon) resume(id string) error {
 	// The Rust daemon re-reads the Connector here. This one does not: a
 	// restart without the network still reattaches, and each attachment's
 	// watch withdraws a network whose binding the control plane removed.
-	resolver, control, err := d.clients(ResolverConfig{
-		Project: id, Connector: saved.Connector, PublicKey: key.Public().(ed25519.PublicKey),
-		HelperPath: saved.Session.HelperPath, Session: saved.Session.Session, APIEndpoint: saved.Session.APIEndpoint,
-		Logger: d.log.With("project", id),
-	})
+	// A credentials file is read on first use, so one that is not in place
+	// yet is read again on every attempt and its error is in the status.
+	cfg, tokens, err := d.projectConfig(id, saved.Connector, key, saved.Session, saved.Credentials)
+	if err != nil {
+		return err
+	}
+	resolver, control, err := d.clients(cfg)
 	if err != nil {
 		return err
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	p := d.project(id)
-	p.key, p.resolver, p.control = key, resolver, control
+	p.key, p.resolver, p.control, p.tokens = key, resolver, control, tokens
 	p.lastError, p.lastStage = "", ""
 	for _, network := range saved.Networks {
 		if p.attachments[network] == nil {
@@ -584,10 +632,6 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 	if !validComponent(id) {
 		return localapi.ProjectStatus{}, localapi.NewError(http.StatusBadRequest, "", "invalid project")
 	}
-	if request.CredentialsFile != "" {
-		return localapi.ProjectStatus{}, localapi.NewError(http.StatusNotImplemented, localapi.CodeNotSupported,
-			"This daemon reads the Datum API with a datumctl login session only; --credentials-file is not supported.")
-	}
 	d.mu.Lock()
 	saved := d.saved(id)
 	d.mu.Unlock()
@@ -595,18 +639,9 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 		saved = &projectState{}
 	}
 
-	session := saved.Session
-	offered := request.Session
-	switch {
-	case request.Auth == "oidc" && offered == nil:
-		return localapi.ProjectStatus{}, localapi.NewError(http.StatusBadRequest, localapi.CodeCredentialsRequired,
-			"Run `datumctl login`, then `datumctl connect up` through datumctl to select a login session.")
-	case request.Auth == "oidc", request.Auth != "stored" && session == nil && offered != nil:
-		session = &sessionState{HelperPath: offered.HelperPath, Session: offered.Session, APIEndpoint: offered.APIEndpoint}
-	}
-	if session == nil {
-		return localapi.ProjectStatus{}, localapi.NewError(http.StatusBadRequest, localapi.CodeCredentialsRequired,
-			"No authentication is configured. Run `datumctl login`, then `datumctl connect up`.")
+	session, creds, err := d.upAuthentication(id, request, saved)
+	if err != nil {
+		return localapi.ProjectStatus{}, err
 	}
 
 	key, err := d.store.connectorKey(id)
@@ -646,14 +681,32 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 	if connector == "" {
 		connector = binding.ConnectorName(key.Public().(ed25519.PublicKey))
 	}
-	resolver, control, err := d.clients(ResolverConfig{
-		Project: id, Connector: connector, PublicKey: key.Public().(ed25519.PublicKey),
-		HelperPath: session.HelperPath, Session: session.Session, APIEndpoint: session.APIEndpoint,
-		Logger: d.log.With("project", id),
-	})
+	cfg, tokens, err := d.projectConfig(id, connector, key, session, creds)
+	if err != nil {
+		d.projectError(id, "credentials", err)
+		return localapi.ProjectStatus{}, localapi.NewError(http.StatusBadRequest, "", err.Error())
+	}
+	if creds != nil && saved.Credentials != nil && *saved.Credentials == *creds {
+		// The same file again: keep the running source, so one source
+		// exchanges the file and its status is the one reported.
+		d.mu.Lock()
+		if p := d.projects[id]; p != nil && p.tokens != nil {
+			cfg.Tokens, tokens = p.tokens, p.tokens
+		}
+		d.mu.Unlock()
+	}
+	resolver, control, err := d.clients(cfg)
 	if err != nil {
 		d.projectError(id, "enrollment", err)
 		return localapi.ProjectStatus{}, localapi.NewError(http.StatusBadRequest, "", err.Error())
+	}
+	if tokens != nil {
+		// The first exchange, before anything is created: a file the token
+		// endpoint refuses fails here with its own message.
+		if _, err := tokens.Token(ctx); err != nil {
+			d.projectError(id, "credentials", err)
+			return localapi.ProjectStatus{}, credentialsError(err)
+		}
 	}
 
 	var identity binding.ConnectorIdentity
@@ -673,9 +726,9 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 
 	d.mu.Lock()
 	p := d.project(id)
-	unchanged := p.resolver != nil && saved.Connector == connector && saved.Session != nil && *saved.Session == *session
+	unchanged := p.resolver != nil && saved.Connector == connector && sameAuthentication(saved, session, creds)
 	next := saved.clone()
-	next.DesiredUp, next.Connector, next.ConnectorUID, next.Session = true, connector, identity.UID, session
+	next.DesiredUp, next.Connector, next.ConnectorUID, next.Session, next.Credentials = true, connector, identity.UID, session, creds
 	err = d.commit(id, next)
 	d.mu.Unlock()
 	if err != nil {
@@ -688,7 +741,7 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 	d.mu.Lock()
 	p.key = key
 	if !unchanged {
-		p.resolver, p.control = resolver, control
+		p.resolver, p.control, p.tokens = resolver, control, tokens
 	}
 	p.lastError, p.lastStage = "", ""
 	for _, network := range next.Networks {
@@ -699,6 +752,65 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 	d.mu.Unlock()
 	d.log.Info("project up", "project", id, "connector", connector, "networks", len(next.Networks))
 	return d.Status(ctx, id)
+}
+
+// upAuthentication picks how the project reads the API, by the Rust up
+// handler's rules:
+//
+//   - A credentials file the request names is used, with auth "auto" only.
+//   - Otherwise the daemon's default credentials file is used, when the
+//     project has no saved login or file yet and auth is "auto".
+//   - "oidc" binds the caller's datumctl session, replacing a saved file.
+//   - "stored" reuses what is saved; "auto" reuses it, or else binds the
+//     caller's session.
+//
+// A file is checked here, so a file the daemon cannot use is refused before
+// anything is saved. Only its path and API endpoint are kept.
+func (d *Daemon) upAuthentication(id string, request localapi.UpRequest, saved *projectState) (*sessionState, *credentialsState, error) {
+	source := request.CredentialsFile
+	if source == "" && request.Auth == "auto" && !saved.configured() {
+		source = d.defaultCredentials
+	}
+	if source != "" {
+		if request.Auth != "auto" {
+			return nil, nil, localapi.NewError(http.StatusBadRequest, "", "--credentials-file cannot be combined with --auth oidc or stored")
+		}
+		creds, err := binding.LoadCredentialsFile(source)
+		if err != nil {
+			d.projectError(id, "credentials", err)
+			return nil, nil, localapi.NewError(http.StatusBadRequest, "", strings.TrimPrefix(err.Error(), "binding: "))
+		}
+		if creds.ProjectID != id {
+			err := localapi.NewError(http.StatusBadRequest, "",
+				fmt.Sprintf("The credentials file is for project %s, not %s.", creds.ProjectID, id))
+			return nil, nil, d.projectError(id, "credentials", err)
+		}
+		return nil, &credentialsState{Path: source, APIEndpoint: creds.APIEndpoint}, nil
+	}
+	offered := request.Session
+	switch {
+	case request.Auth == "oidc" && offered == nil:
+		return nil, nil, localapi.NewError(http.StatusBadRequest, localapi.CodeCredentialsRequired,
+			"Run `datumctl login`, then `datumctl connect up` through datumctl to select a login session.")
+	case request.Auth == "oidc", request.Auth != "stored" && !saved.configured() && offered != nil:
+		return &sessionState{HelperPath: offered.HelperPath, Session: offered.Session, APIEndpoint: offered.APIEndpoint}, nil, nil
+	case saved.configured():
+		return saved.Session, saved.Credentials, nil
+	}
+	return nil, nil, localapi.NewError(http.StatusBadRequest, localapi.CodeCredentialsRequired,
+		"No authentication is configured. Run `datumctl login`, then `datumctl connect up`. For unattended use, pass --credentials-file PATH.")
+}
+
+// sameAuthentication reports whether the project already reads the API
+// with that session or file.
+func sameAuthentication(saved *projectState, session *sessionState, creds *credentialsState) bool {
+	switch {
+	case session != nil:
+		return saved.Session != nil && *saved.Session == *session
+	case creds != nil:
+		return saved.Credentials != nil && *saved.Credentials == *creds
+	}
+	return false
 }
 
 // projectError records a project's failure for its status and returns it.
@@ -1046,12 +1158,22 @@ func (d *Daemon) Status(_ context.Context, id string) (localapi.ProjectStatus, e
 		DesiredUp:            saved.DesiredUp,
 		Running:              p.resolver != nil,
 		Enrolled:             saved.Connector != "",
-		CredentialConfigured: saved.Session != nil,
+		CredentialConfigured: saved.configured(),
 		LastError:            p.lastError,
 		LastErrorStage:       p.lastStage,
 	}
-	if saved.Session != nil {
+	switch {
+	case saved.Session != nil:
 		status.Authentication = &localapi.Authentication{Kind: "oidc", Session: saved.Session.Session}
+	case saved.Credentials != nil:
+		status.Authentication = &localapi.Authentication{Kind: "credential_file"}
+	}
+	// A credentials file that fails after up, because the token endpoint
+	// refuses it or the file was broken, says so while nothing else failed.
+	if p.tokens != nil && p.resolver != nil && status.LastError == "" {
+		if err := p.tokens.Err(); err != nil {
+			status.LastError, status.LastErrorStage = err.Error(), "credentials"
+		}
 	}
 	if saved.Connector != "" && p.key != nil {
 		status.Connector = &localapi.Connector{

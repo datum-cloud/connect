@@ -327,11 +327,27 @@ func resolveError(project, network, connector string, err error) error {
 	case errors.As(err, &notReady), errors.Is(err, binding.ErrNotOwned),
 		errors.Is(err, binding.ErrUnsupported), errors.Is(err, binding.ErrInvalidStatus):
 		return localapi.NewError(http.StatusConflict, "", err.Error())
+	case errors.Is(err, binding.ErrCredentialsFile), errors.Is(err, binding.ErrCredentialsRefused):
+		return credentialsError(err)
 	case errors.Is(err, binding.ErrRefused):
 		return localapi.NewError(http.StatusForbidden, localapi.CodeCredentialsRequired,
-			"The Datum API refused the saved datumctl login session. Run `datumctl login`, then `datumctl connect up`.")
+			"The Datum API refused the daemon's credential. Run `datumctl login`, then `datumctl connect up`, or for a credentials file check what the file's identity may do in the project.")
 	}
 	return localapi.NewError(http.StatusBadGateway, "", fmt.Sprintf("Could not read the network's binding from the Datum API: %v", err))
+}
+
+// credentialsError turns a credentials file the daemon cannot use, or one
+// the token endpoint refuses, into the API error the plugin shows. Neither
+// carries any part of the file or of the endpoint's answer.
+func credentialsError(err error) error {
+	switch {
+	case errors.Is(err, binding.ErrCredentialsFile):
+		return localapi.NewError(http.StatusBadRequest, "", strings.TrimPrefix(err.Error(), "binding: "))
+	case errors.Is(err, binding.ErrCredentialsRefused):
+		return localapi.NewError(http.StatusForbidden, localapi.CodeCredentialsRequired,
+			strings.TrimPrefix(err.Error(), "binding: ")+". Check the file, or replace it with a current credential; the daemon reads it again on the next attempt.")
+	}
+	return localapi.NewError(http.StatusBadGateway, "", fmt.Sprintf("Could not exchange the credentials file for a Datum API token: %v", err))
 }
 
 // upError turns a failure to enroll or re-read the device's Connector into
@@ -374,6 +390,8 @@ func controlError(project, network, connector string, err error) error {
 		api         *binding.APIError
 	)
 	switch {
+	case errors.Is(err, binding.ErrCredentialsFile), errors.Is(err, binding.ErrCredentialsRefused):
+		return credentialsError(err)
 	case errors.As(err, &quota):
 		return localapi.NewError(http.StatusForbidden, localapi.CodeQuotaExceeded, quota.Error())
 	case errors.Is(err, binding.ErrNetworkNotFound):
@@ -400,10 +418,10 @@ func controlError(project, network, connector string, err error) error {
 		return localapi.NewError(http.StatusBadGateway, "", invalid.Error())
 	case errors.As(err, &api) && api.Status == http.StatusUnauthorized:
 		return localapi.NewError(http.StatusForbidden, localapi.CodeCredentialsRequired,
-			"The Datum API refused the saved datumctl login session. Run `datumctl login`, then `datumctl connect up`.")
+			"The Datum API refused the daemon's credential. Run `datumctl login`, then `datumctl connect up`, or for a credentials file check the file.")
 	case errors.As(err, &api) && api.Status == http.StatusForbidden:
 		return localapi.NewError(http.StatusBadGateway, "",
-			fmt.Sprintf("The Datum API denied the request for %s (HTTP 403): the datumctl login session lacks permission for it in project %s.", api.Resource, project))
+			fmt.Sprintf("The Datum API denied the request for %s (HTTP 403): the daemon's login session or credentials file lacks permission for it in project %s.", api.Resource, project))
 	case errors.As(err, &api):
 		return localapi.NewError(http.StatusBadGateway, "", fmt.Sprintf("control plane rejected the request for %s (HTTP %d)", api.Resource, api.Status))
 	}

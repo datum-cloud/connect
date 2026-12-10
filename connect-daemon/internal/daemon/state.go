@@ -68,6 +68,11 @@ type projectState struct {
 	// Session names the datumctl login the daemon reads the API with. It
 	// is a reference: datumctl keeps the tokens.
 	Session *sessionState `json:"session,omitempty"`
+	// Credentials names the credentials file the daemon reads the API with
+	// instead of a login session. It is a reference: the secret stays in
+	// the file the user supplied. At most one of Session and Credentials is
+	// set.
+	Credentials *credentialsState `json:"credentials,omitempty"`
 	// Networks are the joined networks, sorted.
 	Networks []string `json:"networks"`
 	// Gateways maps a network to the ConnectGateway its binding last named.
@@ -83,6 +88,16 @@ type sessionState struct {
 	APIEndpoint string `json:"api_endpoint"`
 }
 
+// credentialsState is a credentials file reference: the file's absolute
+// path and the Datum API its credential is for.
+type credentialsState struct {
+	Path        string `json:"path"`
+	APIEndpoint string `json:"api_endpoint"`
+}
+
+// configured reports whether the project has a way to read the API.
+func (p *projectState) configured() bool { return p.Session != nil || p.Credentials != nil }
+
 func (p *projectState) clone() *projectState {
 	c := *p
 	c.Networks = slices.Clone(p.Networks)
@@ -90,6 +105,10 @@ func (p *projectState) clone() *projectState {
 	if p.Session != nil {
 		session := *p.Session
 		c.Session = &session
+	}
+	if p.Credentials != nil {
+		credentials := *p.Credentials
+		c.Credentials = &credentials
 	}
 	return &c
 }

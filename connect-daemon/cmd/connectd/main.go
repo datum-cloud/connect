@@ -19,6 +19,11 @@
 //
 //	connectd serve -state-dir ~/.local/state/datumctl/connect/daemon -port 47780
 //
+// With -credentials-file, a machine with no browser and no interactive
+// user reads the Datum API with a connector or service-account credential
+// instead of a datumctl login: `up` uses the file for a project that has no
+// saved login. The flag carries the path; the secret stays in the file.
+//
 // With -forward-networks the machine is a site router on Linux: the project
 // network may reach those of its LAN networks the project advertises for
 // this Connector, and with -site-networks its hosts may reach the networks
@@ -46,6 +51,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -117,6 +123,8 @@ func runServe(args []string) int {
 		"comma-separated IPv4 networks behind this machine the project network may reach, such as 192.168.1.0/24, when the project advertises them for this Connector (Linux; needs a site approval)")
 	siteFlag := fs.String("site-networks", os.Getenv("DATUM_CONNECT_SITE_NETWORKS"),
 		"comma-separated IPv4 networks behind other Connectors that hosts in -forward-networks may reach, such as 10.0.5.0/24, while another Connector advertises them")
+	credentialsFile := fs.String("credentials-file", os.Getenv("DATUM_CONNECT_CREDENTIALS_FILE"),
+		"absolute path of a connector or service-account credentials file that up uses for a project with no saved login (owned by this user, mode 0600)")
 	if err := fs.Parse(args); err != nil {
 		return exitConfig
 	}
@@ -133,6 +141,9 @@ func runServe(args []string) int {
 	}
 	if fs.NArg() != 0 {
 		return usage(fs, fmt.Errorf("unexpected argument %q", fs.Arg(0)))
+	}
+	if *credentialsFile != "" && !filepath.IsAbs(*credentialsFile) {
+		return usage(fs, errors.New("-credentials-file must be an absolute path"))
 	}
 	if *port == 0 || *port > 65535 {
 		return usage(fs, errors.New("-port must be between 1 and 65535"))
@@ -172,6 +183,7 @@ func runServe(args []string) int {
 	core, err := daemon.New(daemon.Options{
 		StateDir: stateDir, HelperSocket: *helperSocket, Logger: log,
 		ForwardNetworks: forward, SiteNetworks: sites,
+		DefaultCredentialsFile: *credentialsFile,
 	})
 	if err != nil {
 		log.Error("cannot open the state directory", "err", err)
