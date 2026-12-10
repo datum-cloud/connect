@@ -187,11 +187,24 @@ The limits of this preview:
 
 ## Leave the network
 
-Remove the attachment intent and project binding with:
+Remove the attachment with:
 
 ```sh
 datumctl connect leave staging-vpc
 ```
+
+On macOS and Linux this keeps the device's `ConnectNetworkBinding` in the
+project, because deleting it could disconnect other Connectors. While it
+stays, the control plane still grants this Connector its address and
+gateway access for the network, and the leave says so. Delete it as well
+with:
+
+```sh
+datumctl connect leave staging-vpc --remove-binding
+```
+
+Windows still runs the Rust daemon, which deletes the binding on every
+leave.
 
 Confirm with `datumctl connect status`. If the interface or route remains after
 a failed operation, run `datumctl connect doctor` and follow the diagnostics in

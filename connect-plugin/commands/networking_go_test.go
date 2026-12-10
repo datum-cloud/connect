@@ -2,6 +2,7 @@ package commands
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"go.datum.net/datumctl-plugins/connect/internal/daemonservice"
+	"gopkg.in/yaml.v3"
 )
 
 // goPolicyDocument is the daemon's first proposal: a policy of the joined
@@ -377,6 +379,77 @@ func TestLeaveSaysWhenTheBindingWasNotRemoved(t *testing.T) {
 	}
 	if stdout, err := run("table", "vpc"); err != nil || strings.Contains(stdout, "Binding") {
 		t.Errorf("plain leave: %v\n%s", err, stdout)
+	}
+}
+
+// A plain leave that kept a binding says so in text, with what the binding
+// still grants and the command that removes it. Structured output carries
+// the daemon's fields unchanged. No notice follows a removal, a removal the
+// daemon could not carry out, or a leave with no binding.
+func TestLeaveSaysTheBindingWasKept(t *testing.T) {
+	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
+	const kept = `{"control_plane_binding_kept":true,"control_plane_binding_removed":false,"left":true,"network":"vpc"}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method != http.MethodDelete:
+			io.WriteString(w, `{"status":"ok"}`)
+		case r.URL.Path == "/v1/networks/none":
+			io.WriteString(w, `{"control_plane_binding_removed":false,"left":true,"network":"none"}`)
+		case r.URL.Query().Get("remove_binding") == "true" && r.URL.Path == "/v1/networks/down":
+			io.WriteString(w, `{"control_plane_binding_not_removed_reason":"the project is not connected","control_plane_binding_removed":false,"left":true,"network":"down"}`)
+		case r.URL.Query().Get("remove_binding") == "true":
+			io.WriteString(w, `{"control_plane_binding_removed":true,"left":true,"network":"vpc"}`)
+		default:
+			io.WriteString(w, kept)
+		}
+	}))
+	defer server.Close()
+	run := func(output string, args ...string) (string, error) {
+		var stdout strings.Builder
+		cmd := newLeave(&options{baseURL: server.URL, timeout: time.Second})
+		cmd.Flags().String("project", "demo", "")
+		cmd.Flags().String("output", output, "")
+		cmd.SetOut(&stdout)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return stdout.String(), err
+	}
+
+	stdout, err := run("table", "vpc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Left vpc; local attachment removed.\n",
+		"ConnectNetworkBinding kept: the control plane still grants this Connector its address and gateway access for vpc.\n",
+		`To remove it: datumctl connect leave vpc --remove-binding --project "demo"` + "\n",
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("plain leave lacks %q:\n%s", want, stdout)
+		}
+	}
+
+	stdout, err = run("json", "vpc")
+	var decoded map[string]any
+	if err != nil || json.Unmarshal([]byte(stdout), &decoded) != nil || decoded["control_plane_binding_kept"] != true ||
+		decoded["control_plane_binding_removed"] != false || strings.Contains(stdout, "To remove it") {
+		t.Errorf("JSON output: %v\n%s", err, stdout)
+	}
+	stdout, err = run("yaml", "vpc")
+	decoded = nil
+	if err != nil || yaml.Unmarshal([]byte(stdout), &decoded) != nil || decoded["control_plane_binding_kept"] != true ||
+		!strings.Contains(stdout, "control_plane_binding_kept: true") || !strings.Contains(stdout, "control_plane_binding_removed: false") ||
+		strings.Contains(stdout, "To remove it") {
+		t.Errorf("YAML output: %v\n%s", err, stdout)
+	}
+
+	for _, args := range [][]string{{"vpc", "--remove-binding"}, {"none"}, {"down", "--remove-binding"}} {
+		stdout, _ := run("table", args...)
+		if strings.Contains(stdout, "kept") || strings.Contains(stdout, "To remove it") {
+			t.Errorf("%v: notice printed:\n%s", args, stdout)
+		}
 	}
 }
 

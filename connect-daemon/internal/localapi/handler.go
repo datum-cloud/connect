@@ -443,6 +443,7 @@ func (h *handler) leave(w http.ResponseWriter, r *http.Request, segment string) 
 	writeJSON(w, http.StatusOK, wireLeave{
 		ControlPlaneBindingNotRemovedReason: result.BindingNotRemoved,
 		ControlPlaneBindingRemoved:          result.BindingRemoved,
+		ControlPlaneBindingKept:             result.BindingKept,
 		Left:                                true,
 		Network:                             name,
 		PersistentIntentCleared:             result.IntentCleared,

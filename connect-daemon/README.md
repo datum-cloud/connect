@@ -339,6 +339,15 @@ create that project quota refuses answers 403 with `quota_exceeded`.
 `leave` forgets the network and removes it from the host. It leaves the
 binding in the control plane, unlike the Rust daemon, which deletes it on
 every leave, so a later `join` finds and reuses it and creates nothing.
+Deleting it could disconnect other Connectors, so removal is explicit.
+While the binding stays, the control plane still grants the Connector its
+address and gateway access for the network. A leave that kept a binding
+the attachment had read, and the control plane had not withdrawn, answers
+`control_plane_binding_kept: true`, and `datumctl connect leave` then says
+the binding was kept, what it still grants, and the command that removes
+it. The field is left out otherwise: after a removal, when `--remove-binding`
+could not remove it, and when the daemon knew of no binding, for example
+for a network it never resolved.
 `leave --remove-binding` (`DELETE /v1/networks/NETWORK?remove_binding=true`)
 also deletes it, while the project is up, with its `uid` and
 `resourceVersion` as preconditions, so a binding replaced or changed in the

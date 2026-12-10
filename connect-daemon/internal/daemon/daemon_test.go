@@ -591,7 +591,7 @@ func TestLeaveCleansUp(t *testing.T) {
 
 	before := len(e.control.calls())
 	result, err := e.d.Leave(context.Background(), testProject, "net-a", localapi.LeaveOptions{})
-	if err != nil || result.BindingRemoved || !result.IntentCleared {
+	if err != nil || result.BindingRemoved || !result.IntentCleared || !result.BindingKept || result.BindingNotRemoved != "" {
 		t.Fatalf("Leave: %+v, %v", result, err)
 	}
 	// A plain leave keeps the binding: nothing is asked of the control plane.
@@ -619,8 +619,12 @@ func TestLeaveCleansUp(t *testing.T) {
 		t.Errorf("the gateway of a network left was forgotten: %s", saved)
 	}
 	// Leaving again, or a network never joined, is not an error.
-	if result, err := e.d.Leave(context.Background(), testProject, "net-a", localapi.LeaveOptions{}); err != nil || result.IntentCleared || result.BindingRemoved {
+	// Neither knows of a binding, so neither says one was kept.
+	if result, err := e.d.Leave(context.Background(), testProject, "net-a", localapi.LeaveOptions{}); err != nil || result.IntentCleared || result.BindingRemoved || result.BindingKept {
 		t.Errorf("second Leave: %+v, %v", result, err)
+	}
+	if result, err := e.d.Leave(context.Background(), testProject, "net-z", localapi.LeaveOptions{}); err != nil || result.BindingKept {
+		t.Errorf("Leave of a network never joined: %+v, %v", result, err)
 	}
 }
 
@@ -642,6 +646,23 @@ func TestJoinAfterLeaveReusesTheBinding(t *testing.T) {
 		t.Errorf("control plane calls %q", calls)
 	}
 	e.waitState("net-a", localapi.StateConnected)
+}
+
+// A plain leave of a network whose binding the control plane withdrew does
+// not say a binding was kept: the daemon no longer knows of one that
+// grants anything.
+func TestLeaveOfAWithdrawnNetworkKeepsNothing(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	plan := testPlan("net-a", 1)
+	e.network(plan)
+	e.join("net-a")
+	e.resolver.withdraw("net-a", binding.ErrBindingNotFound)
+	e.waitState("net-a", localapi.StateInactive)
+	result, err := e.d.Leave(context.Background(), testProject, "net-a", localapi.LeaveOptions{})
+	if err != nil || !result.IntentCleared || result.BindingKept {
+		t.Errorf("Leave of a withdrawn network: %+v, %v", result, err)
+	}
 }
 
 func TestLeaveDeletesTheBindingWhenAsked(t *testing.T) {
@@ -668,8 +689,13 @@ func TestLeaveDeletesTheBindingWhenAsked(t *testing.T) {
 		t.Errorf("Leave of another Connector's binding: %v", err)
 	}
 	e.control.removeErr = nil
-	if result, err := e.d.Leave(ctx, testProject, "net-a", remove); err != nil || !result.BindingRemoved || result.IntentCleared || result.BindingNotRemoved != "" {
+	if result, err := e.d.Leave(ctx, testProject, "net-a", remove); err != nil || !result.BindingRemoved || result.IntentCleared || result.BindingNotRemoved != "" || result.BindingKept {
 		t.Errorf("Leave after the conflict cleared: %+v, %v", result, err)
+	}
+	// A removal of an attached network never says the binding was kept.
+	e.join("net-a")
+	if result, err := e.d.Leave(ctx, testProject, "net-a", remove); err != nil || !result.BindingRemoved || result.BindingKept {
+		t.Errorf("Leave --remove-binding of an attached network: %+v, %v", result, err)
 	}
 
 	// While the project is down nothing is deleted, as in the Rust daemon,
@@ -682,7 +708,7 @@ func TestLeaveDeletesTheBindingWhenAsked(t *testing.T) {
 	}
 	before := len(e.control.calls())
 	result, err := e.d.Leave(ctx, testProject, "net-b", remove)
-	if err != nil || result.BindingRemoved || !result.IntentCleared || !strings.Contains(result.BindingNotRemoved, "not connected") {
+	if err != nil || result.BindingRemoved || !result.IntentCleared || !strings.Contains(result.BindingNotRemoved, "not connected") || result.BindingKept {
 		t.Errorf("Leave while down: %+v, %v", result, err)
 	}
 	if calls := e.control.calls(); len(calls) != before {
