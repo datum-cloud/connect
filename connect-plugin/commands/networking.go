@@ -41,6 +41,12 @@ type networkPlan struct {
 	} `json:"binding"`
 }
 
+// joinPollInterval is the wait between joins after a setup, and
+// planRereadEvery is how many polls pass between reads of the setup plan.
+var joinPollInterval = 100 * time.Millisecond
+
+const planRereadEvery = 10
+
 const defaultJoinRequestTimeout = 4 * time.Minute
 
 // daemonJoinBudget is the longest the daemon's join takes, as
@@ -342,9 +348,14 @@ func newJoin(opts *options) *cobra.Command {
 				if err == nil || !errors.As(err, &apiError) || apiError.Code != "network_setup_required" {
 					break
 				}
-				if !widened {
+				// The setup endpoint is read after the first 409 and then
+				// every planRereadEvery polls, not on every one. Only a
+				// plan that adds to or replaces what the helper holds is a
+				// widened approval: while the helper cannot be inspected
+				// the daemon proposes an install, which is not.
+				if !widened && attempt%planRereadEvery == 0 {
 					next, nextDocument, nextErr := readPlan()
-					if nextErr == nil && next.ApprovalAction != "unchanged" && !bytes.Equal(next.HelperApproval, plan.HelperApproval) {
+					if nextErr == nil && (next.ApprovalAction == "replace" || next.ApprovalAction == "add") && !bytes.Equal(next.HelperApproval, plan.HelperApproval) {
 						widened = true
 						if err := approve(next, nextDocument, false); err != nil {
 							return err
@@ -356,7 +367,7 @@ func newJoin(opts *options) *cobra.Command {
 				select {
 				case <-cmd.Context().Done():
 					return cmd.Context().Err()
-				case <-time.After(100 * time.Millisecond):
+				case <-time.After(joinPollInterval):
 				}
 			}
 		}
