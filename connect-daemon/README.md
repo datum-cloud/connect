@@ -91,7 +91,8 @@ helper's SHA-256 before installing it. When the plugin is not in a
 directory only root can change, the command copies the plugin to a
 root-only directory, checks the copy against the plugin's SHA-256 it
 prints, and runs the copy, so the administrator never runs a program the
-user could swap.
+user could swap. If the plugin changed since, the command says so, removes
+its copy and exits non-zero.
 
 `datumctl connect daemon helper uninstall --uid UID`, run with `sudo`,
 stops and removes the user's helper: on macOS the launchd job, on Linux the

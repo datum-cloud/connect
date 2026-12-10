@@ -323,13 +323,23 @@ func GoHelperManualCommand(uid uint32, document []byte, executable string, repla
 	return "# " + plugin + " is not in a directory only root can change, so this copies it\n" +
 		"# where only root can write, checks the copy is the plugin with SHA-256\n" +
 		"# " + pluginHash + ", and runs the copy as root. Compare that SHA-256\n" +
-		"# with a build of the plugin you trust first.\n" +
-		"dir=$(sudo mktemp -d) &&\n" +
+		"# with a build of the plugin you trust first. It runs in a subshell, which\n" +
+		"# exits non-zero when any step fails, after removing the copy.\n" +
+		"(\n" +
+		"dir=$(sudo mktemp -d) || exit\n" +
 		"sudo cp -- " + shellQuote(plugin) + ` "$dir/datumctl-connect" &&` + "\n" +
-		"echo " + shellQuote(pluginHash+"  ") + `"$dir/datumctl-connect" | sudo ` + hashCheckCommand() + " &&\n" +
+		"{ echo " + shellQuote(pluginHash+"  ") + `"$dir/datumctl-connect" | sudo ` + hashCheckCommand() + " ||\n" +
+		"  { echo " + shellQuote(pluginChangedMessage) + " >&2; false; }; } &&\n" +
 		quoted + heredoc + "\n" +
-		`sudo rm -rf -- "$dir"`
+		"status=$?\n" +
+		`sudo rm -rf -- "$dir"` + "\n" +
+		"exit $status\n" +
+		")"
 }
+
+// pluginChangedMessage is what the printed command says when the plugin
+// no longer matches the SHA-256 it printed.
+const pluginChangedMessage = "The plugin changed after this command was printed, so nothing ran as root. Run the join again to print a new command."
 
 // shellLine quotes each word of line for a POSIX shell.
 func shellLine(line []string) string {

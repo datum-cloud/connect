@@ -528,9 +528,16 @@ func TestGoHelperManualCommandChecksAUserOwnedPlugin(t *testing.T) {
 	if err := os.WriteFile(plugin, []byte(script+"# changed\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_ = run()
-	if _, err := os.Stat(ran); !errors.Is(err, os.ErrNotExist) {
+	err = run()
+	if _, statErr := os.Stat(ran); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatal("a changed plugin ran as root")
+	}
+	// The command fails, says why, and still removes its copy.
+	if err == nil || !strings.Contains(err.Error(), "The plugin changed after this command was printed") {
+		t.Errorf("the command with a changed plugin: %v", err)
+	}
+	if copies, _ := filepath.Glob(filepath.Join(os.TempDir(), "tmp.*", "datumctl-connect")); len(copies) > 0 {
+		t.Errorf("the failed command left its copy behind: %v", copies)
 	}
 
 	// A plugin that root owns, in directories only root can change, runs
