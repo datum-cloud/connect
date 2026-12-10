@@ -58,7 +58,7 @@ func TestJoinWithAndWithoutApproval(t *testing.T) {
 
 	// An approval that does not cover the routes is no better.
 	narrow, _ := approvalFor(iface, plan, nil, nil)
-	narrow.Routes = prefixes("fd20:0:1:1::/64")
+	narrow.Routes = prefixes("fd20:db8:1:1::/64")
 	e.helper.approve(narrow)
 	if _, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{}); apiCode(err) != localapi.CodeNetworkSetupRequired {
 		t.Fatalf("Join with a narrow approval: %v", err)
@@ -75,8 +75,8 @@ func TestJoinWithAndWithoutApproval(t *testing.T) {
 	joined := e.join("net-a")
 	want := localapi.Network{
 		Network: "net-a", Project: testProject, BindingName: plan.Binding, GatewayResource: "gw-1",
-		Authority: "gw-1.connect.example.com", Transport: "h3", AssignedAddress: "fd20:0:1::6:0:1",
-		Routes: []string{"fd20:0:1::/48"}, InterfaceName: iface, MTU: 1280,
+		Authority: "gw-1.connect.example.com", Transport: "h3", AssignedAddress: "fd20:db8:1::6:0:1",
+		Routes: []string{"fd20:db8:1::/48"}, InterfaceName: iface, MTU: 1280,
 		DesiredAttached: true, Running: true, Connected: true, State: localapi.StateConnected,
 		PacketsSent: 7, PacketsReceived: 9,
 	}
@@ -137,7 +137,7 @@ func TestJoinOfANetworkBlockedOnTheHelper(t *testing.T) {
 			name: "approval too narrow",
 			block: func(e *env, iface string) {
 				narrow, _ := approvalFor(iface, testPlan("net-a", 1), nil, nil)
-				narrow.Routes = prefixes("fd20:0:1:1::/64")
+				narrow.Routes = prefixes("fd20:db8:1:1::/64")
 				e.helper.approve(narrow)
 			},
 			ready: func(e *env, _ string) { e.network(testPlan("net-a", 1)) },
@@ -332,7 +332,7 @@ func TestPlanChangeRestartsOnlyThatNetwork(t *testing.T) {
 
 	// New routes are a new attachment: a new helper session and tunnel.
 	changed := withDNS
-	changed.AllowedRoutes = prefixes("fd20:0:1::/48", "fd20:0:1f::/48")
+	changed.AllowedRoutes = prefixes("fd20:db8:1::/48", "fd20:db8:1f::/48")
 	approval, _ := approvalFor(a, changed, nil, nil)
 	e.helper.approve(approval)
 	e.resolver.set(changed)
@@ -768,7 +768,7 @@ func TestStatusShapes(t *testing.T) {
 	}
 	e.up()
 	plan := testPlan("net-a", 1)
-	plan.AllowedRoutes = prefixes("fd20:0:1::/48", "fd53::53/128")
+	plan.AllowedRoutes = prefixes("fd20:db8:1::/48", "fd53::53/128")
 	plan.DNS = &binding.DNS{Resolver: netip.MustParseAddr("fd53::53"), Domains: []string{"datum.internal"}}
 	a := e.network(plan)
 
@@ -792,8 +792,8 @@ func TestStatusShapes(t *testing.T) {
 	e.helper.mu.Unlock()
 	close(hold)
 	attached := e.waitState("net-a", localapi.StateConnected)
-	if !attached.Connected || attached.AssignedAddress != "fd20:0:1::6:0:1" || attached.Transport != "h3" ||
-		!slices.Equal(attached.Routes, []string{"fd20:0:1::/48", "fd53::53/128"}) ||
+	if !attached.Connected || attached.AssignedAddress != "fd20:db8:1::6:0:1" || attached.Transport != "h3" ||
+		!slices.Equal(attached.Routes, []string{"fd20:db8:1::/48", "fd53::53/128"}) ||
 		attached.Resolver == nil || *attached.Resolver != (localapi.Resolver{Host: "fd53::53/128", Suffix: "datum.internal"}) ||
 		len(attached.Warnings) != 1 || !strings.Contains(attached.Warnings[0], "configure the host's resolver by hand") ||
 		attached.LastError != "" {
@@ -837,7 +837,7 @@ func TestSetup(t *testing.T) {
 		t.Errorf("Setup without a binding: %v", err)
 	}
 	plan := testPlan("net-a", 1)
-	plan.AllowedRoutes = prefixes("fd20:0:1::/48", "fd53::53/128")
+	plan.AllowedRoutes = prefixes("fd20:db8:1::/48", "fd53::53/128")
 	plan.DNS = &binding.DNS{Resolver: netip.MustParseAddr("fd53::53"), Domains: []string{"datum.internal"}}
 	e.resolver.set(plan)
 	iface := InterfaceName(testProject, "net-a")
@@ -865,8 +865,8 @@ func TestSetup(t *testing.T) {
 	// accepts. With nothing held, it is the one-time policy for this
 	// network's ranges alone, with its DNS domain, and no network of its
 	// own: the policy grants this one whole.
-	const document = `{"version":1,"allowed_uid":1000,"networks":[],"policy":{"address_ranges":["fd20:0:1::6:0:0/96"],` +
-		`"minimum_address_prefix":96,"route_ranges":["fd20:0:1::/48","fd53::53/128"],"minimum_route_prefix":48,"maximum_routes_per_attachment":32,` +
+	const document = `{"version":1,"allowed_uid":1000,"networks":[],"policy":{"address_ranges":["fd20:db8:1::6:0:0/96"],` +
+		`"minimum_address_prefix":96,"route_ranges":["fd20:db8:1::/48","fd53::53/128"],"minimum_route_prefix":48,"maximum_routes_per_attachment":32,` +
 		`"minimum_mtu":1280,"maximum_mtu":1500,"maximum_active_attachments":8,"dns_domains":["datum.internal"]}}`
 	if string(got.HelperApproval) != document {
 		t.Errorf("helper approval\n got %s\nwant %s", got.HelperApproval, document)
@@ -891,13 +891,13 @@ func TestSetup(t *testing.T) {
 		{name: "helper of another protocol", inspect: helper.ErrVersion, action: localapi.ActionUpgrade},
 		{name: "exactly this approval", held: func(a helper.Approval) *helper.Approval { return &a }, action: localapi.ActionUnchanged},
 		{name: "a wider approval", held: func(a helper.Approval) *helper.Approval {
-			a.AddressPrefixes, a.Routes, a.MTU = prefixes("fd20::/32"), prefixes("fd20::/32", "fd53::/64"), 1400
+			a.AddressPrefixes, a.Routes, a.MTU = prefixes("fd20:db8::/32"), prefixes("fd20:db8::/32", "fd53::/64"), 1400
 			return &a
 		}, action: localapi.ActionUnchanged},
 		{name: "no DNS approved", held: func(a helper.Approval) *helper.Approval { a.DNS = nil; return &a },
 			action: localapi.ActionReplace, changes: []string{"private DNS"}},
 		{name: "other routes and address", held: func(a helper.Approval) *helper.Approval {
-			a.AddressPrefixes, a.Routes, a.DNS = prefixes("fd20:0:2::6:0:0/96"), prefixes("fd20:0:1::/48"), nil
+			a.AddressPrefixes, a.Routes, a.DNS = prefixes("fd20:db8:2::6:0:0/96"), prefixes("fd20:db8:1::/48"), nil
 			return &a
 		}, action: localapi.ActionReplace, changes: []string{"local address", "routes", "private DNS"}},
 	}

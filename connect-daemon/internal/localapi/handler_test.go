@@ -178,7 +178,7 @@ func connectedNetwork() Network {
 		Network: "staging-vpc", Project: "p1", BindingName: "laptop-staging-vpc",
 		GatewayResource: "gw-1", GatewayLocation: "us-central-1",
 		Authority: "gw-example.connect.datum.net", Transport: "h3",
-		AssignedAddress: "fd20:0:4c::6:0:1/128", Routes: []string{"fd20:0:4c::/48", "fd53::53/128"},
+		AssignedAddress: "fd20:db8:4c::6:0:1/128", Routes: []string{"fd20:db8:4c::/48", "fd53::53/128"},
 		InterfaceName: "dc0102030405", MTU: 1280,
 		Resolver:        &Resolver{Host: "fd53::53/128", Suffix: "internal.example"},
 		DesiredAttached: true, Running: true, Connected: true, State: StateConnected,
@@ -186,7 +186,7 @@ func connectedNetwork() Network {
 	}
 }
 
-const connectedNetworkJSON = `{"assigned_address":"fd20:0:4c::6:0:1/128","attachment_resolver":{"host":"fd53::53/128","suffix":"internal.example"},"authority":"gw-example.connect.datum.net","binding_name":"laptop-staging-vpc","connected":true,"desired_attached":true,"ephemeral":false,"gateway_location":"us-central-1","gateway_resource":"gw-1","interface_name":"dc0102030405","last_error":null,"managed_gateway":true,"mode":"gateway","mtu":1280,"network":"staging-vpc","packets_received":9,"packets_sent":7,"persistent":true,"project":"p1","routes":["fd20:0:4c::/48","fd53::53/128"],"running":true,"state":"connected","transport":"h3","transport_type":"masque.connect.datum.net/v1"}`
+const connectedNetworkJSON = `{"assigned_address":"fd20:db8:4c::6:0:1/128","attachment_resolver":{"host":"fd53::53/128","suffix":"internal.example"},"authority":"gw-example.connect.datum.net","binding_name":"laptop-staging-vpc","connected":true,"desired_attached":true,"ephemeral":false,"gateway_location":"us-central-1","gateway_resource":"gw-1","interface_name":"dc0102030405","last_error":null,"managed_gateway":true,"mode":"gateway","mtu":1280,"network":"staging-vpc","packets_received":9,"packets_sent":7,"persistent":true,"project":"p1","routes":["fd20:db8:4c::/48","fd53::53/128"],"running":true,"state":"connected","transport":"h3","transport_type":"masque.connect.datum.net/v1"}`
 
 func TestStatusWithNetworks(t *testing.T) {
 	// A running attachment and an attachment that is only saved intent, each
@@ -399,10 +399,10 @@ func managedPlan() SetupPlan {
 		Network: "staging-vpc", GatewayResource: "gw-1", GatewayLocation: "us-central-1",
 		Approval: InterfaceApproval{
 			InterfaceName:   "dc0102030405",
-			AssignedAddress: netip.MustParsePrefix("fd20:0:4c::6:0:1/128"),
-			PeerAddress:     netip.MustParsePrefix("fd20:0:4c::6:0:0/128"),
+			AssignedAddress: netip.MustParsePrefix("fd20:db8:4c::6:0:1/128"),
+			PeerAddress:     netip.MustParsePrefix("fd20:db8:4c::6:0:0/128"),
 			MTU:             1280,
-			Routes:          []netip.Prefix{netip.MustParsePrefix("fd20:0:4c::/48"), netip.MustParsePrefix("fd53::53/128")},
+			Routes:          []netip.Prefix{netip.MustParsePrefix("fd20:db8:4c::/48"), netip.MustParsePrefix("fd53::53/128")},
 		},
 		HelperSocket: "/var/lib/datum-connect-network-1000/helper.sock",
 		HelperConfig: HelperConfig{AllowedUID: 1000, ManagedPolicy: ManagedPolicy{
@@ -417,7 +417,7 @@ func managedPlan() SetupPlan {
 
 const managedPolicyJSON = `{"client_only":true,"address_ranges":["fc00::/7"],"route_ranges":["fc00::/7"],"minimum_route_prefix":16,"minimum_mtu":1280,"maximum_mtu":1500,"interface_prefix":"dc","interface_behavior":"ephemeral_exclusive","maximum_active_attachments":8,"maximum_routes_per_attachment":32,"deny_connect_route_overlap":true}`
 
-const managedApprovalJSON = `{"interface_name":"dc0102030405","assigned_address":"fd20:0:4c::6:0:1/128","peer_address":"fd20:0:4c::6:0:0/128","mtu":1280,"routes":["fd20:0:4c::/48","fd53::53/128"],"advertise_routes":[]}`
+const managedApprovalJSON = `{"interface_name":"dc0102030405","assigned_address":"fd20:db8:4c::6:0:1/128","peer_address":"fd20:db8:4c::6:0:0/128","mtu":1280,"routes":["fd20:db8:4c::/48","fd53::53/128"],"advertise_routes":[]}`
 
 func TestSetupPlan(t *testing.T) {
 	// The plan in the form the Rust daemon gave it, with approval_action and
@@ -426,7 +426,7 @@ func TestSetupPlan(t *testing.T) {
 	backend := &fakeBackend{plan: managedPlan()}
 	recorder := do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks/staging-vpc/setup?project=p1", token: testToken})
 	expect(t, recorder, http.StatusOK,
-		`{"approval_action":"install","approval_changes":[],"binding":{"advertise_routes":[],"assigned_address":"fd20:0:4c::6:0:1/128","interface_name":"dc0102030405","mtu":1280,"peer_address":"fd20:0:4c::6:0:0/128","routes":["fd20:0:4c::/48","fd53::53/128"]},"gateway_location":"us-central-1","gateway_resource":"gw-1","helper_config":{"allowed_uid":1000,"approvals":[],"managed_policy":`+
+		`{"approval_action":"install","approval_changes":[],"binding":{"advertise_routes":[],"assigned_address":"fd20:db8:4c::6:0:1/128","interface_name":"dc0102030405","mtu":1280,"peer_address":"fd20:db8:4c::6:0:0/128","routes":["fd20:db8:4c::/48","fd53::53/128"]},"gateway_location":"us-central-1","gateway_resource":"gw-1","helper_config":{"allowed_uid":1000,"approvals":[],"managed_policy":`+
 			managedPolicyJSON+`},"helper_socket":"/var/lib/datum-connect-network-1000/helper.sock","managed_approval":`+
 			managedApprovalJSON+`,"managed_gateway":true,"network":"staging-vpc","site_approval":null}`)
 	if len(backend.calls) != 1 || backend.calls[0] != "setup p1 staging-vpc" {
@@ -487,7 +487,7 @@ func TestSetupPlanChangesAndNulls(t *testing.T) {
 	for _, want := range []string{
 		`"approval_action":"replace","approval_changes":["managed VPC policy"]`,
 		`"gateway_location":null,"gateway_resource":null`,
-		`"peer_address":"fd20:0:4c::6:0:0/128","routes":[]}`,
+		`"peer_address":"fd20:db8:4c::6:0:0/128","routes":[]}`,
 		`"mtu":1280,"routes":[],"advertise_routes":[]}`,
 	} {
 		if !strings.Contains(body, want) {
@@ -860,7 +860,7 @@ func TestMutationsAreSerialized(t *testing.T) {
 // left out when empty, so the Rust shapes above are unchanged, and the
 // plugin ignores members it does not know.
 func TestGoDaemonAdditions(t *testing.T) {
-	const approval = `{"version":1,"allowed_uid":1000,"networks":[{"interface_name":"dc0102030405","address_prefixes":["fd20:0:4c::6:0:0/96"],"routes":["fd20:0:4c::/48"],"mtu":1280}]}`
+	const approval = `{"version":1,"allowed_uid":1000,"networks":[{"interface_name":"dc0102030405","address_prefixes":["fd20:db8:4c::6:0:0/96"],"routes":["fd20:db8:4c::/48"],"mtu":1280}]}`
 	plan := managedPlan()
 	plan.HelperApproval = json.RawMessage(approval)
 	recorder := do(newTestHandler(t, &fakeBackend{plan: plan}), request{method: "POST", target: "/v1/networks/staging-vpc/setup?project=p1", token: testToken})
@@ -927,7 +927,7 @@ func TestSetupPlanWithSiteApproval(t *testing.T) {
 	recorder := do(newTestHandler(t, &fakeBackend{plan: plan}), request{method: "POST", target: "/v1/networks/staging-vpc/setup?project=p1", token: testToken})
 	const site = `{"interface_name":"ds0102030405","assigned_address":"192.0.0.2/32","peer_address":"192.0.0.1/32","mtu":1260,"routes":["10.0.5.0/24"],"advertise_routes":["192.168.1.0/24"]}`
 	expect(t, recorder, http.StatusOK,
-		`{"approval_action":"install","approval_changes":[],"binding":{"advertise_routes":[],"assigned_address":"fd20:0:4c::6:0:1/128","interface_name":"dc0102030405","mtu":1280,"peer_address":"fd20:0:4c::6:0:0/128","routes":["fd20:0:4c::/48","fd53::53/128"]},"gateway_location":"us-central-1","gateway_resource":"gw-1","helper_config":{"allowed_uid":1000,"approvals":[`+
+		`{"approval_action":"install","approval_changes":[],"binding":{"advertise_routes":[],"assigned_address":"fd20:db8:4c::6:0:1/128","interface_name":"dc0102030405","mtu":1280,"peer_address":"fd20:db8:4c::6:0:0/128","routes":["fd20:db8:4c::/48","fd53::53/128"]},"gateway_location":"us-central-1","gateway_resource":"gw-1","helper_config":{"allowed_uid":1000,"approvals":[`+
 			site+`],"managed_policy":`+
 			managedPolicyJSON+`},"helper_socket":"/var/lib/datum-connect-network-1000/helper.sock","managed_approval":`+
 			managedApprovalJSON+`,"managed_gateway":true,"network":"staging-vpc","site_approval":`+site+`}`)

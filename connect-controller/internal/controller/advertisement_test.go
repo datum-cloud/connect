@@ -35,11 +35,11 @@ func advertisementFixture(networks ...string) (*connectv1alpha1.ConnectorAdverti
 			ObjectMeta: metav1.ObjectMeta{Name: "home", Namespace: "default"},
 			Status:     connectv1alpha1.ConnectorStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue}}},
 		},
-		binding("west", "home", "fd20:0:4c::a:0:0/96"),
-		binding("east", "home", "fd20:0:4c::c:0:0/96"),
+		binding("west", "home", "fd20:db8:4c::a:0:0/96"),
+		binding("east", "home", "fd20:db8:4c::c:0:0/96"),
 		binding("pending", "home", ""),
-		binding("malformed", "home", "fd20:0:4c::/64"),
-		binding("other", "office", "fd20:0:4c::e:0:0/96"),
+		binding("malformed", "home", "fd20:db8:4c::/64"),
+		binding("other", "office", "fd20:db8:4c::e:0:0/96"),
 	}
 }
 
@@ -63,10 +63,10 @@ func TestAdvertisementMapsNetworksIntoEachBindingRange(t *testing.T) {
 		t.Fatalf("advertisement was not accepted: %+v", stored.Status.Conditions)
 	}
 	want := []connectv1alpha1.AdvertisedRoute{
-		{Network: "10.0.0.5/32", Binding: "east", Prefix: "fd20:0:4c::c:a00:5/128"},
-		{Network: "192.168.1.0/24", Binding: "east", Prefix: "fd20:0:4c::c:c0a8:100/120"},
-		{Network: "10.0.0.5/32", Binding: "west", Prefix: "fd20:0:4c::a:a00:5/128"},
-		{Network: "192.168.1.0/24", Binding: "west", Prefix: "fd20:0:4c::a:c0a8:100/120"},
+		{Network: "10.0.0.5/32", Binding: "east", Prefix: "fd20:db8:4c::c:a00:5/128"},
+		{Network: "192.168.1.0/24", Binding: "east", Prefix: "fd20:db8:4c::c:c0a8:100/120"},
+		{Network: "10.0.0.5/32", Binding: "west", Prefix: "fd20:db8:4c::a:a00:5/128"},
+		{Network: "192.168.1.0/24", Binding: "west", Prefix: "fd20:db8:4c::a:c0a8:100/120"},
 	}
 	if !reflect.DeepEqual(stored.Status.Routes, want) {
 		t.Fatalf("routes = %+v, want %+v", stored.Status.Routes, want)

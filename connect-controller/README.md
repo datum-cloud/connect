@@ -254,7 +254,7 @@ spec:
   gatewayClassRef: standard
   networkRef: staging-vpc
   locationRef: us-central-1
-  routes: [fd20:0:27::/48]
+  routes: [fd20:db8:27::/48]
   peerRouting: true
   relayURLs: [https://relay-a.example.test]
 ---

@@ -17,11 +17,11 @@ import (
 )
 
 var testAdmission = admission{
-	address: netip.MustParseAddr("fd20:0:4c::6:0:1"),
-	own:     netip.MustParsePrefix("fd20:0:4c::6:0:0/96"),
+	address: netip.MustParseAddr("fd20:db8:4c::6:0:1"),
+	own:     netip.MustParsePrefix("fd20:db8:4c::6:0:0/96"),
 	routes: []netip.Prefix{
-		netip.MustParsePrefix("fd20:0:4c::/48"),
-		netip.MustParsePrefix("fd20:0:4c:1::/64"), // inside the /48
+		netip.MustParsePrefix("fd20:db8:4c::/48"),
+		netip.MustParsePrefix("fd20:db8:4c:1::/64"), // inside the /48
 		netip.MustParsePrefix("fd53::53/128"),
 	},
 }
@@ -41,7 +41,7 @@ func TestPfDropRules(t *testing.T) {
 func TestPfAdmitRules(t *testing.T) {
 	got := pfRules("utun1234", &testAdmission)
 	lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
-	if want := "table <routes> const { fd20:0:4c::/48, fd53::53/128 }"; lines[0] != want {
+	if want := "table <routes> const { fd20:db8:4c::/48, fd53::53/128 }"; lines[0] != want {
 		t.Errorf("table = %q, want %q", lines[0], want)
 	}
 	protocols := complement([]int{1, 6, 17, 58}, true)
@@ -49,8 +49,8 @@ func TestPfAdmitRules(t *testing.T) {
 	want := []string{
 		"block drop in quick on utun1234 inet all",
 		"block drop in quick on utun1234 inet6 all fragment",
-		"block drop in quick on utun1234 inet6 from any to ! fd20:0:4c::6:0:1",
-		"block drop in quick on utun1234 inet6 from fd20:0:4c::6:0:0/96 to any",
+		"block drop in quick on utun1234 inet6 from any to ! fd20:db8:4c::6:0:1",
+		"block drop in quick on utun1234 inet6 from fd20:db8:4c::6:0:0/96 to any",
 		"block drop in quick on utun1234 inet6 from ! <routes> to any",
 		"block drop in quick on utun1234 inet6 proto { " + strings.Join(protocols, " ") + " }",
 		"block drop in quick on utun1234 proto 1 all",
@@ -199,10 +199,10 @@ func TestPfRulesMatchTheLinuxFilter(t *testing.T) {
 	rules := pfRules("utun1234", &testAdmission)
 	drop := pfRules("utun1234", nil)
 	addrs := []netip.Addr{
-		netip.MustParseAddr("fd20:0:4c::6:0:1"),   // the assigned address
-		netip.MustParseAddr("fd20:0:4c::6:0:2"),   // another in the assigned prefix
-		netip.MustParseAddr("fd20:0:4c::9"),       // inside the /48 route
-		netip.MustParseAddr("fd20:0:4c:1::9"),     // inside the nested /64
+		netip.MustParseAddr("fd20:db8:4c::6:0:1"), // the assigned address
+		netip.MustParseAddr("fd20:db8:4c::6:0:2"), // another in the assigned prefix
+		netip.MustParseAddr("fd20:db8:4c::9"),     // inside the /48 route
+		netip.MustParseAddr("fd20:db8:4c:1::9"),   // inside the nested /64
 		netip.MustParseAddr("fd53::53"),           // the /128 route
 		netip.MustParseAddr("fd53::54"),           // next to it
 		netip.MustParseAddr("fd99::1"),            // outside every route
@@ -441,14 +441,14 @@ func TestPfctlParsesEveryRuleset(t *testing.T) {
 	}
 	var many []netip.Prefix
 	for i := range 32 {
-		many = append(many, netip.MustParsePrefix(fmt.Sprintf("fd20:0:%x::/48", i+1)))
+		many = append(many, netip.MustParsePrefix(fmt.Sprintf("fd20:db8:%x::/48", i+1)))
 	}
 	hostOnly := admissionFor(connect.Network{
-		Address: netip.MustParseAddr("fd20:0:4c::6:0:1"),
-		Routes:  []netip.Prefix{netip.MustParsePrefix("fd20:0:4c::/48")},
+		Address: netip.MustParseAddr("fd20:db8:4c::6:0:1"),
+		Routes:  []netip.Prefix{netip.MustParsePrefix("fd20:db8:4c::/48")},
 	})
 	withoutDNS := testAdmission
-	withoutDNS.routes = []netip.Prefix{netip.MustParsePrefix("fd20:0:4c::/48")}
+	withoutDNS.routes = []netip.Prefix{netip.MustParsePrefix("fd20:db8:4c::/48")}
 	onlyDNS := testAdmission
 	onlyDNS.routes = []netip.Prefix{netip.MustParsePrefix("fd53::53/128")}
 	manyRoutes := testAdmission

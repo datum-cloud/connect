@@ -7,12 +7,12 @@ import (
 )
 
 var (
-	testPrefix = pfx("fd20:0:4c::a:0:0/96")
-	testClient = ip("fd20:0:4c::6:0:1")
+	testPrefix = pfx("fd20:db8:4c::a:0:0/96")
+	testClient = ip("fd20:db8:4c::6:0:1")
 )
 
 func testPlan() Plan {
-	return Plan{Prefix: testPrefix, Host: ip("fd20:0:4c::a:0:1"), Routes: pfxs("fd20:0:4c::/48")}
+	return Plan{Prefix: testPrefix, Host: ip("fd20:db8:4c::a:0:1"), Routes: pfxs("fd20:db8:4c::/48")}
 }
 
 func ap(a netip.Addr, port uint16) netip.AddrPort { return netip.AddrPortFrom(a, port) }
@@ -22,11 +22,11 @@ func TestPlanValidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, plan := range map[string]Plan{
-		"not a /96":           {Prefix: pfx("fd20:0:4c::/64"), Host: ip("fd20:0:4c::1"), Routes: pfxs("fd20:0:4c::/48")},
-		"IPv4":                {Prefix: pfx("10.0.0.0/8"), Host: ip("10.0.0.1"), Routes: pfxs("fd20:0:4c::/48")},
-		"unmasked":            {Prefix: pfx("fd20:0:4c::a:0:1/96"), Host: ip("fd20:0:4c::a:0:1"), Routes: pfxs("fd20:0:4c::/48")},
-		"host outside prefix": {Prefix: testPrefix, Host: ip("fd20:0:4c::b:0:1"), Routes: pfxs("fd20:0:4c::/48")},
-		"no routes":           {Prefix: testPrefix, Host: ip("fd20:0:4c::a:0:1")},
+		"not a /96":           {Prefix: pfx("fd20:db8:4c::/64"), Host: ip("fd20:db8:4c::1"), Routes: pfxs("fd20:db8:4c::/48")},
+		"IPv4":                {Prefix: pfx("10.0.0.0/8"), Host: ip("10.0.0.1"), Routes: pfxs("fd20:db8:4c::/48")},
+		"unmasked":            {Prefix: pfx("fd20:db8:4c::a:0:1/96"), Host: ip("fd20:db8:4c::a:0:1"), Routes: pfxs("fd20:db8:4c::/48")},
+		"host outside prefix": {Prefix: testPrefix, Host: ip("fd20:db8:4c::b:0:1"), Routes: pfxs("fd20:db8:4c::/48")},
+		"no routes":           {Prefix: testPrefix, Host: ip("fd20:db8:4c::a:0:1")},
 		"zero":                {},
 	} {
 		if err := plan.Validate(); err == nil {
@@ -46,7 +46,7 @@ func TestAdmissionTakesOnlyTCPAndUDPForAdvertisedHostsFromTheVPC(t *testing.T) {
 		t.Error("a packet for a mapped host must be behind the Connector")
 	}
 
-	outside := ip("fd20:0:4c::b:c0a8:105")
+	outside := ip("fd20:db8:4c::b:c0a8:105")
 	long := append(append([]byte{}, good...), 0)
 	tests := []struct {
 		name   string

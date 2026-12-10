@@ -40,12 +40,12 @@ func TestDemandGatewayNetworkSeparatesFailedReads(t *testing.T) {
 		wantReason string
 		wantPrefix string
 	}{
-		{name: "ready", objects: []client.Object{network("fd20:0:4c::/48")}, wantPrefix: "fd20:0:4c::/48"},
+		{name: "ready", objects: []client.Object{network("fd20:db8:4c::/48")}, wantPrefix: "fd20:db8:4c::/48"},
 		{name: "absent", wantReason: "NetworkNotReady"},
 		{name: "no prefix", objects: []client.Object{network("")}, wantReason: "NetworkNotReady"},
 		{name: "invalid prefix", objects: []client.Object{network("10.0.0.0/8")}, wantReason: "NetworkNotReady"},
-		{name: "timeout", objects: []client.Object{network("fd20:0:4c::/48")}, readErr: context.DeadlineExceeded, wantErr: true},
-		{name: "transport failure", objects: []client.Object{network("fd20:0:4c::/48")}, readErr: errors.New("connection refused"), wantErr: true},
+		{name: "timeout", objects: []client.Object{network("fd20:db8:4c::/48")}, readErr: context.DeadlineExceeded, wantErr: true},
+		{name: "transport failure", objects: []client.Object{network("fd20:db8:4c::/48")}, readErr: errors.New("connection refused"), wantErr: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			builder := fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(test.objects...)

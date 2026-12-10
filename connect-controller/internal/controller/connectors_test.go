@@ -304,7 +304,7 @@ func TestReconcileGatewayCreatesComputeWorkloadAndApprovesConnectorBinding(t *te
 	ctx := context.Background()
 	connector := &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Name: "laptop", Namespace: "project"}, Spec: connectv1alpha1.ConnectorSpec{PublicKey: strings.Repeat("a", 64)}, Status: connectv1alpha1.ConnectorStatus{Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue}, {Type: "Ready", Status: metav1.ConditionTrue}}}}
 	secondConnector := &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Name: "phone", Namespace: "project"}, Spec: connectv1alpha1.ConnectorSpec{PublicKey: strings.Repeat("b", 64)}, Status: connectv1alpha1.ConnectorStatus{Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue}, {Type: "Ready", Status: metav1.ConditionTrue}}}}
-	gateway := &connectv1alpha1.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Name: "vpc-gateway", Namespace: "project", UID: types.UID("gateway-uid")}, Spec: connectv1alpha1.ConnectGatewaySpec{GatewayClassRef: "standard", NetworkRef: "private-net", LocationRef: "us-central-1", Routes: []string{"fd20:0:27::/48"}, PeerRouting: true}}
+	gateway := &connectv1alpha1.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Name: "vpc-gateway", Namespace: "project", UID: types.UID("gateway-uid")}, Spec: connectv1alpha1.ConnectGatewaySpec{GatewayClassRef: "standard", NetworkRef: "private-net", LocationRef: "us-central-1", Routes: []string{"fd20:db8:27::/48"}, PeerRouting: true}}
 	c := testClient(t, connector, secondConnector, gateway).Build()
 	reconcileTestGateway(t, ctx, c, gateway)
 	if gateway.Status.EndpointID == "" || gateway.Status.WorkloadRef == "" {
@@ -492,10 +492,10 @@ func TestReconcileGatewayCreatesComputeWorkloadAndApprovesConnectorBinding(t *te
 			t.Fatalf("binding should be accepted only after the gateway applies its grant: %#v", item.Status.Conditions)
 		}
 	}
-	if got, want := binding.Status.Routes, []string{"fd20:0:27::/48", secondBinding.Status.AssignedAddress}; !reflect.DeepEqual(got, want) {
+	if got, want := binding.Status.Routes, []string{"fd20:db8:27::/48", secondBinding.Status.AssignedAddress}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("first binding routes=%v, want VPC and second Connector routes %v", got, want)
 	}
-	if got, want := secondBinding.Status.Routes, []string{"fd20:0:27::/48", binding.Status.AssignedAddress}; !reflect.DeepEqual(got, want) {
+	if got, want := secondBinding.Status.Routes, []string{"fd20:db8:27::/48", binding.Status.AssignedAddress}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("second binding routes=%v, want VPC and first Connector routes %v", got, want)
 	}
 	reconcileTestGateway(t, ctx, c, gateway)
@@ -534,7 +534,7 @@ func TestGatewayGrantPersistsWhenConnectorIsTemporarilyOffline(t *testing.T) {
 	}
 	gateway := &connectv1alpha1.ConnectGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: "vpc-gateway", Namespace: "project", UID: types.UID("gateway-uid")},
-		Spec:       connectv1alpha1.ConnectGatewaySpec{GatewayClassRef: "standard", NetworkRef: "private-net", LocationRef: "us-central-1", Routes: []string{"fd20:0:27::/48"}},
+		Spec:       connectv1alpha1.ConnectGatewaySpec{GatewayClassRef: "standard", NetworkRef: "private-net", LocationRef: "us-central-1", Routes: []string{"fd20:db8:27::/48"}},
 	}
 	binding := &connectv1alpha1.ConnectNetworkBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "laptop-vpc", Namespace: "project"},

@@ -88,19 +88,19 @@ func TestForwardable(t *testing.T) {
 }
 
 func TestAHostIsTheLast32BitsOfItsAddressInTheRange(t *testing.T) {
-	prefix := pfx("fd20:0:4c::a:0:0/96")
+	prefix := pfx("fd20:db8:4c::a:0:0/96")
 	host := ip("192.168.1.5")
-	address := ip("fd20:0:4c::a:c0a8:105")
+	address := ip("fd20:db8:4c::a:c0a8:105")
 	if got := Mapped(prefix, host); got != address {
 		t.Errorf("Mapped = %v, want %v", got, address)
 	}
 	if got, ok := Embedded(prefix, address); !ok || got != host {
 		t.Errorf("Embedded = %v, %v; want %v", got, ok, host)
 	}
-	if _, ok := Embedded(prefix, ip("fd20:0:4c::b:c0a8:105")); ok {
+	if _, ok := Embedded(prefix, ip("fd20:db8:4c::b:c0a8:105")); ok {
 		t.Error("an address outside the range has a host")
 	}
-	if _, ok := Embedded(pfx("fd20:0:4c::/64"), address); ok {
+	if _, ok := Embedded(pfx("fd20:db8:4c::/64"), address); ok {
 		t.Error("a range that is not a /96 has hosts")
 	}
 	if _, ok := Embedded(pfx("10.0.0.0/8"), ip("10.1.2.3")); ok {

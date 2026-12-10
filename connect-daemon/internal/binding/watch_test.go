@@ -96,27 +96,27 @@ func TestWatchReportsChangesAndWithdrawals(t *testing.T) {
 		change func(api *fakeAPI)
 		check  func(*testing.T, Event)
 	}{
-		{"initial plan", func(*fakeAPI) {}, planWith("fd20:0:4c:0:6::/96")},
+		{"initial plan", func(*fakeAPI) {}, planWith("fd20:db8:4c:0:6::/96")},
 		{"prefix changes", func(api *fakeAPI) {
-			api.set(key, readyBinding(func(b object) { networkPlan(b)["expectedPrefix"] = "fd20:0:4c:0:7::/96" }))
-		}, planWith("fd20:0:4c:0:7::/96")},
+			api.set(key, readyBinding(func(b object) { networkPlan(b)["expectedPrefix"] = "fd20:db8:4c:0:7::/96" }))
+		}, planWith("fd20:db8:4c:0:7::/96")},
 		{"authorization lost", func(api *fakeAPI) { api.set(key, readyBinding(denied)) }, notReady("PolicyDenied")},
 		{"withdrawal reason changes", func(api *fakeAPI) {
 			api.set(key, readyBinding(setConditions(object{"type": "Ready", "status": "False", "reason": "NoReadyPlacement", "observedGeneration": 3})))
 		}, notReady("NoReadyPlacement")},
-		{"authorized again with the same plan", func(api *fakeAPI) { api.set(key, readyBinding()) }, planWith("fd20:0:4c:0:6::/96")},
+		{"authorized again with the same plan", func(api *fakeAPI) { api.set(key, readyBinding()) }, planWith("fd20:db8:4c:0:6::/96")},
 		{"binding deleted", func(api *fakeAPI) { api.set(key, nil) }, func(t *testing.T, event Event) {
 			if !errors.Is(event.Err, ErrBindingNotFound) {
 				t.Errorf("event error = %v, want ErrBindingNotFound", event.Err)
 			}
 		}},
-		{"binding created again", func(api *fakeAPI) { api.set(key, readyBinding()) }, planWith("fd20:0:4c:0:6::/96")},
+		{"binding created again", func(api *fakeAPI) { api.set(key, readyBinding()) }, planWith("fd20:db8:4c:0:6::/96")},
 		{"credential refused", func(api *fakeAPI) { api.setStatus(http.StatusForbidden) }, func(t *testing.T, event Event) {
 			if !errors.Is(event.Err, ErrRefused) {
 				t.Errorf("event error = %v, want ErrRefused", event.Err)
 			}
 		}},
-		{"credential accepted again", func(api *fakeAPI) { api.setStatus(0) }, planWith("fd20:0:4c:0:6::/96")},
+		{"credential accepted again", func(api *fakeAPI) { api.setStatus(0) }, planWith("fd20:db8:4c:0:6::/96")},
 	}
 
 	api, server := newFakeAPI(t)

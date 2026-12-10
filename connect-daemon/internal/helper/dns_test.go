@@ -49,7 +49,7 @@ func TestApprovalDNSValidate(t *testing.T) {
 
 func TestApprovalFileDNS(t *testing.T) {
 	const file = `{"version":1,"allowed_uid":1000,"networks":[{"interface_name":"dc0123456789",` +
-		`"address_prefixes":["fd20:0:4c::6:0:0/96"],"routes":["fd20:0:4c::/48","fd53::53/128"],"mtu":1400,` +
+		`"address_prefixes":["fd20:db8:4c::6:0:0/96"],"routes":["fd20:db8:4c::/48","fd53::53/128"],"mtu":1400,` +
 		`"dns":{"resolver":"fd53::53","domains":["datum.internal"]}}]}`
 	cfg, err := ParseConfig([]byte(file))
 	if err != nil {
@@ -82,7 +82,7 @@ func TestDNSAppliedOnlyWhenApprovedAndRouted(t *testing.T) {
 	const name = "dc0123456789"
 	routed := testNetwork()
 	unrouted := testNetwork()
-	unrouted.Routes = prefixes("fd20:0:4c::/48")
+	unrouted.Routes = prefixes("fd20:db8:4c::/48")
 	tests := []struct {
 		name     string
 		approval Approval
@@ -93,23 +93,23 @@ func TestDNSAppliedOnlyWhenApprovedAndRouted(t *testing.T) {
 	}{
 		{
 			name: "approved and routed", approval: dnsApproval(), network: func() []netip.Prefix { return routed.Routes },
-			calls: []string{"apply " + name + " fd20:0:4c::6:0:1", "dns " + name + " fd53::53 datum.internal"},
+			calls: []string{"apply " + name + " fd20:db8:4c::6:0:1", "dns " + name + " fd53::53 datum.internal"},
 		},
 		{
 			name: "not approved", approval: testApproval(), network: func() []netip.Prefix { return routed.Routes },
-			calls: []string{"apply " + name + " fd20:0:4c::6:0:1"},
+			calls: []string{"apply " + name + " fd20:db8:4c::6:0:1"},
 		},
 		{
 			name: "approved and not routed", approval: dnsApproval(), network: func() []netip.Prefix { return unrouted.Routes },
 			warning: "does not route the approved resolver fd53::53",
-			calls:   []string{"apply " + name + " fd20:0:4c::6:0:1"},
+			calls:   []string{"apply " + name + " fd20:db8:4c::6:0:1"},
 		},
 		{
 			name: "route withdrawn mid-session", approval: dnsApproval(), first: true, network: func() []netip.Prefix { return unrouted.Routes },
 			warning: "does not route the approved resolver",
 			calls: []string{
-				"apply " + name + " fd20:0:4c::6:0:1", "dns " + name + " fd53::53 datum.internal",
-				"apply " + name + " fd20:0:4c::6:0:1", "cleardns " + name,
+				"apply " + name + " fd20:db8:4c::6:0:1", "dns " + name + " fd53::53 datum.internal",
+				"apply " + name + " fd20:db8:4c::6:0:1", "cleardns " + name,
 			},
 		},
 	}
@@ -155,7 +155,7 @@ func TestDNSClearedOnClearAndTeardown(t *testing.T) {
 			t.Fatal(err)
 		}
 		calls := h.backend.calls()
-		dns, network := slices.Index(calls, "cleardns "+name), slices.Index(calls, "clear "+name+" fd20:0:4c::6:0:1")
+		dns, network := slices.Index(calls, "cleardns "+name), slices.Index(calls, "clear "+name+" fd20:db8:4c::6:0:1")
 		if dns < 0 || network < 0 || dns > network {
 			t.Errorf("DNS must be cleared before the network: %q", calls)
 		}
@@ -175,7 +175,7 @@ func TestDNSClearedOnClearAndTeardown(t *testing.T) {
 		}
 		s.Close()
 		h.backend.wait(t, "cleardns "+name)
-		h.backend.wait(t, "clear "+name+" fd20:0:4c::6:0:1")
+		h.backend.wait(t, "clear "+name+" fd20:db8:4c::6:0:1")
 		h.backend.wait(t, "delete "+name)
 	})
 	t.Run("without DNS nothing is cleared", func(t *testing.T) {

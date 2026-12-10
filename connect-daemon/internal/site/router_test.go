@@ -17,8 +17,8 @@ import (
 func testNetwork() connect.Network {
 	return connect.Network{
 		Prefix:  sitePrefix,
-		Address: ip("fd20:0:4c::6:0:1"),
-		Routes:  pfxs("fd20:0:4c::/48"),
+		Address: ip("fd20:db8:4c::6:0:1"),
+		Routes:  pfxs("fd20:db8:4c::/48"),
 		MTU:     testMTU,
 	}
 }
@@ -132,7 +132,7 @@ func TestPacketsForTheConnectorPassBetweenTheTunnelAndItsInterface(t *testing.T)
 	if err := r.router.Attach(nw); err != nil {
 		t.Fatal(err)
 	}
-	peer := ap(ip("fd20:0:4c::9:0:1"), 4000)
+	peer := ap(ip("fd20:db8:4c::9:0:1"), 4000)
 	in := udp6Packet(peer, ap(nw.Address, 53), []byte("to the Connector"))
 	other := udp6Packet(peer, ap(nw.Address, 54), []byte("and another"))
 	r.write(in, other)
@@ -155,7 +155,7 @@ func TestPacketsForTheConnectorPassBetweenTheTunnelAndItsInterface(t *testing.T)
 func TestNothingFromTheTunnelPassesBeforeANetworkIsAttached(t *testing.T) {
 	r := newRig(t, nil)
 	nw := testNetwork()
-	in := udp6Packet(ap(ip("fd20:0:4c::9:0:1"), 4000), ap(nw.Address, 53), []byte("early"))
+	in := udp6Packet(ap(ip("fd20:db8:4c::9:0:1"), 4000), ap(nw.Address, 53), []byte("early"))
 	r.write(in)
 	nothing(t, r.host, "before Attach")
 	if err := r.router.Attach(nw); err != nil {
@@ -179,10 +179,10 @@ func TestAPacketForAMappedAddressNeverReachesTheKernelInterface(t *testing.T) {
 	if err := r.router.Attach(nw); err != nil {
 		t.Fatal(err)
 	}
-	peer := ap(ip("fd20:0:4c::9:0:1"), 4000)
+	peer := ap(ip("fd20:db8:4c::9:0:1"), 4000)
 	r.write(
 		udp6Packet(peer, ap(Mapped(sitePrefix, siteHost), 53), []byte("unasked")),
-		udp6Packet(peer, ap(ip("fd20:0:4c::7:0:1"), 53), []byte("elsewhere")),
+		udp6Packet(peer, ap(ip("fd20:db8:4c::7:0:1"), 53), []byte("elsewhere")),
 		packet4(farHost, siteHost, protoUDP, udpBody(53, 4000, nil)),
 		[]byte{0x60},
 	)
@@ -233,7 +233,7 @@ func TestHostsBehindTheConnectorAreReachedThroughTheSiteInterface(t *testing.T) 
 	if err := r.router.Attach(testNetwork()); err != nil {
 		t.Fatal(err)
 	}
-	peer, mapped := ip("fd20:0:4c::9:0:1"), Mapped(sitePrefix, siteHost)
+	peer, mapped := ip("fd20:db8:4c::9:0:1"), Mapped(sitePrefix, siteHost)
 	site4 := InterfacePeer.Addr()
 	tests := []struct {
 		name    string
@@ -296,7 +296,7 @@ func TestICMPErrorsCrossTheRouterBothWays(t *testing.T) {
 	if err := r.router.Attach(testNetwork()); err != nil {
 		t.Fatal(err)
 	}
-	peer, mapped := ip("fd20:0:4c::9:0:1"), Mapped(sitePrefix, siteHost)
+	peer, mapped := ip("fd20:db8:4c::9:0:1"), Mapped(sitePrefix, siteHost)
 	request := udp6Packet(ap(peer, 4000), ap(mapped, 53), []byte("ask"))
 	r.write(request)
 	sent := receive(t, r.site)
@@ -320,7 +320,7 @@ func TestICMPErrorsCrossTheRouterBothWays(t *testing.T) {
 	send(t, r.site, packet4(siteHost, InterfacePeer.Addr(), protoUDP, udpBody(53, word(sent[20:]), []byte("told"))))
 	answer := r.read()
 	tooBig := append([]byte{icmp6PacketTooBig, 0, 0, 0, 0, 0, 0x05, 0x00}, answer...)
-	r.write(packet6(ip("fd20:0:4c::1"), mapped, protoICMPv6, tooBig, 2))
+	r.write(packet6(ip("fd20:db8:4c::1"), mapped, protoICMPv6, tooBig, 2))
 	back := receive(t, r.site)
 	if problem := whole4(back); problem != "" {
 		t.Fatalf("%s in % x", problem, back)
@@ -374,7 +374,7 @@ func TestLosingTheSiteInterfaceEndsSiteRoutingAndNothingElse(t *testing.T) {
 	if !errors.Is(r.router.SiteErr(), os.ErrClosed) {
 		t.Errorf("SiteErr = %v", r.router.SiteErr())
 	}
-	peer := ap(ip("fd20:0:4c::9:0:1"), 4000)
+	peer := ap(ip("fd20:db8:4c::9:0:1"), 4000)
 	in := udp6Packet(peer, ap(nw.Address, 53), []byte("still here"))
 	r.write(in)
 	if got := receive(t, r.host); !bytes.Equal(got, in) {
@@ -495,8 +495,8 @@ func TestNewRouterAndAttachRefuseWhatTheyCannotUse(t *testing.T) {
 	}
 	r := newRig(t, nil)
 	for name, change := range map[string]func(*connect.Network){
-		"a prefix that is not a /96":    func(nw *connect.Network) { nw.Prefix = pfx("fd20:0:4c::/64") },
-		"an address outside the prefix": func(nw *connect.Network) { nw.Address = ip("fd20:0:4c::7:0:1") },
+		"a prefix that is not a /96":    func(nw *connect.Network) { nw.Prefix = pfx("fd20:db8:4c::/64") },
+		"an address outside the prefix": func(nw *connect.Network) { nw.Address = ip("fd20:db8:4c::7:0:1") },
 		"no routes":                     func(nw *connect.Network) { nw.Routes = nil },
 	} {
 		nw := testNetwork()
@@ -529,7 +529,7 @@ func TestTheRouterIsTheHostDeviceToTheClient(t *testing.T) {
 func TestANetworkTheRouterCannotRouteForKeepsItsOwnConnectivity(t *testing.T) {
 	r := newRig(t, func(cfg *Config) { cfg.Networks = networksOf("192.168.1.0/24") })
 	nw := testNetwork()
-	nw.Prefix = pfx("fd20:0:4c::6:0:1/128") // a gateway that assigns one address
+	nw.Prefix = pfx("fd20:db8:4c::6:0:1/128") // a gateway that assigns one address
 	err := r.router.Attach(nw)
 	if err == nil {
 		t.Fatal("Attach took a network without a /96")
@@ -540,7 +540,7 @@ func TestANetworkTheRouterCannotRouteForKeepsItsOwnConnectivity(t *testing.T) {
 	if r.router.SiteErr() == nil {
 		t.Error("SiteErr is nil for a network the router cannot route for")
 	}
-	peer := ap(ip("fd20:0:4c::9:0:1"), 4000)
+	peer := ap(ip("fd20:db8:4c::9:0:1"), 4000)
 	in := udp6Packet(peer, ap(nw.Address, 53), []byte("to the Connector"))
 	mapped := udp6Packet(peer, ap(Mapped(sitePrefix, siteHost), 53), []byte("to a host behind it"))
 	r.write(in, mapped)
@@ -562,7 +562,7 @@ func TestFlowsCountsTheOpenNATFlows(t *testing.T) {
 	if err := r.router.Attach(testNetwork()); err != nil {
 		t.Fatal(err)
 	}
-	peer, mapped := ip("fd20:0:4c::9:0:1"), Mapped(sitePrefix, siteHost)
+	peer, mapped := ip("fd20:db8:4c::9:0:1"), Mapped(sitePrefix, siteHost)
 	r.write(udp6Packet(ap(peer, 4000), ap(mapped, 53), []byte("ask")))
 	receive(t, r.site)
 	if got := r.router.Flows(); got != 1 {

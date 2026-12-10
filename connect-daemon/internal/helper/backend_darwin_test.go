@@ -274,9 +274,9 @@ func newTestDarwinBackend(t *testing.T) (*darwinBackend, *fakePf, *fakeHost) {
 }
 
 var darwinNetwork = connect.Network{
-	Prefix:  netip.MustParsePrefix("fd20:0:4c::6:0:0/96"),
-	Address: netip.MustParseAddr("fd20:0:4c::6:0:1"),
-	Routes:  []netip.Prefix{netip.MustParsePrefix("fd20:0:4c::/48"), netip.MustParsePrefix("fd53::53/128")},
+	Prefix:  netip.MustParsePrefix("fd20:db8:4c::6:0:0/96"),
+	Address: netip.MustParseAddr("fd20:db8:4c::6:0:1"),
+	Routes:  []netip.Prefix{netip.MustParsePrefix("fd20:db8:4c::/48"), netip.MustParsePrefix("fd53::53/128")},
 	MTU:     1280,
 }
 
@@ -338,7 +338,7 @@ func TestDarwinBackendSession(t *testing.T) {
 	}
 	// A filter for any other network is refused and changes nothing.
 	other := darwinNetwork
-	other.Routes = []netip.Prefix{netip.MustParsePrefix("fd20:0:4c::/40")}
+	other.Routes = []netip.Prefix{netip.MustParsePrefix("fd20:db8:4c::/40")}
 	wider := admissionFor(other)
 	if err := b.Nftables(attachmentRuleset(name, &wider)); err == nil {
 		t.Fatal("a filter for a network that was not applied was loaded")

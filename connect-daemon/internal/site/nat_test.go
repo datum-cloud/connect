@@ -8,7 +8,7 @@ import (
 )
 
 // The NAT tests use the plan of the plan tests: the Connector's /96 is
-// fd20:0:4c::a:0:0/96 and its peers live in fd20:0:4c::/48.
+// fd20:db8:4c::a:0:0/96 and its peers live in fd20:db8:4c::/48.
 var (
 	natHost   = ip("192.168.1.5")
 	natMapped = Mapped(testPrefix, natHost)
@@ -231,7 +231,7 @@ func TestOnlyPeersOfTheVPCReachOnlyAdvertisedHosts(t *testing.T) {
 		{"the Connector's own address", udp6Packet(ap(testPlan().Host, 4000), to, []byte("q")), ReasonSource},
 		{"a host outside the advertised networks", udp6Packet(ap(testClient, 4000), ap(Mapped(testPrefix, ip("192.168.2.5")), 53), []byte("q")), ReasonNetwork},
 		{"the Connector itself", udp6Packet(ap(testClient, 4000), ap(testPlan().Host, 53), []byte("q")), ReasonConnector},
-		{"another Connector's range", udp6Packet(ap(testClient, 4000), ap(ip("fd20:0:4c::b:c0a8:105"), 53), []byte("q")), ReasonRange},
+		{"another Connector's range", udp6Packet(ap(testClient, 4000), ap(ip("fd20:db8:4c::b:c0a8:105"), 53), []byte("q")), ReasonRange},
 		{"an echo reply nobody asked for", echo6Packet(testClient, natMapped, icmp6EchoReply, 1, 1, nil), ReasonNotEcho},
 		{"another protocol", packet6(testClient, natMapped, 47, make([]byte, 8), 2), ReasonNotEcho},
 		{"an extension header", packet6(testClient, natMapped, 44, make([]byte, 16), 2), ReasonNotEcho},
@@ -397,7 +397,7 @@ func TestEachFlowHasItsOwnPortUntilItEnds(t *testing.T) {
 func TestTheTableIsBoundedForEachSourceAndAltogether(t *testing.T) {
 	n, _, c := testNAT(t)
 	n.maxPerSource, n.maxFlows = 4, 6
-	other := ip("fd20:0:4c::8:0:1")
+	other := ip("fd20:db8:4c::8:0:1")
 	open := func(client netip.Addr, port uint16) error {
 		_, err := n.ToLAN(udp6Packet(ap(client, port), ap(natMapped, 53), nil))
 		return err
@@ -436,7 +436,7 @@ func TestTheTableIsBoundedForEachSourceAndAltogether(t *testing.T) {
 func TestTheDefaultLimitsHold(t *testing.T) {
 	n, _, _ := testNAT(t)
 	for i := range natMaxFlows {
-		client := netip.AddrFrom16([16]byte{0xfd, 0x20, 0, 0, 0, 0x4c, 0, 0, 0, 0, 0, 6, 0, byte(i / natMaxFlowsPerSource), 0, 1})
+		client := netip.AddrFrom16([16]byte{0xfd, 0x20, 0x0d, 0xb8, 0, 0x4c, 0, 0, 0, 0, 0, 6, 0, byte(i / natMaxFlowsPerSource), 0, 1})
 		if _, err := n.ToLAN(udp6Packet(ap(client, uint16(1+i%natMaxFlowsPerSource)), ap(natMapped, 53), nil)); err != nil {
 			t.Fatalf("flow %d: %v", i, err)
 		}
@@ -573,7 +573,7 @@ func TestAnICMPErrorFromTheLANReachesTheClientAsICMPv6(t *testing.T) {
 }
 
 func TestAnICMPv6ErrorFromTheVPCReachesTheHostAsICMPv4(t *testing.T) {
-	gateway := ip("fd20:0:4c::1")
+	gateway := ip("fd20:db8:4c::1")
 	tests := []struct {
 		name               string
 		kind, code         byte
@@ -654,7 +654,7 @@ func TestICMPErrorsAboutNoOpenFlowAreDropped(t *testing.T) {
 	request := udp6Packet(ap(testClient, 4000), ap(natMapped, 53), []byte("ask"))
 	sent := mustToLAN(t, n, request)
 	answer := mustFromLAN(t, n, packet4(natHost, natPeer, protoUDP, udpBody(53, word(sent[20:]), []byte("told"))))
-	router, gateway := ip("192.168.1.1"), ip("fd20:0:4c::1")
+	router, gateway := ip("192.168.1.1"), ip("fd20:db8:4c::1")
 	edit := func(packet []byte, change func([]byte)) []byte {
 		packet = append([]byte{}, packet...)
 		change(packet)
@@ -735,7 +735,7 @@ func TestTranslatedErrorsFitTheirLimits(t *testing.T) {
 		t.Errorf("an ICMPv6 error of %d bytes, want 1280", len(out))
 	}
 	answer := mustFromLAN(t, n, packet4(natHost, natPeer, protoUDP, udpBody(53, word(sent[20:]), big)))
-	back := mustToLAN(t, n, error6(ip("fd20:0:4c::1"), 2, 0, 1280, answer[:1232], 1192))
+	back := mustToLAN(t, n, error6(ip("fd20:db8:4c::1"), 2, 0, 1280, answer[:1232], 1192))
 	if len(back) != icmp4ErrorSize {
 		t.Errorf("an ICMPv4 error of %d bytes, want %d", len(back), icmp4ErrorSize)
 	}
@@ -772,7 +772,7 @@ func TestToLANLeavesHeadroom(t *testing.T) {
 		t.Errorf("toLAN with headroom = % x, %v; want % x after 16 bytes", roomy, err, plain)
 	}
 	answer := mustFromLAN(t, n, packet4(natHost, natPeer, protoUDP, udpBody(53, word(plain[20:]), nil)))
-	failure := error6(ip("fd20:0:4c::1"), 1, 4, 0, answer, 8)
+	failure := error6(ip("fd20:db8:4c::1"), 1, 4, 0, answer, 8)
 	plain = mustToLAN(t, n, failure)
 	if roomy, err = n.toLAN(failure, 16); err != nil || !bytes.Equal(roomy[16:], plain) {
 		t.Errorf("an error with headroom = % x, %v", roomy, err)
@@ -785,7 +785,7 @@ func TestASiteFlowAndANATFlowDoNotMeet(t *testing.T) {
 	// the same ports. Neither table takes the other's packets.
 	remotes, c := &Remotes{}, newClock()
 	far := ip("10.0.5.20")
-	other := pfx("fd20:0:4c::6:0:0/96")
+	other := pfx("fd20:db8:4c::6:0:0/96")
 	remotes.Set([]Remote{{Network: pfx("10.0.5.0/24"), Prefix: other}})
 	tr := newTranslator(testPrefix, pfxs("192.168.1.0/24"), remotes, 1280, c.Now)
 	n, err := newNAT(NATConfig{Plan: testPlan(), Networks: networksOf("192.168.1.0/24"), MTU: 1280}, c.Now)

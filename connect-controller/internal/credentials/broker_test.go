@@ -80,10 +80,10 @@ func TestBrokerReturnsCredentialOnlyFromNoStoreMintPath(t *testing.T) {
 			return "laptop", nil
 		}),
 		Resolver: resolverFunc(func(_ context.Context, name string) (Binding, error) {
-			return Binding{Name: name, Connector: "laptop", PolicyRevision: "rev-1", NetworkPlan: NetworkPlan{DestinationPrefixes: []string{"fd20:0:27::/48"}, MTU: 1280}}, nil
+			return Binding{Name: name, Connector: "laptop", PolicyRevision: "rev-1", NetworkPlan: NetworkPlan{DestinationPrefixes: []string{"fd20:db8:27::/48"}, MTU: 1280}}, nil
 		}),
 		Issuer: issuerFunc(func(_ context.Context, binding Binding) (IssuedTransport, error) {
-			return IssuedTransport{Authority: "masque.example.test", VPCSelector: "default/vpc", Credential: Credential(secret), ExpiresAt: now.Add(time.Minute), Transports: []string{"h3", "h2"}, ExpectedPrefix: "fd20:0:27:10:1:1::/96"}, nil
+			return IssuedTransport{Authority: "masque.example.test", VPCSelector: "default/vpc", Credential: Credential(secret), ExpiresAt: now.Add(time.Minute), Transports: []string{"h3", "h2"}, ExpectedPrefix: "fd20:db8:27:10:1:1::/96"}, nil
 		}),
 	}
 	req := httptest.NewRequest(http.MethodPost, "/connectnetworkbindings/laptop-production/connection-credentials", nil)
@@ -103,7 +103,7 @@ func TestBrokerReturnsCredentialOnlyFromNoStoreMintPath(t *testing.T) {
 	if err := json.Unmarshal(rsp.Body.Bytes(), &descriptor); err != nil {
 		t.Fatal(err)
 	}
-	if descriptor.NetworkPlan.ExpectedPrefix != "fd20:0:27:10:1:1::/96" || descriptor.Transport.Type != TransportType {
+	if descriptor.NetworkPlan.ExpectedPrefix != "fd20:db8:27:10:1:1::/96" || descriptor.Transport.Type != TransportType {
 		t.Fatalf("descriptor = %#v", descriptor.Redacted())
 	}
 	if strings.Contains(fmt.Sprintf("%v %#v", descriptor.Transport.Credential, descriptor.Transport.Credential), secret) {

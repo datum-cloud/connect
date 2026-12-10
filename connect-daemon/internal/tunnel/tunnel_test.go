@@ -211,21 +211,21 @@ func TestSuperviseNotifies(t *testing.T) {
 }
 
 func TestCheckedHostRefusesARouteOutsideTheAllowance(t *testing.T) {
-	allowed := []netip.Prefix{netip.MustParsePrefix("fd20:0:4c::/48"), netip.MustParsePrefix("fd53::53/128")}
+	allowed := []netip.Prefix{netip.MustParsePrefix("fd20:db8:4c::/48"), netip.MustParsePrefix("fd53::53/128")}
 	for name, test := range map[string]struct {
 		routes []string
 		ok     bool
 	}{
 		"no routes":             {nil, true},
-		"the allowed routes":    {[]string{"fd20:0:4c::/48", "fd53::53/128"}, true},
-		"inside an allowance":   {[]string{"fd20:0:4c:1::/64"}, true},
-		"outside":               {[]string{"fd20:0:4c::/48", "fd99::/64"}, false},
+		"the allowed routes":    {[]string{"fd20:db8:4c::/48", "fd53::53/128"}, true},
+		"inside an allowance":   {[]string{"fd20:db8:4c:1::/64"}, true},
+		"outside":               {[]string{"fd20:db8:4c::/48", "fd99::/64"}, false},
 		"wider than allowed":    {[]string{"fd20::/32"}, false},
 		"a default route":       {[]string{"::/0"}, false},
 		"one bad among several": {[]string{"fd53::53/128", "2001:db8::/32"}, false},
 	} {
 		h := &fakeHost{}
-		nw := network("fd20:0:4c::6:0:1")
+		nw := network("fd20:db8:4c::6:0:1")
 		for _, route := range test.routes {
 			nw.Routes = append(nw.Routes, netip.MustParsePrefix(route))
 		}

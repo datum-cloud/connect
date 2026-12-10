@@ -104,7 +104,7 @@ func newDemandWorld(t *testing.T) *demandWorld {
 		// The IPAM service binds a claim to the next free /96 of the subnet.
 		if claim, ok := obj.(*unstructured.Unstructured); ok && claim.GroupVersionKind() == ipClaimGVK && !world.ipamStalled {
 			world.ipamBlocks++
-			claim.Object["status"] = map[string]any{"phase": "Bound", "allocatedCIDR": fmt.Sprintf("fd20:0:4c:0:0:%x::/96", world.ipamBlocks)}
+			claim.Object["status"] = map[string]any{"phase": "Bound", "allocatedCIDR": fmt.Sprintf("fd20:db8:4c:0:0:%x::/96", world.ipamBlocks)}
 		}
 		return target.Create(ctx, obj, opts...)
 	}
