@@ -17,7 +17,6 @@ func TestGatewayDemandFlags(t *testing.T) {
 		"endpoint config":          {func(o *endpointFlags) { o.ConfigFile = "config.json" }, "cannot use legacy managed endpoints"},
 		"credential broker":        {func(o *endpointFlags) { o.CredentialAddress = ":8443" }, "credential broker"},
 		"probe":                    {func(o *endpointFlags) { o.ProbeCA = "ca.pem" }, "cannot use probe"},
-		"staging withdrawal":       {func(o *endpointFlags) { o.WithdrawalReceipt = "receipt" }, "cannot use probe"},
 		"writer-bound":             {func(o *endpointFlags) { o.CertificateWriterUID = "writer" }, "writer-bound"},
 		"no ordinary DNS01":        {func(o *endpointFlags) { o.OrdinaryDNS01 = false }, "requires endpoint-ordinary-dns01"},
 		"other runtime":            {func(o *endpointFlags) { o.RuntimeNamespace = "runtime" }, "requires runtime namespace masque-system"},

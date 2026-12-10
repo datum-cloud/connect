@@ -1141,7 +1141,7 @@ func TestUp(t *testing.T) {
 		if err := os.WriteFile(keyFile, seed, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		rust := `{"version":1,"projects":{"proj":{"desired_up":true,"connector":{"name":"scot-laptop","uid":"u","public_key":"k"},"managed_networks":{}}},"tokens":[],"audit":[]}`
+		rust := `{"version":1,"projects":{"proj":{"desired_up":true,"connector":{"name":"example-laptop","uid":"u","public_key":"k"},"managed_networks":{}}},"tokens":[],"audit":[]}`
 		if err := os.WriteFile(filepath.Join(dir, "daemon", "state.json"), []byte(rust), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -1152,7 +1152,7 @@ func TestUp(t *testing.T) {
 			t.Fatal(err)
 		}
 		public := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
-		if status.Connector.Name != "scot-laptop" || status.Connector.PublicKey != hex.EncodeToString(public) {
+		if status.Connector.Name != "example-laptop" || status.Connector.PublicKey != hex.EncodeToString(public) {
 			t.Errorf("Connector %+v", status.Connector)
 		}
 		if got, _ := os.ReadFile(filepath.Join(dir, "daemon", "state.json")); string(got) != rust {

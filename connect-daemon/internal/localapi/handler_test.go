@@ -253,10 +253,10 @@ func TestUp(t *testing.T) {
 	// The up request the plugin builds in connect-plugin/commands.
 	backend := &fakeBackend{status: ProjectStatus{DesiredUp: true, Running: true, Enrolled: true, CredentialConfigured: true}}
 	recorder := do(newTestHandler(t, backend), request{method: "POST", target: "/v1/up", token: testToken,
-		body: `{"project":"p1","name_hint":"scots-laptop","auth":"auto","datumctl_session":{"helper_path":"/usr/bin/datumctl","session":"work","api_endpoint":"https://api.datum.net"},"ignored":1}`})
+		body: `{"project":"p1","name_hint":"example-laptop","auth":"auto","datumctl_session":{"helper_path":"/usr/bin/datumctl","session":"work","api_endpoint":"https://api.datum.net"},"ignored":1}`})
 	expect(t, recorder, http.StatusOK,
 		`{"networking":{"state":"not_required"},"transport":null,"project":"p1","desired_up":true,"running":true,"enrolled":true,"credential_configured":true,"authentication":null,"connector":null,"services":[],"dials":[],"networks":[],"last_error":null,"last_error_stage":null}`)
-	want := UpRequest{Project: "p1", NameHint: "scots-laptop", Auth: "auto",
+	want := UpRequest{Project: "p1", NameHint: "example-laptop", Auth: "auto",
 		Session: &DatumctlSession{HelperPath: "/usr/bin/datumctl", Session: "work", APIEndpoint: "https://api.datum.net"}}
 	if backend.up.Session == nil || *backend.up.Session != *want.Session {
 		t.Errorf("session = %+v", backend.up.Session)

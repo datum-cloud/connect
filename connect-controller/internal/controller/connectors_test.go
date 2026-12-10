@@ -109,7 +109,7 @@ func TestReconcileProjectedConnectorClassProjectsBackingReadiness(t *testing.T) 
 		Transports:   []string{"masque-v1"},
 	}
 	projectClass := &connectv1alpha1.ConnectorClass{
-		ObjectMeta: metav1.ObjectMeta{Name: "connect-staging-masque-v1", Generation: 2},
+		ObjectMeta: metav1.ObjectMeta{Name: "connect-masque-v1", Generation: 2},
 		Spec:       spec,
 	}
 	backingClass := &connectv1alpha1.ConnectorClass{
@@ -141,7 +141,7 @@ func TestReconcileProjectedConnectorClassProjectsBackingReadiness(t *testing.T) 
 func TestReconcileProjectedConnectorClassReportsUnavailableBackingClass(t *testing.T) {
 	ctx := context.Background()
 	projectClass := &connectv1alpha1.ConnectorClass{
-		ObjectMeta: metav1.ObjectMeta{Name: "connect-staging-masque-v1", Generation: 1},
+		ObjectMeta: metav1.ObjectMeta{Name: "connect-masque-v1", Generation: 1},
 		Spec: connectv1alpha1.ConnectorClassSpec{
 			Capabilities: []string{"connect-tcp", "connect-udp", "connect-ip"},
 			Transports:   []string{"masque-v1"},

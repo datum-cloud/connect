@@ -6,28 +6,11 @@ bindings; the Connect daemon and `datumctl` plugin consume the binding API.
 
 ## Shared managed endpoints
 
-Leave `--managed-endpoints` off unless the provider evidence path and the serving
-scope have been qualified. The optional staging observer is fenced to project
-`connect-managed-e2e-staging`, host `cp-53a4ae5dfe89c5aea13e6b07088da2306597c4c6.connect.datum-staging.net`,
-and zone/domain `connect.datum-staging.net`. Its fence limits withdrawal evidence,
-not issuance or serving. It cannot qualify other managed hostnames.
-
-For a reviewed, isolated canary only, `--staging-withdrawal-provider-key` pins the
-zone evidence provider's base64 Ed25519 **public** key; `--staging-withdrawal-receipt`
-names a read-only, atomically refreshed file. No signer or key is shipped.
-The envelope is JSON `{ "Payload": "<base64>", "Signature": "<base64>" }`;
-the signature covers the exact decoded payload bytes. The payload is JSON with
-`Contract: "connect/staging-withdrawal/v1"`, `Project`, `Hostname`, `Zone`,
-`Epoch`, `AllAuthoritiesAbsent`, `Serial`, `MaxHistoricalTTL` (seconds), and
-`ObservedAt` (UTC RFC3339). The provider must verify *all* serving replicas,
-including anycast backends, delegation and aliases/wildcards, and attest an
-epoch changed by any intervening publication and the historical TTL upper bound
-from durable provider history. Do not mint receipts from sampled DNS, configured
-record TTLs or Kubernetes object state. A receipt is valid for at most 10s.
-The observer additionally requires matching, non-recursive TCP NXDOMAIN/SOA from
-both address families of both pinned staging authorities. NODATA is deliberately
-unsupported. Address changes require source review. No production provider or
-staging receipt delivery is configured by this change.
+Leave `--managed-endpoints` off. That mode needs an authoritative DNS
+withdrawal observer before it releases a hostname, and this build ships none,
+so the controller refuses to start with `--managed-endpoints`. Use
+`--gateway-demand` instead; see
+[`config/components/gateway-demand`](config/components/gateway-demand/README.md).
 
 Legacy managed bindings without `spec.networkRef` inherit only their gateway's
 nonempty `spec.networkRef`; reconciliation pins that name on the binding. A
@@ -203,8 +186,9 @@ go run ./cmd/controller --discovery-kubeconfig ~/.kube/config \
   --project-kubeconfig ~/.kube/config
 ```
 
-For a cluster deployment, update the image in `config/base/manager/deployment.yaml`
-to the published controller image and apply `config/default`. The service
+For a cluster deployment, set the tag of a published controller image in
+`config/base/manager` (`kustomize edit set image
+ghcr.io/datum-cloud/connect-controller:TAG`) and apply `config/default`. The service
 account needs Milo project discovery permissions in the management cluster;
 project kubeconfig credentials must also authorize Connect resource watches,
 status updates, and Lease creation/renewal in each project control plane. Set
@@ -229,8 +213,8 @@ those remaining cross-service contracts.
 
 The Network reference remains a name-only cross-service reference because
 Network is NSO-owned. The controller reconciles a gateway into a Compute
-Workload, and the daemon consumes the resulting binding status. A staging
-deployment needs a gateway image with the matching CONNECT-IP transport and
+Workload, and the daemon consumes the resulting binding status. A deployment
+needs a gateway image with the matching CONNECT-IP transport and
 Compute runtime support for IPv6 forwarding and `NET_ADMIN`.
 
 Example resources (replace relay URLs with the operator-configured endpoints):
@@ -286,4 +270,4 @@ spec:
 Creating the ConnectNetworkBinding is the project authorization boundary. Its
 status publishes the client and gateway `/128` addresses, gateway endpoint ID,
 configured routes, and relay URLs. Use an image and relay that match the daemon's
-CONNECT-IP transport. Do not use placeholder values in a staging deployment.
+CONNECT-IP transport. Do not use placeholder values in a real deployment.
