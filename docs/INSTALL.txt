@@ -9,6 +9,11 @@ preview over an existing production plugin or daemon without planning migration.
 Windows uses explicit privileged service setup; see docs/headless-preview.md
 in the matching source release for Windows requirements.
 
+On macOS and Linux the daemon in this archive is the Go daemon. It joins
+managed VPC networks (section 7) and nothing else: it does not share or
+dial services (sections 3 and 4), connect peer networks, or create a
+gateway. Windows still ships the Rust daemon with those features.
+
 Quick install on macOS or Linux
 -------------------------------
 Paste this into bash. It detects the operating system and CPU, installs the

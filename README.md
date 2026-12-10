@@ -18,6 +18,16 @@ bindings share a transport connection, never authorization. If no managed
 gateway exists, the legacy path creates a network-specific gateway using the
 nearest Datum location and the project's Ready default `ConnectGatewayClass`.
 
+## Which daemon runs
+
+On macOS and Linux this release ships the Go daemon, which joins managed
+VPC networks only: `up`, `down`, `status`, `join` and `leave`. It does not
+share or dial services, connect peer networks, or create gateways, so the
+`serve`, `dial` and peer steps below need a release with the Rust daemon.
+Windows still ships the Rust daemon. The
+[Go daemon guide](connect-daemon/README.md) covers install, upgrade and
+limits.
+
 ## Quickstart
 
 Install and trust the Connect plugin, sign in with `datumctl`, and start your
