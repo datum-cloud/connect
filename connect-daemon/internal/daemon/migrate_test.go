@@ -100,8 +100,14 @@ func TestImportRustStateCarriesIntentOver(t *testing.T) {
 			Session:  &sessionState{HelperPath: "/usr/bin/datumctl", Session: "me@example.com", APIEndpoint: "https://api.example.com"},
 			Networks: []string{"net-a", "net-c"}, // net-b was left
 		},
-		"headless": {DesiredUp: true, Connector: "server", ConnectorUID: "00000000-0000-4000-8000-000000000002", Networks: []string{"net-d"}},
-		"idle":     {Networks: []string{}},
+		"headless": {
+			DesiredUp: true, Connector: "server", ConnectorUID: "00000000-0000-4000-8000-000000000002",
+			// The Rust daemon's own copy, which holds its latest rotated
+			// refresh token, by reference: no secret is copied.
+			Credentials: &credentialsState{Path: filepath.Join(f.dir, "daemon", "projects", "headless", "credentials.json"), APIEndpoint: "https://api.example.com"},
+			Networks:    []string{"net-d"},
+		},
+		"idle": {Networks: []string{}},
 	}
 	if got := f.own(t); got.Version != stateVersion || !reflect.DeepEqual(got.Projects, want) {
 		t.Errorf("imported state:\n%+v\nwant\n%+v", got.Projects, want)
@@ -109,16 +115,21 @@ func TestImportRustStateCarriesIntentOver(t *testing.T) {
 	notices := strings.Join(report.Notices, "\n")
 	for _, want := range []string{
 		"project proj: 1 shared services, 1 dials, 1 peer networks are not supported",
-		`project headless: saved credentials of type "connector" are not supported`,
-		"project headless: no datumctl login session is saved",
 		"1 local API tokens",
 	} {
 		if !strings.Contains(notices, want) {
 			t.Errorf("notices do not say %q:\n%s", want, notices)
 		}
 	}
+	if strings.Contains(notices, "headless") {
+		t.Errorf("a credentials-file project was reported as not carried over:\n%s", notices)
+	}
 	if strings.Contains(notices, "secret-refresh") {
 		t.Error("a notice carries a credential")
+	}
+	own, _ := os.ReadFile(filepath.Join(f.dir, "daemon", "connectd.json"))
+	if strings.Contains(string(own), "secret-refresh") {
+		t.Error("the imported state holds the credential's secret")
 	}
 	f.unchanged(t)
 }

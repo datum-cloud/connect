@@ -21,9 +21,10 @@ never runs as root.
 - creates the device's `Connector` on `up` and a network's
   `ConnectNetworkBinding` on `join`, and deletes the binding on
   `leave --remove-binding`,
-  with the user's `datumctl` login session
+  with the user's `datumctl` login session, or on a machine without one
+  with a credentials file (see "Headless machines")
 - reads each network's `ConnectNetworkBinding` from the Datum API with the
-  same session, and re-reads it every 30 seconds
+  same credential, and re-reads it every 30 seconds
 - keeps one CONNECT-IP tunnel per joined network up, over HTTP/3 with a
   fallback to HTTP/2
 - remembers the project and the joined networks, and attaches them again
@@ -112,9 +113,9 @@ the same `sudo` step.
 `datumctl connect join`, `up` or `install` from a plugin of this release
 replaces an installed Rust user service with this daemon. The service keeps
 its name and state directory, and the device keeps its Connector key. The
-plugin keeps `--repo`, `--port`, `--log-file`, `--forward-networks` and
-`--site-networks`, drops the Rust-only flags with a notice, and refuses to
-upgrade a service started with `--credentials-file`.
+plugin keeps `--repo`, `--port`, `--log-file`, `--forward-networks`,
+`--site-networks` and `--credentials-file`, and drops the Rust-only flags
+with a notice.
 
 On Linux the user unit is wanted by `default.target`, so it starts at
 login, restarts a failed daemon after 2 seconds, and stops after 5 starts
@@ -130,7 +131,10 @@ into `daemon/connectd.json`:
 - each project's `desired_up` and joined managed networks
 - the Connector's name and UID, so the next `up` only re-reads that
   Connector and never creates one
-- the datumctl login session, when the Rust daemon used one
+- the datumctl login session, when the Rust daemon used one, or else a
+  reference to the Rust daemon's copy of the project's credentials file,
+  `daemon/projects/<project>/credentials.json`, which holds its latest
+  rotated refresh token
 
 The import never writes `state.json`, a key or a credential. It records the
 SHA-256 of the `state.json` it imported in `daemon/rust-import.json`, and
@@ -234,10 +238,12 @@ Flags, all optional:
 | `-debug` | off |
 | `-forward-networks` | `$DATUM_CONNECT_FORWARD_NETWORKS`, else none; see Site routing |
 | `-site-networks` | `$DATUM_CONNECT_SITE_NETWORKS`, else none; see Site routing |
+| `-credentials-file` | `$DATUM_CONNECT_CREDENTIALS_FILE`, else none; see Headless machines |
 
 `serve` is the default command, and `-repo` is accepted as another name for
 `-state-dir`, so the flags the plugin's service definition passes to the Rust
-daemon (`--repo`, `--port`, `--log-file`) start this daemon too.
+daemon (`--repo`, `--port`, `--log-file`, `--credentials-file`) start this
+daemon too.
 
 The systemd units in `packaging/systemd/` run the same two commands:
 `datum-connect-network-helper@<uid>.service` as a system service and
@@ -284,6 +290,79 @@ curl -s -X POST -H "$auth" "$api/v1/down?project=$project"
 the name it saved earlier, then the name the Rust daemon enrolled the device
 under, then the plugin's `name_hint`, then `connect-` and the first 40 hex
 digits of the device's public key.
+
+## Headless machines
+
+A machine with no browser and no one to sign in reads the Datum API with a
+credentials file instead of a `datumctl` login. The file and the flag are
+the Rust daemon's. A file is one of:
+
+```json
+{"type": "connector", "project_id": "my-project",
+ "api_endpoint": "https://api.example.test",
+ "token_uri": "https://auth.example.test/oauth/v2/token",
+ "client_id": "CLIENT", "refresh_token": "REFRESH"}
+```
+
+```json
+{"type": "datum_service_account", "project_id": "my-project",
+ "api_endpoint": "https://api.example.test",
+ "token_uri": "https://auth.example.test/oauth/v2/token",
+ "client_id": "CLIENT", "private_key_id": "KEY-ID",
+ "private_key": "-----BEGIN PRIVATE KEY-----\n...", "scope": "optional"}
+```
+
+The daemon exchanges a `connector` file with the OAuth refresh-token grant,
+and a `datum_service_account` file with a one-minute RS256 assertion and the
+JWT bearer grant. It refuses a file that is not a regular file, is a
+symbolic link, is larger than 1 MiB, is not owned by the user the daemon
+runs as, or that group or others may read or write (`chmod 600`). The
+install also refuses a path with `%`, `$`, a backslash, a double quote or a
+control character, which systemd would read as something else.
+
+```sh
+chmod 600 /home/me/credentials.json
+datumctl connect daemon install --credentials-file /home/me/credentials.json
+datumctl connect daemon start
+datumctl connect up --project my-project
+datumctl connect join my-network --project my-project
+```
+
+The service definition carries the file's path, never its contents, and the
+daemon uses the file for a project that has no saved login. `datumctl
+connect up --credentials-file PATH` names a file for one project instead,
+and `up --auth oidc` replaces a file with your `datumctl` login. The
+daemon's state saves the path and the API endpoint, so a restart reattaches
+with the same file.
+
+The daemon reads the file again when it holds another credential, and
+after the token endpoint refuses it, so you rotate a credential by replacing
+the file. It keeps the access token in memory only, and replaces it 30
+seconds before it expires; while the endpoint fails, it keeps using a token
+that has not expired. The daemon never writes your file. When the token
+endpoint rotates a `connector`'s refresh token, the daemon saves the new
+one in its own state directory, as
+`daemon/projects/<project>/rotated-token.<binding>.json`, mode 0600 in a
+0700 directory. The binding is a SHA-256 of your file's refresh token,
+client ID and token endpoint, so each credential has its own copy, and the
+daemon uses a copy only while your file holds that credential. An `up`
+with another file removes the old file's copy once it succeeds, and
+`up --auth oidc` removes them all. The daemon gives up a rotated token
+only when the token endpoint answers `invalid_grant`: then it removes the
+copy and tries your file's token once, so a file you issued again works.
+Any other refusal keeps the copy. A rotated token that cannot be saved
+stays in memory, is saved again a minute later, and is reported in
+`status` until then.
+
+After a rotation, your file holds a token the endpoint no longer takes, so
+the Rust daemon of an earlier release can no longer use it. To go back to
+that release, issue the credentials file again.
+Logs and errors carry no secret, token or endpoint answer. A failed exchange is in
+`status` as `last_error` with `last_error_stage: credentials`.
+
+On Linux the user service starts at boot only when the user lingers:
+`loginctl enable-linger`, which may need an administrator. On macOS a user
+LaunchAgent starts at login, not at boot.
 
 ## Up, join and leave
 
@@ -634,7 +713,7 @@ Everything is private to the user: directories 0700 and files 0600.
 | Path under the state directory | Contents |
 | --- | --- |
 | `daemon_auth/setup.token` | the local API's bearer token |
-| `daemon/connectd.json` | the projects, each one's Connector name and datumctl session reference, and the joined networks |
+| `daemon/connectd.json` | the projects, each one's Connector name, datumctl session or credentials file reference, and the joined networks |
 | `daemon/projects/<project>/connector.key` | the Connector's Ed25519 seed, 32 raw bytes |
 | `daemon/.lock` | held while a daemon runs |
 
@@ -772,9 +851,9 @@ version.
 - Sharing services, dialing Connectors, ping, peer networks, scoped daemon
   tokens and the audit log. The API answers these with `not_supported`, and
   the upgrade from the Rust daemon skips them.
-- Credentials files and service accounts. Only a datumctl login session
-  works, so the daemon cannot run as root or as a system service, and the
-  plugin does not upgrade a Rust service that uses a credentials file.
+- A system service. The daemon runs as a user even with a credentials
+  file, so a Rust system service (`daemon install --system`) does not move
+  to it.
 - Windows. Windows releases keep the Rust daemon.
 - Site routing and host split DNS on macOS.
 - Direct peer tunnels over iroh.
