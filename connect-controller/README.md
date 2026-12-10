@@ -29,6 +29,25 @@ placement; after that it is served from the first Ready placement if its key
 there is Ready, and moves to the preferred one later by the same rule.
 `status.location` names the Location the Ready binding is served from.
 
+A gateway whose selector matches a Location that no Connect cell serves still
+gets a placement there. Its `Ready` condition is False with reason
+`LocationNotServed` ("Connect does not serve this Location yet"), and it is
+never selected for a binding. Connect reports this only when the Karmada
+scheduler has finished and found no member cluster that can host the
+Location's gateway request (`Scheduled=False`, reason `NoClusterFit`, at the
+binding's current generation), and only for a placement that has never served.
+Any other state, including a missing or stale scheduling result, leaves the
+placement `EndpointPending`. When a cell joins the Location the placement moves
+to `EndpointPending` and then `EndpointReady` without any action.
+
+On the gateway, `status.matched`, `ready` and `unavailable` are unchanged:
+`unavailable` is `matched - ready` and includes placements in unserved
+Locations, and `Ready` still means `ready >= minReady`. Only `Progressing`
+differs. It is True (`PlacementsPending`) while any placement that is not
+ready could still become ready, False (`Complete`) when every placement is
+ready, and False (`LocationsNotServed`) when the only placements not ready are
+in unserved Locations.
+
 Legacy managed bindings without `spec.networkRef` inherit only their gateway's
 nonempty `spec.networkRef`; reconciliation pins that name on the binding. A
 policy without `spec.networkRefs` is evaluated against each matching gateway's

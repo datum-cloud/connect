@@ -244,6 +244,18 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 				condition.Status = metav1.ConditionTrue
 				condition.Reason = "EndpointReady"
 				condition.Message = "managed endpoint verified"
+			} else if s.Demand != nil && endpoint.Spec.Assignment.Cell == "" {
+				// An endpoint that never served has no assignment. Karmada
+				// finding no fit cluster for its request at the current
+				// generation means no Connect cell serves the Location.
+				unserved, err := s.Demand.requestUnscheduled(ctx, endpoint)
+				if err != nil {
+					return err
+				}
+				if unserved {
+					condition.Reason = ReasonLocationNotServed
+					condition.Message = "Connect does not serve this Location yet"
+				}
 			}
 		}
 		placement.Status.ObservedGeneration = placement.Generation

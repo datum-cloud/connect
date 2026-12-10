@@ -83,6 +83,9 @@ type demandWorld struct {
 	// projects other than "customer".
 	keyUpdates int
 	projects   map[string]client.Client
+	// noCell simulates a Location with no gateway-enabled member cluster:
+	// the scheduler finds no cluster fit for the request.
+	noCell bool
 }
 
 func newDemandWorld(t *testing.T) *demandWorld {
@@ -411,12 +414,20 @@ func (world *demandWorld) schedule() {
 		binding.Spec.Placement = &spec.Placement
 		binding.Status.SchedulerObservedGeneration = 1
 		binding.Status.Conditions = []metav1.Condition{{Type: bindingapi.Scheduled, Status: metav1.ConditionTrue}}
+		if cluster == "" {
+			binding.Spec.Clusters = nil
+			binding.Status.Conditions = []metav1.Condition{{Type: bindingapi.Scheduled, Status: metav1.ConditionFalse, Reason: bindingapi.BindingReasonNoClusterFit}}
+		}
 		if err := world.hubRaw.Create(world.ctx, binding); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := world.hubGet(&bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: world.name + "-binding"}}); apierrors.IsNotFound(err) {
-		bind(world.name+"-binding", "bid", source, demandRequestGVK, "cell-a")
+		cluster := "cell-a"
+		if world.noCell {
+			cluster = ""
+		}
+		bind(world.name+"-binding", "bid", source, demandRequestGVK, cluster)
 		world.memberCreated = source.GetCreationTimestamp().Add(time.Second)
 	} else if err != nil {
 		t.Fatal(err)
