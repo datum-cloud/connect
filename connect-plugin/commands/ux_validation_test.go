@@ -15,7 +15,7 @@ func TestHelpExplainsScopeAndPreviewLimitations(t *testing.T) {
 		want []string
 	}{
 		{newUp(&options{}), []string{"Private refresh credentials stay with datumctl", "--credentials-file", "--auth oidc", "same named session"}},
-		{newJoin(&options{}), []string{"administrator approval", "reconnect when the daemon", "never covered by the policy", "Scripts never prompt or elevate", "it creates no gateway", "--gateway"}},
+		{newJoin(&options{}), []string{"administrator approval", "reconnect when the daemon", "never covered by the policy", "Scripts never prompt or elevate", "--gateway", "--gateway-location", "gateway quota", "does not delete it", "datumctl delete connectgateway NAME", "run the same command again"}},
 		{newLeave(&options{}), []string{"deletes nothing in the project", "forgets that the network should reconnect"}},
 	} {
 		t.Run(tt.cmd.Name(), func(t *testing.T) {

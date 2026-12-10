@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -127,5 +128,32 @@ func TestClientDoesNotFollowRedirects(t *testing.T) {
 	case got := <-receivedAuthorization:
 		t.Fatalf("redirect followed and authorization leaked: %q", got)
 	default:
+	}
+}
+
+func TestRequestKeepsTheDetailsOfACodedError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"code":"gateway_setup_required","error":"no gateway","details":{"network":"net-a","locations":[{"name":"loc-a"}]}}`))
+	}))
+	defer server.Close()
+	client, _ := New(server.URL, "token", time.Second)
+	_, err := client.Request(context.Background(), http.MethodPost, "/v1/networks", "p", nil)
+	var response *HTTPError
+	if !errors.As(err, &response) || response.Code != "gateway_setup_required" || string(response.Details) != `{"network":"net-a","locations":[{"name":"loc-a"}]}` {
+		t.Fatalf("error = %#v", err)
+	}
+	// An error without details, or with a null one, has none.
+	for _, body := range []string{`{"code":"x","error":"e"}`, `{"code":"x","error":"e","details":null}`} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(body))
+		}))
+		client, _ := New(server.URL, "token", time.Second)
+		_, err := client.Request(context.Background(), http.MethodPost, "/v1/networks", "p", nil)
+		if !errors.As(err, &response) || response.Details != nil {
+			t.Errorf("%s: %#v", body, err)
+		}
+		server.Close()
 	}
 }

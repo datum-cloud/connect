@@ -57,24 +57,31 @@ func localDaemonURL(raw string) bool {
 
 func confirmSetup(cmd *cobra.Command, question string) error {
 	fmt.Fprintf(cmd.ErrOrStderr(), "%s [y/N] ", question)
-	// Read a line without buffering ahead of datumctl's subsequent picker.
-	var line strings.Builder
-	for line.Len() < 256 {
-		var input [1]byte
-		_, err := io.ReadFull(cmd.InOrStdin(), input[:])
-		if err != nil {
-			return fmt.Errorf("setup cancelled")
-		}
-		b := input[0]
-		if b == '\n' {
-			break
-		}
-		line.WriteByte(b)
+	line, err := readAnswer(cmd)
+	if err != nil {
+		return fmt.Errorf("setup cancelled")
 	}
-	if answer := strings.ToLower(strings.TrimSpace(line.String())); answer != "y" && answer != "yes" {
+	if answer := strings.ToLower(strings.TrimSpace(line)); answer != "y" && answer != "yes" {
 		return fmt.Errorf("setup cancelled; no further changes made")
 	}
 	return nil
+}
+
+// readAnswer reads one line of the user's answer, up to 256 bytes, without
+// buffering ahead of datumctl's subsequent picker.
+func readAnswer(cmd *cobra.Command) (string, error) {
+	var line strings.Builder
+	for line.Len() < 256 {
+		var input [1]byte
+		if _, err := io.ReadFull(cmd.InOrStdin(), input[:]); err != nil {
+			return "", err
+		}
+		if input[0] == '\n' {
+			break
+		}
+		line.WriteByte(input[0])
+	}
+	return line.String(), nil
 }
 
 func ensureDaemonForUp(cmd *cobra.Command, opts *options) error {
