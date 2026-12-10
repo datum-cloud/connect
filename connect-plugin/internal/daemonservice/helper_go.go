@@ -320,7 +320,10 @@ func GoHelperManualCommand(uid uint32, document []byte, executable string, repla
 	line := goHelperApproveArgs("", uid, executable, hash, false, replaceApproval)
 	line[0] = "sudo"
 	quoted := shellLine(line[:2]) + ` "$dir/datumctl-connect" ` + shellLine(line[3:])
-	return "# " + plugin + " is not in a directory only root can change, so this copies it\n" +
+	// The header never repeats the plugin's path: its owner chooses that
+	// path, and a line break in it would end the comment and put the rest
+	// on a line of its own for root to run.
+	return "# The plugin is not in a directory only root can change, so this copies it\n" +
 		"# where only root can write, checks the copy is the plugin with SHA-256\n" +
 		"# " + pluginHash + ", and runs the copy as root. Compare that SHA-256\n" +
 		"# with a build of the plugin you trust first. It runs in a subshell, which\n" +

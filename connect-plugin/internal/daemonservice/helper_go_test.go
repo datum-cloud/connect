@@ -496,9 +496,15 @@ func TestGoHelperManualCommandChecksAUserOwnedPlugin(t *testing.T) {
 	if !strings.Contains(command, pluginHash) || strings.Contains(command, "sudo -- "+shellQuote(plugin)) {
 		t.Fatalf("command runs the user's plugin unchecked or does not show its SHA-256:\n%s", command)
 	}
+	// The copies go in a directory of the test's own, so a copy another
+	// run left in the shared one is not mistaken for this run's.
+	scratch := filepath.Join(dir, "tmp")
+	if err := os.MkdirAll(scratch, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	run := func() error {
 		shell := exec.Command("/bin/sh", "-c", command)
-		shell.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin:/usr/sbin:/sbin")
+		shell.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR="+scratch)
 		output, err := shell.CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("%v: %s", err, output)
@@ -536,7 +542,7 @@ func TestGoHelperManualCommandChecksAUserOwnedPlugin(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "The plugin changed after this command was printed") {
 		t.Errorf("the command with a changed plugin: %v", err)
 	}
-	if copies, _ := filepath.Glob(filepath.Join(os.TempDir(), "tmp.*", "datumctl-connect")); len(copies) > 0 {
+	if copies, _ := filepath.Glob(filepath.Join(scratch, "*", "datumctl-connect")); len(copies) > 0 {
 		t.Errorf("the failed command left its copy behind: %v", copies)
 	}
 
@@ -658,5 +664,61 @@ func TestGoHelperUninstallOfNothing(t *testing.T) {
 	}
 	if len(f.system.calls) != 0 {
 		t.Errorf("calls %q", f.system.calls)
+	}
+}
+
+// The plugin's owner chooses its path, so nothing in the printed command
+// may let that path leave a comment or a quoted word.
+func TestGoHelperManualCommandKeepsThePluginPathQuoted(t *testing.T) {
+	if err := goHelperPlatform(); err != nil {
+		t.Skip(err)
+	}
+	dir := t.TempDir()
+	helper := filepath.Join(dir, "connect-network-helper")
+	if err := os.WriteFile(helper, []byte("helper"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "marker")
+	plugin := filepath.Join(dir, "a\ntouch "+marker+"\n#", "datumctl-connect")
+	if err := os.MkdirAll(filepath.Dir(plugin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plugin, []byte("#!/bin/sh\ncat >/dev/null\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "sudo"), []byte("#!/bin/sh\n[ \"$1\" = -- ] && shift\nexec \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	previousPlugin, previousTrust := pluginExecutable, trustedPluginPath
+	t.Cleanup(func() { pluginExecutable, trustedPluginPath = previousPlugin, previousTrust })
+	pluginExecutable = func() (string, error) { return plugin, nil }
+	trustedPluginPath = validatePrivilegedExecutable
+
+	uid := uint32(os.Geteuid())
+	document := strings.Replace(testGoDocument, "1000", fmt.Sprint(uid), 1)
+	command := GoHelperManualCommand(uid, []byte(document), helper, false, false)
+	if command == "" {
+		t.Fatal("no command was printed")
+	}
+	header, _, found := strings.Cut(command, "\n(\n")
+	if !found {
+		t.Fatalf("command has no subshell:\n%s", command)
+	}
+	for _, line := range strings.Split(header, "\n") {
+		if !strings.HasPrefix(line, "# ") {
+			t.Fatalf("header line is not a comment: %q", line)
+		}
+	}
+	shell := exec.Command("/bin/sh", "-c", command)
+	shell.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin:/usr/sbin:/sbin")
+	if output, err := shell.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, output)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("part of the plugin's path ran as a command")
 	}
 }
