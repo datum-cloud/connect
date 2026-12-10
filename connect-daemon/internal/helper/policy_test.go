@@ -1,13 +1,15 @@
 package helper
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 )
 
-func testPolicy() Policy { return DefaultPolicy([]string{"internal.example"}) }
+func testPolicy() Policy { return RustDefaultPolicy([]string{"internal.example"}) }
 
 func policyConfig(networks ...Approval) Config {
 	cfg := testConfig(networks...)
@@ -345,5 +347,153 @@ func TestParsePolicyFile(t *testing.T) {
 		if _, err := ParseConfig([]byte(doc)); err == nil {
 			t.Errorf("%s: parsed", name)
 		}
+	}
+}
+
+// TestNetworkPolicy: the policy proposed for one network holds that
+// network's ranges and grants nothing else of the unique local range.
+func TestNetworkPolicy(t *testing.T) {
+	want := policyWant()
+	want.DNS.Domains = []string{"internal.example"}
+	p := NetworkPolicy(want)
+	if err := p.Validate(); err != nil {
+		t.Fatalf("the proposal is not a valid policy: %v", err)
+	}
+	if !slices.Equal(p.AddressRanges, prefixes("fd20:0:4c::6:0:0/96")) || p.MinAddressBits != 96 ||
+		!slices.Equal(p.RouteRanges, prefixes("fd20:0:4c::/48", "fd53::53/128")) || p.MinRouteBits != 48 ||
+		!slices.Equal(p.DNSDomains, []string{"internal.example"}) || p.MaxActive != 8 || p.MaxRoutes != MaxRoutes {
+		t.Fatalf("NetworkPolicy = %+v", p)
+	}
+	if got, withheld, err := p.Grant(want); err != nil || withheld != "" || !got.equal(want) {
+		t.Fatalf("the proposal does not grant its own network: %+v, %q, %v", got, withheld, err)
+	}
+
+	refused := map[string]func(*Approval){
+		"a unique local /16 route":          func(a *Approval) { a.Routes = prefixes("fd99::/16") },
+		"a route beside the network":        func(a *Approval) { a.Routes = prefixes("fd20:0:4d::/48") },
+		"a route wider than the network":    func(a *Approval) { a.Routes = prefixes("fd20::/32") },
+		"an address beside the assignment":  func(a *Approval) { a.AddressPrefixes = prefixes("fd20:0:4c::7:0:0/96") },
+		"an address elsewhere in the range": func(a *Approval) { a.AddressPrefixes = prefixes("fd99::/96") },
+	}
+	for name, change := range refused {
+		other := want
+		other.DNS = nil
+		change(&other)
+		if got, _, err := p.Grant(other); err == nil {
+			t.Errorf("%s: granted %+v", name, got)
+		}
+		cfg := testConfig()
+		cfg.Policy = &p
+		if _, _, _, err := cfg.Grant(other.Interface, &other); err == nil {
+			t.Errorf("%s: the approval file granted it", name)
+		}
+	}
+
+	// A network without routes still gets a valid policy, routing only
+	// inside its own assignment.
+	bare := want
+	bare.Routes, bare.DNS = nil, nil
+	if p := NetworkPolicy(bare); p.Validate() != nil || !slices.Equal(p.RouteRanges, bare.AddressPrefixes) || p.MinRouteBits != 96 {
+		t.Errorf("NetworkPolicy without routes = %+v", p)
+	}
+	// Routes inside one another are listed once.
+	nested := want
+	nested.Routes = prefixes("fd20:0:4c::/64", "fd20:0:4c::/48", "fd20:0:4c::53/128")
+	nested.DNS = nil
+	if p := NetworkPolicy(nested); !slices.Equal(p.RouteRanges, prefixes("fd20:0:4c::/48")) {
+		t.Errorf("nested routes = %v", p.RouteRanges)
+	}
+}
+
+// TestRustDefaultPolicyStillGrants: a helper holding the wide policy of
+// earlier builds keeps granting what it granted, such as any unique local
+// /16 route.
+func TestRustDefaultPolicyStillGrants(t *testing.T) {
+	want := policyWant()
+	want.DNS = nil
+	want.Routes = prefixes("fd99::/16")
+	if _, _, err := RustDefaultPolicy(nil).Grant(want); err != nil {
+		t.Fatalf("the Rust default policy refuses a /16: %v", err)
+	}
+	if _, _, err := NetworkPolicy(policyWant()).Grant(want); err == nil {
+		t.Fatal("the proposed policy grants a /16 outside its network")
+	}
+}
+
+// TestPolicyWithNetwork: widening a policy by a second network adds
+// exactly that network's ranges and keeps every grant of the first.
+func TestPolicyWithNetwork(t *testing.T) {
+	first := policyWant()
+	first.DNS.Domains = []string{"internal.example"}
+	held := NetworkPolicy(first)
+
+	second := Approval{
+		Interface:       "dc9876543210",
+		AddressPrefixes: prefixes("fd30:0:1::6:0:0/96"),
+		Routes:          prefixes("fd30::/32", "fd53::53/128"),
+		MTU:             1280,
+		DNS:             &DNS{Resolver: netip.MustParseAddr("fd53::53"), Domains: []string{"other.example"}},
+	}
+	if _, _, err := held.Grant(second); err == nil {
+		t.Fatal("the first network's policy grants the second")
+	}
+	wider, err := held.WithNetwork(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := held
+	want.AddressRanges = prefixes("fd20:0:4c::6:0:0/96", "fd30:0:1::6:0:0/96")
+	want.RouteRanges = prefixes("fd20:0:4c::/48", "fd53::53/128", "fd30::/32")
+	want.MinRouteBits = 32
+	want.DNSDomains = []string{"internal.example", "other.example"}
+	if !wider.equal(&want) {
+		t.Fatalf("WithNetwork = %+v\nwant %+v", wider, want)
+	}
+	for _, network := range []Approval{first, second} {
+		if _, withheld, err := wider.Grant(network); err != nil || withheld != "" {
+			t.Errorf("%s: the widened policy refuses: %q, %v", network.Interface, withheld, err)
+		}
+	}
+	// Nothing outside the two networks.
+	stray := second
+	stray.DNS = nil
+	stray.Routes = prefixes("fd99::/16")
+	if _, _, err := wider.Grant(stray); err == nil {
+		t.Error("the widened policy grants a /16 outside both networks")
+	}
+	// The held policy is unchanged.
+	if !slices.Equal(held.RouteRanges, prefixes("fd20:0:4c::/48", "fd53::53/128")) || held.MinRouteBits != 48 {
+		t.Errorf("WithNetwork changed the held policy: %+v", held)
+	}
+	// A network the policy covers already widens nothing.
+	if same, err := wider.WithNetwork(first); err != nil || !same.equal(&wider) {
+		t.Errorf("widening by a covered network: %+v, %v", same, err)
+	}
+
+	// A range a new one covers is replaced, not kept beside it.
+	covering := second
+	covering.Interface = "dc1111111111"
+	covering.AddressPrefixes = prefixes("fd20:0:4c::6:0:0/96")
+	covering.Routes = prefixes("fd20::/32")
+	covering.DNS = nil
+	merged, err := held.WithNetwork(covering)
+	if err != nil || !slices.Equal(merged.RouteRanges, prefixes("fd53::53/128", "fd20::/32")) {
+		t.Errorf("merged route ranges %v, %v", merged.RouteRanges, err)
+	}
+}
+
+func TestPolicyWithNetworkOverTheLimit(t *testing.T) {
+	held := NetworkPolicy(policyWant())
+	held.RouteRanges = nil
+	for i := range MaxPolicyRanges {
+		held.RouteRanges = append(held.RouteRanges, netip.MustParsePrefix(fmt.Sprintf("fd%02x::/16", 0x40+i)))
+	}
+	if err := held.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	_, err := held.WithNetwork(policyWant())
+	var full *PolicyFullError
+	if !errors.As(err, &full) || full.RouteRanges != MaxPolicyRanges+2 || full.AddressRanges != 1 {
+		t.Fatalf("WithNetwork over the limit: %v", err)
 	}
 }

@@ -32,8 +32,9 @@ import (
 //
 // A policy never grants site routing. A network with site routing, or with
 // anything else the policy does not cover, still needs an exact approval of
-// its own. Every range is IPv6 unique local, so the policy can never route
-// global addresses or a default route. Each attachment keeps the packet
+// its own, or a policy widened by its ranges (WithNetwork). Every range is
+// IPv6 unique local, so the policy can never route global addresses or a
+// default route. Each attachment keeps the packet
 // filter of an exact approval, and two attachments may not overlap.
 type Policy struct {
 	// AddressRanges are the ranges a network's assigned prefix may come
@@ -73,23 +74,133 @@ const (
 // "dc" and ten hex digits of a hash of the project and network.
 var policyInterface = regexp.MustCompile(`^dc[0-9a-f]{10}$`)
 
-// DefaultPolicy is the policy the daemon proposes: the Rust helper's
-// ManagedPolicy::managed_vpc_default, which the Rust plugin showed and
-// approved, with an assigned prefix of /96, the size the control plane
-// assigns, and the private DNS domains given.
-func DefaultPolicy(dnsDomains []string) Policy {
+// Bounds of a policy the daemon proposes that no network's ranges decide.
+const (
+	// proposedAddressBits is the shortest assigned prefix a proposed policy
+	// allows: /96, the size the control plane assigns a Connector.
+	proposedAddressBits = 96
+	// proposedActive is how many networks a proposed policy holds at once.
+	proposedActive = 8
+)
+
+// RustDefaultPolicy is the Rust helper's
+// ManagedPolicy::managed_vpc_default in this helper's form: addresses and
+// routes anywhere in fc00::/7, routes as wide as /16. Earlier builds of the
+// Go daemon proposed it. The daemon no longer does, because it lets any
+// process of the user route a /16 anywhere in the unique local range; it
+// proposes NetworkPolicy instead. A helper that holds this policy keeps
+// granting under it, and this function names that shape for tests and
+// documentation.
+func RustDefaultPolicy(dnsDomains []string) Policy {
 	ula := []netip.Prefix{uniqueLocal}
 	return Policy{
 		AddressRanges:  ula,
-		MinAddressBits: 96,
+		MinAddressBits: proposedAddressBits,
 		RouteRanges:    ula,
 		MinRouteBits:   MinRouteBits,
 		MaxRoutes:      MaxRoutes,
 		MinMTU:         MinMTU,
 		MaxMTU:         MaxMTU,
-		MaxActive:      8,
+		MaxActive:      proposedActive,
 		DNSDomains:     slices.Clone(dnsDomains),
 	}
+}
+
+// NetworkPolicy is the policy the daemon proposes when the helper holds
+// none: the ranges the control plane assigned the one network want asks
+// for, and nothing wider.
+//
+//   - address ranges: want's assigned prefixes
+//   - route ranges: want's routes, merged so none lies inside another; a
+//     network without routes gets its assigned prefixes
+//   - shortest route: the shortest of those ranges, never wider than
+//     MinRouteBits
+//   - shortest assigned prefix: /96, or want's own when it is wider
+//   - DNS domains: want's private DNS domains
+//
+// The result may fail Validate, for example for a network with more route
+// ranges than MaxPolicyRanges; the daemon then proposes no policy.
+func NetworkPolicy(want Approval) Policy {
+	addresses := mergeRanges(nil, want.AddressPrefixes)
+	routes := mergeRanges(nil, want.Routes)
+	if len(routes) == 0 {
+		routes = slices.Clone(addresses)
+	}
+	minAddress := proposedAddressBits
+	for _, p := range addresses {
+		minAddress = min(minAddress, p.Bits())
+	}
+	minRoute := 128
+	for _, r := range routes {
+		minRoute = min(minRoute, r.Bits())
+	}
+	var domains []string
+	if want.DNS != nil {
+		domains = slices.Clone(want.DNS.Domains)
+	}
+	return Policy{
+		AddressRanges:  addresses,
+		MinAddressBits: minAddress,
+		RouteRanges:    routes,
+		MinRouteBits:   max(minRoute, MinRouteBits),
+		MaxRoutes:      MaxRoutes,
+		MinMTU:         MinMTU,
+		MaxMTU:         MaxMTU,
+		MaxActive:      proposedActive,
+		DNSDomains:     domains,
+	}
+}
+
+// PolicyFullError is why a policy cannot be widened to cover another
+// network: the union of their ranges is more than a policy may hold.
+type PolicyFullError struct {
+	// AddressRanges and RouteRanges are how many ranges the union holds.
+	AddressRanges, RouteRanges int
+}
+
+func (e *PolicyFullError) Error() string {
+	return fmt.Sprintf("helper: the policy widened by this network would hold %d address ranges and %d route ranges, more than the %d of each a policy may hold",
+		e.AddressRanges, e.RouteRanges, MaxPolicyRanges)
+}
+
+// WithNetwork returns the policy widened by exactly the ranges
+// NetworkPolicy(want) holds: their address and route ranges merged with
+// p's, the shorter of the two shortest routes, and want's DNS domains
+// added to p's. Every network p grants, the result grants too. Its other
+// bounds are p's. The error is a *PolicyFullError when the union holds
+// more than MaxPolicyRanges ranges of a kind.
+func (p Policy) WithNetwork(want Approval) (Policy, error) {
+	n := NetworkPolicy(want)
+	w := p
+	w.AddressRanges = mergeRanges(p.AddressRanges, n.AddressRanges)
+	w.RouteRanges = mergeRanges(p.RouteRanges, n.RouteRanges)
+	w.MinRouteBits = min(p.MinRouteBits, n.MinRouteBits)
+	w.DNSDomains = slices.Clone(p.DNSDomains)
+	for _, d := range n.DNSDomains {
+		if !slices.Contains(w.DNSDomains, d) {
+			w.DNSDomains = append(w.DNSDomains, d)
+		}
+	}
+	if len(w.AddressRanges) > MaxPolicyRanges || len(w.RouteRanges) > MaxPolicyRanges {
+		return Policy{}, &PolicyFullError{AddressRanges: len(w.AddressRanges), RouteRanges: len(w.RouteRanges)}
+	}
+	return w, nil
+}
+
+// mergeRanges returns ranges with each of added that none of them already
+// covers, in order, dropping a range an added one covers. It never widens
+// a range: what the result covers is exactly what the two lists cover.
+func mergeRanges(ranges, added []netip.Prefix) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(ranges)+len(added))
+	for _, r := range slices.Concat(ranges, added) {
+		r = r.Masked()
+		if inside(out, r) {
+			continue
+		}
+		out = slices.DeleteFunc(out, func(o netip.Prefix) bool { return covers(r, o) })
+		out = append(out, r)
+	}
+	return out
 }
 
 // Validate reports whether the policy is one an administrator may grant.

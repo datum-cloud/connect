@@ -16,9 +16,11 @@ import (
 	"go.datum.net/datumctl-plugins/connect/internal/daemonservice"
 )
 
+// goPolicyDocument is the daemon's first proposal: a policy of the joined
+// network's own ranges.
 func goPolicyDocument(uid int) string {
-	return fmt.Sprintf(`{"version":1,"allowed_uid":%d,"networks":[],"policy":{"address_ranges":["fc00::/7"],"minimum_address_prefix":96,`+
-		`"route_ranges":["fc00::/7"],"minimum_route_prefix":16,"maximum_routes_per_attachment":32,"minimum_mtu":1280,"maximum_mtu":1500,`+
+	return fmt.Sprintf(`{"version":1,"allowed_uid":%d,"networks":[],"policy":{"address_ranges":["fd20:0:1::6:0:0/96"],"minimum_address_prefix":96,`+
+		`"route_ranges":["fd20:0:1::/48"],"minimum_route_prefix":48,"maximum_routes_per_attachment":32,"minimum_mtu":1280,"maximum_mtu":1500,`+
 		`"maximum_active_attachments":8,"dns_domains":["internal.example"]}}`, uid)
 }
 
@@ -133,10 +135,35 @@ func TestGoDaemonFirstJoinApprovesThePolicyOnce(t *testing.T) {
 	if string(run.document) != document || run.uid != uint32(uid) {
 		t.Errorf("approved %s for uid %d", run.document, run.uid)
 	}
-	for _, want := range []string{"One-time networking policy for this user", "fc00::/7 (/96 or narrower", "names under internal.example", "never site routing", "will not ask for an administrator password"} {
+	for _, want := range []string{"One-time networking policy for this user", "fd20:0:1::6:0:0/96 (/96 or narrower", "fd20:0:1::/48 (/48 or narrower", "names under internal.example", "never site routing", "will not ask for an administrator password"} {
 		if !strings.Contains(run.stderr, want) {
 			t.Errorf("approval display lacks %q:\n%s", want, run.stderr)
 		}
+	}
+}
+
+// A second network outside the held policy is offered the policy widened
+// by its ranges: the display says it keeps the current ranges, and the
+// helper is asked to replace the held policy.
+func TestGoDaemonWidenedPolicyReplacesTheHeldOne(t *testing.T) {
+	uid := goTestUID(t)
+	document := strings.Replace(goPolicyDocument(uid), `"route_ranges":["fd20:0:1::/48"]`, `"route_ranges":["fd20:0:1::/48","fd20:0:2::/48"]`, 1)
+	plan := strings.Replace(goPlan(uid, "replace", document), `"approval_changes":[]`, `"approval_changes":["policy route ranges"]`, 1)
+	run := runGoJoin(t, true, plan, "")
+	if run.err != nil || run.goCalls != 1 {
+		t.Fatalf("join: %v, %d setups\n%s", run.err, run.goCalls, run.stderr)
+	}
+	if !run.replace || run.upgrade {
+		t.Errorf("helper setup asked replace %v, upgrade %v", run.replace, run.upgrade)
+	}
+	for _, want := range []string{"Wider networking policy for this user", "keeps every range of the current policy", "fd20:0:1::/48, fd20:0:2::/48",
+		"policy route ranges changed", "Widen the networking policy to cover this network? Networks already joined stay connected."} {
+		if !strings.Contains(run.stderr, want) {
+			t.Errorf("display lacks %q:\n%s", want, run.stderr)
+		}
+	}
+	if strings.Contains(run.stderr, "One-time networking policy") || strings.Contains(run.stderr, "will reconnect") {
+		t.Errorf("display:\n%s", run.stderr)
 	}
 }
 
@@ -160,7 +187,7 @@ func TestGoDaemonPlanRefusalsElevateNothing(t *testing.T) {
 		"another user":       goPlan(uid, "add", goPolicyDocument(uid+1)),
 		"another interface":  goPlan(uid, "add", goSiteDocument(uid, "dc0000000000")),
 		"unknown field":      goPlan(uid, "add", strings.Replace(goPolicyDocument(uid), `"networks":[]`, `"networks":[],"shell":"x"`, 1)),
-		"global policy":      goPlan(uid, "add", strings.Replace(goPolicyDocument(uid), `"route_ranges":["fc00::/7"]`, `"route_ranges":["::/0"]`, 1)),
+		"global policy":      goPlan(uid, "add", strings.Replace(goPolicyDocument(uid), `"route_ranges":["fd20:0:1::/48"]`, `"route_ranges":["::/0"]`, 1)),
 		"empty document":     goPlan(uid, "add", fmt.Sprintf(`{"version":1,"allowed_uid":%d,"networks":[]}`, uid)),
 		"newer file version": goPlan(uid, "add", strings.Replace(goPolicyDocument(uid), `"version":1`, `"version":2`, 1)),
 	} {

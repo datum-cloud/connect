@@ -799,11 +799,11 @@ func TestSetup(t *testing.T) {
 	}
 
 	// The helper approval is a document `connect-network-helper approve`
-	// accepts. With nothing held, it is the one-time policy, with the
-	// network's DNS domain, and no network of its own: the policy grants
-	// this one whole.
-	const document = `{"version":1,"allowed_uid":1000,"networks":[],"policy":{"address_ranges":["fc00::/7"],` +
-		`"minimum_address_prefix":96,"route_ranges":["fc00::/7"],"minimum_route_prefix":16,"maximum_routes_per_attachment":32,` +
+	// accepts. With nothing held, it is the one-time policy for this
+	// network's ranges alone, with its DNS domain, and no network of its
+	// own: the policy grants this one whole.
+	const document = `{"version":1,"allowed_uid":1000,"networks":[],"policy":{"address_ranges":["fd20:0:1::6:0:0/96"],` +
+		`"minimum_address_prefix":96,"route_ranges":["fd20:0:1::/48","fd53::53/128"],"minimum_route_prefix":48,"maximum_routes_per_attachment":32,` +
 		`"minimum_mtu":1280,"maximum_mtu":1500,"maximum_active_attachments":8,"dns_domains":["datum.internal"]}}`
 	if string(got.HelperApproval) != document {
 		t.Errorf("helper approval\n got %s\nwant %s", got.HelperApproval, document)

@@ -190,15 +190,52 @@ func openRequest(iface string, plan binding.Plan, local, permitted []netip.Prefi
 	return &want
 }
 
-// proposedPolicy is the policy the plan asks an administrator for when the
-// helper holds none: helper.DefaultPolicy, with the network's private DNS
-// domains.
-func proposedPolicy(want helper.Approval) helper.Policy {
-	var domains []string
-	if want.DNS != nil {
-		domains = want.DNS.Domains
+// proposedPolicy is the policy a plan asks an administrator for, and
+// whether there is one. With no policy held it is helper.NetworkPolicy:
+// the ranges of this network alone, never all of the unique local range.
+// With a held policy that does not grant the network, it is the held
+// policy widened by exactly this network's ranges, so approving it keeps
+// every network the held one grants. It proposes nothing when the held
+// policy grants the network already, when an exact approval of the
+// interface is the one to change, for site routing, which a policy never
+// grants, and when even the widened policy would not grant the network,
+// for example for its MTU. Those cases ask for an exact approval, as
+// before.
+//
+// The error is a *helper.PolicyFullError when the widened policy would hold
+// more ranges than a policy may.
+func proposedPolicy(want helper.Approval, held *helper.Policy, exact bool) (helper.Policy, bool, error) {
+	if held == nil {
+		p := helper.NetworkPolicy(want)
+		return p, p.Validate() == nil, nil
 	}
-	return helper.DefaultPolicy(domains)
+	if _, _, err := held.Grant(want); err == nil || exact || want.Site != nil {
+		return helper.Policy{}, false, nil
+	}
+	wider, err := held.WithNetwork(want)
+	if err != nil {
+		return helper.Policy{}, false, err
+	}
+	if _, _, err := wider.Grant(want); err != nil {
+		return helper.Policy{}, false, nil
+	}
+	return wider, true, nil
+}
+
+// policyChanges names, for the user, what a widened policy changes in the
+// held one.
+func policyChanges(held, wider helper.Policy) []string {
+	var changes []string
+	if !slices.Equal(held.AddressRanges, wider.AddressRanges) {
+		changes = append(changes, "policy address ranges")
+	}
+	if !slices.Equal(held.RouteRanges, wider.RouteRanges) || held.MinRouteBits != wider.MinRouteBits {
+		changes = append(changes, "policy route ranges")
+	}
+	if !slices.Equal(held.DNSDomains, wider.DNSDomains) {
+		changes = append(changes, "policy DNS domains")
+	}
+	return changes
 }
 
 // managedPolicy shows a policy in the Rust helper's ManagedPolicy shape,
@@ -220,22 +257,36 @@ func managedPolicy(p helper.Policy) localapi.ManagedPolicy {
 }
 
 // helperDocument is what the plan asks the administrator to approve, as
-// `connect-network-helper approve` reads it: the proposed policy when the
-// helper holds none, and the network itself when the policy, held or
-// proposed, does not grant all of it. Site routing and private DNS outside
-// the policy's domains are such cases.
-func helperDocument(uid uint32, want helper.Approval, status helper.Status, inspectErr error) (helper.Config, helper.Policy) {
-	doc := helper.Config{Version: helper.ConfigVersion, AllowedUID: uid, Networks: []helper.Approval{}}
-	policy := proposedPolicy(want)
-	if inspectErr == nil && status.Policy != nil {
-		policy = *status.Policy
-	} else {
-		doc.Policy = &policy
+// `connect-network-helper approve` reads it: the proposed policy, if there
+// is one (see proposedPolicy), and the network itself when the policy, held
+// or proposed, does not grant all of it. Site routing and private DNS
+// outside the policy's domains are such cases. policy is the policy in
+// force once the document is approved, the zero Policy when there is none,
+// and widened says the document replaces a held policy with a wider one.
+func helperDocument(uid uint32, want helper.Approval, status helper.Status, inspectErr error) (doc helper.Config, policy helper.Policy, widened bool, err error) {
+	doc = helper.Config{Version: helper.ConfigVersion, AllowedUID: uid, Networks: []helper.Approval{}}
+	var held *helper.Policy
+	exact := false
+	if inspectErr == nil {
+		held = status.Policy
+		_, exact = lookupApproval(status, want.Interface)
+	}
+	proposed, ok, err := proposedPolicy(want, held, exact)
+	if err != nil {
+		return helper.Config{}, helper.Policy{}, false, err
+	}
+	switch {
+	case ok:
+		policy = proposed
+		doc.Policy = &proposed
+		widened = held != nil
+	case held != nil:
+		policy = *held
 	}
 	if _, withheld, err := policy.Grant(want); err != nil || withheld != "" || want.Site != nil {
 		doc.Networks = append(doc.Networks, want)
 	}
-	return doc, policy
+	return doc, policy, widened, nil
 }
 
 // setupPlan builds the plan of a setup request from the binding's plan and
@@ -246,7 +297,18 @@ func setupPlan(iface string, plan binding.Plan, local, permitted []netip.Prefix,
 		return localapi.SetupPlan{}, localapi.NewError(http.StatusBadRequest, "",
 			fmt.Sprintf("Network %s cannot be approved for the network helper: %v", plan.Network, err))
 	}
-	doc, policy := helperDocument(uid, want, status, inspectErr)
+	doc, policy, widened, err := helperDocument(uid, want, status, inspectErr)
+	var full *helper.PolicyFullError
+	if errors.As(err, &full) {
+		return localapi.SetupPlan{}, localapi.NewError(http.StatusConflict, "",
+			fmt.Sprintf("Network %s is outside the administrator's networking policy, and the policy widened by its ranges would hold %d address ranges and %d route ranges, more than the %d of each a policy may hold. Nothing was proposed or changed. "+
+				"An administrator can approve this network exactly with `connect-network-helper approve`, or prune the policy: `connect-network-helper revoke -policy` removes it, "+
+				"the next join then proposes a policy for that network alone, and the other networks ask again on their next join.",
+				plan.Network, full.AddressRanges, full.RouteRanges, helper.MaxPolicyRanges))
+	}
+	if err != nil {
+		return localapi.SetupPlan{}, err
+	}
 	document, err := json.Marshal(doc)
 	if err != nil {
 		return localapi.SetupPlan{}, fmt.Errorf("daemon: encode the helper approval: %w", err)
@@ -285,6 +347,11 @@ func setupPlan(iface string, plan binding.Plan, local, permitted []netip.Prefix,
 		result.ApprovalAction = localapi.ActionUpgrade
 	case inspectErr != nil:
 		result.ApprovalAction = localapi.ActionInstall
+	case widened:
+		// The held policy is replaced by one that keeps all it grants,
+		// which `approve` takes only with -replace.
+		result.ApprovalAction = localapi.ActionReplace
+		result.ApprovalChanges = policyChanges(*status.Policy, policy)
 	case !ok:
 		result.ApprovalAction = localapi.ActionAdd
 	default:
