@@ -186,8 +186,9 @@ go run ./cmd/controller --discovery-kubeconfig ~/.kube/config \
   --project-kubeconfig ~/.kube/config
 ```
 
-For a cluster deployment, update the image in `config/base/manager/deployment.yaml`
-to the published controller image and apply `config/default`. The service
+For a cluster deployment, set the tag of a published controller image in
+`config/base/manager` (`kustomize edit set image
+ghcr.io/datum-cloud/connect-controller:TAG`) and apply `config/default`. The service
 account needs Milo project discovery permissions in the management cluster;
 project kubeconfig credentials must also authorize Connect resource watches,
 status updates, and Lease creation/renewal in each project control plane. Set
