@@ -330,7 +330,13 @@ func (b *darwinBackend) sweep() error {
 			// Only while pf lists the token with the pid it had: a token
 			// the predecessor gave back before it died may now be another
 			// program's.
-			if holders, err := pfTokenHolders(b.deps.pf); err == nil && holders[old.Token] == old.PID {
+			// A listing that fails says nothing about the token, so the
+			// record is kept and the next call tries again.
+			holders, err := pfTokenHolders(b.deps.pf)
+			if err != nil {
+				return fmt.Errorf("helper: list pf references: %w", err)
+			}
+			if holders[old.Token] == old.PID {
 				pfRelease(b.deps.pf, old.Token)
 			}
 		}
