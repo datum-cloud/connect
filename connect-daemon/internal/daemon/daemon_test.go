@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1234,5 +1236,78 @@ func TestJoinCreateGatewayAndDetails(t *testing.T) {
 	_, err = e.d.Join(ctx, testProject, "net-b", localapi.JoinOptions{CreateGateway: true})
 	if !errors.As(err, &api) || !reflect.DeepEqual(api.Details, &localapi.GatewayProvisioningDetails{Network: "net-b", Gateway: "gw-new"}) {
 		t.Errorf("provisioning details: %v", err)
+	}
+}
+
+// TestReportsTheLocationTheNetworkIsServedFrom: the location the binding's
+// status names is what join, status and setup report as the gateway's
+// location, and one the control plane does not report is left out.
+func TestReportsTheLocationTheNetworkIsServedFrom(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	plan := testPlan("net-a", 1)
+	plan.Location = "region-one"
+	e.network(plan)
+
+	if joined := e.join("net-a"); joined.GatewayLocation != "region-one" {
+		t.Errorf("join reports location %q", joined.GatewayLocation)
+	}
+	e.waitState("net-a", localapi.StateConnected)
+	if got := e.status("net-a"); got.GatewayLocation != "region-one" {
+		t.Errorf("status reports location %q", got.GatewayLocation)
+	}
+	setup, err := e.d.Setup(context.Background(), testProject, "net-a", "")
+	if err != nil || setup.GatewayLocation != "region-one" {
+		t.Errorf("setup reports location %q, %v", setup.GatewayLocation, err)
+	}
+
+	other := newEnv(t)
+	other.up()
+	other.network(testPlan("net-a", 1))
+	if joined := other.join("net-a"); joined.GatewayLocation != "" {
+		t.Errorf("join reports location %q for a control plane that reports none", joined.GatewayLocation)
+	}
+}
+
+// lockedBuffer is a log destination safe for the daemon's goroutines.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// TestJoinLogsThePreferredLocation: the log line of a join says which
+// location the binding asks to be served from, for a binding the join made
+// and for one it found.
+func TestJoinLogsThePreferredLocation(t *testing.T) {
+	for name, existing := range map[string]bool{"a binding the join made": false, "a binding the join found": true} {
+		t.Run(name, func(t *testing.T) {
+			var logs lockedBuffer
+			e := &env{t: t, dir: t.TempDir(), resolver: newFakeResolver(), control: newFakeControl(), helper: newFakeHelper(), tunnels: newFakeTunnels(),
+				log: slog.New(slog.NewTextHandler(&logs, nil))}
+			e.start()
+			e.up()
+			e.control.preferred = map[string]string{"net-a": "region-two"}
+			if existing {
+				e.control.bindings = map[string]bool{"net-a": true}
+				e.control.gateways = map[string]string{"net-a": "gw"}
+			}
+			e.network(testPlan("net-a", 1))
+			e.join("net-a")
+			if got := strings.Count(logs.String(), "preferred_location=region-two"); got != 1 {
+				t.Errorf("the log names the preferred location %d times, want 1:\n%s", got, logs.String())
+			}
+		})
 	}
 }

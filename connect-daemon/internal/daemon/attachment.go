@@ -498,6 +498,7 @@ func (a *attachment) status() localapi.Network {
 	if s.plan != nil {
 		n.BindingName = s.plan.Binding
 		n.GatewayResource = s.plan.Gateway
+		n.GatewayLocation = s.plan.Location
 		n.Authority = s.plan.Authority
 		n.MTU = uint16(s.plan.MTU)
 	}

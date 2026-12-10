@@ -974,7 +974,11 @@ func (d *Daemon) ensureBinding(ctx context.Context, id, network, gateway string,
 		return controlError(id, network, c.connector, err)
 	}
 	if joined.Created {
-		d.log.Info("created the network's binding", "project", id, "network", network, "binding", joined.Binding, "gateway", joined.Gateway)
+		d.log.Info("created the network's binding", "project", id, "network", network, "binding", joined.Binding, "gateway", joined.Gateway,
+			"preferred_location", joined.PreferredLocation)
+	} else {
+		d.log.Info("the network's binding is ready", "project", id, "network", network, "binding", joined.Binding, "gateway", joined.Gateway,
+			"preferred_location", joined.PreferredLocation)
 	}
 	d.rememberGateway(id, network, joined.Gateway)
 	return nil
