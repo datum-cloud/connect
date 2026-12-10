@@ -585,7 +585,8 @@ func (c *fakeControl) RefreshConnector(context.Context) (binding.ConnectorIdenti
 }
 
 // EnsureBinding records the call, with the gateway chosen as
-// "ensure-binding NETWORK via GATEWAY" (and "!" when explicit). A new binding
+// "ensure-binding NETWORK via GATEWAY" (and "!" when explicit), then
+// " create-in LOCATION" when the join gave a location for a new gateway. A new binding
 // names the chosen gateway, or "gw"; an existing one keeps its own.
 func (c *fakeControl) EnsureBinding(_ context.Context, network string, choice binding.GatewayChoice) (binding.Joined, error) {
 	c.mu.Lock()
@@ -596,6 +597,9 @@ func (c *fakeControl) EnsureBinding(_ context.Context, network string, choice bi
 		if choice.Explicit {
 			call += "!"
 		}
+	}
+	if choice.CreateIn != "" {
+		call += " create-in " + choice.CreateIn
 	}
 	c.record(call)
 	if err := c.bindErrs[network]; err != nil {

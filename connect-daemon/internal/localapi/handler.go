@@ -379,6 +379,11 @@ func (h *handler) join(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	location, _, err := body.optional("gateway_location")
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 	if !validNetwork(network) {
 		writeError(w, NewError(http.StatusBadRequest, "", "Invalid network name"))
 		return
@@ -387,13 +392,17 @@ func (h *handler) join(w http.ResponseWriter, r *http.Request) {
 		writeError(w, NewError(http.StatusBadRequest, CodeGatewayNotFound, "Invalid gateway name"))
 		return
 	}
+	if location != "" && !validNetwork(location) {
+		writeError(w, NewError(http.StatusBadRequest, CodeGatewayLocationNotFound, "Invalid gateway location name"))
+		return
+	}
 	unlock, err := h.lock(r.Context())
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	defer unlock()
-	result, err := h.backend.Join(r.Context(), project, network, JoinOptions{Interactive: interactive, Gateway: gateway})
+	result, err := h.backend.Join(r.Context(), project, network, JoinOptions{Interactive: interactive, Gateway: gateway, GatewayLocation: location})
 	if err != nil {
 		writeError(w, err)
 		return
@@ -561,5 +570,5 @@ func writeError(w http.ResponseWriter, err error) {
 	if status < 400 || status > 599 {
 		status = http.StatusInternalServerError
 	}
-	writeJSON(w, status, wireError{Code: optional(api.Code), Error: api.Message})
+	writeJSON(w, status, wireError{Code: optional(api.Code), Error: api.Message, Details: api.Details})
 }

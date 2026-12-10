@@ -58,6 +58,21 @@ const (
 	// CodeGatewayConflict: the network's binding attaches through another
 	// gateway than the one asked for. Removing the binding frees the choice.
 	CodeGatewayConflict = "gateway_conflict"
+	// CodeGatewaySetupRequired is the code of a join for a network the
+	// project has no managed gateway for, when the join did not say to
+	// create one. The error's details hold the network and the Locations a
+	// gateway can be created in, for the caller to ask the user; joining
+	// again with JoinOptions.GatewayLocation creates it. The Rust daemon has
+	// no such code.
+	CodeGatewaySetupRequired = "gateway_setup_required"
+	// CodeGatewayLocationNotFound is the code of a join whose gateway
+	// location is not one a gateway can be created in. The details hold the
+	// ones that are.
+	CodeGatewayLocationNotFound = "gateway_location_not_found"
+	// CodeGatewayProvisioning is the code of a join that gave up waiting
+	// because the gateway it attaches through is still being set up. Joining
+	// again continues where it stopped.
+	CodeGatewayProvisioning = "gateway_provisioning"
 )
 
 // States a network reports in its "state" field. The plugin words its status
@@ -128,6 +143,12 @@ type JoinOptions struct {
 	// the network's binding, or empty to use the one saved for the network
 	// or the project's only managed gateway for it.
 	Gateway string
+	// GatewayLocation is the name of a Location to create a managed gateway
+	// in when the project has none for the network and the join has to
+	// create the binding. It is the user's consent: without it the join
+	// answers CodeGatewaySetupRequired and creates nothing. It has no effect
+	// when a gateway or the binding exists.
+	GatewayLocation string
 }
 
 // LeaveOptions are the choices of a leave besides the network.
@@ -145,6 +166,38 @@ type Error struct {
 	Code string
 	// Message is shown to the user.
 	Message string
+	// Details is extra, machine-readable context for the code, sent as the
+	// body's "details" member, which is left out when nil. It is a
+	// *GatewaySetupDetails or a *GatewayProvisioningDetails.
+	Details any
+}
+
+// GatewayLocation is a Location a gateway can be created in, as the details
+// of CodeGatewaySetupRequired and CodeGatewayLocationNotFound list it.
+type GatewayLocation struct {
+	Name        string `json:"name"`
+	Region      string `json:"region"`
+	City        string `json:"city,omitempty"`
+	CityCode    string `json:"city_code,omitempty"`
+	CountryCode string `json:"country_code,omitempty"`
+	// Latitude and Longitude are decimal degrees as strings, as the control
+	// plane holds them, and left out when the Location has none.
+	Latitude  string `json:"latitude,omitempty"`
+	Longitude string `json:"longitude,omitempty"`
+}
+
+// GatewaySetupDetails are the details of CodeGatewaySetupRequired and
+// CodeGatewayLocationNotFound.
+type GatewaySetupDetails struct {
+	Network string `json:"network"`
+	// Locations are sorted by name.
+	Locations []GatewayLocation `json:"locations"`
+}
+
+// GatewayProvisioningDetails are the details of CodeGatewayProvisioning.
+type GatewayProvisioningDetails struct {
+	Network string `json:"network"`
+	Gateway string `json:"gateway"`
 }
 
 func (e *Error) Error() string { return e.Message }

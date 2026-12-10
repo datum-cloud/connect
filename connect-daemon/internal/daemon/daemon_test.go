@@ -208,6 +208,9 @@ func TestJoinErrors(t *testing.T) {
 		{"two managed gateways", &binding.AmbiguousGatewayError{Network: "net-a", Gateways: []string{"g1", "g2"}}, http.StatusConflict, localapi.CodeGatewayRequired, "g1, g2; choose one with `datumctl connect join net-a --gateway GATEWAY`"},
 		{"chosen gateway cannot serve it", &binding.GatewayNotFoundError{Network: "net-b", Gateway: "g3", Candidates: []string{"g1", "g2"}}, http.StatusBadRequest, localapi.CodeGatewayNotFound, "choose one of: g1, g2"},
 		{"binding through another gateway", &binding.GatewayConflictError{Network: "net-b", Binding: "b", Gateway: "g1", Chosen: "g2"}, http.StatusConflict, localapi.CodeGatewayConflict, "`datumctl connect leave net-b --remove-binding`"},
+		{"no gateway yet", &binding.GatewaySetupRequiredError{Network: "net-b", Locations: []binding.GatewayLocation{{Name: "loc-a"}, {Name: "loc-b"}}}, http.StatusConflict, localapi.CodeGatewaySetupRequired, "It can be created in: loc-a, loc-b"},
+		{"location not eligible", &binding.LocationNotEligibleError{Network: "net-b", Location: "loc-z", Candidates: []binding.GatewayLocation{{Name: "loc-a"}}}, http.StatusBadRequest, localapi.CodeGatewayLocationNotFound, "choose one of: loc-a"},
+		{"gateway still being set up", &binding.GatewayProvisioningError{Network: "net-b", Gateway: "gw-new"}, http.StatusServiceUnavailable, localapi.CodeGatewayProvisioning, "Run the same join again"},
 		{"two bindings", &binding.DuplicateBindingError{Network: "net-b", Bindings: []string{"b1", "b2"}}, http.StatusConflict, "", "b1, b2"},
 		{"not ready in time", &binding.UnavailableError{Message: "timed out waiting for ConnectNetworkBinding b approval"}, http.StatusNotImplemented, "", "timed out"},
 		{"permission denied", &binding.APIError{Status: http.StatusForbidden, Resource: "/apis/x/connectnetworkbindings"}, http.StatusBadGateway, "", "lacks permission"},
@@ -1198,5 +1201,45 @@ func TestStateIsPrivateAndLocked(t *testing.T) {
 	}
 	if _, err := New(Options{StateDir: "relative"}); err == nil {
 		t.Error("a relative state directory was accepted")
+	}
+}
+
+// A join carries the location to create a gateway in to the control plane
+// as the instruction to create, and the errors that ask for it or report the
+// wait carry their details.
+func TestJoinGatewayLocationAndDetails(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	e.network(testPlan("net-a", 1))
+	ctx := context.Background()
+	if _, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{GatewayLocation: "loc-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if calls := e.control.calls(); calls[len(calls)-1] != "ensure-binding net-a create-in loc-a" {
+		t.Errorf("Join did not pass the location: %q", calls)
+	}
+
+	e.control.bindErrs["net-b"] = &binding.GatewaySetupRequiredError{Network: "net-b", Locations: []binding.GatewayLocation{
+		{Name: "loc-a", Region: "region-one", City: "Example City", CityCode: "eca", CountryCode: "aa", Latitude: "1.5", Longitude: "2.5"},
+	}}
+	_, err := e.d.Join(ctx, testProject, "net-b", localapi.JoinOptions{})
+	var api *localapi.Error
+	if !errors.As(err, &api) {
+		t.Fatalf("Join: %v", err)
+	}
+	want := &localapi.GatewaySetupDetails{Network: "net-b", Locations: []localapi.GatewayLocation{
+		{Name: "loc-a", Region: "region-one", City: "Example City", CityCode: "eca", CountryCode: "aa", Latitude: "1.5", Longitude: "2.5"},
+	}}
+	if !reflect.DeepEqual(api.Details, want) {
+		t.Errorf("details %+v, want %+v", api.Details, want)
+	}
+	if !strings.Contains(api.Message, "quota") {
+		t.Errorf("message does not mention the quota: %q", api.Message)
+	}
+
+	e.control.bindErrs["net-b"] = &binding.GatewayProvisioningError{Network: "net-b", Gateway: "gw-new"}
+	_, err = e.d.Join(ctx, testProject, "net-b", localapi.JoinOptions{GatewayLocation: "loc-a"})
+	if !errors.As(err, &api) || !reflect.DeepEqual(api.Details, &localapi.GatewayProvisioningDetails{Network: "net-b", Gateway: "gw-new"}) {
+		t.Errorf("provisioning details: %v", err)
 	}
 }

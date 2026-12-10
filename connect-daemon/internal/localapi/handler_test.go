@@ -29,6 +29,7 @@ type fakeBackend struct {
 	up          UpRequest
 	interactive bool
 	gateway     string
+	location    string
 	entered     chan struct{}
 	release     chan struct{}
 	active      atomic.Int32
@@ -71,6 +72,7 @@ func (f *fakeBackend) Join(_ context.Context, project, network string, options J
 	f.calls = append(f.calls, "join "+project+" "+network)
 	f.interactive = interactive
 	f.gateway = options.Gateway
+	f.location = options.GatewayLocation
 	return f.joined, f.err
 }
 
@@ -931,4 +933,50 @@ func TestSetupPlanWithSiteApproval(t *testing.T) {
 			site+`],"managed_policy":`+
 			managedPolicyJSON+`},"helper_socket":"/var/lib/datum-connect-network-1000/helper.sock","managed_approval":`+
 			managedApprovalJSON+`,"managed_gateway":true,"network":"staging-vpc","site_approval":`+site+`}`)
+}
+
+// A join may name the Location to create a gateway in, which is the user's
+// consent to create it.
+func TestJoinCarriesTheGatewayLocation(t *testing.T) {
+	backend := &fakeBackend{joined: connectedNetwork()}
+	recorder := do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks?project=p1", token: testToken,
+		body: `{"network":"staging-vpc","gateway_location":"loc-a"}`})
+	expect(t, recorder, http.StatusOK, connectedNetworkJSON)
+	if backend.location != "loc-a" {
+		t.Errorf("join location = %q", backend.location)
+	}
+	backend = &fakeBackend{joined: connectedNetwork()}
+	do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks?project=p1", token: testToken, body: `{"network":"staging-vpc"}`})
+	if backend.location != "" {
+		t.Errorf("a join without a location sent %q", backend.location)
+	}
+	backend = &fakeBackend{}
+	recorder = do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks?project=p1", token: testToken,
+		body: `{"network":"staging-vpc","gateway_location":"Loc_A"}`})
+	expect(t, recorder, http.StatusBadRequest, `{"code":"gateway_location_not_found","error":"Invalid gateway location name"}`)
+	if len(backend.calls) != 0 {
+		t.Errorf("an invalid location reached the backend: %v", backend.calls)
+	}
+}
+
+// The coded errors that carry details send them as "details"; an error
+// without any has no such member.
+func TestErrorDetails(t *testing.T) {
+	setup := NewError(http.StatusConflict, CodeGatewaySetupRequired, "No gateway.")
+	setup.Details = &GatewaySetupDetails{Network: "net-a", Locations: []GatewayLocation{
+		{Name: "loc-a", Region: "region-one", City: "Example City", CityCode: "eca", CountryCode: "aa", Latitude: "1.5", Longitude: "2.5"},
+		{Name: "loc-b", Region: "region-two"},
+	}}
+	recorder := do(newTestHandler(t, &fakeBackend{err: setup}), request{method: "POST", target: "/v1/networks?project=p1", token: testToken, body: `{"network":"net-a"}`})
+	expect(t, recorder, http.StatusConflict, `{"code":"gateway_setup_required","error":"No gateway.","details":{"network":"net-a","locations":[`+
+		`{"name":"loc-a","region":"region-one","city":"Example City","city_code":"eca","country_code":"aa","latitude":"1.5","longitude":"2.5"},`+
+		`{"name":"loc-b","region":"region-two"}]}}`)
+
+	provisioning := NewError(http.StatusServiceUnavailable, CodeGatewayProvisioning, "Still being set up.")
+	provisioning.Details = &GatewayProvisioningDetails{Network: "net-a", Gateway: "gw-new"}
+	recorder = do(newTestHandler(t, &fakeBackend{err: provisioning}), request{method: "POST", target: "/v1/networks?project=p1", token: testToken, body: `{"network":"net-a"}`})
+	expect(t, recorder, http.StatusServiceUnavailable, `{"code":"gateway_provisioning","error":"Still being set up.","details":{"network":"net-a","gateway":"gw-new"}}`)
+
+	recorder = do(newTestHandler(t, &fakeBackend{err: NewError(http.StatusConflict, CodeGatewayRequired, "Choose one.")}), request{method: "POST", target: "/v1/networks?project=p1", token: testToken, body: `{"network":"net-a"}`})
+	expect(t, recorder, http.StatusConflict, `{"code":"gateway_required","error":"Choose one."}`)
 }

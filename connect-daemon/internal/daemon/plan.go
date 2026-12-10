@@ -412,6 +412,22 @@ func resolveError(project, network, connector string, err error) error {
 	return localapi.NewError(http.StatusBadGateway, "", fmt.Sprintf("Could not read the network's binding from the Datum API: %v", err))
 }
 
+func wireLocations(locations []binding.GatewayLocation) []localapi.GatewayLocation {
+	out := make([]localapi.GatewayLocation, 0, len(locations))
+	for _, l := range locations {
+		out = append(out, localapi.GatewayLocation(l))
+	}
+	return out
+}
+
+func locationNames(locations []binding.GatewayLocation) string {
+	names := make([]string, 0, len(locations))
+	for _, l := range locations {
+		names = append(names, l.Name)
+	}
+	return strings.Join(names, ", ")
+}
+
 // credentialsError turns a credentials file the daemon cannot use, or one
 // the token endpoint refuses, into the API error the plugin shows. Neither
 // carries any part of the file or of the endpoint's answer.
@@ -462,6 +478,9 @@ func controlError(project, network, connector string, err error) error {
 		missing     *binding.GatewayNotFoundError
 		conflict    *binding.GatewayConflictError
 		duplicate   *binding.DuplicateBindingError
+		setup       *binding.GatewaySetupRequiredError
+		badLocation *binding.LocationNotEligibleError
+		provisional *binding.GatewayProvisioningError
 		invalid     *binding.ValidationError
 		api         *binding.APIError
 	)
@@ -485,6 +504,26 @@ func controlError(project, network, connector string, err error) error {
 		return localapi.NewError(http.StatusConflict, localapi.CodeGatewayConflict, strings.TrimPrefix(conflict.Error(), "binding: "))
 	case errors.As(err, &duplicate):
 		return localapi.NewError(http.StatusConflict, "", strings.TrimPrefix(duplicate.Error(), "binding: "))
+	case errors.As(err, &setup):
+		// Nothing was created: the project has no gateway for the network,
+		// and making one counts against the project's quota and is usable by
+		// every device in it, so the user is asked first.
+		e := localapi.NewError(http.StatusConflict, localapi.CodeGatewaySetupRequired,
+			fmt.Sprintf("The project has no gateway for network %q. Creating one counts against the project's gateway quota, and every device connected to the project can use it. It can be created in: %s. Join again with a gateway location to create it.",
+				setup.Network, locationNames(setup.Locations)))
+		e.Details = &localapi.GatewaySetupDetails{Network: setup.Network, Locations: wireLocations(setup.Locations)}
+		return e
+	case errors.As(err, &badLocation):
+		e := localapi.NewError(http.StatusBadRequest, localapi.CodeGatewayLocationNotFound,
+			fmt.Sprintf("%q is not a Location a gateway can be created in; choose one of: %s.", badLocation.Location, locationNames(badLocation.Candidates)))
+		e.Details = &localapi.GatewaySetupDetails{Network: badLocation.Network, Locations: wireLocations(badLocation.Candidates)}
+		return e
+	case errors.As(err, &provisional):
+		e := localapi.NewError(http.StatusServiceUnavailable, localapi.CodeGatewayProvisioning,
+			fmt.Sprintf("ConnectGateway %s for network %q is still being set up, which can take a few minutes. Run the same join again to continue where it left off.",
+				provisional.Gateway, provisional.Network))
+		e.Details = &localapi.GatewayProvisioningDetails{Network: provisional.Network, Gateway: provisional.Gateway}
+		return e
 	case errors.As(err, &unavailable):
 		return localapi.NewError(http.StatusNotImplemented, "", unavailable.Message)
 	case errors.Is(err, binding.ErrBindingChanged):

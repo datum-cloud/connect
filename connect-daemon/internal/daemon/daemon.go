@@ -960,8 +960,8 @@ func (d *Daemon) connected(id string) (connection, error) {
 // that still serves it, or the project's only managed gateway for it. The
 // gateway the binding names is then saved, so a later join after a leave,
 // a restart or an upgrade uses it without asking again.
-func (d *Daemon) ensureBinding(ctx context.Context, id, network, gateway string, c connection) error {
-	choice := binding.GatewayChoice{Name: gateway, Explicit: gateway != ""}
+func (d *Daemon) ensureBinding(ctx context.Context, id, network, gateway, location string, c connection) error {
+	choice := binding.GatewayChoice{Name: gateway, Explicit: gateway != "", CreateIn: location}
 	if gateway == "" {
 		d.mu.Lock()
 		if saved := d.state.Projects[id]; saved != nil {
@@ -1016,7 +1016,7 @@ func (d *Daemon) Setup(ctx context.Context, id, network, gateway string) (locala
 	if err != nil {
 		return localapi.SetupPlan{}, err
 	}
-	if err := d.ensureBinding(ctx, id, network, gateway, c); err != nil {
+	if err := d.ensureBinding(ctx, id, network, gateway, "", c); err != nil {
 		return localapi.SetupPlan{}, err
 	}
 	plan, err := c.resolver.Resolve(ctx, network)
@@ -1054,7 +1054,7 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 		// one its binding names: the binding is read, and a different
 		// gateway is the same 409 a join after a plain leave answers.
 		if options.Gateway != "" {
-			if err := d.ensureBinding(ctx, id, network, options.Gateway, c); err != nil {
+			if err := d.ensureBinding(ctx, id, network, options.Gateway, options.GatewayLocation, c); err != nil {
 				return localapi.Network{}, err
 			}
 		}
@@ -1064,7 +1064,7 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 		return running.status(), nil
 	}
 
-	if err := d.ensureBinding(ctx, id, network, options.Gateway, c); err != nil {
+	if err := d.ensureBinding(ctx, id, network, options.Gateway, options.GatewayLocation, c); err != nil {
 		return localapi.Network{}, err
 	}
 	plan, err := c.resolver.Resolve(ctx, network)
