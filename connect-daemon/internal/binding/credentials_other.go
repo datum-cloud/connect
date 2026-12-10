@@ -20,3 +20,7 @@ func statStamp(string) (fileStamp, error) {
 func checkPrivateDir(string) error {
 	return errors.New("binding: credentials files need a Unix daemon")
 }
+
+func writeOwnerOnly(string, []byte) error {
+	return errors.New("binding: credentials files need a Unix daemon")
+}
