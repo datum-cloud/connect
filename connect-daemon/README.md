@@ -344,6 +344,15 @@ Any other refusal keeps the copy. A rotated token that cannot be saved
 stays in memory, is saved again a minute later, and is reported in
 `status` until then.
 
+The daemon also removes a copy it did not write: a symbolic link, anything
+but a regular file, another user's file, a file group or others may write,
+or contents that are not a copy. A copy it cannot open or read, as when its
+mode denies the daemon's user, is kept and reported in `status`, and the
+daemon reads it again every 5 seconds. Meanwhile it does not use your
+file's token, which the endpoint may no longer take; fix the copy's
+permissions with `chmod 600`. A copy group or others may only read is used
+and made 0600.
+
 After a rotation, your file holds a token the endpoint no longer takes, so
 the Rust daemon of an earlier release can no longer use it. To go back to
 that release, issue the credentials file again.
