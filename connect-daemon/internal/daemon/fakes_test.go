@@ -597,6 +597,11 @@ func (c *fakeControl) EnsureBinding(_ context.Context, network string, choice bi
 		c.gateways = map[string]string{}
 	}
 	created := !c.bindings[network]
+	// The writer's rule: an existing binding keeps its gateway, and an
+	// explicit other one is a conflict.
+	if !created && choice.Explicit && choice.Name != c.gateways[network] {
+		return binding.Joined{}, &binding.GatewayConflictError{Network: network, Binding: binding.Name(network, c.connector), Gateway: c.gateways[network], Chosen: choice.Name}
+	}
 	if created {
 		c.gateways[network] = "gw"
 		if choice.Name != "" {

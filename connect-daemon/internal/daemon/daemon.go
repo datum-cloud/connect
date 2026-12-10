@@ -860,6 +860,14 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 	running := d.project(id).attachments[network]
 	d.mu.Unlock()
 	if running != nil {
+		// A gateway named on the join of an attached network must be the
+		// one its binding names: the binding is read, and a different
+		// gateway is the same 409 a join after a plain leave answers.
+		if options.Gateway != "" {
+			if err := d.ensureBinding(ctx, id, network, options.Gateway, c); err != nil {
+				return localapi.Network{}, err
+			}
+		}
 		if err := d.helperReady(ctx, running, interactive); err != nil {
 			return localapi.Network{}, err
 		}

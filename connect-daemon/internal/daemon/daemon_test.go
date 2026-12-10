@@ -423,6 +423,33 @@ func TestHelperSessionLoss(t *testing.T) {
 
 // The gateway a join chose is saved, and a join after a leave, after a
 // restart, or of a network the daemon attached without a join reuses it.
+// TestJoinOfAnAttachedNetworkChecksTheGateway: a join that names another
+// gateway than the attached network's binding is refused with the conflict
+// a join after a plain leave answers, and changes nothing. The same
+// gateway is a success.
+func TestJoinOfAnAttachedNetworkChecksTheGateway(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	plan := testPlan("net-a", 1)
+	plan.Gateway = "gw-east"
+	iface := e.network(plan)
+	if _, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{Gateway: "gw-east"}); err != nil {
+		t.Fatal(err)
+	}
+	e.waitState("net-a", localapi.StateConnected)
+	_, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{Gateway: "gw-west"})
+	var api *localapi.Error
+	if !errors.As(err, &api) || api.Status != http.StatusConflict || !strings.Contains(api.Message, "gw-east") {
+		t.Fatalf("Join through another gateway: %v", err)
+	}
+	if got := e.status("net-a"); got.State != localapi.StateConnected || got.GatewayResource != "gw-east" || e.tunnels.started(iface) != 1 {
+		t.Errorf("the refused join changed the attachment: %+v, %d tunnels", got, e.tunnels.started(iface))
+	}
+	if joined, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{Gateway: "gw-east"}); err != nil || joined.GatewayResource != "gw-east" {
+		t.Errorf("Join through the same gateway: %+v, %v", joined, err)
+	}
+}
+
 func TestJoinRemembersTheGateway(t *testing.T) {
 	e := newEnv(t)
 	e.up()
