@@ -96,17 +96,43 @@ type RustImport struct {
 	Notices []string
 }
 
+// RustImportError is the error of an import that failed. Reason is a short
+// account of what failed, for the daemon's status: it holds no file
+// contents, no path and nothing secret. Err is the full error, for the log.
+type RustImportError struct {
+	Reason string
+	Err    error
+}
+
+func (e *RustImportError) Error() string { return e.Err.Error() }
+func (e *RustImportError) Unwrap() error { return e.Err }
+
+func importFailed(reason string, err error) error {
+	return &RustImportError{Reason: reason, Err: err}
+}
+
+// RustImportFailure returns the reason to show in status for an error of
+// ImportRustState.
+func RustImportFailure(err error) string {
+	var failed *RustImportError
+	if errors.As(err, &failed) {
+		return failed.Reason
+	}
+	return "the import failed; see the daemon log"
+}
+
 // ImportRustState imports the Rust daemon's saved intent into this daemon's
 // state in stateDir, as described above. It takes the state directory's lock
 // for the time it runs, so it must be called before New. A missing
-// state.json is not an error. log may be nil.
+// state.json is not an error. An error is a *RustImportError. log may be
+// nil.
 func ImportRustState(stateDir string, log *slog.Logger) (RustImport, error) {
 	if log == nil {
 		log = slog.Default()
 	}
 	st, err := openStore(stateDir)
 	if err != nil {
-		return RustImport{}, err
+		return RustImport{}, importFailed("the state directory cannot be opened", err)
 	}
 	defer st.close()
 	report, err := st.importRust(time.Now())
@@ -130,7 +156,8 @@ func (s *store) importRust(now time.Time) (RustImport, error) {
 		return report, nil
 	}
 	if err != nil {
-		return report, fmt.Errorf("daemon: read the Rust daemon's state: %w", err)
+		return report, importFailed("the Rust daemon's state.json cannot be read",
+			fmt.Errorf("daemon: read the Rust daemon's state: %w", err))
 	}
 	sum := sha256.Sum256(data)
 	digest := hex.EncodeToString(sum[:])
@@ -142,7 +169,8 @@ func (s *store) importRust(now time.Time) (RustImport, error) {
 	_, statErr := os.Lstat(s.statePath())
 	haveOwn := statErr == nil
 	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
-		return report, fmt.Errorf("daemon: inspect the state file: %w", statErr)
+		return report, importFailed("this daemon's state file cannot be inspected",
+			fmt.Errorf("daemon: inspect the state file: %w", statErr))
 	}
 	if haveOwn && errors.Is(markerErr, fs.ErrNotExist) {
 		// This daemon ran here before any import: its own state wins. Record
@@ -152,19 +180,21 @@ func (s *store) importRust(now time.Time) (RustImport, error) {
 		return report, s.saveMarker(digest, now)
 	}
 	if markerErr != nil && !errors.Is(markerErr, fs.ErrNotExist) {
-		return report, markerErr
+		return report, importFailed("the record of the last import cannot be read", markerErr)
 	}
 
 	var rust rustState
 	if err := json.Unmarshal(data, &rust); err != nil {
-		return report, fmt.Errorf("daemon: parse the Rust daemon's state.json: %w", err)
+		return report, importFailed("the Rust daemon's state.json is not valid JSON of the expected shape",
+			fmt.Errorf("daemon: parse the Rust daemon's state.json: %w", err))
 	}
 	if rust.Version != 1 {
-		return report, fmt.Errorf("daemon: the Rust daemon's state.json has unsupported version %d", rust.Version)
+		err := fmt.Errorf("daemon: the Rust daemon's state.json has unsupported version %d", rust.Version)
+		return report, importFailed("the Rust daemon's state.json has a version this daemon does not support", err)
 	}
 	state, err := s.load()
 	if err != nil {
-		return report, err
+		return report, importFailed("this daemon's state file cannot be read", err)
 	}
 	ids := make([]string, 0, len(rust.Projects))
 	for id := range rust.Projects {
@@ -186,7 +216,7 @@ func (s *store) importRust(now time.Time) (RustImport, error) {
 			"%d local API tokens the Rust daemon issued are not accepted by this daemon; it accepts the setup token only", len(rust.Tokens)))
 	}
 	if err := s.save(state); err != nil {
-		return report, err
+		return report, importFailed("this daemon's state file cannot be written", err)
 	}
 	report.Imported = true
 	return report, s.saveMarker(digest, now)
@@ -295,7 +325,7 @@ func (s *store) saveMarker(digest string, now time.Time) error {
 		return err
 	}
 	if err := writePrivate(s.markerPath(), append(data, '\n')); err != nil {
-		return fmt.Errorf("daemon: record the Rust state import: %w", err)
+		return importFailed("the import could not be recorded", fmt.Errorf("daemon: record the Rust state import: %w", err))
 	}
 	return nil
 }

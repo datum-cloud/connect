@@ -164,14 +164,17 @@ func runServe(args []string) int {
 
 	// A device upgraded from the Rust daemon keeps its projects and joined
 	// networks. The import never changes what the Rust daemon left, so a
-	// failure leaves the daemon to start without it.
+	// failure leaves the daemon to start without it, and status says so.
+	importFailure := ""
 	if _, err := daemon.ImportRustState(stateDir, log); err != nil {
 		log.Warn("could not import the Rust daemon's state; starting without it", "err", err)
+		importFailure = daemon.RustImportFailure(err)
 	}
 
 	core, err := daemon.New(daemon.Options{
 		StateDir: stateDir, HelperSocket: *helperSocket, Logger: log,
 		ForwardNetworks: forward, SiteNetworks: sites,
+		RustImportFailure: importFailure,
 	})
 	if err != nil {
 		log.Error("cannot open the state directory", "err", err)

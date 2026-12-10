@@ -155,6 +155,16 @@ func TestStatusEmptyProject(t *testing.T) {
 	}
 }
 
+// A failed import of the Rust daemon's state is reported on every status,
+// also of a project the daemon does not know, as an upgraded device that
+// lost its projects has none.
+func TestStatusReportsAFailedRustImport(t *testing.T) {
+	backend := &fakeBackend{status: ProjectStatus{RustImportFailure: "the Rust daemon's state.json is not valid JSON of the expected shape"}}
+	recorder := do(newTestHandler(t, backend), request{method: "GET", target: "/v1/status?project=p1", token: testToken})
+	expect(t, recorder, http.StatusOK,
+		`{"networking":{"state":"not_required"},"transport":null,"project":"p1","desired_up":false,"running":false,"enrolled":false,"credential_configured":false,"authentication":null,"connector":null,"services":[],"dials":[],"networks":[],"last_error":null,"last_error_stage":null,"rust_import_error":"the Rust daemon's state.json is not valid JSON of the expected shape"}`)
+}
+
 func connectedNetwork() Network {
 	return Network{
 		Network: "staging-vpc", Project: "p1", BindingName: "laptop-staging-vpc",

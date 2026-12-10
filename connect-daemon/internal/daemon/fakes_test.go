@@ -637,6 +637,8 @@ type env struct {
 	// and siteInterval its SiteInterval.
 	forward, sites []netip.Prefix
 	siteInterval   time.Duration
+	// rustImportFailure is the daemon's RustImportFailure.
+	rustImportFailure string
 	// backoff, when set, replaces the short test backoff.
 	backoff Backoff
 	// configs are the ResolverConfigs the daemon built resolvers from.
@@ -698,6 +700,8 @@ func (e *env) start() {
 		ForwardNetworks: e.forward,
 		SiteNetworks:    e.sites,
 		SiteInterval:    e.siteInterval,
+
+		RustImportFailure: e.rustImportFailure,
 	})
 	if err != nil {
 		e.t.Fatal(err)

@@ -137,6 +137,16 @@ SHA-256 of the `state.json` it imported in `daemon/rust-import.json`, and
 imports again only when that file changes. Shared services, dials and peer
 networks are logged and skipped.
 
+When the import fails, for example on a `state.json` it cannot read or
+parse, the daemon starts without it and every project's `status` carries
+`rust_import_error`, a short reason without file contents. `datumctl
+connect status` prints it. The next start tries the import again, and a
+start whose import succeeds reports nothing. A successful `up` also clears
+it: that is how you take the device over by hand, and it saves this
+daemon's own state, which from then on wins over Rust state that was never
+imported. A later start then records an unparsable `state.json` as seen
+instead of failing on it; one it cannot read at all is reported again.
+
 The imported networks attach through the Go helper, which holds none of
 the Rust helper's approvals. Until it does, they report `approval_required`.
 Run `datumctl connect join NETWORK` for one of them. The plugin installs the

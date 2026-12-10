@@ -159,6 +159,10 @@ type Options struct {
 	JoinWait time.Duration
 	// Logger receives the daemon's logs. Nil means slog.Default.
 	Logger *slog.Logger
+	// RustImportFailure is why importing the Rust daemon's state failed at
+	// this start (see RustImportFailure), or empty. Every project's status
+	// reports it until an up succeeds.
+	RustImportFailure string
 
 	// ForwardNetworks are the IPv4 networks behind this machine the
 	// project network may reach through it, when the project advertises
@@ -203,6 +207,8 @@ type Daemon struct {
 	// claims maps a gateway authority to the attachment that holds this
 	// device's session there.
 	claims map[string]string
+	// rustImportFailure is Options.RustImportFailure until an up succeeds.
+	rustImportFailure string
 	// ctx is the parent of every attachment. It is nil until Start.
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -252,6 +258,8 @@ func New(options Options) (*Daemon, error) {
 		siteInterval:    options.SiteInterval,
 		projects:        map[string]*project{},
 		claims:          map[string]string{},
+
+		rustImportFailure: options.RustImportFailure,
 	}
 	if d.log == nil {
 		d.log = slog.Default()
@@ -691,6 +699,13 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 		p.resolver, p.control = resolver, control
 	}
 	p.lastError, p.lastStage = "", ""
+	// An up is how the user takes the device over after a failed import:
+	// it saves this daemon's own state, which from then on wins over Rust
+	// state that was never imported.
+	if d.rustImportFailure != "" {
+		d.log.Info("an up succeeded; status no longer reports the failed import of the Rust daemon's state")
+		d.rustImportFailure = ""
+	}
 	for _, network := range next.Networks {
 		if p.attachments[network] == nil {
 			p.attachments[network] = d.startAttachment(id, network, p, nil)
@@ -1047,9 +1062,10 @@ const bindingNotRemovedDown = "the project is not connected, so its control plan
 func (d *Daemon) Status(_ context.Context, id string) (localapi.ProjectStatus, error) {
 	d.mu.Lock()
 	saved := d.saved(id)
+	importFailure := d.rustImportFailure
 	if saved == nil {
 		d.mu.Unlock()
-		return localapi.ProjectStatus{}, nil
+		return localapi.ProjectStatus{RustImportFailure: importFailure}, nil
 	}
 	p := d.project(id)
 	status := localapi.ProjectStatus{
@@ -1059,6 +1075,7 @@ func (d *Daemon) Status(_ context.Context, id string) (localapi.ProjectStatus, e
 		CredentialConfigured: saved.Session != nil,
 		LastError:            p.lastError,
 		LastErrorStage:       p.lastStage,
+		RustImportFailure:    importFailure,
 	}
 	if saved.Session != nil {
 		status.Authentication = &localapi.Authentication{Kind: "oidc", Session: saved.Session.Session}
