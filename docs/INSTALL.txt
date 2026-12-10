@@ -1,5 +1,5 @@
-Datum Connect v1.0.0-preview.28: installation with datumctl
-===========================================================
+Datum Connect: installation with datumctl
+=========================================
 
 This archive includes the datumctl plugin, its matching daemon and the
 network helper. Install datumctl separately first. These instructions are
@@ -18,10 +18,12 @@ See section 7.
 
 Quick install on macOS or Linux
 -------------------------------
-Paste this into bash. It detects the operating system and CPU, installs the
-preview binaries in ~/.local/bin, and trusts the datumctl plugin:
+Replace VERSION with the tag of the GitHub release this archive came from,
+then paste this into bash. It detects the operating system and CPU, installs
+the preview binaries in ~/.local/bin, and trusts the datumctl plugin. The
+release page shows the same command with its tag already filled in:
 
-  bash -c 'set -e; v=v1.0.0-preview.28; os=$(uname -s); case "$os" in Darwin|Linux) ;; *) echo "unsupported OS: $os" >&2; exit 1;; esac; arch=$(uname -m); case "$arch" in x86_64|amd64) arch=x86_64;; arm64|aarch64) arch=arm64;; *) echo "unsupported architecture: $arch" >&2; exit 1;; esac; asset="datumctl-connect_${os}_${arch}.tar.gz"; mkdir -p "$HOME/.local/bin"; curl -fsSL "https://github.com/datum-cloud/connect/releases/download/$v/$asset" | tar -xz -C "$HOME/.local/bin" datumctl-connect datum-connectd datum-connect-network-helper; export PATH="$HOME/.local/bin:$PATH"; datumctl plugin trust connect; datumctl connect version'
+  bash -c 'set -e; v=VERSION; os=$(uname -s); case "$os" in Darwin|Linux) ;; *) echo "unsupported OS: $os" >&2; exit 1;; esac; arch=$(uname -m); case "$arch" in x86_64|amd64) arch=x86_64;; arm64|aarch64) arch=arm64;; *) echo "unsupported architecture: $arch" >&2; exit 1;; esac; asset="datumctl-connect_${os}_${arch}.tar.gz"; mkdir -p "$HOME/.local/bin"; curl -fsSL "https://github.com/datum-cloud/connect/releases/download/$v/$asset" | tar -xz -C "$HOME/.local/bin" datumctl-connect datum-connectd datum-connect-network-helper; export PATH="$HOME/.local/bin:$PATH"; datumctl plugin trust connect; datumctl connect version'
 
 Add ~/.local/bin to PATH in your shell startup file if it is not already
 there. Continue with section 3. The detailed manual flow below includes archive
@@ -35,10 +37,11 @@ verification, isolated preview directories, and troubleshooting.
    Linux arm64:   datumctl-connect_Linux_arm64.tar.gz
    Linux amd64:   datumctl-connect_Linux_x86_64.tar.gz
 
-   Example download for an Apple Silicon Mac. Change CONNECT_ARCHIVE for another
+   Example download for an Apple Silicon Mac. Set CONNECT_VERSION to the tag
+   of the release this archive came from and change CONNECT_ARCHIVE for another
    platform. Check each command succeeds before continuing:
 
-     CONNECT_VERSION=v1.0.0-preview.28
+     CONNECT_VERSION=VERSION
      CONNECT_ARCHIVE=datumctl-connect_Darwin_arm64.tar.gz
      CONNECT_RELEASE_URL="https://github.com/datum-cloud/connect/releases/download/$CONNECT_VERSION"
      CONNECT_DOWNLOAD_DIR=$(mktemp -d)
@@ -77,8 +80,8 @@ verification, isolated preview directories, and troubleshooting.
      datumctl connect --version
      datumctl connect up --help
 
-   Expected output: "connect version v1.0.0-preview.28". Check that the trust
-   command identifies the executable inside CONNECT_PREVIEW_DIR.
+   Expected output: "connect version VERSION", where VERSION is the release
+   tag. Check that the trust command identifies the executable inside CONNECT_PREVIEW_DIR.
    The daemon reports its release tag with `datumctl connect version`.
    Keep the binaries from the same archive together.
    The separate plugin registry keeps this preview's trust record isolated from
@@ -91,7 +94,7 @@ verification, isolated preview directories, and troubleshooting.
    To keep using this preview in new terminals, repeat these exports or add them
    to your shell startup file (~/.zshrc on macOS or ~/.bashrc on Linux):
 
-     export CONNECT_PREVIEW_DIR="$HOME/.local/share/datum-connect/previews/v1.0.0-preview.28"
+     export CONNECT_PREVIEW_DIR="$HOME/.local/share/datum-connect/previews/VERSION"
      export PATH="$CONNECT_PREVIEW_DIR:$PATH"
      export DATUMCTL_PLUGINS_DIR="$CONNECT_PREVIEW_DIR/plugin-registry"
 
