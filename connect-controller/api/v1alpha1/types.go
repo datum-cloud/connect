@@ -317,6 +317,14 @@ type ConnectNetworkBindingSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="connector reference is immutable"
 	// +kubebuilder:validation:Required
 	ConnectorRef string `json:"connectorRef"`
+	// PreferredLocation is the Location the device would like to be served
+	// from. It is a hint, honoured only while the gateway has a ready
+	// placement there; empty means the controller chooses. It may change at
+	// any time, which moves the binding once the new Location is ready.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +optional
+	PreferredLocation string `json:"preferredLocation,omitempty"`
 }
 
 type ConnectNetworkBindingStatus struct {
@@ -334,6 +342,9 @@ type ConnectNetworkBindingStatus struct {
 	// Ready. It carries no credential: the client signs its own token with
 	// its Connector key.
 	Transport *ConnectTransportSummary `json:"transport,omitempty"`
+	// Location is the Location of the selected placement, so clients need not
+	// parse the placement name. Demand mode sets it with selectedPlacementRef.
+	Location string `json:"location,omitempty"`
 }
 
 // ConnectTransportSummary mirrors the credential broker descriptor's
