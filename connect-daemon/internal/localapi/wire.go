@@ -15,8 +15,9 @@ type wireError struct {
 	Error string  `json:"error"`
 }
 
-// wireStatus is ProjectStatus in api.rs. Services and dials are always empty:
-// this daemon publishes no services and opens no dials.
+// wireStatus is a project's status, in the form the Rust daemon gave it.
+// Services and dials are always empty: this daemon publishes no services and
+// opens no dials.
 type wireStatus struct {
 	Networking           wireNetworking  `json:"networking"`
 	Transport            json.RawMessage `json:"transport"`
@@ -80,7 +81,7 @@ type wireNetwork struct {
 }
 
 // wireSite is the site routing part of a network's status: the Rust
-// daemon's fields of galactic_masque.rs, and site_counters, which it lacks.
+// daemon's fields, and site_counters, which it lacked.
 type wireSite struct {
 	ForwardedNetworks       []string     `json:"forwarded_networks"`
 	ForwarderPacketsDropped uint64       `json:"forwarder_packets_dropped"`
@@ -91,8 +92,8 @@ type wireSite struct {
 	SitePacketsDropped      uint64       `json:"site_packets_dropped"`
 }
 
-// wirePlan is the managed setup plan of managed_network_setup in runtime.rs,
-// with the approval_action and approval_changes api.rs adds to it.
+// wirePlan is a network's managed setup plan, in the form the Rust daemon
+// gave it, with approval_action and approval_changes.
 type wirePlan struct {
 	ApprovalAction  string             `json:"approval_action"`
 	ApprovalChanges []string           `json:"approval_changes"`
@@ -117,7 +118,8 @@ type wireBinding struct {
 	Routes          []netip.Prefix `json:"routes"`
 }
 
-// wireHelperConfig is helper::Config in connect-lib/ip-adapter.
+// wireHelperConfig is the helper configuration of a setup plan, in the form
+// the Rust network helper took it.
 type wireHelperConfig struct {
 	AllowedUID    uint32              `json:"allowed_uid"`
 	Approvals     []InterfaceApproval `json:"approvals"`

@@ -12,8 +12,8 @@ The plugin and daemon run on each user device. The controller runs once in the
 Milo management cluster. Project resources live in the project control plane,
 and the platform Connect Gateway service attaches approved sessions to project
 VPCs. Gateway capacity can be shared across tenants or dedicated to one tenant.
-Dotted arrows are optional relay-assisted paths. The controller and project API
-never carry application bytes or IP packets.
+The controller and project API never carry application bytes or IP packets.
+Connect runs on macOS and Linux devices; Connect does not support Windows yet.
 
 ## Process Inventory
 
@@ -21,13 +21,10 @@ never carry application bytes or IP packets.
 | --- | --- | --- | --- |
 | `datumctl` | User shell or automation host | One CLI invocation | Selects login and project context, then launches the plugin |
 | `datumctl-connect` | Same user host as `datumctl` | One plugin invocation | Stateless UX, installation workflow, and loopback daemon client |
-| `datum-connectd` | User device | Persistent background service | Owns cloud authorization, Connector keys, durable intent, listeners, transports, and sessions |
-| `datum-connect-network-helper` | macOS or Linux user device | Persistent root service when CONNECT-IP is enabled | Owns only approved adapters, routes, and packet IPC; has no cloud credentials or Connector key |
-| Windows `datum-connectd` | Windows device | Persistent LocalSystem service | Owns daemon responsibilities and Wintun because Windows does not use the Unix helper model |
+| `datum-connectd` | macOS or Linux user device | Persistent user service | Owns cloud authorization, Connector keys, durable intent, and CONNECT-IP tunnels |
+| `datum-connect-network-helper` | macOS or Linux user device | Persistent root service, one per user, installed on the first join | Owns only approved interfaces, routes, packet filters and split DNS; has no cloud credentials or Connector key |
 | `connect-controller` | Milo management cluster | Persistent Kubernetes Deployment with leader election | Discovers projects and reconciles Connect resources, gateway assignments, and grants |
 | Connect Gateway service | Platform gateway data plane | Platform managed; shared by default or dedicated on request | Authenticates CONNECT-IP clients and forwards approved packets through an isolated project-network attachment |
-| iroh relay | Operator-managed relay infrastructure | Persistent shared service | Assists QUIC reachability; does not authorize a Connector or inspect Connect control-plane intent |
-| MASQUE-capable ingress edge | Deployment-specific ingress infrastructure | Persistent when public ingress is offered | Reaches explicitly public services as an approved gateway identity; not deployed by `connect-controller` |
 
 ## User Device
 
@@ -39,23 +36,18 @@ the result. A per-user launchd or systemd service keeps
 defaults to `127.0.0.1:47780` and requires a daemon bearer token for all project
 operations.
 
-Ordinary `serve` and `dial` need no elevated process. When CONNECT-IP is enabled,
-the separately installed root helper owns native interfaces and exact routes.
-The user daemon retains the Datum session and Connector private keys. The two
-processes communicate over authenticated local IPC and exchange framed packets,
-not arbitrary privileged commands.
+The separately installed root helper owns native interfaces and exact routes.
+The user daemon retains the Datum session and Connector private keys. The
+helper passes each interface's descriptor to the daemon over a protected local
+socket and accepts no arbitrary privileged commands.
 
-An explicitly configured system daemon is also possible, but it must use a
-credential file rather than a user's interactive OIDC session. Do not run user
-and system daemons on the same API port.
+The daemon always runs as a user, also with a credentials file. A system
+daemon an earlier release installed is not upgraded.
 
 ### Windows
 
-Windows runs the daemon as a native Service Control Manager service, normally
-under LocalSystem, with protected service state and credential-file
-authentication. The daemon loads the pinned Wintun driver and owns the adapter
-in-process. Interactive host-session OIDC and the Unix helper topology do not
-apply.
+Connect does not support Windows yet. The plugin builds for Windows and
+refuses every command that needs the daemon.
 
 ## Management Plane
 
@@ -79,12 +71,10 @@ controller watches these remote APIs and reconciles:
 - service advertisements;
 - logical gateway intent, assignment, and grants;
 - Connector-to-gateway bindings and their derived addresses and routes;
-- gateway endpoint and applied-configuration status;
-- optional NSO HTTPProxy resources created by the device daemon for public
-  ingress.
+- gateway endpoint and applied-configuration status.
 
-This API traffic is control-plane traffic only. Private service connections and
-CONNECT-IP packets do not traverse the project API server.
+This API traffic is control-plane traffic only. CONNECT-IP packets do not
+traverse the project API server.
 
 ## Gateway and VPC Data Plane
 
@@ -106,51 +96,14 @@ privileges.
 Gateway metrics are operator-only and are not exposed on the project VPC
 interface.
 
-## Relay Infrastructure
-
-Direct peer and gateway QUIC paths are preferred when reachable. An iroh relay
-provides rendezvous and relay-assisted reachability when the endpoints cannot
-connect directly. Relay processes run outside the user device, project control
-plane, and Connect controller deployment.
-
-The daemon selects Datum staging relays for the pinned staging API environment,
-uses iroh presets elsewhere, or accepts an explicit override. The relay can
-carry encrypted transport packets but is not an authorization source; endpoint
-keys and Connect policy still decide admission.
-
-## Optional Public Ingress
-
-Public `serve` creates both a Connect ConnectorAdvertisement and an NSO
-HTTPProxy. The HTTPProxy is consumed by separately deployed ingress
-infrastructure. That edge must be registered as an approved Connector identity
-in the ConnectorClass and use the compatible transport profile to reach the
-serving daemon.
-
-The reusable standards-facing MASQUE edge implementation in this repository is
-not the same logical service as the Connect Gateway data plane. Production
-placement and operation of the public edge remain platform deployment concerns.
-
 ## Common Deployment Paths
-
-### Private Service
-
-```text
-client application
-  -> client device daemon
-  -> direct or relay-assisted HTTP/3
-  -> serving device daemon
-  -> local application
-```
-
-Only the two device daemons and an optional relay are in the byte path. The
-controller and project API are used for identity, discovery, and policy refresh.
 
 ### Managed VPC Attachment
 
 ```text
 host packet
-  -> local adapter and device daemon
-  -> direct or relay-assisted CONNECT-IP
+  -> local interface and device daemon
+  -> CONNECT-IP over HTTP/3 or HTTP/2
   -> Connect Gateway service
   -> isolated project-network attachment
   -> VPC destination

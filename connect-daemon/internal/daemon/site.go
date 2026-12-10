@@ -18,8 +18,7 @@ import (
 
 const (
 	// siteInterval is how often an attached site router re-reads the
-	// project's advertisements: ADVERTISED_NETWORKS_INTERVAL of the Rust
-	// daemon (connect-lib/daemon/src/runtime.rs).
+	// project's advertisements, as often as the Rust daemon did.
 	siteInterval = 30 * time.Second
 	// siteFailures is how many reads in a row may fail before the router
 	// stops forwarding: ADVERTISED_NETWORKS_FAILURES of the Rust daemon.

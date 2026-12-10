@@ -7,8 +7,8 @@
 // Watch re-reads it and reports when the Plan changes or is withdrawn.
 //
 // A Resolver only reads. A Writer creates this device's Connector and its
-// bindings, and deletes a binding on leave, the way the Rust daemon does for
-// a managed gateway. Neither creates a gateway, allocates an address or asks
+// bindings, and deletes a binding when a leave asks it to remove the
+// binding. Neither creates a gateway, allocates an address or asks
 // the credential broker for a credential: the control plane assigns
 // addresses, and the device signs its own key token.
 package binding

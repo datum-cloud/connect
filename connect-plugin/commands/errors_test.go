@@ -46,27 +46,18 @@ func TestFriendlyTransportError(t *testing.T) {
 	}
 }
 
-func TestServiceConflictKeepsRecoveryWithoutDiagnosticsHint(t *testing.T) {
+func TestGatewayConflictKeepsRecoveryWithoutDiagnosticsHint(t *testing.T) {
 	for _, verbose := range []bool{false, true} {
 		cmd := &cobra.Command{}
 		var stderr bytes.Buffer
 		cmd.SetErr(&stderr)
-		message := "Cannot share datum.net:443: TCP port 443 is already shared as google.com:443.\nNothing changed.\n\nTo replace the existing share, stop it first:\n  datumctl connect unserve google.com:443 --project datum-cloud\nThen run your serve command again."
-		err := friendlyError(cmd, &options{verbose: verbose}, "datum-cloud", &connectapi.HTTPError{StatusCode: 409, Code: "service_conflict", Message: message, RequestID: "req-conflict"})
+		message := "Network lab already uses gateway gateway-a.\nNothing changed.\n\nTo choose another gateway, leave the network first:\n  datumctl connect leave lab --project demo"
+		err := friendlyError(cmd, &options{verbose: verbose}, "demo", &connectapi.HTTPError{StatusCode: 409, Code: "gateway_conflict", Message: message, RequestID: "req-conflict"})
 		if err.Error() != message {
 			t.Fatalf("unexpected conflict output: %v", err)
 		}
 		if strings.Contains(stderr.String(), "req-conflict") != verbose {
 			t.Fatalf("verbose correlation = %q", stderr.String())
-		}
-	}
-}
-
-func TestNetworkApprovalErrorDoesNotBlameTheLocalToken(t *testing.T) {
-	for _, code := range []string{"local_ip_approval_required", "local_ip_grant_mismatch", "local_ip_gateway_approval_required", "local_ip_gateway_setup_failed", "local_ip_handshake_failed", "local_ip_datagrams_unsupported", "local_ip_datagram_mtu_insufficient"} {
-		err := friendlyError(&cobra.Command{}, &options{}, "p", &connectapi.HTTPError{StatusCode: 403, Code: code, Message: "Ask the gateway operator to correct the approved routes"})
-		if !strings.Contains(err.Error(), "gateway operator") || strings.Contains(err.Error(), "local daemon token") {
-			t.Fatal(err)
 		}
 	}
 }
@@ -79,11 +70,14 @@ func TestMissingTokenErrorKeepsNotExistIdentity(t *testing.T) {
 }
 
 func TestInvalidOutputFailsBeforeAuthenticationOrRequest(t *testing.T) {
+	previous := platform
+	platform = "linux"
+	t.Cleanup(func() { platform = previous })
 	root := &cobra.Command{Use: "connect", SilenceUsage: true, SilenceErrors: true}
 	root.PersistentFlags().String("output", "table", "")
 	root.PersistentFlags().String("project", "p", "")
 	Add(root)
-	root.SetArgs([]string{"serve", "localhost:800", "--output", "typo"})
+	root.SetArgs([]string{"status", "--output", "typo"})
 	err := root.Execute()
 	if err == nil || !strings.Contains(err.Error(), "unsupported output format") {
 		t.Fatalf("error = %v", err)

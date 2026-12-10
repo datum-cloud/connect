@@ -26,7 +26,7 @@ preview_repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 preview_os=$(uname -s)
 case "$preview_os" in
   Darwin|Linux) ;;
-  *) echo "This local packager supports native macOS/Linux only; use release CI for Windows." >&2; exit 2 ;;
+  *) echo "This local packager supports native macOS and Linux only; Connect does not support Windows yet." >&2; exit 2 ;;
 esac
 preview_arch=$(go env GOHOSTARCH)
 case "$preview_arch" in

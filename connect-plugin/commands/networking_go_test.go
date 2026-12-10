@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"go.datum.net/datumctl-plugins/connect/internal/daemonservice"
 	"gopkg.in/yaml.v3"
 )
 
@@ -48,7 +47,6 @@ type goJoinRun struct {
 	stderr     string
 	err        error
 	goCalls    int
-	rustCalls  int
 	document   []byte
 	uid        uint32
 	manualArgs []any
@@ -66,16 +64,12 @@ func runGoJoin(t *testing.T, guided bool, plan string, manual string) goJoinRun 
 func runGoJoinWith(t *testing.T, guided bool, plan string, manual string, setupErr error) goJoinRun {
 	t.Helper()
 	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
-	previousGuided, previousRust, previousGo, previousManual := guidedSetupEnabled, ensureNetworking, ensureGoNetworking, goHelperManualCommand
+	previousGuided, previousGo, previousManual := guidedSetupEnabled, ensureGoNetworking, goHelperManualCommand
 	t.Cleanup(func() {
-		guidedSetupEnabled, ensureNetworking, ensureGoNetworking, goHelperManualCommand = previousGuided, previousRust, previousGo, previousManual
+		guidedSetupEnabled, ensureGoNetworking, goHelperManualCommand = previousGuided, previousGo, previousManual
 	})
 	var run goJoinRun
 	guidedSetupEnabled = func(*cobra.Command, *options) bool { return guided }
-	ensureNetworking = func(*cobra.Command, string, string, daemonservice.HelperApprovals, bool, bool) error {
-		run.rustCalls++
-		return nil
-	}
 	ensureGoNetworking = func(_ *cobra.Command, _, _ string, uid uint32, document []byte, upgrade, replace bool) error {
 		run.goCalls++
 		run.uid, run.document = uid, document
@@ -115,7 +109,7 @@ func runGoJoinWith(t *testing.T, guided bool, plan string, manual string, setupE
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(&stderr)
 	cmd.SetIn(strings.NewReader("y\n"))
-	cmd.SetArgs([]string{"vpc", "--wait-timeout", "0"})
+	cmd.SetArgs([]string{"vpc"})
 	run.err = cmd.Execute()
 	run.stderr = stderr.String()
 	return run
@@ -138,8 +132,8 @@ func TestGoDaemonFirstJoinApprovesThePolicyOnce(t *testing.T) {
 	if run.err != nil {
 		t.Fatalf("join: %v\n%s", run.err, run.stderr)
 	}
-	if run.goCalls != 1 || run.rustCalls != 0 {
-		t.Fatalf("Go helper setups %d, Rust helper setups %d", run.goCalls, run.rustCalls)
+	if run.goCalls != 1 {
+		t.Fatalf("helper setups %d", run.goCalls)
 	}
 	// What goes to the helper is the daemon's document, byte for byte.
 	if string(run.document) != document || run.uid != uint32(uid) {
@@ -219,8 +213,8 @@ func TestGoDaemonPlanRefusalsElevateNothing(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			run := runGoJoin(t, true, plan, "")
-			if run.err == nil || run.goCalls != 0 || run.rustCalls != 0 {
-				t.Fatalf("err=%v go=%d rust=%d", run.err, run.goCalls, run.rustCalls)
+			if run.err == nil || run.goCalls != 0 {
+				t.Fatalf("err=%v setups=%d", run.err, run.goCalls)
 			}
 			if !strings.Contains(strings.ToLower(run.err.Error()), "nothing was elevated") {
 				t.Errorf("error does not say nothing was elevated: %v", run.err)
@@ -234,8 +228,8 @@ func TestGoDaemonScriptedJoinPrintsTheCommand(t *testing.T) {
 	document := goPolicyDocument(uid)
 	command := "sudo /usr/libexec/datum-connect/1000/connect-network-helper-abc approve -uid 1000 <<'EOF'\n" + document + "\nEOF"
 	run := runGoJoin(t, false, goPlan(uid, "add", document), command)
-	if run.err == nil || run.goCalls != 0 || run.rustCalls != 0 {
-		t.Fatalf("err=%v go=%d rust=%d", run.err, run.goCalls, run.rustCalls)
+	if run.err == nil || run.goCalls != 0 {
+		t.Fatalf("err=%v setups=%d", run.err, run.goCalls)
 	}
 	if !strings.Contains(run.err.Error(), command) || !strings.Contains(run.err.Error(), "nothing was changed") {
 		t.Errorf("error does not carry the command:\n%v", run.err)
@@ -295,7 +289,7 @@ func TestJoinSendsTheChosenGateway(t *testing.T) {
 		cmd.Flags().String("output", "json", "")
 		cmd.SetOut(io.Discard)
 		cmd.SetErr(io.Discard)
-		cmd.SetArgs(append([]string{"vpc", "--wait-timeout", "0"}, args...))
+		cmd.SetArgs(append([]string{"vpc"}, args...))
 		return cmd.Execute()
 	}
 	err := run()
@@ -496,8 +490,8 @@ func TestGoDaemonRejoinOfABlockedNetworkRunsTheSetup(t *testing.T) {
 	} {
 		t.Run(tt.why, func(t *testing.T) {
 			run := runGoJoin(t, true, goPlan(uid, tt.action, document), "")
-			if run.err != nil || run.goCalls != 1 || run.rustCalls != 0 {
-				t.Fatalf("join: %v, Go setups %d, Rust setups %d\n%s", run.err, run.goCalls, run.rustCalls, run.stderr)
+			if run.err != nil || run.goCalls != 1 {
+				t.Fatalf("join: %v, setups %d\n%s", run.err, run.goCalls, run.stderr)
 			}
 			if run.upgrade != tt.upgrade || run.replace != tt.replace {
 				t.Errorf("setup asked upgrade=%v replace=%v, want %v %v", run.upgrade, run.replace, tt.upgrade, tt.replace)
@@ -510,10 +504,10 @@ func TestGoDaemonRejoinOfABlockedNetworkRunsTheSetup(t *testing.T) {
 // says on macOS that the host's resolver is not set up, and only there.
 func TestGoDaemonApprovalSaysMacOSHasNoHostDNS(t *testing.T) {
 	uid := goTestUID(t)
-	previous := hostOS
-	t.Cleanup(func() { hostOS = previous })
+	previous := platform
+	t.Cleanup(func() { platform = previous })
 	for _, goos := range []string{"darwin", "linux"} {
-		hostOS = goos
+		platform = goos
 		run := runGoJoin(t, true, goPlan(uid, "install", goPolicyDocument(uid)), "")
 		if run.err != nil {
 			t.Fatalf("join: %v", run.err)

@@ -1,9 +1,9 @@
 # CONNECT-IP Data Plane
 
-CONNECT-IP carries an approved IPv4 or IPv6 overlay across an authenticated
-HTTP/3 session. The client daemon bridges packets between a native adapter and
-QUIC DATAGRAM frames. A peer daemon or managed gateway validates the session and
-forwards only traffic allowed by its grant.
+CONNECT-IP carries an approved overlay across an authenticated HTTP session.
+The client daemon bridges packets between a native interface and the
+CONNECT-IP tunnel. The managed gateway validates the session and forwards only
+traffic allowed by its grant.
 
 ## Packet Path
 
@@ -11,97 +11,77 @@ forwards only traffic allowed by its grant.
 flowchart LR
     app[Host application]
     route[Approved host route]
-    adapter[TUN, utun, or Wintun]
+    adapter[TUN or utun]
     daemon[Connect daemon]
-    quic[HTTP/3 QUIC DATAGRAM]
-    gateway[Peer or gateway policy]
+    tunnel[CONNECT-IP over HTTP/3 or HTTP/2]
+    gateway[Gateway policy]
     tun[Gateway TUN]
     nat[Forwarding and optional NAT]
-    dst[VPC or peer destination]
+    dst[VPC destination]
 
-    app --> route --> adapter --> daemon --> quic --> gateway --> tun --> nat --> dst
-    dst --> nat --> tun --> gateway --> quic --> daemon --> adapter --> app
+    app --> route --> adapter --> daemon --> tunnel --> gateway --> tun --> nat --> dst
+    dst --> nat --> tun --> gateway --> tunnel --> daemon --> adapter --> app
 ```
 
-The daemon and gateway exchange complete IP packets. There is no reliable
-stream fallback, silent fragmentation, or automatic MTU reduction.
+The daemon and gateway exchange complete IP packets. The daemon opens the
+tunnel over HTTP/3 and falls back to HTTP/2 when HTTP/3 does not connect.
 
-## Attachment Modes
+## Attachment Configuration
 
-| Mode | Configuration source | Lifetime |
-| --- | --- | --- |
-| Managed gateway | `ConnectNetworkBinding` status plus helper approval | Desired state persists and reconciles |
-| Direct peer | Symmetric saved peer binding and explicit traffic rules | Session is ephemeral |
-| Static gateway | Protected `--local-ip-config` file | Session is ephemeral |
-
-Each attachment uses one overlay family. IPv4 assignments are `/32`; IPv6
-assignments are `/128`; all routes for that attachment use the same family. The
-underlay may use either family independently. Dual-stack attachments, IPv6
-extension headers, and fragments are not supported.
+Each joined network has one attachment, configured from the
+`ConnectNetworkBinding` status and the network helper's approval. Its desired
+state persists, and the daemon attaches it again after a restart. The gateway
+assigns the address, routes and MTU; the gateway must advertise only routes the
+binding lists, or the whole network is refused and nothing is applied.
 
 ## Admission and Policy
 
-Transport identity is the iroh endpoint key. Before creating a native adapter,
-the client verifies that the authenticated server grant matches the expected
-address, routes, and MTU. The gateway admits only Connector keys present in its
-current grant configuration.
+The daemon signs a key token with the Connector's device key for every
+connection attempt. The gateway admits only Connector keys present in its
+current grant configuration. A gateway keeps one session per Connector, so two
+networks of one device that resolve to the same gateway authority cannot both
+be attached.
 
-Direct-peer bindings add explicit inbound and outbound TCP ports, UDP ports, or
-ICMP echo rules. Membership alone grants no traffic. Subnet routing requires a
-client route, matching router advertisement, and approved destination ports.
-The client retains one approved source address, preventing arbitrary site-to-
-site source spoofing. This describes direct peer attachments. A Connector of a
-managed VPC sends from its whole assigned /96 when it forwards for hosts
-behind it.
+On the device, the helper's packet filter admits only IPv6 from the applied
+routes to the assigned address. A Connector of a managed VPC that forwards for
+hosts behind it, as a site router, sends from its whole assigned /96.
 
-## MTU and Datagrams
+## MTU
 
-The approved MTU is between 1280 and 1500 bytes. Before adapter creation, the
-transport checks that the current QUIC path can carry a complete IP packet plus
-CONNECT-IP datagram framing. `effective_datagram_ip_capacity` reports the
-observed packet capacity.
+The approved MTU is between 1280 and 1500 bytes, within the bounds of the
+helper's approval or policy.
 
-If capacity shrinks during a session, outgoing forwarding pauses for up to
-three seconds while iroh probes alternate paths. Packets during the pause are
-dropped and counted. If capacity remains below the approved MTU, the session
-fails closed and the owned interface and routes are removed.
+## Native Interfaces
 
-## Native Adapters
-
-| Platform | Adapter | Ownership rule |
+| Platform | Interface | Ownership rule |
 | --- | --- | --- |
-| Linux | Nonpersistent TUN | Requires `/dev/net/tun` and `CAP_NET_ADMIN` |
-| macOS | Kernel-assigned utun | Label is requested; kernel chooses `utunN` |
-| Windows | Exclusive Wintun | Requires pinned official DLL and Administrator or LocalSystem |
+| Linux | TUN, named `dc` and ten hex digits | Created by the root helper; carries the helper's mark |
+| macOS | utun | Created by the root helper; unit chosen from the interface name |
 
-Connect refuses to adopt an existing interface or replace an existing exact
-route. Cancellation removes only state created by the current attachment. It
-never modifies the default route, global forwarding, or firewall settings.
+The helper refuses to adopt an interface it did not create. Leaving a network
+removes only state its attachment created. Connect never modifies the default
+route.
 
 ## Recovery and Cleanup
 
-`leave`, `down`, lost authorization, terminal session failure, and daemon
-shutdown cancel the attachment and close the adapter. Managed desired state is
-retained across an unexpected daemon restart and reconciled later; the live
-interface and session themselves never survive process exit. Direct and static
-attachments must be joined again explicitly.
-
-Rejected packets increment policy-drop counters without terminating an
-otherwise healthy session. Transport protocol errors, an unusable MTU, or loss
-of authorization close the session and remove local networking.
+`leave`, `down`, lost authorization, a withdrawn binding, and daemon shutdown
+close the attachment and its interface. Managed desired state is kept across
+an unexpected daemon restart and the network attaches again; the live
+interface and session themselves never survive process exit. Failed attempts
+retry with backoff from 1 second to 1 minute.
 
 ## Diagnostics
 
-Client and gateway logs share a `session_id`. Ten-second `connect_ip_health`
-snapshots expose packet and byte totals, datagrams, policy drops, last-packet
-times, and transport errors. Compare the path in order:
+`datumctl connect status` shows each network's state, its last error and the
+stage it failed in, and packet counters. `datumctl connect doctor` checks the
+network helper. Compare the path in order:
 
-1. local adapter to client transport;
-2. client datagrams to gateway receipt;
+1. local interface to the daemon's tunnel;
+2. the tunnel to gateway receipt;
 3. gateway policy and TUN injection;
 4. gateway forwarding or NAT;
 5. VPC route, firewall, and destination response;
-6. gateway return and client adapter delivery.
+6. gateway return and the device's interface.
 
 The counters locate the failing segment; they cannot identify a specific VPC
 firewall or workload rule.
@@ -111,4 +91,4 @@ firewall or workload rule.
 - [Managed VPC Attachment](./managed-vpc-attachment.md)
 - [Network Helper Architecture](../components/network-helper-architecture.md)
 - [Observability](./observability.md)
-- [CONNECT-IP daemon guide](../../connect-lib/daemon/README.md)
+- [Daemon guide](../../connect-daemon/README.md)

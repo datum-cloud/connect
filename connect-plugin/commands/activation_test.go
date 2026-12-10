@@ -15,14 +15,14 @@ import (
 )
 
 func TestConnectServiceGateRequired(t *testing.T) {
-	for _, name := range []string{"up", "serve", "dial", "join", "ping"} {
+	for _, name := range []string{"up", "join"} {
 		t.Run(name, func(t *testing.T) {
 			if !connectServiceGateRequired(&cobra.Command{Use: name}) {
 				t.Fatalf("%s should require Connect service access", name)
 			}
 		})
 	}
-	for _, name := range []string{"status", "down", "unserve", "hangup", "leave", "health", "doctor", "daemon", "install"} {
+	for _, name := range []string{"status", "down", "leave", "health", "doctor", "daemon", "install", "version"} {
 		t.Run(name, func(t *testing.T) {
 			if connectServiceGateRequired(&cobra.Command{Use: name}) {
 				t.Fatalf("%s should remain available without Connect service access", name)

@@ -1,8 +1,8 @@
 # connect-daemon
 
 `connectd` is the Datum Connect daemon written in Go on the
-[connect-go](https://github.com/datum-cloud/connect-go) SDK. It is the
-replacement for the Rust daemon in `connect-lib`. Today it covers one path:
+[connect-go](https://github.com/datum-cloud/connect-go) SDK. It replaces the
+Rust daemon of earlier releases. Today it covers one path:
 joining project networks through managed gateways on Linux and macOS, and
 on Linux optionally as a site router for the LAN behind the machine.
 
@@ -47,8 +47,9 @@ Connector's addresses.
 
 Release archives for Linux and macOS, on amd64 and arm64, hold three
 programs: the `datumctl connect` plugin, this daemon as `datum-connectd`, and
-the helper as `datum-connect-network-helper`. Windows archives still carry
-the Rust daemon.
+the helper as `datum-connect-network-helper`. Connect does not support
+Windows yet: Windows archives hold only the plugin, and it refuses every
+command that needs the daemon.
 
 1. Install the plugin as `docs/INSTALL.txt` describes, and sign in with
    `datumctl login`.
@@ -213,8 +214,9 @@ go build -o connectd ./cmd/connectd
 go build -o connect-network-helper ./cmd/connect-network-helper
 ```
 
-The helper runs on Linux and macOS. `connectd` builds on Windows as well,
-but there is no helper for it to use there. See [macOS](#macos) for what
+The helper runs on Linux and macOS. `connectd` compiles for Windows as
+well, but there is no helper for it to use there, and releases do not ship
+it. See [macOS](#macos) for what
 differs on a Mac.
 
 ## Run both by hand
@@ -964,9 +966,12 @@ version.
   tokens and the audit log. The API answers these with `not_supported`, and
   the upgrade from the Rust daemon skips them.
 - A system service. The daemon runs as a user even with a credentials
-  file, so a Rust system service (`daemon install --system`) does not move
-  to it.
-- Windows. Windows releases keep the Rust daemon.
+  file, so a system service an earlier release installed for the Rust
+  daemon does not move to it. Remove that service with
+  `sudo datumctl connect daemon uninstall --system`.
+- Windows. Connect does not support Windows yet. A Windows service an
+  earlier release installed is not upgraded; the plugin's message on
+  Windows says how to remove it.
 - Site routing and host split DNS on macOS.
 - Direct peer tunnels over iroh.
 - Reacting to the host changing networks. A tunnel on a dead path is found

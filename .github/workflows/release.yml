@@ -9,47 +9,9 @@ permissions:
   contents: write
 
 jobs:
-  # The Rust daemon ships for Windows only, until the Windows daemon is
-  # decided. macOS and Linux ship the Go daemon, which goreleaser builds.
-  # Removing the Rust daemon means deleting this job, the staging step that
-  # copies its output and the "Rust (Windows)" files in .goreleaser.yaml.
-  rust-windows:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-            name: windows-amd64
-          - target: aarch64-pc-windows-msvc
-            os: windows-latest
-            name: windows-arm64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.98.0
-        with:
-          targets: ${{ matrix.target }}
-      - name: Build the Rust daemon
-        env:
-          DATUM_CONNECT_RELEASE_VERSION: ${{ github.ref_name }}
-        run: cargo build --locked --release -p datum-connect-daemon --target ${{ matrix.target }}
-        working-directory: connect-lib
-      - name: Stage the daemon under its platform directory
-        run: |
-          mkdir -p dist/rust/${{ matrix.name }}
-          cp connect-lib/target/${{ matrix.target }}/release/datum-connectd.exe dist/rust/${{ matrix.name }}/datum-connectd.exe
-        shell: bash
-      - name: Upload the Rust daemon
-        uses: actions/upload-artifact@v4
-        with:
-          name: rust-${{ matrix.name }}
-          path: dist/rust
-
+  # goreleaser builds and publishes everything: the plugin for every
+  # platform, and the Go daemon and network helper for macOS and Linux.
   goreleaser:
-    needs: rust-windows
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -72,19 +34,6 @@ jobs:
       - name: Verify the Go daemon before publishing
         run: go test ./...
         working-directory: connect-daemon
-      - name: Download the Rust Windows daemons
-        uses: actions/download-artifact@v4
-        with:
-          pattern: rust-windows-*
-          # Relative to the workspace, not the job's working directory:
-          # goreleaser reads ../dist/rust from connect-plugin.
-          path: dist/rust
-          merge-multiple: true
-      - name: Check the staged Rust Windows daemons
-        run: |
-          for arch in amd64 arm64; do
-            test -s "../dist/rust/windows-$arch/datum-connectd.exe"
-          done
       - name: Install Syft CLI
         # The action runs the installer of the pinned Syft release, which
         # checks the download against the release's checksums, and puts
@@ -92,10 +41,6 @@ jobs:
         uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           syft-version: v1.57.2
-      - name: Stage pinned official signed Windows drivers and licenses
-        run: |
-          python3 ../scripts/stage-wintun.py --arch amd64 --destination ../dist/wintun-amd64
-          python3 ../scripts/stage-wintun.py --arch arm64 --destination ../dist/wintun-arm64
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
         with:

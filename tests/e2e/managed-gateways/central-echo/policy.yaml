@@ -1,9 +1,0 @@
-apiVersion: connect.datumapis.com/v1alpha1
-kind: ConnectConnectionPolicy
-metadata: {name: edge-unattended-echo, namespace: default}
-spec:
-  networkRefs: [{name: default}]
-  gatewayRef: {name: edge-unattended-canary}
-  connectorSelector:
-    matchLabels: {policy.connect.datum.net/acceptance-fixture: edge-unattended-echo}
-  access: {permission: Network}

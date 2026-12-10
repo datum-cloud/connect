@@ -19,10 +19,9 @@ import (
 
 // InterfaceName returns the TUN interface of a project network: "dc" and
 // the first 10 hex digits of the SHA-256 of the project ID, a zero byte and
-// the network name. It is the Rust daemon's derivation
-// (connect-lib/daemon/src/runtime.rs), so the name, and with it the helper's
-// approval, is the same for a network on every start and under either
-// daemon.
+// the network name. It is the Rust daemon's derivation, so the name, and
+// with it the helper's approval, is the same for a network on every start
+// and across the upgrade from the Rust daemon.
 func InterfaceName(project, network string) string {
 	sum := sha256.Sum256([]byte(project + "\x00" + network))
 	return "dc" + hex.EncodeToString(sum[:5])
@@ -136,9 +135,8 @@ func lookupApproval(status helper.Status, iface string) (helper.Approval, bool) 
 	return helper.Approval{}, false
 }
 
-// peerSentinel is the address the Rust daemon shows as an attachment's
-// gateway side (helper_peer_address in connect-lib/daemon/src/
-// galactic_masque.rs): the first fcXX::1 or fdXX::1 outside the assigned
+// peerSentinel is the address the Rust daemon showed as an attachment's
+// gateway side: the first fcXX::1 or fdXX::1 outside the assigned
 // prefix and every route. The Go helper configures no peer address; the
 // value only fills the field the plugin displays.
 func peerSentinel(plan binding.Plan) netip.Prefix {
@@ -447,11 +445,11 @@ func upError(project, connector string, enrolled bool, err error) error {
 }
 
 // controlError turns a failure to create or delete the device's objects into
-// the API error the plugin shows. The status codes are the Rust daemon's
-// (cloud_error in connect-lib/daemon/src/runtime.rs): 403 quota_exceeded for
-// a quota denial, 404 network_not_found for a missing Network, 409 for an
-// object that is not this device's, 501 for a project that cannot serve the
-// request as it is set up, and 502 for any other refusal or failure. Unlike
+// the API error the plugin shows. The status codes are the Rust daemon's:
+// 403 quota_exceeded for a quota denial, 404 network_not_found for a missing
+// Network, 409 for an object that is not this device's, 501 for a project
+// that cannot serve the request as it is set up, and 502 for any other
+// refusal or failure. Unlike
 // the Rust daemon's 501, a network that several managed gateways could serve
 // is 409 gateway_required, and a chosen gateway that cannot serve it 400
 // gateway_not_found: the user can resolve both with --gateway.

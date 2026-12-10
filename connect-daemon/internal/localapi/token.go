@@ -100,8 +100,8 @@ func parseToken(token string) (setupToken, error) {
 	return setupToken{id: sha256.Sum256([]byte(id)), secret: sha256.Sum256([]byte(secret))}, nil
 }
 
-// authenticate checks the request's bearer token. The messages are those of
-// auth.rs. Both halves are compared in constant time.
+// authenticate checks the request's bearer token. The messages are those
+// the Rust daemon gave. Both halves are compared in constant time.
 func (t setupToken) authenticate(r *http.Request) error {
 	raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok {

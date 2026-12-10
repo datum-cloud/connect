@@ -9,7 +9,7 @@ import (
 
 func requireSystemPrivileges() error {
 	if os.Geteuid() != 0 {
-		return fmt.Errorf("installing a system daemon requires administrator privileges; rerun this command with sudo, or omit --system for an unprivileged user service")
+		return fmt.Errorf("managing the networking helper requires administrator privileges; rerun this command with sudo")
 	}
 	return nil
 }

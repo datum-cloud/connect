@@ -130,8 +130,8 @@ type WriterConfig struct {
 }
 
 // Writer creates and removes one device's objects in one project's control
-// plane, as the Rust daemon's successor module does for a managed gateway
-// (connect-lib/lib/src/successor/mod.rs):
+// plane for a managed gateway, the same objects the Rust daemon of earlier
+// releases created:
 //
 //   - the Connector, named by the caller, with the device's public key and
 //     the one Ready ConnectorClass that advertises masque-v1;

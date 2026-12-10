@@ -24,18 +24,18 @@ import (
 	"go.datum.net/datumctl-plugins/connect/internal/state"
 )
 
-// This file sets up the Go daemon's root helper, connect-network-helper.
-// The Go daemon's setup plan carries "helper_approval", the document the
-// helper's own "approve" command reads; the Rust daemon's plan has no such
-// field and keeps using EnsureNetworking.
+// This file sets up the daemon's root helper, connect-network-helper. The
+// daemon's setup plan carries "helper_approval", the document the helper's
+// own "approve" command reads.
 //
 // The user side (EnsureGoNetworking) checks the helper executable and runs
 // one sudo command: this plugin's hidden "daemon helper approve". That root
 // side (installGoHelper) copies the executable to a root-owned path, pipes
 // the document to "connect-network-helper approve", checks the result with
-// "connect-network-helper check", stops a Rust helper service left for the
-// same user, and starts the helper: on Linux the systemd instance
-// datum-connect-network-helper@<uid> running a copy named by its SHA-256
+// "connect-network-helper check", stops the helper service an earlier
+// release left for the same user, and starts the helper: on Linux the
+// systemd instance datum-connect-network-helper@<uid> running a copy named
+// by its SHA-256
 // (helper_go_systemd.go), on macOS the launchd job
 // net.datum.connect.network-helper.<uid> running the copy in
 // /Library/PrivilegedHelperTools/datum-connect (helper_go_darwin.go). Other

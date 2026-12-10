@@ -25,7 +25,7 @@ func goHelperPlatform() error {
 
 // installGoHelper is the root side on macOS.
 func installGoHelper(ctx context.Context, out io.Writer, req goHelperRequest) error {
-	rust := helperServiceConfig(req.UID, "").Name
+	rust := earlierHelperService(req.UID).Name
 	g := &launchdGoHelper{
 		goHelperRequest: req,
 		Executable:      goHelperExecutable,

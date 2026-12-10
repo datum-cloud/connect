@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"reflect"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -18,13 +17,10 @@ type bootstrapTransport func(*http.Request) (*http.Response, error)
 
 func (f bootstrapTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// Exercise the real serve command and HTTP client without sockets or native
+// Exercise the real join command and HTTP client without sockets or native
 // service changes. Acquisition/security and service transitions have separate
 // fixture tests; this proves the CLI continues through setup in one invocation.
-func TestServeBootstrapFlow(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows requires explicit system setup")
-	}
+func TestJoinBootstrapFlow(t *testing.T) {
 	for _, decline := range []bool{false, true} {
 		t.Run(map[bool]string{false: "accepted", true: "declined"}[decline], func(t *testing.T) {
 			interactiveFixture(t)
@@ -50,15 +46,15 @@ func TestServeBootstrapFlow(t *testing.T) {
 					if payload["project"] != "demo" || payload["datumctl_session"] == nil {
 						t.Fatal(payload)
 					}
-				case "/v1/services":
+				case "/v1/networks":
 					var payload map[string]any
 					if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 						t.Fatal(err)
 					}
-					if payload["public"] != false || payload["endpoint"] != "localhost:8080" {
+					if payload["network"] != "lab" {
 						t.Fatal(payload)
 					}
-					body = `{"id":"s","connector":"alice","running":true,"endpoint":"localhost:8080","protocol":"tcp"}`
+					body = `{"network":"lab","running":true,"connected":true}`
 				default:
 					t.Fatalf("unexpected API call %s", r.URL.Path)
 				}
@@ -75,7 +71,7 @@ func TestServeBootstrapFlow(t *testing.T) {
 				steps = append(steps, "ready")
 				return nil
 			}
-			cmd := newServe(&options{baseURL: "http://127.0.0.1:47780", timeout: time.Second})
+			cmd := newJoin(&options{baseURL: "http://127.0.0.1:47780", timeout: time.Second})
 			cmd.Version = "v1.0.0-preview.1"
 			cmd.Flags().String("project", "demo", "")
 			cmd.Flags().String("output", "table", "")
@@ -86,9 +82,9 @@ func TestServeBootstrapFlow(t *testing.T) {
 			cmd.SetIn(strings.NewReader(answer))
 			cmd.SetOut(io.Discard)
 			cmd.SetErr(io.Discard)
-			cmd.SetArgs([]string{"localhost:8080"})
+			cmd.SetArgs([]string{"lab"})
 			err := cmd.Execute()
-			want := []string{"/v1/health", "bootstrap", "ready", "/v1/status", "/v1/up", "/v1/services"}
+			want := []string{"/v1/health", "bootstrap", "ready", "/v1/status", "/v1/up", "/v1/networks"}
 			if decline {
 				want = want[:2]
 			}
@@ -99,7 +95,7 @@ func TestServeBootstrapFlow(t *testing.T) {
 	}
 }
 
-func TestServeBootstrapPropagatesDownloadFailure(t *testing.T) {
+func TestJoinBootstrapPropagatesDownloadFailure(t *testing.T) {
 	interactiveFixture(t)
 	oldTransport, oldEnsure := http.DefaultTransport, ensureUserDaemon
 	t.Cleanup(func() { http.DefaultTransport, ensureUserDaemon = oldTransport, oldEnsure })
@@ -111,12 +107,12 @@ func TestServeBootstrapPropagatesDownloadFailure(t *testing.T) {
 	})
 	want := errors.New("release archive checksum mismatch")
 	ensureUserDaemon = func(context.Context, string, time.Duration, io.Writer, func(string) error) error { return want }
-	cmd := newServe(&options{baseURL: "http://127.0.0.1:47780", timeout: time.Second})
+	cmd := newJoin(&options{baseURL: "http://127.0.0.1:47780", timeout: time.Second})
 	cmd.Flags().String("project", "demo", "")
 	cmd.Flags().String("output", "table", "")
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(io.Discard)
-	cmd.SetArgs([]string{"localhost:8080"})
+	cmd.SetArgs([]string{"lab"})
 	if err := cmd.Execute(); !errors.Is(err, want) {
 		t.Fatal(err)
 	}

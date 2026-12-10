@@ -137,15 +137,14 @@ func expect(t *testing.T, recorder *httptest.ResponseRecorder, status int, body 
 }
 
 func TestHealth(t *testing.T) {
-	// api.rs:86 health; read by connect-plugin/internal/daemonservice/service.go:165.
-	// It needs no token.
+	// The plugin polls health while it starts the daemon. It needs no token.
 	expect(t, do(newTestHandler(t, &fakeBackend{}), request{method: "GET", target: "/v1/health"}),
 		http.StatusOK, `{"status":"ok"}`)
 }
 
 func TestStatusEmptyProject(t *testing.T) {
-	// ProjectStatus, api.rs:203-219, for a project the daemon does not know:
-	// the fields in declaration order, with empty lists and nulls.
+	// A project's status, for a project the daemon does not know: the fields
+	// in the Rust daemon's order, with empty lists and nulls.
 	backend := &fakeBackend{}
 	recorder := do(newTestHandler(t, backend), request{method: "GET", target: "/v1/status?project=p1", token: testToken})
 	expect(t, recorder, http.StatusOK,
@@ -190,9 +189,8 @@ func connectedNetwork() Network {
 const connectedNetworkJSON = `{"assigned_address":"fd20:0:4c::6:0:1/128","attachment_resolver":{"host":"fd53::53/128","suffix":"internal.example"},"authority":"gw-example.connect.datum.net","binding_name":"laptop-staging-vpc","connected":true,"desired_attached":true,"ephemeral":false,"gateway_location":"us-central-1","gateway_resource":"gw-1","interface_name":"dc0102030405","last_error":null,"managed_gateway":true,"mode":"gateway","mtu":1280,"network":"staging-vpc","packets_received":9,"packets_sent":7,"persistent":true,"project":"p1","routes":["fd20:0:4c::/48","fd53::53/128"],"running":true,"state":"connected","transport":"h3","transport_type":"masque.connect.datum.net/v1"}`
 
 func TestStatusWithNetworks(t *testing.T) {
-	// A running attachment is the json! object of
-	// galactic_masque.rs:588-619. An attachment that is only saved intent is
-	// the object merge_managed_network_intent builds, api.rs:186-197.
+	// A running attachment and an attachment that is only saved intent, each
+	// in the form the Rust daemon gave it.
 	backend := &fakeBackend{status: ProjectStatus{
 		DesiredUp: true, Running: true, Enrolled: true, CredentialConfigured: true,
 		Authentication: &Authentication{Kind: "oidc", Session: "work"},
@@ -211,8 +209,8 @@ func TestStatusWithNetworks(t *testing.T) {
 			`,{"assigned_address":"","attachment_resolver":null,"authority":"","binding_name":"","connected":false,"desired_attached":true,"ephemeral":false,"interface_name":"","last_error":"approval <needed> & missing","last_error_stage":"restart_network","managed_gateway":true,"mode":"gateway","mtu":0,"network":"other","packets_received":0,"packets_sent":0,"persistent":true,"project":"","routes":[],"running":false,"state":"approval_required","transport":"","transport_type":"masque.connect.datum.net/v1"}`+
 			`],"last_error":"boom","last_error_stage":"enroll"}`)
 
-	// The plugin's own view of it: connect-plugin/commands/display.go:53-84
-	// and :99-123.
+	// The plugin's own view of it, as connect-plugin/commands/display.go
+	// decodes it.
 	var view struct {
 		Running  bool `json:"running"`
 		Networks []struct {
@@ -241,7 +239,7 @@ func TestStatusWithNetworks(t *testing.T) {
 }
 
 func TestDown(t *testing.T) {
-	// down returns ProjectStatus, api.rs:481-485.
+	// down returns the project's status.
 	backend := &fakeBackend{status: ProjectStatus{Enrolled: true, CredentialConfigured: true}}
 	recorder := do(newTestHandler(t, backend), request{method: "POST", target: "/v1/down?project=p1", token: testToken})
 	expect(t, recorder, http.StatusOK,
@@ -252,8 +250,7 @@ func TestDown(t *testing.T) {
 }
 
 func TestUp(t *testing.T) {
-	// UpRequest, api.rs:242-268. The plugin builds it in
-	// connect-plugin/commands/root.go:223-244 and onboarding.go:220-225.
+	// The up request the plugin builds in connect-plugin/commands.
 	backend := &fakeBackend{status: ProjectStatus{DesiredUp: true, Running: true, Enrolled: true, CredentialConfigured: true}}
 	recorder := do(newTestHandler(t, backend), request{method: "POST", target: "/v1/up", token: testToken,
 		body: `{"project":"p1","name_hint":"scots-laptop","auth":"auto","datumctl_session":{"helper_path":"/usr/bin/datumctl","session":"work","api_endpoint":"https://api.datum.net"},"ignored":1}`})
@@ -306,9 +303,7 @@ func TestUpRejections(t *testing.T) {
 }
 
 func TestJoin(t *testing.T) {
-	// NetworkRequest, api.rs:1314-1323; sent by
-	// connect-plugin/commands/networking.go:407 and, without "interactive",
-	// by root.go:394.
+	// The join request the plugin sends, with or without "interactive".
 	for body, interactive := range map[string]bool{
 		`{"network":"staging-vpc","interactive":true}`:  true,
 		`{"network":"staging-vpc","interactive":false}`: false,
@@ -354,9 +349,8 @@ func TestJoinAndSetupCarryTheGateway(t *testing.T) {
 }
 
 func TestJoinSetupRequired(t *testing.T) {
-	// api.rs:1409. The plugin starts guided setup on this code,
-	// connect-plugin/commands/networking.go:414, reading the envelope in
-	// connect-plugin/internal/api/client.go:151-156.
+	// The plugin's join starts guided setup on this code, which its API
+	// client reads from the error envelope.
 	backend := &fakeBackend{err: SetupRequired()}
 	recorder := do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks?project=p1", token: testToken, body: `{"network":"staging-vpc","interactive":true}`})
 	expect(t, recorder, http.StatusConflict,
@@ -369,14 +363,12 @@ func TestBackendErrors(t *testing.T) {
 		status int
 		want   string
 	}{
-		// api.rs:1341-1346.
-		"project down": {ProjectDown(), 409, `{"code":"project_down","error":"Project must be connected before joining a network"}`},
-		// api.rs:1337-1340.
+		"project down":           {ProjectDown(), 409, `{"code":"project_down","error":"Project must be connected before joining a network"}`},
 		"project not configured": {ProjectNotConfigured(), 404, `{"code":"project_not_configured","error":"Connect is not set up for this project"}`},
-		// cloud_error in runtime.rs: a quota denial keeps its code.
+		// A quota denial keeps its code.
 		"quota": {NewError(http.StatusForbidden, CodeQuotaExceeded, "project quota exceeded for /x; delete unused resources or request a higher limit"), 403,
 			`{"code":"quota_exceeded","error":"project quota exceeded for /x; delete unused resources or request a higher limit"}`},
-		// An error without a code has a null one, error.rs:44-51.
+		// An error without a code has a null one.
 		"no code": {NewError(http.StatusServiceUnavailable, "", "try later"), 503, `{"code":null,"error":"try later"}`},
 		// A wrapped *Error keeps its place in the contract.
 		"wrapped": {errors.Join(errors.New("context"), ProjectDown()), 409, `{"code":"project_down","error":"Project must be connected before joining a network"}`},
@@ -428,10 +420,9 @@ const managedPolicyJSON = `{"client_only":true,"address_ranges":["fc00::/7"],"ro
 const managedApprovalJSON = `{"interface_name":"dc0102030405","assigned_address":"fd20:0:4c::6:0:1/128","peer_address":"fd20:0:4c::6:0:0/128","mtu":1280,"routes":["fd20:0:4c::/48","fd53::53/128"],"advertise_routes":[]}`
 
 func TestSetupPlan(t *testing.T) {
-	// The plan is the json! object of runtime.rs:827-844 plus the two keys
-	// api.rs:1206-1207 adds. helper_config is helper::Config,
-	// connect-lib/ip-adapter/src/helper.rs:241-247, with Approval :31-40 and
-	// ManagedPolicy :46-58 in declaration order.
+	// The plan in the form the Rust daemon gave it, with approval_action and
+	// approval_changes. helper_config is in the form the Rust network helper
+	// took, with its approval and managed policy keys in that helper's order.
 	backend := &fakeBackend{plan: managedPlan()}
 	recorder := do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks/staging-vpc/setup?project=p1", token: testToken})
 	expect(t, recorder, http.StatusOK,
@@ -442,9 +433,8 @@ func TestSetupPlan(t *testing.T) {
 		t.Errorf("calls = %v", backend.calls)
 	}
 
-	// The plugin decodes it into networkPlan and refuses to elevate unless
-	// validateNetworkPlan passes, connect-plugin/commands/networking.go:26-47
-	// and :215-239. These are that function's checks for a managed plan.
+	// Plugin releases from before this daemon checked a managed plan this way
+	// before they elevated; the plan still passes those checks.
 	type approval struct {
 		InterfaceName   string   `json:"interface_name"`
 		AssignedAddress string   `json:"assigned_address"`
@@ -483,7 +473,7 @@ func TestSetupPlan(t *testing.T) {
 		managed.InterfaceName != plan.Binding.Interface || managed.AssignedAddress != plan.Binding.Address ||
 		managed.PeerAddress != plan.Binding.PeerAddress || managed.MTU != plan.Binding.MTU ||
 		strings.Join(managed.Routes, ",") != strings.Join(plan.Binding.Routes, ",") || len(managed.AdvertiseRoutes) != 0 {
-		t.Errorf("the plugin would refuse this plan: %+v", plan)
+		t.Errorf("an earlier plugin would refuse this plan: %+v", plan)
 	}
 }
 
@@ -507,14 +497,14 @@ func TestSetupPlanChangesAndNulls(t *testing.T) {
 }
 
 func TestSetupNotConfigured(t *testing.T) {
-	// api.rs:1249-1252: no plan for this network.
+	// No plan for this network.
 	backend := &fakeBackend{err: NewError(http.StatusNotFound, CodeNetworkNotConfigured, "No saved peer attachment; supply --peer CONNECTOR on the first join")}
 	expect(t, do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks/friend/setup?project=p1", token: testToken}),
 		http.StatusNotFound, `{"code":"network_not_configured","error":"No saved peer attachment; supply --peer CONNECTOR on the first join"}`)
 }
 
 func TestLeave(t *testing.T) {
-	// runtime.rs:1646-1650, and api.rs:1494-1496 when intent was saved.
+	// A leave of a network whose intent was saved.
 	backend := &fakeBackend{left: LeaveResult{BindingRemoved: true, IntentCleared: true}}
 	expect(t, do(newTestHandler(t, backend), request{method: "DELETE", target: "/v1/networks/staging-vpc?project=p1", token: testToken}),
 		http.StatusOK, `{"control_plane_binding_removed":true,"left":true,"network":"staging-vpc","persistent_intent_cleared":true}`)
@@ -552,7 +542,7 @@ func TestLeave(t *testing.T) {
 }
 
 func TestAuthentication(t *testing.T) {
-	// auth.rs:120-156.
+	// Every route but health needs the setup token.
 	routes := []request{
 		{method: "GET", target: "/v1/status?project=p1"},
 		{method: "POST", target: "/v1/up", body: `{"project":"p1"}`},
@@ -628,7 +618,7 @@ func TestProjectQuery(t *testing.T) {
 			method = "DELETE"
 		}
 		backend := &fakeBackend{}
-		// The project is checked before the token, as in api.rs:101-110.
+		// The project is checked before the token, as the Rust daemon did.
 		expect(t, do(newTestHandler(t, backend), request{method: method, target: target, body: ""}), http.StatusBadRequest, want)
 		if len(backend.calls) != 0 {
 			t.Errorf("%s reached the backend", target)
@@ -644,8 +634,7 @@ func TestProjectQuery(t *testing.T) {
 }
 
 func TestNetworkNames(t *testing.T) {
-	// TunnelId, connect-lib/lib/src/identifiers.rs:262-305, as api.rs:1333
-	// and :1469 apply it.
+	// The Rust daemon's network name rules, applied by join and leave.
 	const invalid = `{"code":null,"error":"Invalid network name"}`
 	long := strings.Repeat("a", 64)
 	for _, name := range []string{"", "UPPER", "-a", "a-", "a..b", ".a", "a.", "a_b", "a b", long, "a/b", "é"} {
@@ -784,8 +773,8 @@ func TestRouting(t *testing.T) {
 		if recorder.Code != test.status {
 			t.Errorf("%s %s: status %d, want %d", test.method, test.target, recorder.Code, test.status)
 		}
-		// axum answers an unknown route or method with an empty body, which
-		// the plugin turns into the status text, client.go:158-161.
+		// The Rust daemon answered an unknown route or method with an empty
+		// body, which the plugin's API client turns into the status text.
 		if test.status != 200 && recorder.Body.Len() != 0 {
 			t.Errorf("%s %s: body %q, want none", test.method, test.target, recorder.Body)
 		}
@@ -894,8 +883,8 @@ func TestGoDaemonAdditions(t *testing.T) {
 }
 
 func TestSiteStatusShape(t *testing.T) {
-	// A site router's attachment carries the Rust daemon's site fields of
-	// galactic_masque.rs:613-618, after the others, and site_counters.
+	// A site router's attachment carries the Rust daemon's site fields, after
+	// the others, and site_counters.
 	network := connectedNetwork()
 	network.Site = &SiteStatus{
 		InterfaceName:     "ds0102030405",

@@ -23,8 +23,8 @@ import (
 )
 
 // rustFixture is a state directory as the Rust daemon leaves it: its
-// state.json (testdata/rust-state.json, laid out as serde_json writes
-// connect-lib's DaemonState), a datumctl session descriptor for proj, a
+// state.json (testdata/rust-state.json, laid out as the Rust daemon wrote
+// it), a datumctl session descriptor for proj, a
 // Connector credential for headless, a Connector key and the setup token.
 type rustFixture struct {
 	dir   string            // the state directory, the Rust daemon's --repo

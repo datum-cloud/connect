@@ -1,38 +1,37 @@
 # Access a managed project network
 
 Use a managed network attachment when applications on your device need direct
-IP access to approved addresses in a project VPC. For a single known
-application on another Connector, prefer a [private service](private-services.md).
+IP access to approved addresses in a project VPC. Connect runs on macOS and
+Linux; Connect does not support Windows yet.
 
 ## Before you begin
 
-The named Network must already exist and the project's Connect service must
-provide one ready default `ConnectGatewayClass`. Join selects the nearest Datum
-location and creates a `ConnectGateway` when the Network does not already have
-one. The join also needs administrator approval to install a native interface
-with the exact assigned address and routes.
+The named Network must already exist, with a managed `ConnectGateway` that
+serves it. Join never creates a gateway; ask your administrator to create one.
+The first join also needs administrator approval of a networking policy for
+your user that covers the network's assigned addresses and routes.
 
-On macOS and Linux, interactive setup can install the separate networking
-helper. Scripts never prompt or elevate. Windows support requires
-credential-file authentication and still needs native-host validation.
+Interactive setup installs the separate networking helper. Scripts never
+prompt or elevate; they print the command for an administrator to run.
 
 ## Join the network
 
 Select the project through your `datumctl` context or `--project`, then run:
 
 ```sh
-datumctl connect join staging-vpc
+datumctl connect join NETWORK
 ```
 
-Connect selects an existing gateway or creates one in the nearest location,
-creates or reuses this device's network binding, waits for provisioning, and
-shows the interface and route changes for approval. Approve only the network
-you expect.
+Connect uses the project's managed gateway for the network, creates or reuses
+this device's network binding, waits for it to be ready, and shows the policy
+or interface and route changes for approval. Approve only the network you
+expect. When more than one managed gateway can serve the network, choose one
+with `--gateway GATEWAY`; the daemon remembers the choice.
 
 A successful managed join is saved. The daemon recreates the session after the
-daemon or project resumes, as long as the helper's approved address and routes
-still match. A changed or missing approval fails closed and requires another
-interactive join.
+daemon or project resumes, as long as the helper's approval still covers the
+network. A missing approval fails closed and requires another interactive
+join.
 
 ## Use and verify the attachment
 
@@ -44,9 +43,8 @@ datumctl connect status
 datumctl connect doctor
 ```
 
-`datumctl connect ping` accepts a Connector name or key; it does not test an
-arbitrary VPC address. Use the operating system's network tools and an allowed
-destination to validate VPC reachability.
+Use the operating system's network tools and an allowed destination to
+validate VPC reachability.
 
 The gateway and local route approval do not automatically configure destination
 firewalls, source NAT, or return routes. The VPC operator must provide a valid
@@ -190,28 +188,24 @@ The limits of this preview:
 Remove the attachment with:
 
 ```sh
-datumctl connect leave staging-vpc
+datumctl connect leave NETWORK
 ```
 
-On macOS and Linux this keeps the device's `ConnectNetworkBinding` in the
+This keeps the device's `ConnectNetworkBinding` in the
 project, because deleting it could disconnect other Connectors. While it
 stays, the control plane still grants this Connector its address and
 gateway access for the network, and the leave says so. Delete it as well
 with:
 
 ```sh
-datumctl connect leave staging-vpc --remove-binding
+datumctl connect leave NETWORK --remove-binding
 ```
-
-Windows still runs the Rust daemon, which deletes the binding on every
-leave.
 
 Confirm with `datumctl connect status`. If the interface or route remains after
 a failed operation, run `datumctl connect doctor` and follow the diagnostics in
-the [CONNECT-IP daemon guide](../../connect-lib/daemon/README.md).
+the [daemon guide](../../connect-daemon/README.md).
 
 ## Current constraints
 
-Guided managed setup currently uses IPv6. Attachments support an IPv4 or IPv6
-overlay over an independently selected IPv4 or IPv6 underlay, but dual-stack
-attachments and IPv6 extension headers are not supported in this preview.
+Managed attachments use IPv6 inside the VPC. Site routing carries IPv4 hosts
+behind a Connector, on Linux only.

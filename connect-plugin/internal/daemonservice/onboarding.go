@@ -25,8 +25,8 @@ func EnsureUser(ctx context.Context, version string, timeout time.Duration, prog
 }
 
 func bootstrapUser(ctx context.Context, version, executable string, timeout time.Duration, progress io.Writer, confirm func(string) error, explicit bool) error {
-	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-		return fmt.Errorf("guided setup requires an unprivileged macOS or Linux user; use explicit daemon service commands")
+	if os.Geteuid() == 0 {
+		return fmt.Errorf("guided setup requires an unprivileged user; the Connect daemon runs as your user, never as root")
 	}
 	if err := validatePlatformScope(false); err != nil {
 		return err
@@ -37,7 +37,7 @@ func bootstrapUser(ctx context.Context, version, executable string, timeout time
 		return err
 	}
 	defer unlock()
-	svc, _, err := makeService(false, "", 47780, "", "")
+	svc, _, err := makeService(false, "", 47780, "")
 	if err != nil {
 		return err
 	}
