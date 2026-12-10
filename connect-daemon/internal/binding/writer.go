@@ -143,7 +143,7 @@ type WriterConfig struct {
 // Every create is idempotent: an object that exists and matches is used as
 // it is, and one that does not match is an *OwnershipError, never an
 // overwrite. The Writer creates a gateway only on the caller's instruction
-// (GatewayChoice.CreateIn) and never assigns an address; the controller does
+// (GatewayChoice.Create) and never assigns an address; the controller does
 // both.
 type Writer struct {
 	api       *client

@@ -55,8 +55,8 @@ return routes.
 ## Preview limitations
 
 - Connect runs on macOS and Linux. Connect does not support Windows yet.
-- `join` creates a managed gateway only with your consent, in a location you
-  choose; it counts against the project's gateway quota, every device in the
+- `join` creates one managed gateway for a network only with your consent; it runs
+  in every available location, counts against the project's gateway quota, every device in the
   project can use it, and `leave` does not delete it.
 - Managed attachments use IPv6 inside the VPC; site routing needs Linux.
 - Identity rotation and the desktop thin client are unfinished.

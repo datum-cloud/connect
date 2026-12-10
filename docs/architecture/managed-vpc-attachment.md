@@ -94,10 +94,9 @@ sequenceDiagram
     CLI->>Daemon: prepare network
     Daemon->>API: read Network and list gateways
     alt no managed gateway for the network
-        Daemon->>API: list Ready locations
-        Daemon-->>CLI: gateway_setup_required with the locations
-        CLI->>Daemon: join again with the location the user chose
-        Daemon->>API: create managed gateway for that location's region
+        Daemon-->>CLI: gateway_setup_required
+        CLI->>Daemon: join again with the user's consent
+        Daemon->>API: create one managed gateway for the network
     end
     Daemon->>API: create or reuse binding
     Controller->>API: provision gateway and publish binding status

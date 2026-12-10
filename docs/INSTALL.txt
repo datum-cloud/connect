@@ -184,14 +184,13 @@ verification, isolated preview directories, and troubleshooting.
      datumctl connect leave NETWORK --project PROJECT
 
    If the project has no managed gateway for the Network, join offers to
-   create one. In a terminal it asks you to choose a location; a script
-   passes `--gateway-location LOCATION`. The gateway counts against the
-   project's gateway quota and every device in the project can use it; leave
-   does not delete it, and `datumctl delete connectgateway NAME` does. A new
+   create one. In a terminal it asks a yes or no question; a script
+   passes `--create-gateway`. The gateway runs in every available location,
+   counts against the project's gateway quota, and every device in the
+   project can use it; leave does not delete it, and `datumctl delete connectgateway NAME` does. A new
    gateway can take a few minutes: if join stops while it is being set up,
-   run the same command again. If a project has no Ready location or you may
-   not list them, an administrator must create the gateway. If `curl` times
-   out, check `datumctl connect status`,
+   run the same command again. If you may not create gateways in the project,
+   an administrator must create it. If `curl` times out, check `datumctl connect status`,
    the gateway's status, the instance listener, and VPC firewall rules.
 
 5. Diagnose or stop

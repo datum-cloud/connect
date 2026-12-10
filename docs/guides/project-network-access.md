@@ -34,28 +34,27 @@ with `--gateway GATEWAY`; the daemon remembers the choice.
 When the project has no managed gateway for the network, join does not create
 one on its own. Creating a gateway counts against the project's gateway quota,
 and every device connected to the project can use it, so Connect asks first.
-You need permission to list Locations and to create a `ConnectGateway` in the
-project.
+You need permission to create a `ConnectGateway` in the project.
 
-In a terminal, join explains this, lists the project's Ready locations with a
-suggested default, and asks you to choose one or cancel. The suggestion is the
-location nearest your time zone, worked out on your machine. A script never
-prompts. It fails with a message that lists the locations; join again with
-`--gateway-location`:
+In a terminal, join explains this and asks one yes or no question; the answer
+defaults to no. A script never prompts. It fails with a message that names the
+flag; join again with `--create-gateway`:
 
 ```sh
-datumctl connect join NETWORK --gateway-location LOCATION
+datumctl connect join NETWORK --create-gateway
 ```
 
-This creates one managed `ConnectGateway` for the network, named after the
-network and the location, that runs in the location's region and needs one
-ready location. It creates nothing when a managed gateway or your binding
+This creates one managed `ConnectGateway`, named after the network, that runs
+in every available location and needs one of them ready. Each device is served
+from one of its ready locations, chosen by the platform, not necessarily the
+nearest. The command creates nothing when a managed gateway or your binding
 already exists, and `--gateway` still chooses among existing gateways. Running
 the same command again, or from another device, uses the same gateway.
 
 A first gateway can take a few minutes, for example while its certificate and
 DNS come up. When join stops before it is ready it says so; run the same
-command again to continue.
+command again to continue. If the platform has no location available for the
+gateway yet, join says that instead of waiting.
 
 `leave` does not delete the gateway, and nothing deletes it later. Other
 devices may use it. To delete a gateway nobody needs, run:
