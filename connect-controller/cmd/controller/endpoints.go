@@ -28,8 +28,6 @@ import (
 type endpointFlags struct {
 	PrivateDNS            bool
 	Demand                bool
-	WithdrawalProviderKey string
-	WithdrawalReceipt     string
 	observeWithdrawal     func(context.Context, *connect.ConnectEndpoint) (endpoints.WithdrawalObservation, error)
 	CredentialAddress     string
 	CredentialCertificate string
@@ -55,8 +53,6 @@ type endpointFlags struct {
 func (options *endpointFlags) register() {
 	flag.BoolVar(&options.PrivateDNS, "demand-private-dns", false, "authorize the configured NetworkContext resolver on demand attachments")
 	flag.BoolVar(&options.Demand, "gateway-demand", false, "deliver project-selected gateway provisioning requests through Karmada (no cell credentials)")
-	flag.StringVar(&options.WithdrawalProviderKey, "staging-withdrawal-provider-key", "", "base64 Ed25519 public key of the staging zone evidence provider")
-	flag.StringVar(&options.WithdrawalReceipt, "staging-withdrawal-receipt", "", "read-only provider withdrawal receipt file for the exact acceptance hostname")
 	flag.StringVar(&options.ProbeCA, "endpoint-probe-ca", "", "trusted probe serving CA")
 	flag.StringVar(&options.ProbeCertificate, "endpoint-probe-client-cert", "", "probe mTLS client certificate")
 	flag.StringVar(&options.ProbeKey, "endpoint-probe-client-key", "", "probe mTLS client key")
@@ -83,8 +79,8 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		if options.Enabled || options.ConfigFile != "" || options.CredentialAddress != "" {
 			return nil, fmt.Errorf("gateway-demand cannot use legacy managed endpoints, endpoint-config, or a credential broker")
 		}
-		if options.ProbeCA != "" || options.ProbeCertificate != "" || options.ProbeKey != "" || options.WithdrawalProviderKey != "" || options.WithdrawalReceipt != "" || options.CertificateWriterUID != "" {
-			return nil, fmt.Errorf("gateway-demand cannot use probe, staging withdrawal, or writer-bound certificate flags")
+		if options.ProbeCA != "" || options.ProbeCertificate != "" || options.ProbeKey != "" || options.CertificateWriterUID != "" {
+			return nil, fmt.Errorf("gateway-demand cannot use probe or writer-bound certificate flags")
 		}
 		if !options.OrdinaryDNS01 {
 			return nil, fmt.Errorf("gateway-demand requires endpoint-ordinary-dns01")
@@ -140,16 +136,6 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 	}
 	if options.OrdinaryDNS01 == (options.CertificateWriterUID != "") {
 		return nil, fmt.Errorf("select exactly one of endpoint-ordinary-dns01 and certificate-writer-uid")
-	}
-	if options.WithdrawalProviderKey != "" || options.WithdrawalReceipt != "" {
-		if options.Domain != endpoints.StagingWithdrawalZone || options.Zone != endpoints.StagingWithdrawalZone {
-			return nil, fmt.Errorf("staging withdrawal requires the acceptance zone")
-		}
-		observer, err := endpoints.StagingWithdrawalObserver(options.WithdrawalProviderKey, options.WithdrawalReceipt)
-		if err != nil {
-			return nil, err
-		}
-		options.observeWithdrawal = observer
 	}
 	if options.observeWithdrawal == nil {
 		return nil, fmt.Errorf("managed endpoints require an authoritative DNS withdrawal observer; none is configured")
