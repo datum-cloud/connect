@@ -15,50 +15,9 @@ import (
 	connectapi "go.datum.net/datumctl-plugins/connect/internal/api"
 )
 
-func at(offsetHours float64) time.Time {
-	return time.Date(2026, 1, 1, 12, 0, 0, 0, time.FixedZone("test", int(offsetHours*3600)))
-}
+const setupRequiredBody = `{"code":"gateway_setup_required","error":"The project has no gateway.","details":{"network":"vpc","gateway":"vpc"}}`
 
-func TestSuggestLocation(t *testing.T) {
-	loc := func(name, longitude string) gatewayLocation { return gatewayLocation{Name: name, Longitude: longitude} }
-	west, mid, east := loc("loc-west", "-75"), loc("loc-mid", "10"), loc("loc-east", "135")
-	tests := []struct {
-		name      string
-		locations []gatewayLocation
-		now       time.Time
-		want      string
-	}{
-		{"UTC picks the one nearest zero", []gatewayLocation{east, west, mid}, at(0), "loc-mid"},
-		{"UTC-5 is 75 degrees west", []gatewayLocation{east, mid, west}, at(-5), "loc-west"},
-		{"UTC+9 is 135 degrees east", []gatewayLocation{west, mid, east}, at(9), "loc-east"},
-		{"a half hour zone", []gatewayLocation{loc("loc-a", "80"), loc("loc-b", "100")}, at(5.5), "loc-a"},
-		{"the short way around the globe at UTC+12", []gatewayLocation{loc("loc-a", "-170"), loc("loc-b", "175"), loc("loc-c", "100")}, at(12), "loc-b"},
-		{"the short way around the globe at UTC-12", []gatewayLocation{loc("loc-a", "-170"), loc("loc-b", "175")}, at(-12), "loc-b"},
-		{"missing coordinates fall back to the first by name", []gatewayLocation{loc("loc-z", ""), loc("loc-b", ""), loc("loc-m", "")}, at(3), "loc-b"},
-		{"unparseable coordinates are not compared", []gatewayLocation{loc("loc-a", "east"), loc("loc-b", "NaN"), loc("loc-c", "999"), loc("loc-d", "20")}, at(0), "loc-d"},
-		{"a location without coordinates loses to one with them", []gatewayLocation{loc("loc-a", ""), loc("loc-b", "100")}, at(0), "loc-b"},
-		{"a tie goes to the first by name", []gatewayLocation{loc("loc-b", "15"), loc("loc-a", "-15")}, at(0), "loc-a"},
-		{"one location", []gatewayLocation{loc("only", "")}, at(7), "only"},
-		{"none", nil, at(0), ""},
-	}
-	for _, tt := range tests {
-		before := append([]gatewayLocation(nil), tt.locations...)
-		if got := suggestLocation(tt.locations, tt.now); got != tt.want {
-			t.Errorf("%s: suggestLocation = %q, want %q", tt.name, got, tt.want)
-		}
-		for i := range before {
-			if before[i] != tt.locations[i] {
-				t.Errorf("%s: the input was reordered", tt.name)
-			}
-		}
-	}
-}
-
-const setupRequiredBody = `{"code":"gateway_setup_required","error":"The project has no gateway.","details":{"network":"vpc","locations":[` +
-	`{"name":"loc-b","region":"region-two","city":"Example City Two","country_code":"bb","longitude":"135"},` +
-	`{"name":"loc-a","region":"region-one","city":"Example City","country_code":"aa","longitude":"-75"}]}}`
-
-const provisioningBody = `{"code":"gateway_provisioning","error":"still being set up","details":{"network":"vpc","gateway":"vpc-loc-a"}}`
+const provisioningBody = `{"code":"gateway_provisioning","error":"still being set up","details":{"network":"vpc","gateway":"vpc"}}`
 
 // gatewayDaemon is a daemon for a project with no gateway: a join without a
 // location is refused with the locations, a join with one is answered by
@@ -85,7 +44,7 @@ func newGatewayDaemon(t *testing.T, body string) *gatewayDaemon {
 			var request map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&request)
 			d.bodies = append(d.bodies, request)
-			if request["gateway_location"] == nil {
+			if request["create_gateway"] == nil {
 				w.WriteHeader(http.StatusConflict)
 				io.WriteString(w, body)
 				return
@@ -112,10 +71,9 @@ func (r failingReader) Read([]byte) (int, error) {
 
 func (d *gatewayDaemon) join(t *testing.T, guided bool, stdin io.Reader, format string, args ...string) (stderr string, err error) {
 	t.Helper()
-	previous, clock := guidedSetupEnabled, gatewayClock
-	t.Cleanup(func() { guidedSetupEnabled, gatewayClock = previous, clock })
+	previous := guidedSetupEnabled
+	t.Cleanup(func() { guidedSetupEnabled = previous })
 	guidedSetupEnabled = func(*cobra.Command, *options) bool { return guided }
-	gatewayClock = func() time.Time { return at(9) } // 135 degrees east
 	cmd := newJoin(&options{baseURL: d.server.URL, timeout: time.Second})
 	cmd.Flags().String("project", "demo", "")
 	cmd.Flags().String("output", format, "")
@@ -136,7 +94,9 @@ func TestJoinWithoutConsentNeverPromptsAndNamesTheFlag(t *testing.T) {
 		if err == nil {
 			t.Fatalf("%s: the join succeeded", format)
 		}
-		for _, want := range []string{"--gateway-location NAME", "loc-a  Example City, AA", "loc-b  Example City Two, BB", "quota", "every device", "datumctl connect join vpc --gateway-location loc-b"} {
+		for _, want := range []string{`The project has no gateway for network "vpc".`,
+			"Connect can create one. It runs in every available location, counts against the project's gateway quota, and every device connected to the project can use it.",
+			"To create it, join again with --create-gateway:", "datumctl connect join vpc --create-gateway"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("%s: error lacks %q:\n%v", format, want, err)
 			}
@@ -145,7 +105,7 @@ func TestJoinWithoutConsentNeverPromptsAndNamesTheFlag(t *testing.T) {
 		if !errors.As(err, &response) || response.Code != "gateway_setup_required" {
 			t.Errorf("%s: the code is lost: %v", format, err)
 		}
-		if len(d.bodies) != 1 || d.bodies[0]["gateway_location"] != nil || strings.Contains(stderr, "[y/N]") || strings.Contains(stderr, "which location") {
+		if len(d.bodies) != 1 || d.bodies[0]["create_gateway"] != nil || strings.Contains(stderr, "[y/N]") {
 			t.Errorf("%s: requests %v, stderr %q", format, d.bodies, stderr)
 		}
 	}
@@ -153,71 +113,57 @@ func TestJoinWithoutConsentNeverPromptsAndNamesTheFlag(t *testing.T) {
 
 func TestJoinFlagIsTheConsent(t *testing.T) {
 	d := newGatewayDaemon(t, setupRequiredBody)
-	if _, err := d.join(t, false, failingReader{t}, "json", "--gateway-location", "loc-a"); err != nil {
+	if _, err := d.join(t, false, failingReader{t}, "json", "--create-gateway"); err != nil {
 		t.Fatal(err)
 	}
-	if len(d.bodies) != 1 || d.bodies[0]["gateway_location"] != "loc-a" {
+	if len(d.bodies) != 1 || d.bodies[0]["create_gateway"] != true {
 		t.Errorf("requests %v", d.bodies)
 	}
-	// The flag does not stop a guided join from running as before.
+	// The flag stops a guided join from asking.
 	d = newGatewayDaemon(t, setupRequiredBody)
-	if _, err := d.join(t, true, failingReader{t}, "table", "--gateway-location", "loc-b", "--gateway", "gw-x"); err != nil {
+	if _, err := d.join(t, true, failingReader{t}, "table", "--create-gateway", "--gateway", "gw-x"); err != nil {
 		t.Fatal(err)
 	}
-	if d.bodies[0]["gateway_location"] != "loc-b" || d.bodies[0]["gateway"] != "gw-x" {
+	if d.bodies[0]["create_gateway"] != true || d.bodies[0]["gateway"] != "gw-x" {
 		t.Errorf("requests %v", d.bodies)
 	}
 }
 
-func TestGuidedJoinAsksForTheLocationAndRetries(t *testing.T) {
+func TestGuidedJoinAsksOnceAndRetries(t *testing.T) {
 	tests := []struct {
-		name, input, want string
-		requests          int
+		name, input string
+		requests    int
+		created     bool
 	}{
-		{"a number", "1\n", "loc-a", 2},
-		{"a name", "loc-b\n", "loc-b", 2},
-		{"Enter takes the suggestion", "\n", "loc-b", 2}, // UTC+9 is nearest to 135
-		{"after a wrong answer", "9\nloc-a\n", "loc-a", 2},
-		{"cancel", "q\n", "", 1},
-		{"end of input", "", "", 1},
-		{"three wrong answers", "x\ny\nz\n", "", 1},
+		{"yes", "y\n", 2, true},
+		{"yes, spelled out", "Yes\n", 2, true},
+		{"Enter is no", "\n", 1, false},
+		{"no", "n\n", 1, false},
+		{"end of input", "", 1, false},
+		{"anything else is no", "sure\n", 1, false},
 	}
 	for _, tt := range tests {
 		d := newGatewayDaemon(t, setupRequiredBody)
 		stderr, err := d.join(t, true, strings.NewReader(tt.input), "table")
-		if tt.want == "" {
-			if err == nil || !strings.Contains(err.Error(), "nothing was created") {
-				t.Errorf("%s: %v", tt.name, err)
-			}
-		} else if err != nil {
+		if tt.created && err != nil || !tt.created && (err == nil || !strings.Contains(err.Error(), "nothing was changed")) {
 			t.Errorf("%s: %v", tt.name, err)
 		}
 		if len(d.bodies) != tt.requests {
 			t.Errorf("%s: %d requests, want %d", tt.name, len(d.bodies), tt.requests)
 			continue
 		}
-		if tt.want != "" && d.bodies[1]["gateway_location"] != tt.want {
-			t.Errorf("%s: retried with %v, want %s", tt.name, d.bodies[1], tt.want)
+		if tt.created && d.bodies[1]["create_gateway"] != true {
+			t.Errorf("%s: retried with %v", tt.name, d.bodies[1])
 		}
-		for _, want := range []string{"no gateway for network \"vpc\"", "gateway quota", "every device connected to the project can use it", "1. loc-a  Example City, AA", "2. loc-b  Example City Two, BB  (suggested)"} {
+		for _, want := range []string{
+			`The project has no gateway for network "vpc", so devices cannot connect to it yet.`,
+			"Connect can create one. It runs in every available location, counts against the project's gateway quota, and every device connected to the project can use it.",
+			"Leaving the network later does not delete it.",
+			`Create gateway "vpc"? [y/N]`} {
 			if !strings.Contains(stderr, want) {
 				t.Errorf("%s: the explanation lacks %q:\n%s", tt.name, want, stderr)
 			}
 		}
-	}
-}
-
-func TestGuidedJoinWithOneLocationAsksYesOrNo(t *testing.T) {
-	one := `{"code":"gateway_setup_required","error":"none","details":{"network":"vpc","locations":[{"name":"loc-a","region":"region-one","city":"Example City","country_code":"aa"}]}}`
-	d := newGatewayDaemon(t, one)
-	stderr, err := d.join(t, true, strings.NewReader("y\n"), "table")
-	if err != nil || len(d.bodies) != 2 || d.bodies[1]["gateway_location"] != "loc-a" || !strings.Contains(stderr, "Create a gateway in loc-a  Example City, AA? [y/N]") {
-		t.Errorf("yes: %v, requests %v, stderr %q", err, d.bodies, stderr)
-	}
-	d = newGatewayDaemon(t, one)
-	_, err = d.join(t, true, strings.NewReader("\n"), "table")
-	if err == nil || len(d.bodies) != 1 {
-		t.Errorf("no answer: %v, requests %v", err, d.bodies)
 	}
 }
 
@@ -227,7 +173,7 @@ func TestJoinThatIsStillSettingUpTheGatewayTellsHowToContinue(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		io.WriteString(w, provisioningBody)
 	}
-	_, err := d.join(t, false, failingReader{t}, "table", "--gateway-location", "loc-a")
+	_, err := d.join(t, false, failingReader{t}, "table", "--create-gateway")
 	if err == nil {
 		t.Fatal("the join succeeded")
 	}
@@ -246,7 +192,7 @@ func TestJoinThatIsStillSettingUpTheGatewayTellsHowToContinue(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		io.WriteString(w, provisioningBody)
 	}
-	if _, err := d.join(t, true, strings.NewReader("1\n"), "table"); err == nil || !strings.Contains(err.Error(), "being set up") {
+	if _, err := d.join(t, true, strings.NewReader("y\n"), "table"); err == nil || !strings.Contains(err.Error(), "being set up") {
 		t.Errorf("guided: %v", err)
 	}
 }
@@ -264,10 +210,5 @@ func TestFriendlyErrorForTheGatewayCodes(t *testing.T) {
 	other := &connectapi.HTTPError{StatusCode: 403, Code: "quota_exceeded", Message: "project quota exceeded for /apis/connect.datumapis.com/v1alpha1/namespaces/default/connectnetworkbindings"}
 	if err := friendlyError(cmd, opts, "demo", other); err == nil || strings.Contains(err.Error(), "gateway limit") || !strings.Contains(err.Error(), "quota limit") {
 		t.Errorf("other quota: %v", err)
-	}
-	bad := &connectapi.HTTPError{StatusCode: 400, Code: "gateway_location_not_found", Message: `"loc-z" is not a Location a gateway can be created in.`,
-		Details: json.RawMessage(`{"network":"vpc","locations":[{"name":"loc-a","city":"Example City","country_code":"aa"}]}`)}
-	if err := friendlyError(cmd, opts, "demo", bad); err == nil || !strings.Contains(err.Error(), "loc-a  Example City, AA") {
-		t.Errorf("location not found: %v", err)
 	}
 }

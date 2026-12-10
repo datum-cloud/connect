@@ -183,8 +183,8 @@ func scriptedSetupError(cmd *cobra.Command, opts *options, client *connectapi.Cl
 
 // joinLong and joinExample are the join command's help.
 const (
-	joinLong    = "Join NETWORK, a project network. The daemon uses this device's ConnectNetworkBinding for the network, whatever its name, or creates one through the project's managed gateway, and attaches through the gateway the binding names. When more than one managed gateway can serve the network, choose one with --gateway; the daemon remembers the choice for later joins of the network.\n\nWhen the project has no managed gateway for the network, join can create one, with your consent. An interactive join explains what that means and asks you to choose a location; a script passes --gateway-location NAME, which creates one ConnectGateway for the network in that location and has no effect when a gateway exists. A gateway counts against the project's gateway quota, and every device connected to the project can use it. Leaving the network does not delete it; delete it yourself with datumctl delete connectgateway NAME. A new gateway can take a few minutes to come up: when the join stops while it is still being set up, run the same command again.\n\nThe first join asks for administrator approval of a networking policy for your user that covers that network's assigned addresses and routes, and nothing else. Later joins of networks inside that policy do not prompt. A network outside the policy asks again, for the policy widened by that network's ranges; approving it keeps the networks joined already. A network that makes this device a site router for its LAN asks for an approval of its own. Site routing is never covered by the policy.\n\nJoined networks reconnect when the daemon or project resumes. Scripts never prompt or elevate: when an approval is needed, they print the exact command for an administrator to run."
-	joinExample = "  datumctl connect join NETWORK\n  datumctl connect join NETWORK --gateway GATEWAY\n  datumctl connect join NETWORK --gateway-location LOCATION"
+	joinLong    = "Join NETWORK, a project network. The daemon uses this device's ConnectNetworkBinding for the network, whatever its name, or creates one through the project's managed gateway, and attaches through the gateway the binding names. When more than one managed gateway can serve the network, choose one with --gateway; the daemon remembers the choice for later joins of the network.\n\nWhen the project has no managed gateway for the network, join can create one, with your consent. An interactive join explains what that means and asks; a script passes --create-gateway, which creates one ConnectGateway for the network, named after it, and has no effect when a gateway exists. The gateway runs in every available location, and the platform serves each device from one of its ready locations, not necessarily the nearest. It counts against the project's gateway quota, and every device connected to the project can use it. Leaving the network does not delete it; delete it yourself with datumctl delete connectgateway NAME. A new gateway can take a few minutes to come up: when the join stops while it is still being set up, run the same command again.\n\nThe first join asks for administrator approval of a networking policy for your user that covers that network's assigned addresses and routes, and nothing else. Later joins of networks inside that policy do not prompt. A network outside the policy asks again, for the policy widened by that network's ranges; approving it keeps the networks joined already. A network that makes this device a site router for its LAN asks for an approval of its own. Site routing is never covered by the policy.\n\nJoined networks reconnect when the daemon or project resumes. Scripts never prompt or elevate: when an approval is needed, they print the exact command for an administrator to run."
+	joinExample = "  datumctl connect join NETWORK\n  datumctl connect join NETWORK --gateway GATEWAY\n  datumctl connect join NETWORK --create-gateway"
 )
 
 // helperReplaceAdvice is how the network helper's approve tells its own
@@ -226,8 +226,8 @@ func writeApprovalChange(out io.Writer, plan networkPlan) {
 }
 
 func newJoin(opts *options) *cobra.Command {
-	var executable, gateway, gatewayLocationFlag string
-	var upgrade, replaceApproval bool
+	var executable, gateway string
+	var upgrade, replaceApproval, createGateway bool
 	cmd := &cobra.Command{Use: "join NETWORK", Short: "Join a project VPC network", Long: joinLong, Example: joinExample, Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if handled, err := prepareProject(cmd, opts); handled || err != nil {
 			return err
@@ -249,8 +249,8 @@ func newJoin(opts *options) *cobra.Command {
 			if gateway != "" {
 				body["gateway"] = gateway
 			}
-			if gatewayLocationFlag != "" {
-				body["gateway_location"] = gatewayLocationFlag
+			if createGateway {
+				body["create_gateway"] = true
 			}
 			return client.Request(cmd.Context(), http.MethodPost, "/v1/networks", project, body)
 		}
@@ -259,19 +259,16 @@ func newJoin(opts *options) *cobra.Command {
 			result, err = join()
 		}
 		var apiError *connectapi.HTTPError
-		if errors.As(err, &apiError) && apiError.Code == "gateway_setup_required" && gatewayLocationFlag == "" && guidedSetupEnabled(cmd, opts) {
+		if errors.As(err, &apiError) && apiError.Code == "gateway_setup_required" && !createGateway && guidedSetupEnabled(cmd, opts) {
 			// The project has no gateway for the network. Only a terminal
 			// the user is at may ask: a script gets the error that names
-			// --gateway-location, below.
+			// --create-gateway, below.
 			details := parseGatewayDetails(apiError.Details)
-			if len(details.Locations) > 0 {
-				chosen, askErr := askGatewayLocation(cmd, args[0], details.Locations)
-				if askErr != nil {
-					return askErr
-				}
-				gatewayLocationFlag = chosen
-				result, err = join()
+			if askErr := confirmGatewayCreation(cmd, args[0], details.Gateway); askErr != nil {
+				return askErr
 			}
+			createGateway = true
+			result, err = join()
 		}
 		needsSetup := errors.As(err, &apiError) && apiError.Code == "network_setup_required"
 		if upgrade || needsSetup {
@@ -333,7 +330,7 @@ func newJoin(opts *options) *cobra.Command {
 	}}
 	cmd.Flags().StringVar(&executable, "helper-executable", "", "Explicit local helper build instead of downloading this plugin's release")
 	cmd.Flags().StringVar(&gateway, "gateway", "", "Managed ConnectGateway to join through when more than one can serve the network; the daemon remembers it for later joins")
-	cmd.Flags().StringVar(&gatewayLocationFlag, "gateway-location", "", "Create a gateway in this location if the project has none for the network; it counts against the project's gateway quota and every device in the project can use it. Has no effect when a gateway exists")
+	cmd.Flags().BoolVar(&createGateway, "create-gateway", false, "Create a gateway for the network if the project has none; it runs in every available location, counts against the project's gateway quota, and every device in the project can use it. Has no effect when a gateway exists")
 	cmd.Flags().BoolVar(&upgrade, "upgrade-helper", false, "Approve matching-helper upgrade; active IP attachments disconnect")
 	cmd.Flags().BoolVar(&replaceApproval, "replace-helper-approval", false, "Replace a changed administrator approval for this network; active IP attachments disconnect")
 	return cmd

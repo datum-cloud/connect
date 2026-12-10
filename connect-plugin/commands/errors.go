@@ -52,18 +52,8 @@ func friendlyError(cmd *cobra.Command, opts *options, projectID string, err erro
 		return fmt.Errorf("%s\nList them: datumctl get connectgateways --project %q", strings.TrimSpace(response.Message), projectID)
 	case "gateway_setup_required":
 		// Only a join that may not prompt, or a setup plan, gets here: a
-		// guided join asks for the location itself.
-		return gatewaySetupError(response, projectID, "", parseGatewayDetails(response.Details), strings.TrimSpace(response.Message))
-	case "gateway_location_not_found":
-		details := parseGatewayDetails(response.Details)
-		message := strings.TrimSpace(response.Message)
-		if len(details.Locations) > 0 {
-			message += "\nLocations:"
-			for _, l := range details.Locations {
-				message += "\n  " + locationLine(l)
-			}
-		}
-		return &codedError{message: message, cause: response}
+		// guided join asks for consent itself.
+		return gatewaySetupError(response, projectID, "", parseGatewayDetails(response.Details))
 	case "gateway_provisioning":
 		return gatewayProvisioningError(response, projectID, "", parseGatewayDetails(response.Details))
 	case "quota_exceeded":
