@@ -71,6 +71,7 @@ type networkDisplay struct {
 	Persistent                 bool     `json:"persistent"`
 	DesiredAttached            bool     `json:"desired_attached"`
 	LastError                  string   `json:"last_error"`
+	LastErrorStage             string   `json:"last_error_stage"`
 	LastConnectError           string   `json:"last_connect_error"`
 	ACLDrops                   uint64   `json:"acl_drops"`
 	DeliveryMode               string   `json:"delivery_mode"`
@@ -269,7 +270,11 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 			if network.Persistent {
 				lifetime = "persistent managed attachment"
 			}
-			fmt.Fprintf(&out, "Network %s: %s, %s on %s (%s).\n", network.Network, state, network.Address, interfaceName, lifetime)
+			address := ""
+			if network.Address != "" {
+				address = ", " + network.Address
+			}
+			fmt.Fprintf(&out, "Network %s: %s%s on %s (%s).\n", network.Network, state, address, interfaceName, lifetime)
 			switch network.State {
 			case "approval_required":
 				fmt.Fprintf(&out, "  To approve it, run on this device: datumctl connect join %s\n", network.Network)
@@ -283,7 +288,9 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 					fmt.Fprintf(&out, "  VPC gateway: %s\n", network.Gateway)
 				}
 			}
-			fmt.Fprintf(&out, "  Routes: %s\n", strings.Join(network.Routes, ", "))
+			if len(network.Routes) > 0 {
+				fmt.Fprintf(&out, "  Routes: %s\n", strings.Join(network.Routes, ", "))
+			}
 			if network.Mode == "gateway" && network.Running {
 				fmt.Fprintf(&out, "  %s\n", network.dnsSummary())
 			}
@@ -310,11 +317,17 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 					network.LocalTunToTransportPackets, packetAge(network.LastPacketSentAtUnixMS),
 					network.TransportToLocalTunPackets, packetAge(network.LastPacketReceivedAtUnixMS))
 			}
-			failure := network.LastError
-			if network.LastTransportError != "" {
-				failure = network.LastTransportError
+			// While the helper blocks the network, its own error is the
+			// one that matters, not an earlier transport failure.
+			failure, stage := network.LastError, "connect_ip"
+			if network.LastErrorStage != "" {
+				stage = network.LastErrorStage
 			}
-			writeFailure(&out, "connect_ip", failure)
+			blocked := network.State == "approval_required" || network.State == "helper_unavailable"
+			if network.LastTransportError != "" && !blocked {
+				failure, stage = network.LastTransportError, "connect_ip"
+			}
+			writeFailure(&out, stage, failure)
 		}
 		if value.Running && len(value.Services) == 0 && len(value.Dials) == 0 && len(value.Networks) == 0 {
 			out.WriteString("No services or local ports configured.\n")
