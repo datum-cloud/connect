@@ -719,7 +719,8 @@ What differs from Linux:
   `pfctl -a com.apple -s Anchors` until the next reboot, and no `pfctl`
   command removes it. An empty anchor filters nothing.
 - **After a crash** the restarted helper gives back its predecessor's pf
-  reference, empties the anchors of utun interfaces that are gone, and sets
+  reference, if `pfctl -s References` still lists that token for the
+  process that took it in this boot, empties the anchors of utun interfaces that are gone, and sets
   those still open to drop everything until they close. It leaves empty
   anchors alone.
 

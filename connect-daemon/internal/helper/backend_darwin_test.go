@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -30,6 +31,7 @@ type fakePf struct {
 	mu        sync.Mutex
 	enabled   bool
 	tokens    map[string]bool
+	pids      map[string]string // the pid pf lists for each token
 	next      int
 	mainRules string
 	anchors   map[string]string
@@ -41,6 +43,7 @@ type fakePf struct {
 func newFakePf() *fakePf {
 	return &fakePf{
 		tokens:    map[string]bool{},
+		pids:      map[string]string{},
 		next:      7000,
 		mainRules: "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n",
 		anchors:   map[string]string{"com.apple/200.AirDrop": "pass in quick on awdl0 all\n"},
@@ -59,10 +62,17 @@ func (p *fakePf) run(args []string, input string) (string, string, error) {
 	switch {
 	case key == "-E":
 		p.next++
-		token := fmt.Sprint(p.next)
+		token := fmt.Sprint(13853764920121300000 + uint64(p.next))
 		p.tokens[token] = true
+		p.pids[token] = fmt.Sprint(40000 + p.next)
 		p.enabled = true
 		return "", "pf enabled\nToken : " + token + "\n", nil
+	case key == "-s References":
+		out := "TOKENS:\nPID      Process Name                 TOKEN                    TIMESTAMP\n"
+		for _, token := range slices.Sorted(maps.Keys(p.tokens)) {
+			out += fmt.Sprintf("%-8s %-28s %-24s 0 days 00:00:01\n", p.pids[token], "pfctl", token)
+		}
+		return out, "", nil
 	case args[0] == "-X":
 		if !p.tokens[args[1]] {
 			return "", "", errors.New("pfctl: DIOCSTOPREF: Invalid argument")
@@ -458,7 +468,7 @@ func TestDarwinBackendSweep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := b.saveToken(old); err != nil {
+	if err := b.saveToken(old, pf.pids[old]); err != nil {
 		t.Fatal(err)
 	}
 	gone := pfAnchor("u1000", "utun1500")
@@ -544,6 +554,64 @@ func TestDarwinBackendSweepLeavesEmptyAnchors(t *testing.T) {
 	}
 	if _, ok := pf.anchor(gone); ok || !pf.listed(gone) {
 		t.Errorf("after the session the anchor filters %v, listed %v; want empty and still listed", ok, pf.listed(gone))
+	}
+}
+
+// TestDarwinBackendSweepChecksTokenHolder checks that a helper gives
+// back its predecessor's pf reference only while pf lists the token with
+// the pid it was taken with: a token given back before the crash can be
+// handed to another program.
+func TestDarwinBackendSweepChecksTokenHolder(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		recordPID func(pf *fakePf, token string) string
+		listedPID func(pf *fakePf, token string) string
+		release   bool
+	}{
+		{"same holder", func(pf *fakePf, tok string) string { return pf.pids[tok] }, nil, true},
+		{"another holder", func(pf *fakePf, tok string) string { return pf.pids[tok] }, func(*fakePf, string) string { return "1" }, false},
+		{"no pid recorded", func(*fakePf, string) string { return "" }, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, pf, _ := newTestDarwinBackend(t)
+			token, err := pfEnable(pf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := b.saveToken(token, tc.recordPID(pf, token)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.listedPID != nil {
+				pf.pids[token] = tc.listedPID(pf, token)
+			}
+			if err := b.Remove("dc0123456789"); err != nil {
+				t.Fatal(err)
+			}
+			if released := !pf.tokens[token]; released != tc.release {
+				t.Errorf("token released %v, want %v", released, tc.release)
+			}
+			if _, err := os.Stat(filepath.Join(b.stateDir, tokenFile)); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the predecessor's token file stays: %v", err)
+			}
+		})
+	}
+}
+
+func TestDarwinBackendRecordsTokenHolder(t *testing.T) {
+	b, pf, _ := newTestDarwinBackend(t)
+	if err := b.Nftables(attachmentRuleset("dc0123456789", nil)); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(b.stateDir, tokenFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec tokenRecord
+	if err := json.Unmarshal(data, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Token != b.token || rec.PID == "" || rec.PID != pf.pids[b.token] {
+		t.Errorf("token record %+v; pf lists %s with pid %s", rec, b.token, pf.pids[b.token])
 	}
 }
 

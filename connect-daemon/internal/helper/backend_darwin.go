@@ -238,7 +238,11 @@ func (b *darwinBackend) enable() error {
 			return err
 		}
 		b.token = token
-		if err := b.saveToken(token); err != nil {
+		// The pid pf lists with the token tells it apart from another
+		// program's token of the same value after a crash (see sweep).
+		// Without it the token is still saved, and a successor leaves it.
+		holders, _ := pfTokenHolders(b.deps.pf)
+		if err := b.saveToken(token, holders[token]); err != nil {
 			pfRelease(b.deps.pf, token)
 			b.token = ""
 			return err
@@ -263,21 +267,25 @@ func (b *darwinBackend) releaseIfIdle() {
 }
 
 // tokenRecord is the pf reference a helper holds, with the boot it was
-// taken in: a token from an earlier boot means nothing to the kernel, and
-// could match another program's.
+// taken in and the pid pf lists for it. A token is a hash of where the
+// kernel keeps the reference, so once given back the same value can be
+// handed to another program, in the same boot or a later one. A
+// successor gives the token back only when pf lists it in the same boot
+// with the same pid.
 type tokenRecord struct {
 	Token string `json:"token"`
 	Boot  int64  `json:"boot"`
+	PID   string `json:"pid,omitempty"`
 }
 
 const tokenFile = "pf-token.json"
 
-func (b *darwinBackend) saveToken(token string) error {
+func (b *darwinBackend) saveToken(token, pid string) error {
 	boot, err := b.deps.bootTime()
 	if err != nil {
 		return fmt.Errorf("helper: boot time: %w", err)
 	}
-	data, err := json.Marshal(tokenRecord{Token: token, Boot: boot})
+	data, err := json.Marshal(tokenRecord{Token: token, Boot: boot, PID: pid})
 	if err != nil {
 		return err
 	}
@@ -318,9 +326,13 @@ func (b *darwinBackend) sweep() error {
 	if data, err := os.ReadFile(filepath.Join(b.stateDir, tokenFile)); err == nil {
 		var old tokenRecord
 		boot, berr := b.deps.bootTime()
-		if json.Unmarshal(data, &old) == nil && berr == nil && old.Boot == boot && old.Token != b.token {
-			// It fails when the token is no longer held, which is fine.
-			pfRelease(b.deps.pf, old.Token)
+		if json.Unmarshal(data, &old) == nil && berr == nil && old.Boot == boot && old.PID != "" && old.Token != b.token {
+			// Only while pf lists the token with the pid it had: a token
+			// the predecessor gave back before it died may now be another
+			// program's.
+			if holders, err := pfTokenHolders(b.deps.pf); err == nil && holders[old.Token] == old.PID {
+				pfRelease(b.deps.pf, old.Token)
+			}
 		}
 		if b.token == "" {
 			b.deleteToken()

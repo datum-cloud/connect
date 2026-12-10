@@ -3,6 +3,7 @@ package helper
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -309,6 +310,23 @@ func TestPfEnable(t *testing.T) {
 	}
 	if err := pfRelease(p, "42"); err != nil || p.calls[len(p.calls)-1] != "-X 42" {
 		t.Errorf("pfRelease = %v, calls %v", err, p.calls)
+	}
+}
+
+func TestPfTokenHolders(t *testing.T) {
+	p := &scriptedPfctl{answers: map[string][3]string{
+		"-s References": {"TOKENS:\nPID      Process Name                 TOKEN                    TIMESTAMP\n" +
+			"21432    pfd                          10258396161828675683     3 days 01:10:21\n" +
+			"512      pfctl                        768814972789992798       0 days 00:00:03\n" +
+			"77       My Firewall Agent            17914147376355741917     0 days 00:01:00\n", "No ALTQ support in kernel\n", ""},
+	}}
+	got, err := pfTokenHolders(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"10258396161828675683": "21432", "768814972789992798": "512", "17914147376355741917": "77"}
+	if !maps.Equal(got, want) {
+		t.Errorf("holders = %v, want %v", got, want)
 	}
 }
 

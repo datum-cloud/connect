@@ -60,8 +60,9 @@ import (
 // turning it on outright, and gives the reference back with "pfctl -X"
 // once it holds no anchor. pf stays on while anyone else holds a reference
 // or turned it on with "pfctl -e". The reference's token is kept in the
-// state directory, so a helper started after a crash gives back its
-// predecessor's.
+// state directory with the pid pf lists for it, so a helper started after
+// a crash gives back its predecessor's, and only while pf still lists it
+// for that pid (see tokenRecord).
 //
 // What pf cannot do that nftables does:
 //
@@ -256,6 +257,41 @@ func pfEnable(p pfctl) (string, error) {
 	}
 	return m[1], nil
 }
+
+// pfTokenHolders returns the pid pf lists for each enable reference, from
+// "pfctl -s References":
+//
+//	TOKENS:
+//	PID      Process Name                 TOKEN                    TIMESTAMP
+//	21432    pfctl                        10258396161828675683     0 days 00:00:03
+//
+// The pid is that of the process that took the reference: for the
+// helper's, the pfctl it ran.
+func pfTokenHolders(p pfctl) (map[string]string, error) {
+	stdout, _, err := p.run([]string{"-s", "References"}, "")
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, line := range strings.Split(stdout, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 3 || !pfDigitsRE.MatchString(f[0]) {
+			continue
+		}
+		for _, v := range f[1:] {
+			if pfTokenValueRE.MatchString(v) {
+				out[v] = f[0]
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+var (
+	pfDigitsRE     = regexp.MustCompile(`^[0-9]{1,10}$`)
+	pfTokenValueRE = regexp.MustCompile(`^[0-9]{11,20}$`)
+)
 
 // pfRelease gives back the reference of a token from pfEnable.
 func pfRelease(p pfctl, token string) error {
