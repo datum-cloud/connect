@@ -96,6 +96,10 @@ type Joined struct {
 	Gateway string
 	// Created is whether this call created the binding.
 	Created bool
+	// PreferredLocation is the Location the binding asks to be served from
+	// when the join ends: the nearest one this call measured, or the one the
+	// binding already had. It is empty when there is no preference.
+	PreferredLocation string
 }
 
 // WriterConfig configures a Writer. APIURL, Project, Connector, PublicKey and
@@ -150,6 +154,8 @@ type Writer struct {
 	connector string
 	publicKey string
 	log       *slog.Logger
+	// prober measures the connection time to a gateway's Locations.
+	prober prober
 
 	poll             time.Duration
 	connectorTimeout time.Duration
@@ -173,6 +179,7 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 		connector:        cfg.Connector,
 		publicKey:        hex.EncodeToString(cfg.PublicKey),
 		log:              cfg.Logger,
+		prober:           newProber(),
 		poll:             cfg.PollInterval,
 		connectorTimeout: cfg.ConnectorTimeout,
 		bindingTimeout:   cfg.BindingTimeout,
@@ -459,29 +466,75 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 		return Joined{}, err
 	}
 	created := false
+	// measured is how many ready Locations the one measurement of this join
+	// saw. The gateway of a first join has none when its binding is created,
+	// and the wait below measures again once it is Ready.
+	var measured int
 	if !found {
+		m := w.nearestLocation(ctx, gateway.Metadata.Name, "")
+		measured = m.Candidates
 		desired := newBinding{
 			APIVersion: connectAPI,
 			Kind:       bindingKind,
 			Metadata:   objectMeta{Name: name},
-			Spec:       bindingSpec{GatewayRef: gateway.Metadata.Name, ConnectorRef: w.connector, NetworkRef: network},
+			Spec: newBindingSpec{
+				GatewayRef: gateway.Metadata.Name, ConnectorRef: w.connector, NetworkRef: network,
+				PreferredLocation: m.Location,
+			},
 		}
-		w.log.Info("creating the ConnectNetworkBinding", "network", network, "binding", name, "gateway", gateway.Metadata.Name, "stage", "binding_create")
+		w.log.Info("creating the ConnectNetworkBinding", "network", network, "binding", name, "gateway", gateway.Metadata.Name,
+			"preferred_location", m.Location, "stage", "binding_create")
 		if created, err = w.create(ctx, "connectnetworkbindings", name, desired, &b); err != nil {
 			return Joined{}, err
 		}
-	}
-	if err := owned(&b); err != nil {
-		return Joined{}, err
+		if err := owned(&b); err != nil {
+			return Joined{}, err
+		}
+		if !created && m.Location != "" && b.Spec.PreferredLocation != m.Location {
+			// Another join made the binding in between.
+			if _, err := w.preferLocation(ctx, path, &b, m.Location); err != nil {
+				return Joined{}, err
+			}
+		}
+	} else {
+		if err := owned(&b); err != nil {
+			return Joined{}, err
+		}
+		m := w.nearestLocation(ctx, gateway.Metadata.Name, b.Spec.PreferredLocation)
+		measured = m.Candidates
+		if m.Location != "" && m.Location != b.Spec.PreferredLocation {
+			if _, err := w.preferLocation(ctx, path, &b, m.Location); err != nil {
+				return Joined{}, err
+			}
+		}
 	}
 
 	deadline := time.Now().Add(w.bindingTimeout)
 	connectorWaitLogged, gatewayWaitLogged := false, false
 	gatewayPath := resource("connectgateways", gateway.Metadata.Name)
 	for {
+		// A first join made the binding before any Location of its gateway
+		// was Ready. Once the gateway is, measure once and ask for the
+		// nearest Location, before the binding's Ready is taken as the
+		// answer: the patch changes its generation.
+		if measured == 0 && b.Spec.PreferredLocation == "" {
+			var gw gatewayItem
+			if _, err := w.api.get(ctx, gatewayPath, &gw); err != nil {
+				return Joined{}, err
+			}
+			if current(gw.Metadata, gw.Status.Conditions, "Ready") {
+				m := w.nearestLocation(ctx, gateway.Metadata.Name, "")
+				measured = max(m.Candidates, 1)
+				if m.Location != "" {
+					if _, err := w.preferLocation(ctx, path, &b, m.Location); err != nil {
+						return Joined{}, err
+					}
+				}
+			}
+		}
 		conditions := b.Status.Conditions
 		if current(b.Metadata, conditions, "Ready") {
-			return Joined{Binding: name, Gateway: gateway.Metadata.Name, Created: created}, nil
+			return Joined{Binding: name, Gateway: gateway.Metadata.Name, Created: created, PreferredLocation: b.Spec.PreferredLocation}, nil
 		}
 		if accepted := find(conditions, "Accepted"); accepted != nil && accepted.Status == "False" {
 			if accepted.Reason != "ConnectorNotReady" {

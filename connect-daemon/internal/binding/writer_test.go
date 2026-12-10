@@ -58,6 +58,11 @@ type fakeCluster struct {
 	refuse map[string]refusalAnswer
 	// beforeDelete runs before a delete's preconditions are checked.
 	beforeDelete func(path string)
+	// patchConflicts is how many patches are answered 409, each after
+	// another writer changed the object, before one is applied.
+	patchConflicts int
+	// patchTypes are the content types of the patches received.
+	patchTypes []string
 	// requests are "METHOD path" of every request; bodies the decoded
 	// bodies of writes.
 	requests []string
@@ -143,7 +148,12 @@ func (f *fakeCluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err := json.Unmarshal(data, &body); err != nil {
 			f.t.Errorf("%s: body is not JSON: %v", request, err)
 		}
-		if r.Header.Get("Content-Type") != "application/json" {
+		want := "application/json"
+		if r.Method == http.MethodPatch {
+			want = mergePatchType
+			f.patchTypes = append(f.patchTypes, r.Header.Get("Content-Type"))
+		}
+		if r.Header.Get("Content-Type") != want {
 			f.t.Errorf("%s: content type %q", request, r.Header.Get("Content-Type"))
 		}
 		f.bodies = append(f.bodies, body)
@@ -192,6 +202,40 @@ func (f *fakeCluster) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		f.store(path, stored)
 		f.reconcile(path, stored)
 		reply(http.StatusCreated, stored)
+	case http.MethodPatch:
+		obj, ok := f.objects[r.URL.Path]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if f.patchConflicts > 0 {
+			f.patchConflicts--
+			f.store(r.URL.Path, obj) // another writer got in first
+			reply(http.StatusConflict, object{"kind": "Status", "reason": "Conflict"})
+			return
+		}
+		meta := obj["metadata"].(object)
+		if sent, _ := body["metadata"].(map[string]any)["resourceVersion"].(string); sent != "" && sent != meta["resourceVersion"] {
+			reply(http.StatusConflict, object{"kind": "Status", "reason": "Conflict"})
+			return
+		}
+		spec, _ := obj["spec"].(object)
+		if spec == nil {
+			spec = object{}
+			obj["spec"] = spec
+		}
+		for key, value := range body["spec"].(map[string]any) {
+			spec[key] = value
+		}
+		switch g := meta["generation"].(type) {
+		case int:
+			meta["generation"] = g + 1
+		case float64:
+			meta["generation"] = g + 1
+		}
+		f.store(r.URL.Path, obj)
+		f.reconcile(r.URL.Path, obj)
+		reply(http.StatusOK, obj)
 	case http.MethodDelete:
 		if f.beforeDelete != nil {
 			f.beforeDelete(r.URL.Path)
@@ -883,10 +927,11 @@ func TestQuotaDenial(t *testing.T) {
 	}
 }
 
-// TestAPITypesMatchController checks the JSON names the Writer sends against
-// the controller's API types, read from the controller's source in this
-// repository. It is skipped when that source is not there.
-func TestAPITypesMatchController(t *testing.T) {
+// controllerTags reads the JSON names of the controller's API types from its
+// source in this repository, as type -> json name -> Go field. It skips the
+// test when that source is not there.
+func controllerTags(t *testing.T) map[string]map[string]string {
+	t.Helper()
 	path := filepath.Join("..", "..", "..", "connect-controller", "api", "v1alpha1", "types.go")
 	if _, err := os.Stat(path); err != nil {
 		t.Skipf("controller API source not found: %v", err)
@@ -917,6 +962,14 @@ func TestAPITypesMatchController(t *testing.T) {
 		tags[spec.Name.Name] = fields
 		return false
 	})
+	return tags
+}
+
+// TestAPITypesMatchController checks the JSON names the Writer sends against
+// the controller's API types, read from the controller's source in this
+// repository. It is skipped when that source is not there.
+func TestAPITypesMatchController(t *testing.T) {
+	tags := controllerTags(t)
 	check := func(controllerType string, typ reflect.Type) {
 		t.Helper()
 		want := tags[controllerType]
@@ -943,5 +996,56 @@ func TestAPITypesMatchController(t *testing.T) {
 	}
 	if _, ok := tags["ConnectGatewaySpec"]["networkRef"]; !ok {
 		t.Error("ConnectGatewaySpec has no networkRef")
+	}
+}
+
+// TestPlacementTypesMatchController checks the JSON names of the
+// ConnectGatewayPlacement fields the daemon reads.
+func TestPlacementTypesMatchController(t *testing.T) {
+	tags := controllerTags(t)
+	item := reflect.TypeFor[placementList]().Field(0).Type.Elem()
+	for field, controllerType := range map[string]string{"Spec": "ConnectGatewayPlacementSpec", "Status": "ConnectGatewayPlacementStatus"} {
+		typ, _ := item.FieldByName(field)
+		want := tags[controllerType]
+		if want == nil {
+			t.Errorf("the controller has no type %s", controllerType)
+			continue
+		}
+		for i := range typ.Type.NumField() {
+			name, _, _ := strings.Cut(typ.Type.Field(i).Tag.Get("json"), ",")
+			if _, ok := want[name]; !ok {
+				t.Errorf("%s has no JSON field %q", controllerType, name)
+			}
+		}
+	}
+}
+
+// TestPreferredLocationMatchesController checks the two fields the nearest
+// location feature adds: ConnectNetworkBindingSpec's preferredLocation, which
+// the daemon sets, and ConnectNetworkBindingStatus's location, which it
+// reads. The controller half of the feature adds them; until its source here
+// has them the test is skipped, and it must then be made to fail instead of
+// skip, by deleting the skip.
+func TestPreferredLocationMatchesController(t *testing.T) {
+	tags := controllerTags(t)
+	if _, ok := tags["ConnectNetworkBindingSpec"]["preferredLocation"]; !ok {
+		t.Skip("the controller source does not have spec.preferredLocation yet")
+	}
+	for name, typ := range map[string]reflect.Type{
+		"ConnectNetworkBindingSpec": reflect.TypeFor[newBindingSpec](),
+	} {
+		for i := range typ.NumField() {
+			field, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+			if _, ok := tags[name][field]; !ok {
+				t.Errorf("%s has no JSON field %q", name, field)
+			}
+		}
+	}
+	patch, _ := reflect.TypeFor[bindingPatch]().FieldByName("Spec")
+	if got, _, _ := strings.Cut(patch.Type.Field(0).Tag.Get("json"), ","); tags["ConnectNetworkBindingSpec"][got] == "" {
+		t.Errorf("the patch sets %q, which ConnectNetworkBindingSpec does not have", got)
+	}
+	if _, ok := tags["ConnectNetworkBindingStatus"]["location"]; !ok {
+		t.Error("ConnectNetworkBindingStatus has no location")
 	}
 }

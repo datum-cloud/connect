@@ -128,6 +128,10 @@ type Plan struct {
 	// Placement is the gateway placement the control plane selected. It is
 	// informational.
 	Placement string `json:"placement,omitempty"`
+	// Location is the Location the binding is served from, which the
+	// control plane reports in the binding's status. It is informational,
+	// and empty when the control plane does not report it.
+	Location string `json:"location,omitempty"`
 	// PolicyRevision identifies the connection policy the plan was made
 	// under. It changes when the policy does.
 	PolicyRevision string `json:"policyRevision"`
@@ -352,10 +356,15 @@ type bindingObject struct {
 		NetworkRef   string `json:"networkRef"`
 		GatewayRef   string `json:"gatewayRef"`
 		ConnectorRef string `json:"connectorRef"`
+		// PreferredLocation is the Location the binding asks to be served
+		// from. It is empty on a control plane that does not know the field.
+		PreferredLocation string `json:"preferredLocation"`
 	} `json:"spec"`
 	Status struct {
 		Conditions           []condition `json:"conditions"`
 		SelectedPlacementRef string      `json:"selectedPlacementRef"`
+		// Location is the Location the binding is served from.
+		Location string `json:"location"`
 		// PolicyRevision is the credential broker descriptor's name for the
 		// revision. The controller sets EffectivePolicyRevision.
 		PolicyRevision          string `json:"policyRevision"`
@@ -384,6 +393,28 @@ type resolverIntent struct {
 	Authority      string `json:"authority"`
 	Host           string `json:"host"`
 	Suffix         string `json:"suffix"`
+}
+
+// placementList is the project's ConnectGatewayPlacements: one per Location a
+// gateway runs in.
+type placementList struct {
+	Items []struct {
+		Metadata struct {
+			Name       string            `json:"name"`
+			Generation int64             `json:"generation"`
+			Labels     map[string]string `json:"labels"`
+		} `json:"metadata"`
+		Spec struct {
+			GatewayRef  string `json:"gatewayRef"`
+			LocationRef string `json:"locationRef"`
+		} `json:"spec"`
+		Status struct {
+			// Hostname is the gateway's name in this Location. The
+			// control plane sets it before the placement is Ready.
+			Hostname   string      `json:"hostname"`
+			Conditions []condition `json:"conditions"`
+		} `json:"status"`
+	} `json:"items"`
 }
 
 type gatewayList struct {
@@ -586,6 +617,7 @@ func planFromStatus(network, connector, name string, object *bindingObject) (Pla
 		Binding:        name,
 		Gateway:        object.Spec.GatewayRef,
 		Placement:      status.SelectedPlacementRef,
+		Location:       status.Location,
 		PolicyRevision: revision,
 		Authority:      transport.Authority,
 		VPC:            transport.VPCSelector,

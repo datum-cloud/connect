@@ -139,6 +139,7 @@ func readyBinding(edits ...func(binding object)) object {
 		"status": object{
 			"observedGeneration":      3,
 			"selectedPlacementRef":    "gw-1-us-central-1",
+			"location":                "region-one",
 			"effectivePolicyRevision": "rev-7",
 			"conditions": []any{object{
 				"type": "Ready", "status": "True", "reason": "Authorized", "observedGeneration": 3,
@@ -282,6 +283,7 @@ func TestResolve(t *testing.T) {
 		Binding:        testBinding,
 		Gateway:        "gw-1",
 		Placement:      "gw-1-us-central-1",
+		Location:       "region-one",
 		PolicyRevision: "rev-7",
 		Authority:      "gw-example.connect.datum.net",
 		VPC:            "ns-example/default-us-central-1",
