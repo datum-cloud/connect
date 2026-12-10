@@ -534,7 +534,7 @@ func (world *demandWorld) report(phase, reason string, change func(map[string]an
 }
 
 // observe sweeps once so the placement epoch is current, then reports, so
-// the report postdates the epoch as #83's monitor requires.
+// the report postdates the epoch as the capacity monitor requires.
 func (world *demandWorld) observe(phase, reason string, change func(map[string]any)) {
 	world.t.Helper()
 	world.place()

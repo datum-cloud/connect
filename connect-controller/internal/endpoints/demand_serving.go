@@ -17,9 +17,9 @@ import (
 
 const (
 	// demandWithdrawAfter is how long the member must keep reporting, with
-	// authenticated evidence no older than the 60s window #83's monitor uses,
-	// that it is not serving the current revision before the A/AAAA records are
-	// withdrawn. Two evidence windows ride through a certificate rotation; a
+	// authenticated evidence no older than the capacity monitor's 60s window,
+	// that it is not serving the current revision before the A/AAAA records
+	// are withdrawn. Two evidence windows ride through a certificate rotation; a
 	// reflection gap (no authentic evidence) never withdraws records.
 	demandWithdrawAfter = 2 * time.Minute
 	// demandDisableTimeout bounds how long cleanup waits for the member to
@@ -37,8 +37,9 @@ type demandTrack struct {
 	notServingSince time.Time
 }
 
-// demandTracker is the sweep's process-local form of #83's monitor: evidence
-// counts only when observed after the current placement epoch was first seen.
+// demandTracker is the sweep's process-local form of the capacity monitor
+// (monitorCandidates): evidence counts only when observed after the current
+// placement epoch was first seen.
 type demandTracker struct {
 	mu      sync.Mutex
 	entries map[types.UID]*demandTrack
