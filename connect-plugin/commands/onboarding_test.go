@@ -1,7 +1,6 @@
 package commands
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -43,13 +42,10 @@ func interactiveFixture(t *testing.T) {
 	setSessionContextDirect(t)
 }
 
-func TestServeGuidedEnrollmentAndDownConsent(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows uses explicit system setup")
-	}
+func TestJoinGuidedEnrollmentAndDownConsent(t *testing.T) {
 	for _, tt := range []struct {
 		name, status, input string
-		wantUp, wantServe   bool
+		wantUp, wantJoin    bool
 	}{
 		{"first run", `{}`, "yes\n", true, true},
 		{"declined enrollment", `{}`, "no\n", false, false},
@@ -60,7 +56,7 @@ func TestServeGuidedEnrollmentAndDownConsent(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			interactiveFixture(t)
-			var up, serve bool
+			var up, joined bool
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				if r.URL.Path != "/v1/health" && r.Header.Get("Authorization") != "Bearer local-secret" {
@@ -79,29 +75,29 @@ func TestServeGuidedEnrollmentAndDownConsent(t *testing.T) {
 						t.Errorf("enrollment body = %#v", body)
 					}
 					io.WriteString(w, `{"running":true}`)
-				case "/v1/services":
-					serve = true
+				case "/v1/networks":
+					joined = true
 					var body map[string]any
 					json.NewDecoder(r.Body).Decode(&body)
-					if body["public"] != false {
-						t.Error("setup changed private intent")
+					if body["network"] != "lab" {
+						t.Errorf("join body = %#v", body)
 					}
-					io.WriteString(w, `{"id":"s","connector":"alice","running":true,"endpoint":"localhost:8080","protocol":"tcp"}`)
+					io.WriteString(w, `{"network":"lab","running":true,"connected":true}`)
 				default:
 					t.Errorf("unexpected request %s", r.URL.Path)
 				}
 			}))
 			defer server.Close()
-			cmd := newServe(&options{baseURL: server.URL, timeout: time.Second})
+			cmd := newJoin(&options{baseURL: server.URL, timeout: time.Second})
 			cmd.Flags().String("project", "demo", "")
 			cmd.Flags().String("output", "table", "")
 			cmd.SetIn(strings.NewReader(tt.input))
 			cmd.SetOut(io.Discard)
 			cmd.SetErr(io.Discard)
-			cmd.SetArgs([]string{"localhost:8080"})
+			cmd.SetArgs([]string{"lab"})
 			err := cmd.Execute()
-			if (err == nil) != tt.wantServe || up != tt.wantUp || serve != tt.wantServe {
-				t.Fatalf("up=%v serve=%v err=%v", up, serve, err)
+			if (err == nil) != tt.wantJoin || up != tt.wantUp || joined != tt.wantJoin {
+				t.Fatalf("up=%v join=%v err=%v", up, joined, err)
 			}
 		})
 	}
@@ -112,7 +108,7 @@ func TestGuidedSetupAllowsOnlyInteractiveLocalDaemonTargets(t *testing.T) {
 	t.Cleanup(func() { interactiveTerminal = old })
 	t.Setenv("DATUM_CONNECT_TOKEN", "")
 	interactiveTerminal = func(*cobra.Command) bool { return true }
-	localDaemonTargetAllowed := runtime.GOOS != "windows"
+	localDaemonTargetAllowed := os.Geteuid() != 0
 	for _, tt := range []struct {
 		format, url, token, env string
 		terminal                bool
@@ -189,9 +185,9 @@ func TestConfirmationConsumesOnlyOneLine(t *testing.T) {
 	}
 }
 
-func TestHostRedispatchPreservesServeIntentAndRefreshesContext(t *testing.T) {
+func TestHostRedispatchPreservesJoinIntentAndRefreshesContext(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("Unix host flow")
+		t.Skip("Connect does not support Windows yet")
 	}
 	interactiveFixture(t)
 	root := t.TempDir()
@@ -204,10 +200,10 @@ func TestHostRedispatchPreservesServeIntentAndRefreshesContext(t *testing.T) {
 	if err := os.WriteFile(helper, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
-	cmd := newServe(&options{})
+	cmd := newJoin(&options{})
 	cmd.SetContext(context.Background())
 	cmd.Flags().String("project", "", "")
-	if err := cmd.ParseFlags([]string{"localhost:8080", "--allow", "alice,bob", "--project", "demo"}); err != nil {
+	if err := cmd.ParseFlags([]string{"lab", "--gateway", "gateway-a", "--project", "demo"}); err != nil {
 		t.Fatal(err)
 	}
 	cmd.SetIn(strings.NewReader("y\n"))
@@ -217,7 +213,7 @@ func TestHostRedispatchPreservesServeIntentAndRefreshesContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(log)
-	want := "login\nconnect\nserve\nlocalhost:8080\n--allow=alice,bob\n--project=demo\n"
+	want := "login\nconnect\njoin\nlab\n--gateway=gateway-a\n--project=demo\n"
 	if string(data) != want {
 		t.Fatalf("redispatch = %q", data)
 	}
@@ -240,16 +236,6 @@ func TestDeviceNamesAndShellSafeHints(t *testing.T) {
 	}
 	if !validDeviceName(deviceNameHint()) {
 		t.Fatal("invalid hostname hint")
-	}
-	var out bytes.Buffer
-	cmd := &cobra.Command{Use: "serve"}
-	cmd.SetOut(&out)
-	cmd.Flags().String("project", "demo", "")
-	if err := writeHuman(cmd, json.RawMessage(`{"id":"s","connector":"alice-mac","endpoint":"localhost:5353","desired_active":true,"running":true,"protocol":"udp"}`)); err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(out.String(), "datumctl connect dial alice-mac:5353 --bind 5353 --protocol udp --project demo") {
-		t.Fatal(out.String())
 	}
 	if got := hostEnvironment([]string{"PATH=/bin", "DATUM_SESSION=old", "DATUM_PROJECT=p", "DATUM_CONNECT_GUIDED_LOGIN=1"}); !reflect.DeepEqual(got, []string{"PATH=/bin", "DATUM_CONNECT_GUIDED_LOGIN=1"}) {
 		t.Fatal(got)

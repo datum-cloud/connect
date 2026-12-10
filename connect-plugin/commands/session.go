@@ -6,7 +6,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"go.datum.net/datumctl/plugin"
@@ -60,10 +59,6 @@ func hostSession() (*datumctlSession, error) {
 }
 
 func addUpAuthentication(body map[string]any, auth, credentialsFile string) error {
-	return addUpAuthenticationForPlatform(body, auth, credentialsFile, runtime.GOOS)
-}
-
-func addUpAuthenticationForPlatform(body map[string]any, auth, credentialsFile, goos string) error {
 	switch auth {
 	case "auto", "oidc", "stored":
 	default:
@@ -74,14 +69,6 @@ func addUpAuthenticationForPlatform(body map[string]any, auth, credentialsFile, 
 	}
 	body["auth"] = auth
 	if credentialsFile != "" || auth == "stored" {
-		return nil
-	}
-	if goos == "windows" {
-		if auth == "oidc" {
-			return fmt.Errorf("--auth oidc is unavailable with the local Windows system service because LocalSystem cannot use your interactive datumctl session; use --credentials-file with renewable Connector or service-account JSON, or --auth stored after file-credential setup")
-		}
-		// Auto may reuse credentials already stored by the service, but must not
-		// send a host-session helper that LocalSystem cannot execute.
 		return nil
 	}
 	session, err := hostSession()

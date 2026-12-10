@@ -29,7 +29,7 @@ func main() {
 	m := plugin.Manifest{
 		Name:        "connect",
 		Version:     version,
-		Description: "Connect devices and expose services through Datum Connect",
+		Description: "Connect devices to project networks through Datum Connect",
 		APIVersion:  1,
 	}
 	plugin.ServeManifest(m)
@@ -40,7 +40,7 @@ func main() {
 	cmd.Args = cobra.NoArgs
 	cmd.SilenceUsage = true
 	cmd.SilenceErrors = true
-	cmd.Long, cmd.Example = rootHelp(runtime.GOOS, daemonservice.SystemSetupTokenPath())
+	cmd.Long, cmd.Example = rootHelp(runtime.GOOS)
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error { return cmd.Help() }
 	commands.Add(cmd)
 	cmd.AddCommand(&cobra.Command{
@@ -49,6 +49,10 @@ func main() {
 		Args:  cobra.NoArgs,
 		Run: func(cmd *cobra.Command, args []string) {
 			fmt.Fprintf(cmd.OutOrStdout(), "datumctl-connect %s\n", version)
+			if commands.UnsupportedPlatform(runtime.GOOS) != nil {
+				// No daemon runs here, whatever an earlier release left.
+				return
+			}
 			if daemonPath, err := daemonservice.DiscoverExecutable(); err == nil {
 				ctx, cancel := context.WithTimeout(cmd.Context(), 3*time.Second)
 				defer cancel()
@@ -101,17 +105,13 @@ func writeError(w io.Writer, cmd *cobra.Command, err error) {
 	fmt.Fprintln(w, string(data))
 }
 
-func rootHelp(goos, setupToken string) (string, string) {
-	if goos == "windows" {
-		base := "Connect your device, expose a local service, or open a port to another Connector.\nServices are private unless you explicitly use --public."
-		operations := "\n\n  # Use the project selected in your datumctl context, or pass --project PROJECT\n  datumctl connect serve localhost:8080 --public\n  datumctl connect serve localhost:22 --allow TEAMMATE_CONNECTOR\n  datumctl connect dial SERVER_CONNECTOR:22 --bind 2222\n  datumctl connect status"
-		long := base + "\n\nWindows runs Connect as a LocalSystem service and requires renewable file credentials\n(Connector refresh-token or service-account JSON). Interactive datumctl OIDC is not\navailable to the Windows service. Pass the protected system setup token to\nadministrative commands with --token-file."
-		example := "  # First-time Windows setup (run from elevated PowerShell)\n  datumctl connect daemon install --system --credentials-file C:\\secure\\service-account.json\n  datumctl connect daemon start --system\n  datumctl connect up --token-file \"" + setupToken + "\"" + operations
-		return long, example
-	}
-	// The macOS and Linux daemon joins VPC networks; it shares no services
-	// and opens no ports to other Connectors.
+// rootHelp is the root command's help on goos. Where the daemon does not
+// run, it says so first.
+func rootHelp(goos string) (string, string) {
 	long := "Connect this device to your project's VPC networks.\n\nStart with up in an interactive user terminal for guided setup.\nConnect asks before installing a background service, uses datumctl login and\nyour current project, and enrolls this device. Then join a network.\nScripts and privileged services require explicit setup and authorization."
 	example := "  # Enroll this device, or reconnect it\n  datumctl connect up\n\n  # Join a VPC network, and leave it\n  datumctl connect join NETWORK\n  datumctl connect leave NETWORK\n\n  # Use the project selected in your datumctl context, or pass --project PROJECT\n  datumctl connect status"
+	if err := commands.UnsupportedPlatform(goos); err != nil {
+		long = err.Error() + "\n\n" + long
+	}
 	return long, example
 }

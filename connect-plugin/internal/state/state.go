@@ -6,7 +6,6 @@
 //
 //	linux:   $XDG_STATE_HOME/datumctl/connect (default ~/.local/state/datumctl/connect)
 //	darwin:  ~/Library/Application Support/datumctl/connect
-//	windows: %LOCALAPPDATA%/datumctl/connect
 package state
 
 import (
@@ -23,8 +22,6 @@ func Dir() string {
 	}
 
 	switch runtime.GOOS {
-	case "windows":
-		return filepath.Join(os.Getenv("LOCALAPPDATA"), "datumctl", "connect")
 	case "darwin":
 		u, err := user.Current()
 		if err != nil {

@@ -23,7 +23,7 @@ func BootstrapCommand() *cobra.Command {
 	var upgrade bool
 	cmd := &cobra.Command{
 		Use: "install", Short: "Download, install, and start your local Connect daemon",
-		Long: "Install the matching release daemon as a macOS or Linux user service and wait for readiness.\nThis does not log in, enroll a device, or join a network. When an existing\nuser service runs a different release, install upgrades it and verifies readiness.\nInteractive join and up do the same automatically. Use --executable for\na local build. For privileged or Windows services, use daemon install instead.",
+		Long: "Install the matching release daemon as a macOS or Linux user service and wait for readiness.\nThis does not log in, enroll a device, or join a network. When an existing\nuser service runs a different release, install upgrades it and verifies readiness.\nInteractive join and up do the same automatically. Use --executable for\na local build.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			baseURL, _ := cmd.Flags().GetString("daemon-url")

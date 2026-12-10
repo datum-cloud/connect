@@ -19,7 +19,7 @@ const connectServiceName = "connect.datumapis.com"
 // commands remain usable when service access is pending or unavailable.
 func connectServiceGateRequired(cmd *cobra.Command) bool {
 	switch cmd.Name() {
-	case "up", "serve", "dial", "join", "ping":
+	case "up", "join":
 		return true
 	default:
 		return false

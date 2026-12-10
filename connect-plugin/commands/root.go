@@ -5,13 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
-	"strconv"
 	"strings"
 	"time"
 
@@ -38,6 +35,13 @@ func Add(root *cobra.Command) {
 	previousPreRun := root.PersistentPreRunE
 	previousPreRunPlain := root.PersistentPreRun
 	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		// Before anything else, so no command reaches a daemon, a service
+		// manager or the network where the daemon does not run.
+		if !platformGateExempt(cmd) {
+			if err := UnsupportedPlatform(platform); err != nil {
+				return err
+			}
+		}
 		format, _ := cmd.Flags().GetString("output")
 		if format != "table" && format != "json" && format != "yaml" {
 			return fmt.Errorf("unsupported output format %q (use table, json, or yaml)", format)
@@ -65,14 +69,9 @@ func Add(root *cobra.Command) {
 	root.AddCommand(newStatus(opts))
 	root.AddCommand(newUp(opts))
 	root.AddCommand(newDown(opts))
-	root.AddCommand(newServe(opts))
-	root.AddCommand(newUnserve(opts))
-	root.AddCommand(newDial(opts))
-	root.AddCommand(newHangup(opts))
 	root.AddCommand(newJoin(opts))
 	root.AddCommand(newDoctor(opts))
 	root.AddCommand(newLeave(opts))
-	root.AddCommand(newPing(opts))
 	root.AddCommand(newDaemon())
 	root.AddCommand(daemonservice.BootstrapCommand())
 }
@@ -116,21 +115,11 @@ func resolveToken(cmd *cobra.Command, explicit string) (string, error) {
 	// terminal gets the convenience fallback; automation must explicitly pass
 	// --token-file or DATUM_CONNECT_TOKEN.
 	if interactiveTerminal(cmd) {
-		tokenPath := state.SetupTokenPath()
-		if runtime.GOOS == "windows" {
-			tokenPath = daemonservice.SystemSetupTokenPath()
-		}
-		token, err := readToken(tokenPath)
+		token, err := readToken(state.SetupTokenPath())
 		if err != nil && errors.Is(err, os.ErrNotExist) {
-			if runtime.GOOS == "windows" {
-				return "", fmt.Errorf("local Connect daemon setup is unavailable.\nFrom elevated PowerShell, install and start with --system and --credentials-file.\nThen pass --token-file %q", daemonservice.SystemSetupTokenPath())
-			}
 			return "", fmt.Errorf("local Connect daemon setup is unavailable.\nIf not installed: datumctl connect daemon install\nThen run: datumctl connect daemon start")
 		}
 		return token, err
-	}
-	if runtime.GOOS == "windows" {
-		return "", fmt.Errorf("local daemon authentication required.\nRun from an elevated terminal and pass --token-file %q, or set DATUM_CONNECT_TOKEN to a scoped token.\nThis authorizes access to the local daemon, not your Datum cloud account", daemonservice.SystemSetupTokenPath())
 	}
 	return "", fmt.Errorf("local daemon authentication required for automation.\nSupply a scoped daemon token with --token-file PATH or DATUM_CONNECT_TOKEN.\nThis authorizes access to the local daemon, not your Datum cloud account.\nThe privileged setup token is loaded automatically only in an interactive terminal")
 }
@@ -189,7 +178,7 @@ func newHealth(opts *options) *cobra.Command {
 }
 
 func newStatus(opts *options) *cobra.Command {
-	return &cobra.Command{Use: "status", Short: "Show your Connector, services, and local forwards", Long: "Show whether Connect is running for your project, the services you expose,\nand the local ports you forward. Use --output json for automation.", Example: "  datumctl connect status\n  datumctl connect --project PROJECT status --output json", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+	return &cobra.Command{Use: "status", Short: "Show your Connector and the networks it joined", Long: "Show whether Connect is running for your project and the state of each\nnetwork this device joined. Use --output json for automation.", Example: "  datumctl connect status\n  datumctl connect --project PROJECT status --output json", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		p, err := project(cmd)
 		if err != nil {
 			return err
@@ -202,8 +191,7 @@ func newUp(opts *options) *cobra.Command {
 	var credentialsFile string
 	var auth string
 	var name string
-	longHelp, exampleHelp := upHelp(runtime.GOOS, daemonservice.SystemSetupTokenPath())
-	cmd := &cobra.Command{Use: "up", Short: "Connect this device to your project", Long: longHelp, Example: exampleHelp, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+	cmd := &cobra.Command{Use: "up", Short: "Connect this device to your project", Long: upLong, Example: upExample, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		if auth != "auto" && auth != "oidc" && auth != "stored" {
 			return fmt.Errorf("--auth must be auto, oidc, or stored")
 		}
@@ -259,126 +247,25 @@ func newUp(opts *options) *cobra.Command {
 		}
 		return writeJSON(cmd, result)
 	}}
-	credentialHelp := "OAuth refresh-token or service-account JSON file"
-	authHelp := "Authentication source: auto (reuse saved, otherwise datumctl), oidc (replace with current session), or stored (reuse only)"
-	if runtime.GOOS == "windows" {
-		credentialHelp = "LocalSystem-readable Connector refresh-token or service-account JSON (normally supplied during daemon install)"
-		authHelp = "Authentication source: auto (reuse service credentials), stored (reuse only); oidc is unavailable for the local Windows service"
-	}
-	cmd.Flags().StringVar(&credentialsFile, "credentials-file", "", credentialHelp)
-	cmd.Flags().StringVar(&auth, "auth", "auto", authHelp)
+	cmd.Flags().StringVar(&credentialsFile, "credentials-file", "", "OAuth refresh-token or service-account JSON file")
+	cmd.Flags().StringVar(&auth, "auth", "auto", "Authentication source: auto (reuse saved, otherwise datumctl), oidc (replace with current session), or stored (reuse only)")
 	cmd.Flags().StringVar(&name, "name", "", "Unique device name for first enrollment (default: hostname); existing device names are preserved")
 	return cmd
 }
 
-func upHelp(goos, setupToken string) (string, string) {
-	if goos == "windows" {
-		return "Connect this device to your project and restore its saved services and forwards.\nThe local Windows system daemon must already be running.\n\nWindows LocalSystem cannot use an interactive datumctl OIDC session. By default,\nup uses renewable Connector or service-account credentials copied into protected\nstate during daemon install. Use --credentials-file only for rotation from a\nLocalSystem-readable path, or --auth stored to require existing saved credentials.\nPass the protected local authorization token with --token-file.", "  datumctl connect up --token-file \"" + setupToken + "\"\n  datumctl connect up --auth stored --token-file \"" + setupToken + "\""
-	}
-	return "Connect this device to your project and reconnect the networks it joined.\nIn an interactive user terminal, up starts your local daemon and asks before\ninstalling a background service. It offers datumctl login and context selection\nwhen needed.\n\nBy default, up reuses saved credentials. On first setup, it uses your named\ndatumctl login session and your user permissions. The daemon pins that session;\nchanging your current datumctl context does not silently switch its identity.\nPrivate refresh credentials stay with datumctl. If the session expires, log in\nagain to the same named session before reconnecting.\n\nUse --name to choose a unique device name on first enrollment. Existing names\nare preserved. Use --auth oidc to explicitly replace saved authorization, or\n--auth stored to reuse it. Scripts, JSON/YAML output, explicit tokens, custom API\nURLs, and privileged daemons require explicit setup; they never prompt.\nFor unattended servers, use --credentials-file to import private service-account\nor Connector credential JSON instead.", "  datumctl connect up\n  datumctl connect up --name my-laptop\n  datumctl connect up --auth oidc\n  datumctl connect up --auth stored\n  datumctl connect up --credentials-file /path/to/credentials.json"
-}
+// upLong and upExample are the up command's help.
+const (
+	upLong    = "Connect this device to your project and reconnect the networks it joined.\nIn an interactive user terminal, up starts your local daemon and asks before\ninstalling a background service. It offers datumctl login and context selection\nwhen needed.\n\nBy default, up reuses saved credentials. On first setup, it uses your named\ndatumctl login session and your user permissions. The daemon pins that session;\nchanging your current datumctl context does not silently switch its identity.\nPrivate refresh credentials stay with datumctl. If the session expires, log in\nagain to the same named session before reconnecting.\n\nUse --name to choose a unique device name on first enrollment. Existing names\nare preserved. Use --auth oidc to explicitly replace saved authorization, or\n--auth stored to reuse it. Scripts, JSON/YAML output, explicit tokens and custom\ndaemon URLs require explicit setup; they never prompt.\nFor unattended servers, use --credentials-file to import private service-account\nor Connector credential JSON instead."
+	upExample = "  datumctl connect up\n  datumctl connect up --name my-laptop\n  datumctl connect up --auth oidc\n  datumctl connect up --auth stored\n  datumctl connect up --credentials-file /path/to/credentials.json"
+)
 
 func newDown(opts *options) *cobra.Command {
-	return &cobra.Command{Use: "down", Short: "Disconnect this project and stop its services and forwards", Long: "Disconnect this project without stopping the daemon or forgetting your device\nidentity. Saved services and forwards resume when you run datumctl connect up.", Example: "  datumctl connect down\n  datumctl connect up", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+	return &cobra.Command{Use: "down", Short: "Disconnect this project and its networks", Long: "Disconnect this project without stopping the daemon or forgetting your device\nidentity. Joined networks reconnect when you run datumctl connect up.", Example: "  datumctl connect down\n  datumctl connect up", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		p, err := project(cmd)
 		if err != nil {
 			return err
 		}
 		return runRequest(cmd, opts, true, http.MethodPost, "/v1/down", p, nil)
-	}}
-}
-
-func newServe(opts *options) *cobra.Command {
-	var public bool
-	var hostname string
-	var allow []string
-	var protocol string
-	cmd := &cobra.Command{Use: "serve HOST:PORT", Short: "Share an existing local service", Long: "Forward traffic to an existing service at HOST:PORT. HOST is the destination,\nnot a listen address; use localhost for a service running on this device.\nOn macOS/Linux, an interactive user terminal guides you through daemon setup,\nlogin, project selection, and first enrollment. If you previously ran down,\nserve asks before reconnecting and restoring saved services.\nScripts, explicit tokens, custom daemon URLs, JSON/YAML output, and Windows\nrequire explicit setup with datumctl connect up first.\n\nServices are private by default: project devices can connect, excluding gateway\nidentities approved by your Connector's class and aliases of those keys.\nUse --allow to select specific Connector names or public keys. Explicitly\nallowing a gateway can expose your service through that gateway's ingress.\nUse --public for public HTTP ingress to a TCP service. Public services cannot\nuse --allow or --protocol udp and require a compatible platform gateway.\n\nThe daemon keeps serving after this command exits. Use status to inspect\nservices and unserve to remove one.", Example: "  datumctl connect serve localhost:8080\n  datumctl connect serve localhost:22 --allow TEAMMATE_CONNECTOR\n  datumctl connect serve localhost:8080 --public\n  datumctl connect serve localhost:5353 --protocol udp", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		if err := validateEndpoint(args[0]); err != nil {
-			return err
-		}
-		if hostname != "" && !public {
-			return fmt.Errorf("--hostname requires --public")
-		}
-		var err error
-		protocol, err = parseProtocol(protocol)
-		if err != nil {
-			return err
-		}
-		if public && protocol == "udp" {
-			return fmt.Errorf("--public supports HTTP ingress over TCP only; remove --public to share UDP privately")
-		}
-		if public && cmd.Flags().Changed("allow") {
-			return fmt.Errorf("--public cannot be combined with --allow; remove --public to restrict access to specific Connectors")
-		}
-		if handled, err := prepareServe(cmd, opts); handled || err != nil {
-			return err
-		}
-		p, err := project(cmd)
-		if err != nil {
-			return err
-		}
-		if allow == nil {
-			allow = []string{}
-		}
-		body := map[string]any{"endpoint": args[0], "protocol": protocol, "public": public, "allow": allow}
-		if hostname != "" {
-			body["hostname"] = hostname
-		}
-		return runRequest(cmd, opts, true, http.MethodPost, "/v1/services", p, body)
-	}}
-	cmd.Flags().BoolVar(&public, "public", false, "Request public HTTP ingress (TCP only; default is private)")
-	cmd.Flags().StringVar(&hostname, "hostname", "", "Public hostname (requires --public)")
-	cmd.Flags().StringSliceVar(&allow, "allow", nil, "Allow these Connector names or keys (default: project devices except approved gateways)")
-	cmd.Flags().StringVar(&protocol, "protocol", "tcp", "Transport protocol: tcp or udp")
-	return cmd
-}
-
-func newUnserve(opts *options) *cobra.Command {
-	return &cobra.Command{Use: "unserve HOST:PORT|NAME", Short: "Stop sharing a service and remove its saved configuration", Long: "Remove a service by its destination or the service name shown by status.\nIf TCP and UDP share the same destination, use the service name.\nThis does not stop your local application.", Example: "  datumctl connect unserve localhost:8080\n  datumctl connect status\n  datumctl connect unserve service-EXAMPLE", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		p, err := project(cmd)
-		if err != nil {
-			return err
-		}
-		return runRequest(cmd, opts, true, http.MethodDelete, "/v1/services/"+url.PathEscape(args[0]), p, nil)
-	}}
-}
-
-func newDial(opts *options) *cobra.Command {
-	var bind uint16
-	var protocol string
-	cmd := &cobra.Command{Use: "dial CONNECTOR:PORT", Short: "Forward a local port to a service on another Connector", Long: "Open a loopback-only local port that forwards to a service shared by another\nConnector in your project. CONNECTOR is its name or public key, not an IP\naddress. Its service must allow your Connector. Use the same protocol as serve.\n\nRun datumctl connect up first. If you omit --bind, the daemon chooses a port\nand reports it. Traffic connects when your application uses that local port.\nThe forward persists after this command exits; use hangup LOCALPORT to remove it.", Example: "  datumctl connect dial SERVER_CONNECTOR:22 --bind 2222\n  ssh -p 2222 localhost\n  datumctl connect dial SERVER_CONNECTOR:5353 --protocol udp --bind 5353\n  datumctl connect hangup 2222", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		connector, port, err := splitConnector(args[0])
-		if err != nil {
-			return err
-		}
-		protocol, err = parseProtocol(protocol)
-		if err != nil {
-			return err
-		}
-		p, err := project(cmd)
-		if err != nil {
-			return err
-		}
-		return runRequest(cmd, opts, true, http.MethodPost, "/v1/dials", p, map[string]any{"connector": connector, "port": port, "bind": bind, "protocol": protocol})
-	}}
-	cmd.Flags().Uint16Var(&bind, "bind", 0, "Local port (0 lets the daemon choose)")
-	cmd.Flags().StringVar(&protocol, "protocol", "tcp", "Transport protocol: tcp or udp")
-	return cmd
-}
-
-func newHangup(opts *options) *cobra.Command {
-	return &cobra.Command{Use: "hangup LOCALPORT", Short: "Close a local forward and remove its saved configuration", Long: "Close the local port created by dial. Use the port reported by dial or status,\nnot the remote service's port. This does not remove the remote service.", Example: "  datumctl connect hangup 2222", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		// Zero identifies saved ephemeral intent that failed before getting a port.
-		port, err := strconv.ParseUint(args[0], 10, 16)
-		if err != nil {
-			return fmt.Errorf("local port: %w", err)
-		}
-		p, err := project(cmd)
-		if err != nil {
-			return err
-		}
-		return runRequest(cmd, opts, true, http.MethodDelete, "/v1/dials/"+strconv.Itoa(int(port)), p, nil)
 	}}
 }
 
@@ -424,69 +311,6 @@ func bindingKept(network string, removeBinding bool, result json.RawMessage) err
 		return nil
 	}
 	return fmt.Errorf("left %s on this device, but its ConnectNetworkBinding was NOT removed: %s", network, value.Reason)
-}
-
-func newPing(opts *options) *cobra.Command {
-	return &cobra.Command{Use: "ping CONNECTOR", Short: "Check whether another Connector is reachable", Long: "Probe another Connector by name or public key in your project.\nThis checks Connector connectivity, not a particular service or application.\nArbitrary IP addresses and VPC ICMP ping are not supported in this preview.", Example: "  datumctl connect ping SERVER_CONNECTOR", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		p, err := project(cmd)
-		if err != nil {
-			return err
-		}
-		return runRequest(cmd, opts, true, http.MethodPost, "/v1/ping", p, map[string]string{"address": args[0]})
-	}}
-}
-
-func validateEndpoint(endpoint string) error {
-	host, port, err := net.SplitHostPort(endpoint)
-	if err != nil {
-		return fmt.Errorf("endpoint must be HOST:PORT (IPv6 must use brackets): %w", err)
-	}
-	if host == "" {
-		return fmt.Errorf("endpoint host is required")
-	}
-	if _, err := parsePort(port); err != nil {
-		return fmt.Errorf("endpoint port %q: %w", port, err)
-	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
-		return fmt.Errorf("%s is a listen address, not a service destination; use localhost:%s to reach your local service", host, port)
-	}
-	return nil
-}
-
-func splitConnector(value string) (string, uint16, error) {
-	host, portText, err := net.SplitHostPort(value)
-	if err != nil {
-		idx := strings.LastIndexByte(value, ':')
-		if idx <= 0 || strings.Contains(value[:idx], ":") {
-			return "", 0, fmt.Errorf("dial target must be CONNECTOR:PORT, for example SERVER_CONNECTOR:22")
-		}
-		host, portText = value[:idx], value[idx+1:]
-	}
-	host = strings.Trim(host, "[]")
-	if host == "" {
-		return "", 0, fmt.Errorf("connector is required")
-	}
-	port, err := parsePort(portText)
-	if err != nil {
-		return "", 0, fmt.Errorf("connector port %q: %w", portText, err)
-	}
-	return host, port, nil
-}
-
-func parsePort(value string) (uint16, error) {
-	n, err := strconv.ParseUint(value, 10, 16)
-	if err != nil || n == 0 {
-		return 0, fmt.Errorf("must be an integer from 1 to 65535")
-	}
-	return uint16(n), nil
-}
-
-func parseProtocol(value string) (string, error) {
-	value = strings.ToLower(strings.TrimSpace(value))
-	if value != "tcp" && value != "udp" {
-		return "", fmt.Errorf("protocol must be tcp or udp")
-	}
-	return value, nil
 }
 
 func newDaemon() *cobra.Command {

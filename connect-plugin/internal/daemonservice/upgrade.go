@@ -50,7 +50,7 @@ func EnsureCurrentUser(ctx context.Context, version, executable string, timeout 
 		return false, false, err
 	}
 	defer unlock()
-	svc, _, err := makeService(false, "", 47780, "", "")
+	svc, _, err := makeService(false, "", 47780, "")
 	if err != nil {
 		return false, false, err
 	}
@@ -107,10 +107,10 @@ func EnsureCurrentUser(ctx context.Context, version, executable string, timeout 
 }
 
 // upgradeUserService swaps the executable path in the existing user service
-// definition and rewrites the daemon arguments for the replacement: moving
-// from the Rust daemon to the Go daemon drops the flags of features the Go
-// daemon does not have, and keeps --credentials-file, which both take. It
-// preserves environment, restart policy, logs, the
+// definition and rewrites the daemon arguments for the replacement: a
+// service an earlier release installed loses the flags of features this
+// daemon does not have, and keeps --credentials-file. It preserves
+// environment, restart policy, logs, the
 // service label and all daemon state. A replacement that does not become
 // healthy is rolled back to the previous definition.
 func upgradeUserService(ctx context.Context, svc service.Service, executable string, timeout time.Duration, progress io.Writer) error {
@@ -126,6 +126,7 @@ func upgradeUserService(ctx context.Context, svc service.Service, executable str
 	if err := verifyDaemonExecutable(executable); err != nil {
 		return fmt.Errorf("replacement daemon is not usable: %w", err)
 	}
+
 	status, err := statusService(svc, false)
 	if err != nil {
 		return fmt.Errorf("check the existing Connect service before upgrading: %w", err)
@@ -146,11 +147,13 @@ func upgradeUserService(ctx context.Context, svc service.Service, executable str
 		newConfig = correctSystemdUnit(newConfig, false)
 	}
 	if !sameFilePath(oldExecutable, executable) {
-		target := executableKind(executable)
+		if !isGoDaemon(executable) {
+			return fmt.Errorf("replacement %s is not the Connect daemon this plugin installs; the service is left unchanged", executable)
+		}
 		var notices []string
-		newConfig, notices, err = rewriteServiceArguments(runtime.GOOS, newConfig, target)
+		newConfig, notices, err = rewriteServiceArguments(runtime.GOOS, newConfig)
 		if err != nil {
-			return fmt.Errorf("cannot upgrade the existing Connect service to the %s daemon; it is left unchanged: %w", target, err)
+			return fmt.Errorf("cannot upgrade the existing Connect service; it is left unchanged: %w", err)
 		}
 		for _, notice := range notices {
 			fmt.Fprintf(progress, "Connect service: %s.\n", notice)
@@ -327,7 +330,7 @@ func daemonExecutableVersion(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0111 == 0) {
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
 		return "", fmt.Errorf("%s is not a regular executable file", path)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

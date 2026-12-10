@@ -47,7 +47,7 @@ func setSessionContextDirect(t *testing.T) string {
 
 func TestHostSessionPinsNamedSessionAndResolvesHelper(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("the local Windows service does not use host-session OIDC")
+		t.Skip("Connect does not support Windows yet")
 	}
 	helper := setSessionContext(t)
 	session, err := hostSession()
@@ -61,7 +61,7 @@ func TestHostSessionPinsNamedSessionAndResolvesHelper(t *testing.T) {
 
 func TestHostSessionRejectsMissingNameAndUnsafeEndpoints(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("the local Windows service does not use host-session OIDC")
+		t.Skip("Connect does not support Windows yet")
 	}
 	for _, test := range []struct{ env, value string }{
 		{"DATUM_SESSION", ""},
@@ -87,7 +87,7 @@ func TestUpAuthenticationSelection(t *testing.T) {
 	setSessionContextDirect(t)
 	for _, auth := range []string{"auto", "oidc", "stored"} {
 		body := map[string]any{}
-		if err := addUpAuthenticationForPlatform(body, auth, "", "linux"); err != nil {
+		if err := addUpAuthentication(body, auth, ""); err != nil {
 			t.Fatal(err)
 		}
 		if body["auth"] != auth {
@@ -99,12 +99,12 @@ func TestUpAuthenticationSelection(t *testing.T) {
 		}
 	}
 	for _, auth := range []string{"oidc", "stored", "unknown"} {
-		if err := addUpAuthenticationForPlatform(map[string]any{}, auth, "credentials.json", "linux"); err == nil {
+		if err := addUpAuthentication(map[string]any{}, auth, "credentials.json"); err == nil {
 			t.Errorf("%s with credentials file accepted", auth)
 		}
 	}
 	body := map[string]any{}
-	if err := addUpAuthenticationForPlatform(body, "auto", "credentials.json", "linux"); err != nil {
+	if err := addUpAuthentication(body, "auto", "credentials.json"); err != nil {
 		t.Fatal(err)
 	}
 	if _, exists := body["datumctl_session"]; exists {
@@ -112,35 +112,20 @@ func TestUpAuthenticationSelection(t *testing.T) {
 	}
 }
 
-func TestWindowsUpAuthenticationRejectsOIDC(t *testing.T) {
-	body := map[string]any{}
-	err := addUpAuthenticationForPlatform(body, "oidc", "", "windows")
-	if err == nil || !strings.Contains(err.Error(), "LocalSystem") || !strings.Contains(err.Error(), "--credentials-file") {
-		t.Fatalf("Windows OIDC error = %v", err)
-	}
-	body = map[string]any{}
-	if err := addUpAuthenticationForPlatform(body, "auto", "", "windows"); err != nil {
-		t.Fatal(err)
-	}
-	if _, exists := body["datumctl_session"]; exists {
-		t.Fatal("Windows auto authentication sent a host session")
-	}
-}
-
 func TestAutoUpCanResumeWithoutUsableHostContext(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("the local Windows service does not use host-session OIDC")
+		t.Skip("Connect does not support Windows yet")
 	}
 	setSessionContext(t)
 	t.Setenv("DATUM_SESSION", "")
 	body := map[string]any{}
-	if err := addUpAuthenticationForPlatform(body, "auto", "", "linux"); err != nil {
+	if err := addUpAuthentication(body, "auto", ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, exists := body["datumctl_session"]; exists {
 		t.Fatal("sent empty host session")
 	}
-	err := addUpAuthenticationForPlatform(map[string]any{}, "oidc", "", "linux")
+	err := addUpAuthentication(map[string]any{}, "oidc", "")
 	if err == nil || !strings.Contains(err.Error(), "datumctl login") || !strings.Contains(err.Error(), "through datumctl") {
 		t.Fatalf("explicit OIDC error = %v", err)
 	}
@@ -148,7 +133,7 @@ func TestAutoUpCanResumeWithoutUsableHostContext(t *testing.T) {
 
 func TestUpSendsSessionMetadataWithoutTokens(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("the local Windows service rejects host-session OIDC")
+		t.Skip("Connect does not support Windows yet")
 	}
 	helper := setSessionContext(t)
 	t.Setenv("DATUM_CONNECT_TOKEN", "local-daemon-token")

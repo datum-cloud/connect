@@ -28,27 +28,18 @@ const serviceName = "datum-connect-daemon" // Keep the registered label stable a
 // DiscoverExecutable finds the daemon beside the plugin or in PATH.
 func DiscoverExecutable() (string, error) { return daemonExecutable("") }
 
-// SystemSetupTokenPath is the privileged setup token created by a system daemon.
-func SystemSetupTokenPath() string {
-	return filepath.Join(serviceStateDir(true), "daemon_auth", "setup.token")
-}
-
 type installOptions struct {
-	system          bool
 	credentialsFile string
-	localIPConfig   string
 	port            uint16
 	executable      string
 }
 
 func InstallCommand() *cobra.Command {
 	o := &installOptions{}
-	cmd := &cobra.Command{Use: "install", Short: "Install the Datum Connect daemon as an OS service", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+	cmd := &cobra.Command{Use: "install", Short: "Install the Datum Connect daemon as a service for your user", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		return install(cmd, *o)
 	}}
-	addScopeFlag(cmd, &o.system)
-	cmd.Flags().StringVar(&o.credentialsFile, "credentials-file", "", "Connector or service-account credential JSON for a headless machine. On macOS and Linux the service refers to this file, which must be owned by you with mode 0600; the Windows service copies it into service-owned state")
-	cmd.Flags().StringVar(&o.localIPConfig, "local-ip-config", "", "Absolute path to CONNECT-IP approvals (system daemon or approved networking helper)")
+	cmd.Flags().StringVar(&o.credentialsFile, "credentials-file", "", "Connector or service-account credential JSON for a headless machine. The service refers to this file, which must be owned by you with mode 0600")
 	cmd.Flags().Uint16Var(&o.port, "port", 47780, "Loopback HTTP port")
 	cmd.Flags().StringVar(&o.executable, "executable", "", "Path to datum-connectd (defaults to PATH lookup)")
 	return cmd
@@ -90,12 +81,7 @@ func StatusCommand() *cobra.Command {
 		if err := validatePlatformScope(system); err != nil {
 			return err
 		}
-		if runtime.GOOS == "windows" {
-			if err := requireSystemPrivileges(); err != nil {
-				return err
-			}
-		}
-		svc, _, err := makeService(system, "", 47780, "", "")
+		svc, _, err := makeService(system, "", 47780, "")
 		if err != nil {
 			return err
 		}
@@ -127,8 +113,8 @@ func StatusCommand() *cobra.Command {
 		}
 		if label == "stopped" {
 			human += "Start: datumctl connect daemon start" + scopeFlag(system) + "\n"
-		} else if label == "not installed" {
-			human += "Install: datumctl connect daemon install" + scopeFlag(system) + "\n"
+		} else if label == "not installed" && !system {
+			human += "Install: datumctl connect daemon install\n"
 		}
 		return output.Write(cmd, map[string]any{"service": serviceName, "status": label, "api_status": apiStatus, "system": system}, human)
 	}}
@@ -194,22 +180,16 @@ func lifecycleCommand(use, short string, action func(service.Service) error) *co
 		if err := validatePlatformScope(system); err != nil {
 			return err
 		}
-		if runtime.GOOS == "windows" {
-			if err := requireSystemPrivileges(); err != nil {
-				return err
-			}
-		}
-		svc, _, err := makeService(system, "", 47780, "", "")
+		svc, _, err := makeService(system, "", 47780, "")
 		if err != nil {
 			return err
 		}
-		actionTimeout := time.Duration(0)
-		if runtime.GOOS == "windows" && use == "stop" {
-			actionTimeout = 40 * time.Second
-		}
-		if err := runServiceAction(cmd.Context(), svc, action, actionTimeout); err != nil {
+		if err := runServiceAction(cmd.Context(), svc, action, 0); err != nil {
 			if errors.Is(err, service.ErrNotInstalled) {
-				return fmt.Errorf("Connect daemon service is not installed (%s).\nInstall: datumctl connect daemon install%s", scopeLabel(system), scopeFlag(system))
+				if system {
+					return fmt.Errorf("no Connect daemon system service is installed")
+				}
+				return fmt.Errorf("Connect daemon service is not installed (%s).\nInstall: datumctl connect daemon install", scopeLabel(system))
 			}
 			return fmt.Errorf("daemon service %s: %w", use, err)
 		}
@@ -250,152 +230,54 @@ func runServiceAction(ctx context.Context, svc service.Service, action func(serv
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-timer.C:
-		return fmt.Errorf("service manager did not complete the operation within %s; check service status and %s", timeout, filepath.Join(serviceStateDir(true), "daemon.log"))
+		return fmt.Errorf("service manager did not complete the operation within %s; check the service status", timeout)
 	}
 }
 
+// addScopeFlag adds --system, which manages the system service an earlier
+// release could install, so it can be stopped and removed. This daemon
+// runs as its user, never as a system service.
 func addScopeFlag(cmd *cobra.Command, target *bool) {
-	cmd.Flags().BoolVar(target, "system", false, "Manage a system service instead of the current user's service")
+	cmd.Flags().BoolVar(target, "system", false, "Manage the system service an earlier release installed instead of the current user's service")
 }
 
 func install(cmd *cobra.Command, o installOptions) error {
-	if err := validatePlatformScope(o.system); err != nil {
+	if err := validatePlatformScope(false); err != nil {
 		return err
 	}
 	executable, err := daemonExecutable(o.executable)
 	if err != nil {
 		return err
 	}
-	// Refuse what the Go daemon cannot run before asking for privileges,
-	// so the answer does not depend on sudo.
-	isGo := executableKind(executable) == goDaemon
-	if isGo {
-		if err := validateGoDaemonInstall(o); err != nil {
+	if !isGoDaemon(executable) {
+		return fmt.Errorf("%s is not the Connect daemon this plugin installs; install the datum-connectd released with this plugin", executable)
+	}
+	serviceCredentials := ""
+	if o.credentialsFile != "" {
+		if serviceCredentials, err = goCredentialsFile(o.credentialsFile); err != nil {
 			return err
 		}
 	}
-	if o.system {
-		if err := requireSystemPrivileges(); err != nil {
-			return err
-		}
-	}
-	if runtime.GOOS == "windows" && o.credentialsFile == "" {
-		return fmt.Errorf("the Windows system service cannot use the interactive datumctl login helper; pass --credentials-file with renewable Connector or service-account credentials")
-	}
-	localIPConfig, err := validateLocalIPConfig(o.localIPConfig, o.system, o.credentialsFile != "")
+	stateDir := serviceStateDir(false)
+	svc, cfg, err := makeService(false, executable, o.port, serviceCredentials)
 	if err != nil {
 		return err
 	}
-	if o.system {
-		if err := validatePrivilegedExecutable(executable); err != nil {
-			return err
-		}
-	}
-	stateDir := serviceStateDir(o.system)
-	credentialCopy, serviceCredentials, err := serviceCredentialsFor(o.credentialsFile, isGo, stateDir)
-	if err != nil {
-		return err
-	}
-	serviceLocalIPConfig := ""
-	if localIPConfig != "" {
-		serviceLocalIPConfig = filepath.Join(stateDir, "local-ip.json")
-	}
-	svc, cfg, err := makeService(o.system, executable, o.port, serviceCredentials, serviceLocalIPConfig)
-	if err != nil {
-		return err
-	}
-	if err := verifyConfig(cfg, o.system); err != nil {
+	if err := verifyConfig(cfg, false); err != nil {
 		return fmt.Errorf("refuse invalid service config: %w", err)
-	}
-	if runtime.GOOS == "windows" {
-		if _, err := svc.Status(); err == nil {
-			return fmt.Errorf("Connect daemon service is already installed; uninstall it before reinstalling so existing credentials and configuration are not overwritten")
-		} else if !errors.Is(err, service.ErrNotInstalled) {
-			return fmt.Errorf("check existing daemon service before install: %w", err)
-		}
 	}
 	if err := secureServiceState(stateDir); err != nil {
 		return fmt.Errorf("create daemon state directory: %w", err)
 	}
-	if credentialCopy != "" {
-		if err := copyCredential(o.credentialsFile, credentialCopy); err != nil {
-			return err
-		}
-	}
-	if localIPConfig != "" {
-		if err := copyPrivateFile(localIPConfig, serviceLocalIPConfig, 4<<20); err != nil {
-			return fmt.Errorf("copy local IP config: %w", err)
-		}
-	}
 	if err := svc.Install(); err != nil {
 		return fmt.Errorf("install daemon service: %w", err)
 	}
-	start := "datumctl connect daemon start" + scopeFlag(o.system)
+	start := "datumctl connect daemon start"
 	if o.port != 47780 {
 		start += fmt.Sprintf(" --daemon-url http://127.0.0.1:%d", o.port)
 	}
-	human := fmt.Sprintf("Installed Connect daemon service (%s).\nState and logs: %s\nNext: %s\n", scopeLabel(o.system), stateDir, start)
-	return output.Write(cmd, map[string]any{"service": serviceName, "action": "installed", "system": o.system, "state_dir": stateDir, "local_ip_config": serviceLocalIPConfig}, human)
-}
-
-// serviceCredentialsFor returns where the service reads a credentials
-// file from, and where the install copies it to first, if anywhere. The Go
-// daemon reads the file where the user keeps it, so the service definition
-// carries its path and no secret is copied. The Rust daemon's service reads
-// a copy in its state directory.
-func serviceCredentialsFor(file string, isGo bool, stateDir string) (copyTo, servicePath string, err error) {
-	switch {
-	case file == "":
-		return "", "", nil
-	case isGo:
-		servicePath, err = goCredentialsFile(file)
-		return "", servicePath, err
-	}
-	copyTo = filepath.Join(stateDir, "credentials.json")
-	return copyTo, copyTo, nil
-}
-
-func validateLocalIPConfig(value string, system, hasCredentials bool) (string, error) {
-	if value == "" {
-		return "", nil
-	}
-	if !filepath.IsAbs(value) {
-		return "", fmt.Errorf("--local-ip-config must be an absolute path so the service can find it")
-	}
-	clean := filepath.Clean(value)
-	info, err := os.Stat(clean)
-	if err != nil {
-		return "", fmt.Errorf("local IP config: %w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("local IP config %s must be a regular file", clean)
-	}
-	if !system {
-		if info.Size() > 4<<20 {
-			return "", fmt.Errorf("local IP config exceeds 4 MiB")
-		}
-		file, err := os.Open(clean)
-		if err != nil {
-			return "", err
-		}
-		defer file.Close()
-		data, err := io.ReadAll(io.LimitReader(file, (4<<20)+1))
-		if err != nil {
-			return "", err
-		}
-		var shape struct {
-			NetworkHelper string            `json:"network_helper"`
-			Bindings      []json.RawMessage `json:"bindings"`
-			Peers         []json.RawMessage `json:"peer_bindings"`
-		}
-		if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") || len(data) > 4<<20 || json.Unmarshal(data, &shape) != nil || !filepath.IsAbs(shape.NetworkHelper) || len(shape.Bindings) != 0 || len(shape.Peers) == 0 {
-			return "", fmt.Errorf("user CONNECT-IP requires network_helper with approved peer_bindings; install the networking helper first, or use a system daemon with credentials")
-		}
-	}
-	if system && runtime.GOOS == "darwin" && !hasCredentials {
-		return "", fmt.Errorf("a macOS system service with --local-ip-config cannot use the current user's datumctl login; also pass --credentials-file with service-account credentials. For unprivileged L4 serve/dial with OIDC, omit --system and --local-ip-config")
-	}
-	return clean, nil
+	human := fmt.Sprintf("Installed Connect daemon service (%s).\nState and logs: %s\nNext: %s\n", scopeLabel(false), stateDir, start)
+	return output.Write(cmd, map[string]any{"service": serviceName, "action": "installed", "system": false, "state_dir": stateDir}, human)
 }
 
 func scopeLabel(system bool) string {
@@ -443,10 +325,6 @@ func waitReady(ctx context.Context, baseURL string, timeout time.Duration) error
 
 func validatePlatformScope(system bool) error {
 	switch runtime.GOOS {
-	case "windows":
-		if !system {
-			return fmt.Errorf("Windows supports only a system daemon service; add --system and run from an elevated terminal")
-		}
 	case "darwin":
 		// launchd supports both LaunchAgents (user) and LaunchDaemons (system).
 	case "linux":
@@ -462,11 +340,7 @@ func validatePlatformScope(system bool) error {
 func daemonExecutable(explicit string) (string, error) {
 	if explicit == "" {
 		if self, err := os.Executable(); err == nil {
-			name := "datum-connectd"
-			if runtime.GOOS == "windows" {
-				name += ".exe"
-			}
-			adjacent := filepath.Join(filepath.Dir(self), name)
+			adjacent := filepath.Join(filepath.Dir(self), "datum-connectd")
 			if info, statErr := os.Stat(adjacent); statErr == nil && !info.IsDir() {
 				explicit = adjacent
 			}
@@ -490,7 +364,7 @@ func daemonExecutable(explicit string) (string, error) {
 	if info.IsDir() {
 		return "", fmt.Errorf("daemon executable %s is a directory", abs)
 	}
-	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0111 == 0) {
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
 		return "", fmt.Errorf("daemon executable %s must be a regular executable file", abs)
 	}
 	return abs, nil
@@ -501,88 +375,11 @@ func serviceStateDir(system bool) string {
 		return state.DaemonDir()
 	}
 	switch runtime.GOOS {
-	case "windows":
-		return filepath.Join(windowsProgramData(), "Datum", "Connect")
 	case "darwin":
 		return filepath.Join(string(filepath.Separator), "Library", "Application Support", "Datum Connect")
 	default:
 		return filepath.Join(string(filepath.Separator), "var", "lib", "datum-connect")
 	}
-}
-
-func copyCredential(source, destination string) error {
-	in, err := os.Open(source)
-	if err != nil {
-		return fmt.Errorf("open credentials file: %w", err)
-	}
-	defer in.Close()
-	info, err := in.Stat()
-	if err != nil {
-		return fmt.Errorf("stat credentials file: %w", err)
-	}
-	if info.IsDir() {
-		return fmt.Errorf("credentials file %s is a directory", source)
-	}
-	if info.Size() > 4<<20 {
-		return fmt.Errorf("credentials file exceeds 4 MiB")
-	}
-	var shape struct {
-		Type         string `json:"type"`
-		ProjectID    string `json:"project_id"`
-		ClientID     string `json:"client_id"`
-		RefreshToken string `json:"refresh_token"`
-		PrivateKey   string `json:"private_key"`
-		ClientEmail  string `json:"client_email"`
-	}
-	decoder := json.NewDecoder(io.LimitReader(in, 4<<20))
-	if err := decoder.Decode(&shape); err != nil {
-		return fmt.Errorf("parse credentials file: %w", err)
-	}
-	switch shape.Type {
-	case "connector":
-		if shape.ProjectID == "" || shape.ClientID == "" || shape.RefreshToken == "" {
-			return fmt.Errorf("connector credentials require project_id, client_id, and refresh_token")
-		}
-	case "datum_service_account":
-		if shape.ProjectID == "" || shape.ClientID == "" || shape.PrivateKey == "" || shape.ClientEmail == "" {
-			return fmt.Errorf("service-account credentials require project_id, client_id, private_key, and client_email")
-		}
-	default:
-		return fmt.Errorf("unsupported credentials type %q", shape.Type)
-	}
-	if _, err := in.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("rewind credentials file: %w", err)
-	}
-	tmpFile, err := os.CreateTemp(filepath.Dir(destination), ".credentials-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create service credentials: %w", err)
-	}
-	tmp := tmpFile.Name()
-	out := tmpFile
-	if err := securePrivateFile(tmp); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("secure service credentials: %w", err)
-	}
-	_, copyErr := io.Copy(out, io.LimitReader(in, 4<<20))
-	closeErr := out.Close()
-	if copyErr != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("copy service credentials: %w", copyErr)
-	}
-	if closeErr != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("close service credentials: %w", closeErr)
-	}
-	if err := os.Chmod(tmp, 0600); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("secure service credentials: %w", err)
-	}
-	if err := os.Rename(tmp, destination); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("store service credentials: %w", err)
-	}
-	return nil
 }
 
 func copyPrivateFile(source, destination string, limit int64) error {
@@ -621,7 +418,7 @@ func copyPrivateFile(source, destination string, limit int64) error {
 
 // makeService builds a native kardianos service. An empty executable is used
 // for lifecycle commands, where the installed service definition is authoritative.
-func makeService(system bool, executable string, port uint16, credentials, localIPConfig string) (service.Service, *service.Config, error) {
+func makeService(system bool, executable string, port uint16, credentials string) (service.Service, *service.Config, error) {
 	if executable == "" {
 		executable = serviceName
 	}
@@ -633,12 +430,6 @@ func makeService(system bool, executable string, port uint16, credentials, local
 	}
 	if credentials != "" {
 		args = append(args, "--credentials-file", credentials)
-	}
-	if localIPConfig != "" {
-		args = append(args, "--local-ip-config", localIPConfig)
-	}
-	if runtime.GOOS == "windows" {
-		args = append(args, "--windows-service")
 	}
 	cfg := &service.Config{
 		Name: serviceName, DisplayName: "Datum Connect Daemon", Description: "Local Datum Connect networking daemon",

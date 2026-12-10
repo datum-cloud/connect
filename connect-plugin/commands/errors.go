@@ -36,13 +36,11 @@ func friendlyError(cmd *cobra.Command, opts *options, projectID string, err erro
 	switch response.Code {
 	case "network_not_found":
 		return fmt.Errorf("%s\nCheck: datumctl get networks --project %q", strings.TrimSpace(response.Message), projectID)
-	case "service_conflict", "gateway_conflict":
-		// An expected configuration conflict already includes recovery
-		// steps: a gateway conflict names the leave that frees the choice.
-		// Verbose mode still emits HTTP status and the request ID above.
+	case "gateway_conflict":
+		// The conflict already includes its recovery step: the leave that
+		// frees the choice. Verbose mode still emits HTTP status and the
+		// request ID above.
 		return errors.New(strings.TrimSpace(response.Message))
-	case "local_ip_approval_required", "local_ip_grant_mismatch", "local_ip_gateway_approval_required", "local_ip_gateway_setup_failed", "local_ip_handshake_failed", "local_ip_datagrams_unsupported", "local_ip_datagram_mtu_insufficient":
-		return fmt.Errorf("%s\nRetry with --verbose for diagnostics", strings.TrimSpace(response.Message))
 	case "project_not_configured", "credentials_required":
 		return fmt.Errorf("Connect is not set up for project %q.\n\nConnect this device first:\n  %s\n\nIf you have not signed in, run `datumctl login`, then run the command above through datumctl.\nFor unattended servers, you can supply --credentials-file PATH with a connector or service-account credential instead.\nRun `datumctl connect up --help` for details", projectID, setupCommand(projectID))
 	case "gateway_required", "gateway_not_found":

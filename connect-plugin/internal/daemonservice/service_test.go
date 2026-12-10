@@ -83,7 +83,7 @@ func TestServiceConfigIsExplicitAndScoped(t *testing.T) {
 	if err := os.WriteFile(exe, []byte("binary"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	_, cfg, err := makeService(false, exe, 47781, "/private/credentials.json", "/private/ip.json")
+	_, cfg, err := makeService(false, exe, 47781, "/private/credentials.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,12 +93,8 @@ func TestServiceConfigIsExplicitAndScoped(t *testing.T) {
 	if got := cfg.Option["UserService"]; got != true {
 		t.Fatalf("UserService = %#v", got)
 	}
-	if !argumentPair(cfg.Arguments, "--credentials-file", "/private/credentials.json") ||
-		!argumentPair(cfg.Arguments, "--local-ip-config", "/private/ip.json") {
+	if !argumentPair(cfg.Arguments, "--credentials-file", "/private/credentials.json") {
 		t.Fatalf("args = %#v", cfg.Arguments)
-	}
-	if runtime.GOOS == "windows" && cfg.Arguments[len(cfg.Arguments)-1] != "--windows-service" {
-		t.Fatalf("Windows service args = %#v", cfg.Arguments)
 	}
 	if cfg.Arguments[4] != "--log-file" || cfg.Arguments[5] != filepath.Join(serviceStateDir(false), "daemon.log") {
 		t.Fatalf("log args = %#v", cfg.Arguments)
@@ -117,64 +113,32 @@ func argumentPair(arguments []string, name, value string) bool {
 	return false
 }
 
-func TestValidateLocalIPConfig(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "ip.json")
-	if err := os.WriteFile(path, []byte(`{"bindings":[]}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := validateLocalIPConfig("relative.json", true, true); err == nil {
-		t.Fatal("relative config accepted")
-	}
-	if _, err := validateLocalIPConfig(path, false, true); err == nil {
-		t.Fatal("unprivileged service config accepted")
-	}
-	if runtime.GOOS == "darwin" {
-		if _, err := validateLocalIPConfig(path, true, false); err == nil {
-			t.Fatal("macOS system IP service accepted without credentials")
-		}
-	}
-	if got, err := validateLocalIPConfig(path, true, true); err != nil || got != path {
-		t.Fatalf("validateLocalIPConfig() = %q, %v", got, err)
-	}
+// helperTestService records the calls made to a service and fails the one
+// named by fail.
+type helperTestService struct {
+	service.Service
+	events    []string
+	fail      string
+	status    service.Status
+	statusErr error
 }
 
-func TestCopyCredentialValidatesAndSecures(t *testing.T) {
-	dir := t.TempDir()
-	source := filepath.Join(dir, "input.json")
-	destination := filepath.Join(dir, "state", "credentials.json")
-	if err := os.Mkdir(filepath.Dir(destination), 0700); err != nil {
-		t.Fatal(err)
-	}
-	data := `{"type":"connector","project_id":"p","api_endpoint":"https://api.example","token_uri":"https://auth.example/token","client_id":"c","refresh_token":"secret"}`
-	if err := os.WriteFile(source, []byte(data), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := copyCredential(source, destination); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(destination)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm() != 0600 {
-		t.Fatalf("mode = %o", info.Mode().Perm())
-	}
-	got, _ := os.ReadFile(destination)
-	if string(got) != data {
-		t.Fatal("credential content changed")
-	}
+func (s *helperTestService) Status() (service.Status, error) {
+	s.events = append(s.events, "status")
+	return s.status, s.statusErr
 }
 
-func TestCopyCredentialRejectsUnknownType(t *testing.T) {
-	dir := t.TempDir()
-	source := filepath.Join(dir, "bad.json")
-	if err := os.WriteFile(source, []byte(`{"type":"password"}`), 0600); err != nil {
-		t.Fatal(err)
+func (s *helperTestService) call(event string) error {
+	s.events = append(s.events, event)
+	if s.fail == event {
+		return errors.New("failed " + event)
 	}
-	if err := copyCredential(source, filepath.Join(dir, "out.json")); err == nil {
-		t.Fatal("expected validation error")
-	}
+	return nil
 }
+func (s *helperTestService) Start() error     { return s.call("start") }
+func (s *helperTestService) Stop() error      { return s.call("stop") }
+func (s *helperTestService) Install() error   { return s.call("install") }
+func (s *helperTestService) Uninstall() error { return s.call("uninstall") }
 
 func TestUninstallStopsTheDaemonFirst(t *testing.T) {
 	for _, tt := range []struct {

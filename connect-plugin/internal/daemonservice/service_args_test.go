@@ -15,8 +15,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// fakeGoDaemon builds an empty program whose main package path is the Go
-// daemon's, which is all executableKind looks at.
+// fakeGoDaemon builds an empty program whose main package path is the
+// daemon's, which is all isGoDaemon looks at.
 func fakeGoDaemon(t *testing.T) string {
 	t.Helper()
 	goTool, err := exec.LookPath("go")
@@ -37,9 +37,6 @@ func fakeGoDaemon(t *testing.T) string {
 		}
 	}
 	exe := filepath.Join(t.TempDir(), "datum-connectd")
-	if runtime.GOOS == "windows" {
-		exe += ".exe"
-	}
 	build := exec.Command(goTool, "build", "-o", exe, "./cmd/connectd")
 	build.Dir = src
 	build.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS=", "CGO_ENABLED=0")
@@ -49,9 +46,9 @@ func fakeGoDaemon(t *testing.T) string {
 	return exe
 }
 
-func TestExecutableKind(t *testing.T) {
-	if got := executableKind(fakeGoDaemon(t)); got != goDaemon {
-		t.Errorf("the Go daemon is detected as %v", got)
+func TestIsGoDaemon(t *testing.T) {
+	if !isGoDaemon(fakeGoDaemon(t)) {
+		t.Error("the daemon is not recognized")
 	}
 	script := filepath.Join(t.TempDir(), "datum-connectd")
 	if err := os.WriteFile(script, []byte("#!/bin/sh\necho datum-connectd v1.0.0\n"), 0o700); err != nil {
@@ -61,16 +58,16 @@ func TestExecutableKind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A non-Go executable, as the Rust daemon is, and a Go executable of
-	// another program.
+	// A non-Go executable, as the daemon of an earlier release is, and a Go
+	// executable of another program.
 	for _, path := range []string{script, self, filepath.Join(t.TempDir(), "missing")} {
-		if got := executableKind(path); got != rustDaemon {
-			t.Errorf("%s is detected as %v", path, got)
+		if isGoDaemon(path) {
+			t.Errorf("%s is taken for the daemon", path)
 		}
 	}
 }
 
-func TestServiceArgumentsForTheGoDaemon(t *testing.T) {
+func TestServiceArguments(t *testing.T) {
 	for name, test := range map[string]struct {
 		in, want []string
 		notices  int
@@ -84,7 +81,7 @@ func TestServiceArgumentsForTheGoDaemon(t *testing.T) {
 			in:   []string{"--repo=/s", "--forward-networks", "192.168.1.0/24", "--site-networks=10.0.5.0/24"},
 			want: []string{"--repo=/s", "--forward-networks", "192.168.1.0/24", "--site-networks=10.0.5.0/24"},
 		},
-		"Rust-only features are dropped": {
+		"features of the earlier daemon are dropped": {
 			in:      []string{"--repo", "/s", "--local-ip-config", "/s/local-ip.json", "--offline", "--relay-urls=https://r.example.com", "--windows-service"},
 			want:    []string{"--repo", "/s"},
 			notices: 4,
@@ -98,7 +95,7 @@ func TestServiceArgumentsForTheGoDaemon(t *testing.T) {
 		"a flag without a value is refused": {in: []string{"--repo"}, err: errAny},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, notices, err := serviceArgumentsFor(goDaemon, test.in)
+			got, notices, err := serviceArguments(test.in)
 			switch {
 			case test.err == errAny && err == nil, test.err != nil && test.err != errAny && !errors.Is(err, test.err):
 				t.Fatalf("err = %v, want %v", err, test.err)
@@ -113,24 +110,8 @@ func TestServiceArgumentsForTheGoDaemon(t *testing.T) {
 
 var errAny = errors.New("any error")
 
-func TestServiceArgumentsBackToTheRustDaemon(t *testing.T) {
-	// A downgrade keeps what the Rust daemon takes and maps the rest.
-	got, notices, err := serviceArgumentsFor(rustDaemon, []string{"--state-dir", "/s", "--port", "47780", "--debug", "--helper-socket", "/run/h.sock"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"--repo", "/s", "--port", "47780"}; !reflect.DeepEqual(got, want) || len(notices) != 2 {
-		t.Errorf("got %q with notices %q", got, notices)
-	}
-	// What the plugin writes for the Go daemon starts the Rust daemon as is.
-	in := []string{"--repo", "/s", "--port", "47780", "--log-file", "/s/daemon.log"}
-	if got, notices, err := serviceArgumentsFor(rustDaemon, in); err != nil || !reflect.DeepEqual(got, in) || len(notices) != 0 {
-		t.Errorf("got %q, %q, %v", got, notices, err)
-	}
-}
-
-// testSystemdUnit is a user unit as kardianos/service writes it for the Rust
-// daemon with a local IP config.
+// testSystemdUnit is a user unit as kardianos/service wrote it for the
+// daemon of an earlier release with a local IP config.
 const testSystemdUnit = `[Unit]
 Description=Local Datum Connect networking daemon
 ConditionFileIsExecutable=/home/u/.local/state/datumctl/connect/runtime/v1/datum-connectd
@@ -147,12 +128,12 @@ Environment=EXAMPLE=1
 WantedBy=default.target
 `
 
-func TestRewriteSystemdArgumentsForTheGoDaemon(t *testing.T) {
+func TestRewriteSystemdArguments(t *testing.T) {
 	_, replaced, err := replaceSystemdExecutable([]byte(testSystemdUnit), "/home/u/runtime/v2 new/datum-connectd")
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated, notices, err := rewriteServiceArguments("linux", replaced, goDaemon)
+	updated, notices, err := rewriteServiceArguments("linux", replaced)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,19 +151,19 @@ func TestRewriteSystemdArgumentsForTheGoDaemon(t *testing.T) {
 		t.Errorf("rewritten program %q, %v", program, err)
 	}
 	// Rewriting again changes nothing.
-	again, notices, err := rewriteServiceArguments("linux", updated, goDaemon)
+	again, notices, err := rewriteServiceArguments("linux", updated)
 	if err != nil || string(again) != string(updated) || len(notices) != 0 {
 		t.Errorf("a second rewrite changed the unit: %v %q", err, notices)
 	}
 }
 
-// TestRewriteKeepsACredentialsService checks that a headless Rust service,
-// which reads the API with a credentials file, moves to the Go daemon with
-// the file, on Linux and on macOS.
+// TestRewriteKeepsACredentialsService checks that a headless service of an
+// earlier release, which reads the API with a credentials file, keeps the
+// file, on Linux and on macOS.
 func TestRewriteKeepsACredentialsService(t *testing.T) {
 	const path = "/home/u/Connect State/credentials.json"
 	unit := strings.Replace(testSystemdUnit, `"--local-ip-config" "/home/u/Connect State/local-ip.json"`, `"--credentials-file" "`+path+`"`, 1)
-	updated, _, err := rewriteServiceArguments("linux", []byte(unit), goDaemon)
+	updated, _, err := rewriteServiceArguments("linux", []byte(unit))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,16 +175,12 @@ func TestRewriteKeepsACredentialsService(t *testing.T) {
 	if plist == launchdPlist {
 		t.Fatal("the fixture did not change")
 	}
-	updated, _, err = rewriteServiceArguments("darwin", []byte(plist), goDaemon)
+	updated, _, err = rewriteServiceArguments("darwin", []byte(plist))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if program, err := launchdProgram(updated); err != nil || !argumentPair(program, "--credentials-file", path) {
 		t.Errorf("launchd program %q, %v", program, err)
-	}
-	// The Rust daemon keeps it too.
-	if got, _, err := rewriteServiceArguments("linux", []byte(unit), rustDaemon); err != nil || string(got) != unit {
-		t.Fatalf("the Rust rewrite changed the unit: %v", err)
 	}
 }
 
@@ -249,12 +226,12 @@ const launchdPlist = `<?xml version="1.0" encoding="UTF-8"?>
 </plist>
 `
 
-func TestRewriteLaunchdArgumentsForTheGoDaemon(t *testing.T) {
+func TestRewriteLaunchdArguments(t *testing.T) {
 	_, replaced, err := replaceLaunchdExecutable([]byte(launchdPlist), "/Users/u/new & improved/datum-connectd")
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated, notices, err := rewriteServiceArguments("darwin", replaced, goDaemon)
+	updated, notices, err := rewriteServiceArguments("darwin", replaced)
 	if err != nil || len(notices) != 1 {
 		t.Fatalf("rewrite: %v, notices %q", err, notices)
 	}
@@ -273,7 +250,7 @@ func TestRewriteLaunchdArgumentsForTheGoDaemon(t *testing.T) {
 		}
 	}
 	if strings.Contains(string(updated), "relay") {
-		t.Error("the Rust-only flag survived")
+		t.Error("the dropped flag survived")
 	}
 }
 
@@ -284,24 +261,10 @@ func TestLaunchdProgramRefusesOtherElements(t *testing.T) {
 	}
 }
 
-func TestValidateGoDaemonInstall(t *testing.T) {
-	if err := validateGoDaemonInstall(installOptions{port: 47780}); err != nil {
-		t.Errorf("refused the user service: %v", err)
-	}
-	if err := validateGoDaemonInstall(installOptions{credentialsFile: "/c.json"}); err != nil {
-		t.Errorf("refused a credentials file: %v", err)
-	}
-	for _, o := range []installOptions{{system: true}, {localIPConfig: "/ip.json"}} {
-		if validateGoDaemonInstall(o) == nil {
-			t.Errorf("accepted %+v", o)
-		}
-	}
-}
-
-// TestInstallChecksAGoDaemonCredentialsFile checks that a credentials file
-// the Go daemon would refuse is refused before anything is written, and
-// that a system service still is.
-func TestInstallChecksAGoDaemonCredentialsFile(t *testing.T) {
+// TestInstallChecksTheCredentialsFile checks that a credentials file the
+// daemon would refuse is refused before anything is written, and that an
+// executable other than the daemon is refused.
+func TestInstallChecksTheCredentialsFile(t *testing.T) {
 	if validatePlatformScope(false) != nil || (runtime.GOOS != "linux" && runtime.GOOS != "darwin") {
 		t.Skip("user services are not available on this host")
 	}
@@ -320,19 +283,22 @@ func TestInstallChecksAGoDaemonCredentialsFile(t *testing.T) {
 			t.Errorf("install with %s: %v, want %q", path, err, want)
 		}
 	}
-	err := install(cmd, installOptions{port: 47780, executable: exe, system: true})
-	if err == nil || !strings.Contains(err.Error(), "omit --system") {
-		t.Fatalf("system install: %v", err)
+	script := filepath.Join(t.TempDir(), "datum-connectd")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho datum-connectd v1.0.0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	err := install(cmd, installOptions{port: 47780, executable: script})
+	if err == nil || !strings.Contains(err.Error(), "not the Connect daemon") {
+		t.Fatalf("install of another executable: %v", err)
 	}
 }
 
-// TestGoServiceCarriesTheCredentialsPath checks that the Go daemon's
-// service definition, a systemd unit on Linux and a launchd job on macOS,
-// carries the credentials file's path and never its contents, and that
-// nothing is copied.
-func TestGoServiceCarriesTheCredentialsPath(t *testing.T) {
+// TestServiceCarriesTheCredentialsPath checks that the daemon's service
+// definition, a systemd unit on Linux and a launchd job on macOS, carries
+// the credentials file's path and never its contents.
+func TestServiceCarriesTheCredentialsPath(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
-		t.Skip("the Go daemon's service runs on macOS and Linux")
+		t.Skip("the daemon's service runs on macOS and Linux")
 	}
 	// A space is carried as it is.
 	dir := filepath.Join(t.TempDir(), "Connect State")
@@ -343,21 +309,16 @@ func TestGoServiceCarriesTheCredentialsPath(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"type":"connector","refresh_token":"secret-refresh"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	stateDir := t.TempDir()
-	copyTo, servicePath, err := serviceCredentialsFor(path, true, stateDir)
-	if err != nil || copyTo != "" || servicePath != path {
-		t.Fatalf("Go daemon: copy to %q, service reads %q, %v", copyTo, servicePath, err)
-	}
-	// The Rust daemon's service still reads a copy in its state directory.
-	if copyTo, servicePath, err := serviceCredentialsFor(path, false, stateDir); err != nil || copyTo != filepath.Join(stateDir, "credentials.json") || servicePath != copyTo {
-		t.Errorf("Rust daemon: copy to %q, service reads %q, %v", copyTo, servicePath, err)
+	servicePath, err := goCredentialsFile(path)
+	if err != nil || servicePath != path {
+		t.Fatalf("the service reads %q, %v", servicePath, err)
 	}
 
 	exe := filepath.Join(t.TempDir(), "datum-connectd")
 	if err := os.WriteFile(exe, []byte("binary"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	_, cfg, err := makeService(false, exe, 47780, servicePath, "")
+	_, cfg, err := makeService(false, exe, 47780, servicePath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,9 +351,6 @@ func TestGoServiceCarriesTheCredentialsPath(t *testing.T) {
 		if strings.Contains(definition, "secret") {
 			t.Errorf("the %s definition carries the credential", name)
 		}
-	}
-	if entries, _ := os.ReadDir(stateDir); len(entries) != 0 {
-		t.Errorf("the Go service copied %d files into its state directory", len(entries))
 	}
 }
 

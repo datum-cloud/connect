@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/spf13/cobra"
+	"go.datum.net/datumctl-plugins/connect/commands"
 	connectapi "go.datum.net/datumctl-plugins/connect/internal/api"
 )
 
@@ -78,7 +79,7 @@ func TestFlatCommandSurface(t *testing.T) {
 			available[fields[0]] = true
 		}
 	}
-	for _, name := range []string{"up", "down", "status", "serve", "unserve", "dial", "hangup", "join", "leave", "ping", "daemon", "install", "health", "version"} {
+	for _, name := range []string{"up", "down", "status", "join", "leave", "daemon", "install", "health", "doctor", "version"} {
 		if !available[name] {
 			t.Errorf("missing flat command %q", name)
 		}
@@ -86,7 +87,7 @@ func TestFlatCommandSurface(t *testing.T) {
 			t.Errorf("%s help: %v\n%s", name, err, output)
 		}
 	}
-	for _, name := range []string{"tunnel", "login", "project", "network", "peer", "list", "update", "delete", "ps", "logs", "stop"} {
+	for _, name := range []string{"tunnel", "login", "project", "network", "peer", "serve", "unserve", "dial", "hangup", "ping", "list", "update", "delete", "ps", "logs", "stop"} {
 		if available[name] {
 			t.Errorf("legacy command %q remains", name)
 		}
@@ -94,7 +95,7 @@ func TestFlatCommandSurface(t *testing.T) {
 }
 
 func TestRemovedCommandsFailWithoutSideEffects(t *testing.T) {
-	for _, args := range [][]string{{"tunnel"}, {"tunnel", "listen", "--endpoint", "localhost:8080"}, {"login"}, {"project", "join"}, {"network"}, {"peer"}} {
+	for _, args := range [][]string{{"tunnel"}, {"tunnel", "listen", "--endpoint", "localhost:8080"}, {"login"}, {"project", "join"}, {"network"}, {"peer"}, {"serve", "localhost:8080"}, {"unserve", "localhost:8080"}, {"dial", "connector/localhost:22"}, {"hangup", "2222"}, {"ping", "connector"}} {
 		t.Run(strings.Join(args, "-"), func(t *testing.T) {
 			command := exec.Command(testPlugin, args...)
 			stateDir := t.TempDir()
@@ -115,38 +116,65 @@ func TestRemovedCommandsFailWithoutSideEffects(t *testing.T) {
 }
 
 func TestNoArgumentsShowHelp(t *testing.T) {
-	want := "Connect this device to your project's VPC networks"
-	if runtime.GOOS == "windows" {
-		want = "Services are private"
-	}
 	out, err := exec.Command(testPlugin).CombinedOutput()
-	if err != nil || !strings.Contains(string(out), want) {
+	if err != nil || !strings.Contains(string(out), "Connect this device to your project's VPC networks") {
 		t.Fatalf("root help: %v\n%s", err, out)
+	}
+	if supported := commands.UnsupportedPlatform(runtime.GOOS) == nil; supported == strings.Contains(string(out), "does not support") {
+		t.Fatalf("root help on %s:\n%s", runtime.GOOS, out)
 	}
 }
 
-func TestRootHelpIsPlatformSpecific(t *testing.T) {
-	windowsLong, windowsExample := rootHelp("windows", `C:\ProgramData\Datum\Connect\daemon_auth\setup.token`)
-	for _, want := range []string{"LocalSystem", "service-account", "--system", "--credentials-file", "--token-file", `C:\ProgramData\Datum\Connect`} {
-		if !strings.Contains(windowsLong+windowsExample, want) {
-			t.Errorf("Windows help lacks %q", want)
+func TestRootHelpSaysWindowsIsNotSupported(t *testing.T) {
+	windowsLong, windowsExample := rootHelp("windows")
+	if !strings.HasPrefix(windowsLong, "Connect does not support Windows yet") {
+		t.Errorf("Windows help does not say Windows is not supported:\n%s", windowsLong)
+	}
+	for _, goos := range []string{"darwin", "linux"} {
+		long, example := rootHelp(goos)
+		if strings.Contains(long, "does not support") {
+			t.Errorf("%s help says the platform is not supported:\n%s", goos, long)
+		}
+		if example != windowsExample {
+			t.Errorf("%s example differs from the Windows one", goos)
+		}
+		if !strings.Contains(long+example, "datumctl login") || !strings.Contains(example, "datumctl connect join NETWORK") {
+			t.Errorf("unexpected %s help:\n%s\n%s", goos, long, example)
 		}
 	}
-	unixLong, unixExample := rootHelp("linux", "/unused")
-	if !strings.Contains(unixLong+unixExample, "datumctl login") || strings.Contains(unixLong+unixExample, "LocalSystem") {
-		t.Fatalf("unexpected Unix help: %s\n%s", unixLong, unixExample)
-	}
-	// The macOS and Linux daemon shares no services and opens no forwards.
-	for _, stale := range []string{"serve", "dial", "ping", "--public"} {
-		if strings.Contains(unixLong+unixExample, stale) {
-			t.Errorf("Unix help names %q:\n%s\n%s", stale, unixLong, unixExample)
+	for _, stale := range []string{"serve", "dial", "ping", "--public", "LocalSystem", "--system"} {
+		if strings.Contains(windowsLong+windowsExample, stale) {
+			t.Errorf("help names %q:\n%s\n%s", stale, windowsLong, windowsExample)
 		}
 	}
-	if !strings.Contains(unixExample, "datumctl connect join NETWORK") {
-		t.Errorf("Unix help does not show join:\n%s", unixExample)
+}
+
+// TestWindowsRefusesDaemonCommands runs the packaged plugin on a Windows
+// host: help and version work, every daemon command exits non-zero with
+// one message and touches no state. commands.TestWindowsRefusesEveryDaemonCommand
+// covers the same gate on any host.
+func TestWindowsRefusesDaemonCommands(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("runs on a Windows host")
 	}
-	if !strings.Contains(windowsExample, "datumctl connect serve") {
-		t.Errorf("Windows help lost serve:\n%s", windowsExample)
+	for _, args := range [][]string{{"--help"}, {"version"}, {"up", "--help"}} {
+		if out, err := exec.Command(testPlugin, args...).CombinedOutput(); err != nil {
+			t.Errorf("%v: %v\n%s", args, err, out)
+		}
+	}
+	for _, args := range [][]string{{"up"}, {"status"}, {"join", "lab"}, {"leave", "lab"}, {"down"}, {"health"}, {"doctor"}, {"install"}, {"daemon", "install"}, {"daemon", "status"}} {
+		t.Run(strings.Join(args, "-"), func(t *testing.T) {
+			command := exec.Command(testPlugin, args...)
+			stateDir := t.TempDir()
+			command.Env = append(os.Environ(), "DATUM_CONNECT_DIR="+stateDir)
+			out, err := command.CombinedOutput()
+			if err == nil || !strings.Contains(string(out), "Connect does not support Windows yet") {
+				t.Fatalf("%v: %v\n%s", args, err, out)
+			}
+			if entries, err := os.ReadDir(stateDir); err != nil || len(entries) != 0 {
+				t.Fatalf("refused command touched state: %v %v", entries, err)
+			}
+		})
 	}
 }
 

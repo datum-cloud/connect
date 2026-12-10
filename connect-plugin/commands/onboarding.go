@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -35,7 +34,7 @@ var guidedSetupEnabled = guidedSetup
 func guidedSetup(cmd *cobra.Command, opts *options) bool {
 	format, _ := cmd.Flags().GetString("output")
 	return interactiveTerminal(cmd) && (format == "" || format == "table") &&
-		runtime.GOOS != "windows" && os.Geteuid() != 0 &&
+		os.Geteuid() != 0 &&
 		localDaemonURL(opts.baseURL) && opts.tokenFile == "" &&
 		strings.TrimSpace(os.Getenv("DATUM_CONNECT_TOKEN")) == ""
 }
@@ -167,10 +166,11 @@ func hostSetup(cmd *cobra.Command, login bool) error {
 	return nil
 }
 
-// prepareServe enrolls only for an interactive local human. Scripts and scoped
-// API clients retain the explicit up requirement and never inherit setup rights.
-// handled means a host login/context picker redispatched the whole command.
-func prepareServe(cmd *cobra.Command, opts *options) (handled bool, err error) {
+// prepareProject enrolls only for an interactive local human. Scripts and
+// scoped API clients retain the explicit up requirement and never inherit
+// setup rights. handled means a host login/context picker redispatched the
+// whole command.
+func prepareProject(cmd *cobra.Command, opts *options) (handled bool, err error) {
 	if err := ensureDaemonForUp(cmd, opts); err != nil {
 		return false, err
 	}
@@ -203,7 +203,7 @@ func prepareServe(cmd *cobra.Command, opts *options) (handled bool, err error) {
 		return false, nil
 	}
 	if status.Enrolled && !status.DesiredUp {
-		if err := confirmSetup(cmd, "Connect is down. Reconnect and restore this project's saved services and forwards?"); err != nil {
+		if err := confirmSetup(cmd, "Connect is down. Reconnect this project and the networks it joined?"); err != nil {
 			return false, err
 		}
 	} else if status.Enrolled && status.LastError != "" {
@@ -250,7 +250,7 @@ func deviceNameHint() string {
 }
 
 // deviceNameFromHostname turns a hostname into the name_hint sent to
-// either daemon: lowercase, a trailing ".local" dropped, every
+// the daemon: lowercase, a trailing ".local" dropped, every
 // character other than a-z and 0-9 replaced by "-", "-" trimmed from both
 // ends, cut to 63 characters, and "device" when nothing is left. It is a
 // pure function of the hostname, so a device enrolls under the same name

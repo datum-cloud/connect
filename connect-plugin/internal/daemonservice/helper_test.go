@@ -3,37 +3,45 @@ package daemonservice
 import (
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 )
 
 func TestHelperExplainsItsPrivilegeBoundary(t *testing.T) {
-	if (runtime.GOOS != "darwin" && runtime.GOOS != "linux") || os.Geteuid() == 0 {
-		t.Skip("requires an ordinary Unix user")
+	if goHelperPlatform() != nil || os.Geteuid() == 0 {
+		t.Skip("requires an ordinary user on a host that runs the helper")
 	}
 	cmd := HelperCommand()
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(io.Discard)
-	cmd.SetArgs([]string{"install", "--uid", "501"})
+	cmd.SetArgs([]string{"uninstall", "--uid", "501"})
 	err := cmd.Execute()
 	if err == nil || !strings.Contains(err.Error(), "sudo") || strings.Contains(err.Error(), "--system") {
 		t.Fatalf("unhelpful administrator guidance: %v", err)
 	}
 }
 
-func TestHelperServiceContainsNoUserCredentials(t *testing.T) {
-	cfg := helperServiceConfig(501, "/Library/PrivilegedHelperTools/datum-connect-network-helper")
-	if cfg.Option["UserService"] != false || !strings.HasSuffix(cfg.Name, "-501") {
-		t.Fatalf("wrong scope: %#v", cfg)
+// TestHelperOffersOnlyUninstall checks that the helper's service is managed
+// by join, and by uninstall, alone.
+func TestHelperOffersOnlyUninstall(t *testing.T) {
+	var visible []string
+	for _, cmd := range HelperCommand().Commands() {
+		if !cmd.Hidden {
+			visible = append(visible, cmd.Name())
+		}
 	}
-	args := strings.Join(cfg.Arguments, " ")
-	if strings.Contains(args, "credentials") || strings.Contains(args, "session") || strings.Contains(args, "repo") {
-		t.Fatalf("credentials leaked into helper: %s", args)
+	if strings.Join(visible, " ") != "uninstall" {
+		t.Fatalf("helper commands: %q", visible)
 	}
-	if !argumentPair(cfg.Arguments, "--socket", filepath.Join(helperStateDir(501), "helper.sock")) {
-		t.Fatalf("wrong socket: %#v", cfg.Arguments)
+}
+
+// TestEarlierHelperServiceName pins the name of the helper service an
+// earlier release installed, which uninstall and the helper setup remove.
+func TestEarlierHelperServiceName(t *testing.T) {
+	cfg := earlierHelperService(501)
+	if cfg.Name != "datum-connect-network-helper-501" || cfg.Option["UserService"] != false {
+		t.Fatalf("earlier helper service: %#v", cfg)
 	}
 }
 
@@ -45,29 +53,5 @@ func TestHelperExecutableIsOutsideLinuxStateDirectory(t *testing.T) {
 		}
 	} else if dir != helperStateDir(501) {
 		t.Fatalf("non-Linux helper path changed unexpectedly: %q", dir)
-	}
-}
-
-func TestUserIPConfigRequiresHelperAndPeerOnlyApprovals(t *testing.T) {
-	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
-		t.Skip("Unix helper")
-	}
-	path := filepath.Join(t.TempDir(), "ip.json")
-	for _, test := range []struct {
-		data  string
-		valid bool
-	}{
-		{`{"network_helper":"/private/helper.sock","peer_bindings":[{}]}`, true},
-		{`{"network_helper":"relative.sock","peer_bindings":[{}]}`, false},
-		{`{"network_helper":"/private/helper.sock","bindings":[{}],"peer_bindings":[{}]}`, false},
-		{`{"network_helper":"/private/helper.sock","peer_bindings":[]}`, false},
-	} {
-		if err := os.WriteFile(path, []byte(test.data), 0600); err != nil {
-			t.Fatal(err)
-		}
-		_, err := validateLocalIPConfig(path, false, false)
-		if (err == nil) != test.valid {
-			t.Fatalf("%s: %v", test.data, err)
-		}
 	}
 }

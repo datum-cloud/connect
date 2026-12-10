@@ -11,130 +11,67 @@ import (
 	"strings"
 )
 
-// daemonKind is which daemon an executable is. Releases ship both under the
-// name datum-connectd: the Go daemon on macOS and Linux, and the Rust daemon
-// on Windows. Their flags differ, so the service arguments depend on it.
-type daemonKind int
-
-const (
-	rustDaemon daemonKind = iota
-	goDaemon
-)
-
-func (k daemonKind) String() string {
-	if k == goDaemon {
-		return "Go"
-	}
-	return "Rust"
-}
-
-// goDaemonPackage is the main package of the Go daemon.
+// goDaemonPackage is the main package of the Connect daemon.
 const goDaemonPackage = "go.datum.net/connect-daemon/cmd/connectd"
 
-// executableKind tells the daemons apart without running the executable:
-// a Go executable carries its main package's path in its build information,
-// and the Rust daemon has none.
-func executableKind(path string) daemonKind {
+// isGoDaemon reports whether path is the Connect daemon this plugin
+// installs, without running it: a Go executable carries its main package's
+// path in its build information. The daemon an earlier release shipped
+// under the same name, datum-connectd, has none.
+func isGoDaemon(path string) bool {
 	info, err := buildinfo.ReadFile(path)
-	if err == nil && info.Path == goDaemonPackage {
-		return goDaemon
-	}
-	return rustDaemon
+	return err == nil && info.Path == goDaemonPackage
 }
 
-// validateGoDaemonInstall refuses the service modes the Go daemon cannot
-// run in, before anything is written. A service in one of them would exit
-// on every start.
-func validateGoDaemonInstall(o installOptions) error {
-	switch {
-	case o.system:
-		return errors.New("this Connect daemon runs as your user and refuses to run as root; omit --system. " +
-			"Only the network helper runs as root, and `datumctl connect join` sets it up")
-	case o.localIPConfig != "":
-		return errors.New("this Connect daemon does not support --local-ip-config; " +
-			"join managed networks with `datumctl connect join` instead")
-	}
-	return nil
-}
-
-// daemonFlag is one flag a daemon's service may carry, and how the other
-// daemon takes it.
+// daemonFlag is one flag an installed service may pass the daemon, and
+// whether the daemon still takes it.
 type daemonFlag struct {
 	value bool // takes a value
-	// rename is the flag's name for the other daemon; "" keeps it.
-	rename string
-	// drop means the other daemon has no such feature: the flag is
-	// removed with a notice.
+	// drop means the daemon has no such feature: the flag is removed with
+	// a notice.
 	drop bool
-	// refuse means the service cannot run without it on the other daemon.
-	refuse error
 }
 
-// toGo is how each flag of a Rust daemon service carries over to the Go
-// daemon, and toRust the reverse. A flag in neither table is left alone
-// only when the target daemon has it.
-var (
-	toGo = map[string]daemonFlag{
-		"repo":             {value: true},
-		"state-dir":        {value: true},
-		"port":             {value: true},
-		"log-file":         {value: true},
-		"forward-networks": {value: true},
-		"site-networks":    {value: true},
-		"helper-socket":    {value: true},
-		"debug":            {},
-		"credentials-file": {value: true},
-		"local-ip-config":  {value: true, drop: true},
-		"relay-urls":       {value: true, drop: true},
-		"masque-config":    {value: true, drop: true},
-		"offline":          {drop: true},
-		"windows-service":  {drop: true},
-	}
-	toRust = map[string]daemonFlag{
-		"repo":             {value: true},
-		"state-dir":        {value: true, rename: "repo"},
-		"port":             {value: true},
-		"log-file":         {value: true},
-		"forward-networks": {value: true},
-		"site-networks":    {value: true},
-		"credentials-file": {value: true},
-		"local-ip-config":  {value: true},
-		"relay-urls":       {value: true},
-		"masque-config":    {value: true},
-		"offline":          {},
-		"windows-service":  {},
-		"helper-socket":    {value: true, drop: true},
-		"debug":            {drop: true},
-	}
-)
+// daemonFlags is every flag a service of this daemon, or of the daemon an
+// earlier release installed under the same service, may pass. An upgrade
+// keeps what the daemon takes and drops the features it does not have. A
+// flag not in the table is refused, which leaves the service unchanged.
+var daemonFlags = map[string]daemonFlag{
+	"repo":             {value: true},
+	"state-dir":        {value: true},
+	"port":             {value: true},
+	"log-file":         {value: true},
+	"forward-networks": {value: true},
+	"site-networks":    {value: true},
+	"helper-socket":    {value: true},
+	"debug":            {},
+	"credentials-file": {value: true},
+	"local-ip-config":  {value: true, drop: true},
+	"relay-urls":       {value: true, drop: true},
+	"masque-config":    {value: true, drop: true},
+	"offline":          {drop: true},
+	"windows-service":  {drop: true},
+}
 
-// serviceArgumentsFor returns the daemon arguments of an installed service
-// for the target daemon, with notices of what was dropped. It refuses a
-// service the target cannot run, and an argument it does not know.
-func serviceArgumentsFor(target daemonKind, args []string) ([]string, []string, error) {
-	flags := toRust
-	if target == goDaemon {
-		flags = toGo
-	}
+// serviceArguments returns the daemon arguments of an installed service as
+// the daemon takes them, with notices of what was dropped. It refuses an
+// argument it does not know.
+func serviceArguments(args []string) ([]string, []string, error) {
 	var out, notices []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "serve" && i == 0 {
-			// The Go daemon's default command, written out.
-			if target == goDaemon {
-				out = append(out, arg)
-			} else {
-				notices = append(notices, "removed the Go daemon's serve command")
-			}
+			// The daemon's default command, written out.
+			out = append(out, arg)
 			continue
 		}
 		if !strings.HasPrefix(arg, "-") {
 			return nil, nil, fmt.Errorf("the service passes an unexpected argument %q", arg)
 		}
-		name, value, inline := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-		flag, known := flags[name]
+		name, _, inline := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		flag, known := daemonFlags[name]
 		if !known {
-			return nil, nil, fmt.Errorf("the service passes %s, which the %s daemon does not take", "--"+name, target)
+			return nil, nil, fmt.Errorf("the service passes %s, which the daemon does not take", "--"+name)
 		}
 		tokens := []string{arg}
 		if flag.value && !inline {
@@ -142,27 +79,21 @@ func serviceArgumentsFor(target daemonKind, args []string) ([]string, []string, 
 				return nil, nil, fmt.Errorf("the service passes --%s without a value", name)
 			}
 			i++
-			value = args[i]
-			tokens = append(tokens, value)
+			tokens = append(tokens, args[i])
 		}
-		switch {
-		case flag.refuse != nil:
-			return nil, nil, flag.refuse
-		case flag.drop:
-			notices = append(notices, fmt.Sprintf("removed --%s, which the %s daemon does not support", name, target))
-		case flag.rename != "":
-			out = append(out, "--"+flag.rename, value)
-		default:
-			out = append(out, tokens...)
+		if flag.drop {
+			notices = append(notices, fmt.Sprintf("removed --%s, which the daemon does not support", name))
+			continue
 		}
+		out = append(out, tokens...)
 	}
 	return out, notices, nil
 }
 
 // rewriteServiceArguments rewrites the daemon arguments of a service
-// definition for the target daemon. Everything else in the definition is
+// definition as the daemon takes them. Everything else in the definition is
 // kept. The definition comes back unchanged when no argument changes.
-func rewriteServiceArguments(goos string, content []byte, target daemonKind) ([]byte, []string, error) {
+func rewriteServiceArguments(goos string, content []byte) ([]byte, []string, error) {
 	var program []string
 	var err error
 	switch goos {
@@ -176,7 +107,7 @@ func rewriteServiceArguments(goos string, content []byte, target daemonKind) ([]
 	if err != nil {
 		return nil, nil, err
 	}
-	args, notices, err := serviceArgumentsFor(target, program[1:])
+	args, notices, err := serviceArguments(program[1:])
 	if err != nil {
 		return nil, nil, err
 	}
