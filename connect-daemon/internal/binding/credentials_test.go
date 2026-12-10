@@ -1959,3 +1959,90 @@ func TestFileTokenSourceBacksOffADeadCredential(t *testing.T) {
 		}
 	})
 }
+
+// asAnotherUser makes this user's files look like another user's for the
+// rest of the test, as a chown would, which needs root.
+func asAnotherUser(t *testing.T) {
+	t.Helper()
+	real := processUID
+	processUID = func() int { return real() + 1 }
+	t.Cleanup(func() { processUID = real })
+}
+
+// TestCheckPrivateDir checks that the copy's directory must be a directory
+// of this user, not a symbolic link, and that only such a directory is
+// made 0700.
+func TestCheckPrivateDir(t *testing.T) {
+	base := t.TempDir()
+	mode := func(path string) os.FileMode {
+		t.Helper()
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Mode().Perm()
+	}
+	open := filepath.Join(base, "open")
+	if err := os.Mkdir(open, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	set := func(path string, m os.FileMode) {
+		t.Helper()
+		if err := os.Chmod(path, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(open, 0o755)
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(open, link); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(base, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	set(file, 0o644)
+
+	for name, path := range map[string]string{"a symbolic link": link, "a file": file} {
+		if err := checkPrivateDir(path); err == nil || !strings.Contains(err.Error(), "must be a directory owned by the daemon's user") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if mode(open) != 0o755 || mode(file) != 0o644 {
+		t.Errorf("a refused path was changed: directory %v, file %v", mode(open), mode(file))
+	}
+	if err := checkPrivateDir(filepath.Join(base, "missing")); err == nil {
+		t.Error("a missing directory was accepted")
+	}
+	t.Run("another user's directory", func(t *testing.T) {
+		asAnotherUser(t)
+		if err := checkPrivateDir(open); err == nil || !strings.Contains(err.Error(), "owned by the daemon's user") {
+			t.Errorf("err %v", err)
+		}
+		if mode(open) != 0o755 {
+			t.Errorf("another user's directory was made %v", mode(open))
+		}
+	})
+	if err := checkPrivateDir(open); err != nil {
+		t.Fatal(err)
+	}
+	if mode(open) != 0o700 {
+		t.Errorf("directory mode %v, want 0700", mode(open))
+	}
+}
+
+// TestWriteOwnerOnlyRefusesAnotherUsersDirectory checks that a rotated
+// token is never written into a directory of another user.
+func TestWriteOwnerOnlyRefusesAnotherUsersDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "copies")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	asAnotherUser(t)
+	if err := writeOwnerOnly(filepath.Join(dir, "copy.json"), []byte("secret-refresh")); err == nil {
+		t.Error("wrote into another user's directory")
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Errorf("the directory holds %d files", len(entries))
+	}
+}

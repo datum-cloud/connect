@@ -356,7 +356,9 @@ are asked about again every 5 seconds. A rotated token that cannot be
 saved stays in memory, is saved again a minute later, and is reported in
 `status` until then.
 
-The daemon also removes a copy it did not write: a symbolic link, anything
+The daemon writes a copy only into a directory of its own user that is
+not a symbolic link, and makes that directory 0700 first. It also removes
+a copy it did not write: a symbolic link, anything
 but a regular file, another user's file, a file group or others may write,
 or contents that are not a copy. A copy it cannot open or read, as when its
 mode denies the daemon's user, is kept and reported in `status`, and the

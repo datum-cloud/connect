@@ -160,18 +160,29 @@ func stampOf(info os.FileInfo, st *syscall.Stat_t) fileStamp {
 
 // checkPrivateDir makes dir, the directory of the rotated token copy, 0700
 // after checking that it is a directory owned by this process's user and
-// not a symbolic link.
+// not a symbolic link. It opens dir without following a link and checks
+// and changes the opened directory, never the path again, so a link or
+// another directory swapped in between is never changed.
 func checkPrivateDir(dir string) error {
-	info, err := os.Lstat(dir)
+	refuse := fmt.Errorf("binding: %s must be a directory owned by the daemon's user, not a symbolic link", dir)
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) || errors.Is(err, syscall.ENOTDIR) {
+			return refuse
+		}
+		return fmt.Errorf("binding: open the directory of the rotated token copy: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil {
 		return fmt.Errorf("binding: inspect the directory of the rotated token copy: %w", err)
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !info.IsDir() || int(st.Uid) != os.Geteuid() {
-		return fmt.Errorf("binding: %s must be a directory owned by the daemon's user, not a symbolic link", dir)
+	if !ok || !info.IsDir() || int(st.Uid) != processUID() {
+		return refuse
 	}
 	if info.Mode().Perm() != 0o700 {
-		if err := os.Chmod(dir, 0o700); err != nil {
+		if err := f.Chmod(0o700); err != nil {
 			return fmt.Errorf("binding: protect the directory of the rotated token copy: %w", err)
 		}
 	}
