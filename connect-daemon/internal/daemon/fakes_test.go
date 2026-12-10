@@ -75,6 +75,11 @@ type fakeResolver struct {
 	// it and before the watch noticed.
 	later    map[string]binding.Plan
 	resolves map[string]int
+	// watches counts the attachments that started watching, and deadlines
+	// keeps the deadline of each Resolve's context.
+	watches   int
+	deadlines []time.Time
+	remaining []time.Duration
 }
 
 // setLater makes Resolve answer with plan after its first call.
@@ -154,9 +159,15 @@ func (r *fakeResolver) read(network string) (binding.Plan, error, <-chan struct{
 	return plan, nil, r.changed
 }
 
-func (r *fakeResolver) Resolve(_ context.Context, network string) (binding.Plan, error) {
+func (r *fakeResolver) Resolve(ctx context.Context, network string) (binding.Plan, error) {
 	plan, err, _ := r.read(network)
 	r.mu.Lock()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(24 * time.Hour)
+	}
+	r.deadlines = append(r.deadlines, deadline)
+	r.remaining = append(r.remaining, time.Until(deadline))
 	r.resolves[network]++
 	later, swap := r.later[network]
 	swap = swap && r.resolves[network] > 1 && err == nil
@@ -172,6 +183,9 @@ func (r *fakeResolver) Resolve(_ context.Context, network string) (binding.Plan,
 
 // Watch reports the first state and then each change, as binding's does.
 func (r *fakeResolver) Watch(ctx context.Context, network string, handle func(binding.Event)) error {
+	r.mu.Lock()
+	r.watches++
+	r.mu.Unlock()
 	last, reported := "", false
 	for {
 		plan, err, changed := r.read(network)
@@ -873,4 +887,10 @@ func apiCode(err error) string {
 		return api.Code
 	}
 	return ""
+}
+
+func (r *fakeResolver) watchCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.watches
 }

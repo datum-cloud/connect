@@ -1110,6 +1110,7 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 	// One timer bounds the first attempt and the one retry together.
 	wait := time.NewTimer(d.joinWait)
 	defer wait.Stop()
+	deadline := time.Now().Add(d.joinWait)
 	retried := false
 	for {
 		select {
@@ -1141,10 +1142,12 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 		// once more, fresh: when the plan changed, that is the reason for
 		// the refusal and the join can follow it. When it did not, the
 		// refusal is the gateway's and stays an error.
+		// The read and the helper check spend what is left of the join's
+		// time, so a refused join never takes much longer than the wait.
 		retried = true
-		readCtx, cancel := context.WithTimeout(ctx, d.joinWait)
-		next, err := c.resolver.Resolve(readCtx, network)
-		cancel()
+		retryCtx, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		next, err := c.resolver.Resolve(retryCtx, network)
 		if err != nil {
 			d.log.Warn("the binding could not be read again after a refusal", "network", network, "err", err)
 			return localapi.Network{}, failure
@@ -1158,9 +1161,10 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 			return localapi.Network{}, localapi.NewError(http.StatusBadRequest, "",
 				fmt.Sprintf("Network %s cannot be approved for the network helper: %v", network, err))
 		}
-		status, err := d.helper.Inspect(ctx)
+		status, err := d.helper.Inspect(retryCtx)
 		if err != nil {
-			d.log.Warn("the network helper cannot be inspected", "err", err)
+			d.log.Warn("the network helper cannot be inspected after a refused first attempt",
+				"network", network, "err", err, "refusal", first.err)
 			return localapi.Network{}, localapi.SetupRequired()
 		}
 		if !joinApproved(status, want, interactive) {

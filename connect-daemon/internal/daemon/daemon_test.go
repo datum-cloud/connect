@@ -1389,12 +1389,21 @@ func TestJoinFollowsAPlanThatChangedAfterTheRead(t *testing.T) {
 	// tunnel tries to come up.
 	e.tunnels.onStart = func(_ string, starts int) {
 		if starts == 1 {
+			time.Sleep(50 * time.Millisecond)
 			approveB()
 		}
 	}
 	joined, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{Interactive: true})
 	if err != nil {
 		t.Fatalf("Join: %v", err)
+	}
+	// The retry's read spends what is left of the join's time: the first
+	// attempt took at least 50ms of it.
+	if r := e.resolver.remaining; len(r) != 2 || r[1] > e.d.joinWait-40*time.Millisecond {
+		t.Errorf("time left at the reads %v, want the second under %s", r, e.d.joinWait-40*time.Millisecond)
+	}
+	if e.resolver.watchCount() != 2 {
+		t.Errorf("%d attachments started, want the first and one retry", e.resolver.watchCount())
 	}
 	if joined.State != localapi.StateConnected || !slices.Contains(joined.Routes, resolverRoute.String()) {
 		t.Errorf("join response %+v", joined)
@@ -1423,6 +1432,9 @@ func TestJoinAsksForSetupWhenTheChangedPlanIsNotApproved(t *testing.T) {
 	if e.helper.session(iface) != nil {
 		t.Error("the join left a helper session open")
 	}
+	if e.resolver.watchCount() != 1 {
+		t.Errorf("%d attachments started, want only the first", e.resolver.watchCount())
+	}
 	// The setup the plugin runs next sees the revised plan.
 	if got := e.resolver.resolveCount("net-a"); got != 2 {
 		t.Errorf("%d reads, want 2", got)
@@ -1445,6 +1457,9 @@ func TestJoinKeepsTheRefusalWhenThePlanDidNotChange(t *testing.T) {
 	}
 	if e.resolver.resolveCount("net-a") != 2 {
 		t.Errorf("%d reads, want the join's and one more", e.resolver.resolveCount("net-a"))
+	}
+	if e.resolver.watchCount() != 1 {
+		t.Errorf("%d attachments started, want only the first", e.resolver.watchCount())
 	}
 }
 
@@ -1469,5 +1484,25 @@ func TestJoinRetriesOnlyOnce(t *testing.T) {
 	}
 	if e.helper.session(iface) != nil {
 		t.Error("the failed join left a helper session open")
+	}
+}
+
+// TestJoinFollowsAPlanThatTheHelperRefused: the helper's own refusal of the
+// plan, not only the tunnel's, makes the join read the binding again.
+func TestJoinFollowsAPlanThatTheHelperRefused(t *testing.T) {
+	e, iface, _, _, approveB := lateResolver(t)
+	// The tunnel lets the route through, so the helper session refuses it
+	// under the first plan's approval.
+	e.tunnels.strict = false
+	e.tunnels.onStart = func(_ string, starts int) {
+		if starts == 1 {
+			approveB()
+		}
+	}
+	if _, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{Interactive: true}); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	if !slices.Contains(e.helper.calls(), "refuse "+iface) || e.resolver.watchCount() != 2 {
+		t.Errorf("helper calls %v, %d attachments", e.helper.calls(), e.resolver.watchCount())
 	}
 }
