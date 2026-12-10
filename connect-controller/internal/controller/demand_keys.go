@@ -1,0 +1,429 @@
+package controller
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/netip"
+	"reflect"
+	"sort"
+	"strings"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
+	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
+	"go.datum.net/connect-controller/internal/credentials"
+	"go.datum.net/connect-controller/internal/endpoints"
+	"go.datum.net/connect-controller/internal/networkdns"
+)
+
+// demandGrant is a binding's key on one demand endpoint: the key Connect
+// pushes to the cell and what the client is told once the cell reports it
+// Ready.
+type demandGrant struct {
+	endpoint  *connectv1alpha1.ConnectEndpoint
+	resolver  *networkdns.Candidate
+	placement string
+	revision  string
+	key       endpoints.AuthorizedKey
+}
+
+// connectorKey returns the Connector's normalized public key when the
+// Connector may hold a key on the project's gateways, or the reason it may
+// not.
+func connectorKey(connector *connectv1alpha1.Connector) (string, string, string) {
+	if !connector.DeletionTimestamp.IsZero() || !meta.IsStatusConditionTrue(connector.Status.Conditions, "Ready") {
+		return "", "ConnectorNotReady", "referenced Connector is not Ready"
+	}
+	publicKey := normalizedPublicKey(connector)
+	if raw, err := hex.DecodeString(publicKey); err != nil || len(raw) != 32 {
+		return "", "ConnectorKeyInvalid", "referenced Connector has no 32-byte hex public key"
+	}
+	return publicKey, "", ""
+}
+
+func normalizedPublicKey(connector *connectv1alpha1.Connector) string {
+	return strings.ToLower(connector.Spec.PublicKey)
+}
+
+// demandGatewayNetwork returns the gateway's own Network and its prefix, or
+// the reason it has none. Demand keys always target this Network's VPC.
+func demandGatewayNetwork(ctx context.Context, c client.Client, gateway *connectv1alpha1.ConnectGateway) (string, string, string, string, error) {
+	if gateway.UID == "" || !gateway.DeletionTimestamp.IsZero() || effectiveGatewayContract(gateway.Spec) != managedGatewayContract {
+		return "", "", "GatewayUnavailable", "the gateway is not an active managed gateway", nil
+	}
+	if gateway.Spec.NetworkRef == "" {
+		return "", "", "NetworkNotReady", "the gateway names no Network", nil
+	}
+	prefix, err := networkPrefix(ctx, c, gateway.Namespace, gateway.Spec.NetworkRef)
+	if err != nil {
+		// Only a Network that is absent or was read in an unusable state
+		// counts as not ready. A failed read must not revoke keys.
+		var state networkStateError
+		if !apierrors.IsNotFound(err) && !errors.As(err, &state) {
+			return "", "", "", "", err
+		}
+		return "", "", "NetworkNotReady", err.Error(), nil
+	}
+	return gateway.Spec.NetworkRef, prefix, "", "", nil
+}
+
+// demandAccessRevision stands in for the connection policy revision the
+// client contract requires. It changes whenever the authorized key's VPC or
+// routes change.
+func demandAccessRevision(key endpoints.AuthorizedKey) string {
+	sum := sha256.Sum256([]byte(key.VPC.Selector() + "\x00" + strings.Join(key.Routes, ",")))
+	return "project-connectors-" + hex.EncodeToString(sum[:8])
+}
+
+// resolveDemandBinding finds the key a binding's Connector holds on the
+// gateway's selected placement. A nil grant carries the reason the binding is
+// not Ready; an error is a failed read and must never revoke anything.
+func resolveDemandBinding(ctx context.Context, c client.Client, service *endpoints.Service, binding *connectv1alpha1.ConnectNetworkBinding, gateway *connectv1alpha1.ConnectGateway) (*demandGrant, string, string, error) {
+	if !binding.DeletionTimestamp.IsZero() {
+		return nil, "Deleting", "binding is being deleted", nil
+	}
+	networkName, prefix, reason, message, err := demandGatewayNetwork(ctx, c, gateway)
+	if err != nil || reason != "" {
+		return nil, reason, message, err
+	}
+	if !matchesDNSBinding(binding, gateway, networkName) {
+		return nil, "NetworkNotReady", "binding must identify the gateway's network", nil
+	}
+	connector := &connectv1alpha1.Connector{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: binding.Namespace, Name: binding.Spec.ConnectorRef}, connector); apierrors.IsNotFound(err) {
+		return nil, "ConnectorNotFound", "referenced Connector does not exist", nil
+	} else if err != nil {
+		return nil, "", "", err
+	}
+	publicKey, reason, message := connectorKey(connector)
+	if reason != "" {
+		return nil, reason, message, nil
+	}
+	// Demand mode authorizes every Ready Connector in the project on all of
+	// its gateways. Selective access through ConnectConnectionPolicy returns
+	// in a follow-up; the managed path still enforces it.
+	placement, err := selectDemandPlacement(ctx, c, binding, gateway)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if placement == nil {
+		return nil, "NoReadyPlacement", "logical gateway has no ready placement", nil
+	}
+	endpoint, err := demandEndpoint(ctx, service, gateway, placement.Status.Metro)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if endpoint == nil {
+		return nil, "NoReadyPlacement", "the placement has no active gateway endpoint", nil
+	}
+	vpc, err := service.DemandVPC(ctx, endpoint, networkName)
+	if err != nil {
+		return nil, "", "", err
+	}
+	assigned, pool, reason, message, err := demandAddresses(ctx, c, gateway, publicKey, networkName, endpoint.Spec.Metro)
+	if err != nil || reason != "" {
+		return nil, reason, message, err
+	}
+	key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}, Prefix: assigned, ClientPool: pool}
+	resolver, conflict, err := demandResolver(ctx, c, service, endpoint, networkName, prefix, vpc)
+	if err != nil {
+		return nil, "", "", err
+	}
+	if conflict != "" {
+		return nil, "ResolverRouteConflict", conflict, nil
+	}
+	if resolver != nil {
+		var connectors connectv1alpha1.ConnectorList
+		if err := c.List(ctx, &connectors); err != nil {
+			return nil, "", "", err
+		}
+		if uniqueDNSOwners(connectors.Items)[publicKey] == client.ObjectKeyFromObject(connector) {
+			key.Routes = append(key.Routes, resolver.Resolver.String())
+		} else {
+			resolver = nil
+		}
+	}
+	return &demandGrant{resolver: resolver, endpoint: endpoint, placement: placement.Name, revision: demandAccessRevision(key), key: key}, "", "", nil
+}
+
+func demandResolver(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint, networkName, prefix string, vpc endpoints.VPCRef) (*networkdns.Candidate, string, error) {
+	if !service.PrivateDNS || endpoint.Spec.CustomerProject == "" {
+		return nil, "", nil
+	}
+	read := func(kind, name string) (*unstructured.Unstructured, error) {
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: kind})
+		key := client.ObjectKey{Namespace: endpoint.Spec.GatewayNamespace, Name: name}
+		if err := customer.Get(ctx, key, obj); apierrors.IsNotFound(err) {
+			return nil, nil
+		} else if err != nil {
+			return nil, fmt.Errorf("read %s %s for private DNS: %w", kind, key, err)
+		}
+		return obj, nil
+	}
+	network, err := read("Network", networkName)
+	if err != nil || network == nil || network.GetDeletionTimestamp() != nil {
+		return nil, "", err
+	}
+	observation, err := read("NetworkContext", vpc.Name)
+	if err != nil || observation == nil {
+		return nil, "", err
+	}
+	name, _, _ := unstructured.NestedString(observation.Object, "spec", "network", "name")
+	if name != networkName {
+		return nil, "", nil
+	}
+	// Only a resolver that would be granted can conflict. A context that
+	// yields none leaves the baseline route as it is.
+	candidate := networkdns.Derive(observation, string(network.GetUID()), endpoint.Spec.Metro)
+	if candidate == nil {
+		return nil, "", nil
+	}
+	baseline, err := netip.ParsePrefix(prefix)
+	if err != nil {
+		return nil, "invalid baseline IPv6 prefix", nil
+	}
+	if baseline.Contains(candidate.Resolver.Addr()) {
+		return nil, fmt.Sprintf("baseline route %s includes configured resolver %s", prefix, candidate.Resolver.Addr()), nil
+	}
+	return candidate, "", nil
+}
+
+// selectDemandPlacement keeps a binding on its previously selected placement
+// while that one is Ready, moves to the first Ready one otherwise, and keeps
+// the previous one when none is Ready, so a brief gateway outage does not
+// revoke and re-push every key.
+func selectDemandPlacement(ctx context.Context, c client.Client, binding *connectv1alpha1.ConnectNetworkBinding, gateway *connectv1alpha1.ConnectGateway) (*connectv1alpha1.ConnectGatewayPlacement, error) {
+	var placements connectv1alpha1.ConnectGatewayPlacementList
+	if err := c.List(ctx, &placements, client.InNamespace(binding.Namespace), client.MatchingLabels{"connect.datum.net/gateway": gateway.Name}); err != nil {
+		return nil, err
+	}
+	sort.Slice(placements.Items, func(i, j int) bool {
+		return placements.Items[i].Spec.LocationRef < placements.Items[j].Spec.LocationRef
+	})
+	var previous, ready *connectv1alpha1.ConnectGatewayPlacement
+	for index := range placements.Items {
+		placement := &placements.Items[index]
+		if !connectv1alpha1.OwnsPlacement(gateway, placement) || !placement.DeletionTimestamp.IsZero() || placement.Status.Metro == "" {
+			continue
+		}
+		if placement.Name == binding.Status.SelectedPlacementRef {
+			previous = placement
+		}
+		if ready == nil && meta.IsStatusConditionTrue(placement.Status.Conditions, "Ready") {
+			ready = placement
+		}
+	}
+	if previous != nil && meta.IsStatusConditionTrue(previous.Status.Conditions, "Ready") {
+		return previous, nil
+	}
+	if ready != nil {
+		return ready, nil
+	}
+	return previous, nil
+}
+
+// demandEndpoint returns the active demand reservation serving the gateway in
+// metro, or nil when there is none.
+func demandEndpoint(ctx context.Context, service *endpoints.Service, gateway *connectv1alpha1.ConnectGateway, metro string) (*connectv1alpha1.ConnectEndpoint, error) {
+	var reservations connectv1alpha1.ConnectEndpointList
+	if err := service.Reconciler.Project.List(ctx, &reservations, client.InNamespace(service.Namespace)); err != nil {
+		return nil, err
+	}
+	var selected *connectv1alpha1.ConnectEndpoint
+	for index := range reservations.Items {
+		endpoint := &reservations.Items[index]
+		if endpoint.Spec.GatewayUID != string(gateway.UID) || endpoint.Spec.GatewayName != gateway.Name || endpoint.Spec.GatewayNamespace != gateway.Namespace || endpoint.Spec.Metro != metro {
+			continue
+		}
+		if selected != nil {
+			return nil, fmt.Errorf("ambiguous endpoint reservation for %s", metro)
+		}
+		selected = endpoint
+	}
+	if selected == nil || selected.Spec.Lifecycle != "Active" || !selected.DeletionTimestamp.IsZero() || selected.Name != endpoints.Name(selected.Spec.CustomerProjectUID, selected.Spec.GatewayUID, selected.Spec.Metro) {
+		return nil, nil
+	}
+	return selected, nil
+}
+
+// demandLocations returns the Locations the gateway has an active demand
+// endpoint at.
+func demandLocations(ctx context.Context, service *endpoints.Service, gateway *connectv1alpha1.ConnectGateway) (map[string]bool, error) {
+	var reservations connectv1alpha1.ConnectEndpointList
+	if err := service.Reconciler.Project.List(ctx, &reservations, client.InNamespace(service.Namespace)); err != nil {
+		return nil, err
+	}
+	locations := map[string]bool{}
+	for index := range reservations.Items {
+		endpoint := &reservations.Items[index]
+		if endpoint.Spec.GatewayUID == string(gateway.UID) && endpoint.Spec.Lifecycle == "Active" && endpoint.DeletionTimestamp.IsZero() {
+			locations[endpoint.Spec.Metro] = true
+		}
+	}
+	return locations, nil
+}
+
+func matchesDNSBinding(binding *connectv1alpha1.ConnectNetworkBinding, gateway *connectv1alpha1.ConnectGateway, networkName string) bool {
+	return binding.DeletionTimestamp.IsZero() && binding.Namespace == gateway.Namespace && binding.Spec.GatewayRef == gateway.Name && binding.Spec.ConnectorRef != "" && managedBindingNetwork(binding, gateway) == networkName
+}
+
+func uniqueDNSOwners(connectors []connectv1alpha1.Connector) map[string]client.ObjectKey {
+	owners := make(map[string]client.ObjectKey, len(connectors))
+	for index := range connectors {
+		connector := &connectors[index]
+		key := normalizedPublicKey(connector)
+		if _, exists := owners[key]; exists {
+			owners[key] = client.ObjectKey{}
+		} else {
+			owners[key] = client.ObjectKeyFromObject(connector)
+		}
+	}
+	return owners
+}
+
+// DemandAuthorizedKeys lists the keys pushed for a demand endpoint: one for
+// each Ready Connector with a valid public key anywhere in the gateway's
+// project, on the gateway's own Network at the endpoint's Location. No
+// binding is needed for baseline routes; private DNS requires a binding.
+func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint) ([]endpoints.AuthorizedKey, error) {
+	gateway := &connectv1alpha1.ConnectGateway{}
+	if err := customer.Get(ctx, client.ObjectKey{Namespace: endpoint.Spec.GatewayNamespace, Name: endpoint.Spec.GatewayName}, gateway); apierrors.IsNotFound(err) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	if string(gateway.UID) != endpoint.Spec.GatewayUID {
+		return nil, nil
+	}
+	networkName, prefix, reason, _, err := demandGatewayNetwork(ctx, customer, gateway)
+	if err != nil || reason != "" {
+		return nil, err
+	}
+	vpc, err := service.DemandVPC(ctx, endpoint, networkName)
+	if err != nil {
+		return nil, err
+	}
+	// Claims are listed before Connectors, so pruning never sees a claim
+	// made for a Connector that the Connector list is too old to hold.
+	claims, err := listDemandAddresses(ctx, customer, gateway)
+	if err != nil {
+		return nil, err
+	}
+	var connectors connectv1alpha1.ConnectorList
+	if err := customer.List(ctx, &connectors); err != nil {
+		return nil, err
+	}
+	keys := map[string]endpoints.AuthorizedKey{}
+	resolver, conflict, err := demandResolver(ctx, customer, service, endpoint, networkName, prefix, vpc)
+	if err != nil || conflict != "" {
+		return nil, err
+	}
+	var dnsOwners map[string]client.ObjectKey
+	bound := map[client.ObjectKey]bool{}
+	if resolver != nil {
+		var bindings connectv1alpha1.ConnectNetworkBindingList
+		if err := customer.List(ctx, &bindings, client.InNamespace(gateway.Namespace)); err != nil {
+			return nil, err
+		}
+		for index := range bindings.Items {
+			binding := &bindings.Items[index]
+			if matchesDNSBinding(binding, gateway, networkName) {
+				bound[client.ObjectKey{Namespace: binding.Namespace, Name: binding.Spec.ConnectorRef}] = true
+			}
+		}
+		dnsOwners = uniqueDNSOwners(connectors.Items)
+	}
+	for index := range connectors.Items {
+		publicKey, reason, _ := connectorKey(&connectors.Items[index])
+		if reason != "" {
+			continue
+		}
+		// A failed claim read or write fails the sweep, which revokes
+		// nothing: leaving the key out would revoke one already delivered.
+		assigned, pool, reason, _, err := demandAddresses(ctx, customer, gateway, publicKey, networkName, endpoint.Spec.Metro)
+		if err != nil {
+			return nil, err
+		}
+		if reason != "" {
+			// The key is delivered once the IPAM service binds its ranges.
+			continue
+		}
+		key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}, Prefix: assigned, ClientPool: pool}
+		if resolver != nil && bound[dnsOwners[publicKey]] {
+			key.Routes = append(key.Routes, resolver.Resolver.String())
+		}
+		keys[endpoints.AuthorizedKeyName(endpoint.Name, key)] = key
+	}
+	// Releasing unneeded addresses is best effort and never blocks keys.
+	if locations, err := demandLocations(ctx, service, gateway); err != nil {
+		log.FromContext(ctx).Error(err, "skipped releasing Connector addresses", "gateway", gateway.Name)
+	} else if err := pruneDemandAddresses(ctx, customer, claims, connectors.Items, networkName, locations); err != nil {
+		log.FromContext(ctx).Error(err, "could not release Connector addresses", "gateway", gateway.Name)
+	}
+	names := make([]string, 0, len(keys))
+	for name := range keys {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	result := make([]endpoints.AuthorizedKey, 0, len(names))
+	for _, name := range names {
+		result = append(result, keys[name])
+	}
+	return result, nil
+}
+
+// reconcileDemandNetworkBinding publishes, once the cell reports the binding's
+// key Ready for its current generation, everything a client needs to connect
+// except a credential: the client signs its own token with its Connector key.
+func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding *connectv1alpha1.ConnectNetworkBinding, gateway *connectv1alpha1.ConnectGateway, service *endpoints.Service) error {
+	before := binding.Status.DeepCopy()
+	setCondition := func(status metav1.ConditionStatus, reason, message string) error {
+		binding.Status.ObservedGeneration = binding.Generation
+		meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, Reason: reason, Message: message, ObservedGeneration: binding.Generation})
+		if reflect.DeepEqual(before, &binding.Status) {
+			return nil
+		}
+		return c.Status().Update(ctx, binding)
+	}
+	binding.Status.NetworkPlan = nil
+	binding.Status.Transport = nil
+	grant, reason, message, err := resolveDemandBinding(ctx, c, service, binding, gateway)
+	if err != nil {
+		return err
+	}
+	if grant == nil {
+		binding.Status.SelectedPlacementRef = ""
+		binding.Status.EffectivePolicyRevision = ""
+		return setCondition(metav1.ConditionFalse, reason, message)
+	}
+	binding.Status.SelectedPlacementRef = grant.placement
+	binding.Status.EffectivePolicyRevision = grant.revision
+	state, err := service.AuthorizedKeyState(ctx, grant.endpoint, grant.key)
+	if err != nil {
+		return err
+	}
+	if !state.Ready {
+		return setCondition(metav1.ConditionFalse, state.Reason, state.Message)
+	}
+	if state.Prefix != grant.key.Prefix {
+		// The cell allocated on its own: its key API predates assigned
+		// ranges and dropped them.
+		return setCondition(metav1.ConditionFalse, "AddressMismatch", fmt.Sprintf("the gateway reports %s for this Connector, not the %s the IPAM service assigned", state.Prefix, grant.key.Prefix))
+	}
+	binding.Status.NetworkPlan = &connectv1alpha1.ConnectNetworkPlanSummary{ExpectedPrefix: state.Prefix, DestinationPrefixes: grant.key.Routes, MTU: 1280}
+	if resolver := grant.resolver; resolver != nil {
+		binding.Status.NetworkPlan.ResolverIntent = &connectv1alpha1.ConnectResolverIntent{Project: grant.endpoint.Spec.CustomerProject, Network: gateway.Spec.NetworkRef, Binding: binding.Name, PolicyRevision: grant.revision, VPCSelector: grant.key.VPC.Selector(), Authority: grant.endpoint.Spec.Hostname, Host: resolver.Resolver.String(), Suffix: resolver.Suffix}
+	}
+	binding.Status.Transport = &connectv1alpha1.ConnectTransportSummary{Type: credentials.TransportType, Authority: grant.endpoint.Spec.Hostname, VPCSelector: grant.key.VPC.Selector(), Transports: []string{"h3", "h2"}}
+	return setCondition(metav1.ConditionTrue, "Authorized", "the gateway accepts this Connector's key for the network")
+}

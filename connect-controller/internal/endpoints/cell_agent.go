@@ -1,0 +1,320 @@
+package endpoints
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"reflect"
+	"regexp"
+	"slices"
+	"time"
+
+	connect "go.datum.net/connect-controller/api/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+// CellNamespace is the only namespace the cell agent reads requests from and
+// writes endpoints to; Karmada delivers requests and their Secrets here.
+const CellNamespace = "masque-system"
+
+// cellAgentFinalizer keeps a demand MASQUEEndpoint until its provider has
+// acknowledged the disabled revision, so request deletion (and the garbage
+// collection that follows) cannot skip the disable step the managed path takes.
+const cellAgentFinalizer = "connect.datumapis.com/cell-agent-disable"
+
+const certificateRevisionAnnotation = "masque.galactic.datumapis.com/certificate-revision"
+
+// Reasons reported while a request carrying a certificateRef is not Serving.
+const (
+	ReasonCertificateRefInvalid = "CertificateRefInvalid"
+	ReasonCertificateMissing    = "CertificateMissing"
+	ReasonCertificateInvalid    = "CertificateInvalid"
+	ReasonEndpointConflict      = "EndpointConflict"
+	ReasonEndpointPending       = "EndpointPending"
+	ReasonCapacityUnavailable   = "CapacityUnavailable"
+	ReasonProviderPending       = "ProviderPending"
+)
+
+var cellRequestName = regexp.MustCompile(`^ce-[a-f0-9]{40}$`)
+var certificateRevisionPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// DemandCertificateRef names the kubernetes.io/tls Secret, delivered into the
+// request's namespace, that the cell should serve. Revision is the lowercase
+// hex SHA-256 of the leaf certificate DER.
+type DemandCertificateRef struct {
+	Name     string `json:"name"`
+	Revision string `json:"revision"`
+}
+
+// DemandSpec is the GatewayProvisioningRequest spec.
+type DemandSpec struct {
+	Location       string                `json:"location"`
+	Hostname       string                `json:"hostname"`
+	Revision       int64                 `json:"revision,omitempty"`
+	CertificateRef *DemandCertificateRef `json:"certificateRef,omitempty"`
+}
+
+// DemandServing is the status evidence that the cell's provider applied the
+// request's current revision and certificate.
+type DemandServing struct {
+	Revision            int64  `json:"revision"`
+	CertificateRevision string `json:"certificateRevision"`
+}
+
+// DemandSecretName is the only Secret name a request may reference: the
+// content-addressed convention the managed path uses for delivered Secrets.
+func DemandSecretName(request, certificateRevision string) string {
+	return request + "-" + certificateRevision
+}
+
+func localDemand(request *unstructured.Unstructured, metro string, at time.Time) bool {
+	location, _, _ := unstructured.NestedString(request.Object, "spec", "location")
+	hostname, _, _ := unstructured.NestedString(request.Object, "spec", "hostname")
+	created := request.GetCreationTimestamp()
+	return !created.IsZero() && !created.After(at) && request.GetNamespace() == CellNamespace && request.GetUID() != "" && request.GetResourceVersion() != "" && request.GetGeneration() > 0 && request.GetDeletionTimestamp() == nil && cellRequestName.MatchString(request.GetName()) && location == metro && len(validation.IsDNS1123Subdomain(hostname)) == 0
+}
+
+// ReconcileCell runs one agent round: it observes shared capacity, serves each
+// local request that carries a certificateRef, reports status, and disables
+// then removes endpoints whose request no longer wants them.
+func ReconcileCell(ctx context.Context, cell client.Client, config Capacity) error {
+	return reconcileCell(ctx, cell, config, time.Now)
+}
+
+func reconcileCell(ctx context.Context, cell client.Client, config Capacity, now func() time.Time) error {
+	requests := &unstructured.UnstructuredList{}
+	requests.SetGroupVersionKind(demandGVK.GroupVersion().WithKind(demandGVK.Kind + "List"))
+	if err := cell.List(ctx, requests, client.InNamespace(CellNamespace)); err != nil {
+		return err
+	}
+	at := now().UTC()
+	var valid []*unstructured.Unstructured
+	for index := range requests.Items {
+		if localDemand(&requests.Items[index], config.Metro, at) {
+			valid = append(valid, &requests.Items[index])
+		}
+	}
+	wanted := map[types.UID]bool{}
+	revisions := map[types.UID]int64{}
+	var observeErr, writeErr error
+	if len(valid) > 0 {
+		var observation ListenerObservation
+		observation, observeErr = ObserveCellCapacity(ctx, cell, CellNamespace, config.Assignment, now)
+		assignment, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&config.Assignment)
+		if err != nil {
+			return err
+		}
+		for _, request := range valid {
+			if now().Sub(at) >= time.Minute {
+				return errors.Join(writeErr, fmt.Errorf("capacity snapshot expired"))
+			}
+			status := map[string]any{"observedRequestUID": string(request.GetUID()), "observedGeneration": request.GetGeneration(), "observedAt": at.Format(time.RFC3339Nano), "phase": "Pending"}
+			if observeErr == nil {
+				status["phase"] = "CapacityVerified"
+				status["capacity"] = map[string]any{"assignment": assignment, "listenerGeneration": observation.Generation, "listenerResourceVersion": observation.ResourceVersion}
+			}
+			spec := DemandSpec{}
+			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(nestedMap(request.Object, "spec"), &spec); err != nil {
+				spec.CertificateRef = &DemandCertificateRef{}
+			}
+			revisions[request.GetUID()] = spec.Revision
+			if spec.CertificateRef != nil {
+				wanted[request.GetUID()] = true
+				reason := serveDemand(ctx, cell, request, spec, config.Assignment, now)
+				if reason == "" && observeErr != nil {
+					reason = ReasonCapacityUnavailable
+				}
+				if reason == "" {
+					status["phase"] = "Serving"
+					status["serving"] = map[string]any{"revision": spec.Revision, "certificateRevision": spec.CertificateRef.Revision}
+				} else {
+					status["reason"] = reason
+				}
+			}
+			if freshUnchanged(request, status, at, now()) {
+				continue
+			}
+			request.Object["status"] = status
+			if err := cell.Status().Update(ctx, request); err != nil {
+				writeErr = errors.Join(writeErr, err)
+			}
+		}
+	}
+	return errors.Join(observeErr, writeErr, retireDemandEndpoints(ctx, cell, wanted, revisions, config.Assignment, now))
+}
+
+func nestedMap(object map[string]any, field string) map[string]any {
+	value, _ := object[field].(map[string]any)
+	return value
+}
+
+func freshUnchanged(request *unstructured.Unstructured, desired map[string]any, snapshot, now time.Time) bool {
+	prior, ok := request.Object["status"].(map[string]any)
+	stamp, _ := prior["observedAt"].(string)
+	observed, err := time.Parse(time.RFC3339Nano, stamp)
+	if !ok || err != nil || observed.Before(request.GetCreationTimestamp().Time) || observed.After(snapshot) || now.Sub(observed) >= 30*time.Second || len(prior) != len(desired) {
+		return false
+	}
+	for key, value := range desired {
+		if key != "observedAt" && !reflect.DeepEqual(value, prior[key]) {
+			return false
+		}
+	}
+	return true
+}
+
+// serveDemand verifies the delivered certificate, converges the request's
+// MASQUEEndpoint and returns "" only when every live provider instance has
+// acknowledged the request's revision and certificate.
+func serveDemand(ctx context.Context, cell client.Client, request *unstructured.Unstructured, spec DemandSpec, assignment connect.EndpointAssignment, now func() time.Time) string {
+	ref := spec.CertificateRef
+	if spec.Revision <= 0 || !certificateRevisionPattern.MatchString(ref.Revision) || ref.Name != DemandSecretName(request.GetName(), ref.Revision) {
+		return ReasonCertificateRefInvalid
+	}
+	secret := &corev1.Secret{}
+	if err := cell.Get(ctx, client.ObjectKey{Namespace: CellNamespace, Name: ref.Name}, secret); err != nil {
+		if !apierrors.IsNotFound(err) {
+			log.Printf("request %s: read certificate: %v", request.GetName(), err)
+		}
+		return ReasonCertificateMissing
+	}
+	if secret.Annotations[certificateRevisionAnnotation] != ref.Revision || secret.DeletionTimestamp != nil {
+		return ReasonCertificateInvalid
+	}
+	if _, err := ValidateCertificate(secret, spec.Hostname, ref.Revision, now()); err != nil {
+		log.Printf("request %s: %v", request.GetName(), err)
+		return ReasonCertificateInvalid
+	}
+	desired := map[string]any{"provider": assignment.Provider, "hostname": spec.Hostname, "enabled": true, "revision": spec.Revision, "certificateRef": map[string]any{"name": ref.Name, "revision": ref.Revision}}
+	endpoint := object(registrationGVK, CellNamespace, request.GetName())
+	err := cell.Get(ctx, client.ObjectKeyFromObject(endpoint), endpoint)
+	switch {
+	case apierrors.IsNotFound(err):
+		endpoint.Object["spec"] = desired
+		endpoint.SetFinalizers([]string{cellAgentFinalizer})
+		endpoint.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: demandGVK.GroupVersion().String(), Kind: demandGVK.Kind, Name: request.GetName(), UID: request.GetUID(), Controller: new(true)}})
+		if err := cell.Create(ctx, endpoint); err != nil {
+			log.Printf("request %s: create endpoint: %v", request.GetName(), err)
+			return ReasonEndpointPending
+		}
+	case err != nil:
+		log.Printf("request %s: read endpoint: %v", request.GetName(), err)
+		return ReasonEndpointPending
+	default:
+		if owner := metav1.GetControllerOf(endpoint); owner == nil || owner.UID != request.GetUID() || owner.Kind != demandGVK.Kind || owner.APIVersion != demandGVK.GroupVersion().String() {
+			return ReasonEndpointConflict
+		}
+		if endpoint.GetDeletionTimestamp() != nil {
+			return ReasonEndpointPending
+		}
+		matches := ownedSpecMatches(nestedMap(endpoint.Object, "spec"), desired)
+		if !matches || !slices.Contains(endpoint.GetFinalizers(), cellAgentFinalizer) {
+			if revision, _, _ := unstructured.NestedInt64(endpoint.Object, "spec", "revision"); revision > spec.Revision || (revision == spec.Revision && !matches) {
+				return ReasonEndpointConflict
+			}
+			current := nestedMap(endpoint.Object, "spec")
+			if current == nil {
+				current = map[string]any{}
+			}
+			for field, value := range desired {
+				current[field] = value
+			}
+			endpoint.Object["spec"] = current
+			if !slices.Contains(endpoint.GetFinalizers(), cellAgentFinalizer) {
+				endpoint.SetFinalizers(append(endpoint.GetFinalizers(), cellAgentFinalizer))
+			}
+			if err := cell.Update(ctx, endpoint); err != nil {
+				log.Printf("request %s: update endpoint: %v", request.GetName(), err)
+				return ReasonEndpointPending
+			}
+		}
+	}
+	view := endpointView(request.GetName(), spec.Hostname, assignment, spec.Revision, ref.Revision)
+	if err := cellDriver(cell, assignment, now).applied(ctx, view, view, true); err != nil {
+		log.Printf("request %s: not serving: %v", request.GetName(), err)
+		return ReasonProviderPending
+	}
+	return ""
+}
+
+// retireDemandEndpoints disables every agent-owned endpoint whose request is
+// gone, deleting, non-local or without a certificateRef, and removes it only
+// after the provider acknowledges that forwarding stopped at that revision.
+func retireDemandEndpoints(ctx context.Context, cell client.Client, wanted map[types.UID]bool, revisions map[types.UID]int64, assignment connect.EndpointAssignment, now func() time.Time) error {
+	endpoints := &unstructured.UnstructuredList{}
+	endpoints.SetGroupVersionKind(registrationGVK.GroupVersion().WithKind(registrationGVK.Kind + "List"))
+	if err := cell.List(ctx, endpoints, client.InNamespace(CellNamespace)); err != nil {
+		return err
+	}
+	var result error
+	for index := range endpoints.Items {
+		endpoint := &endpoints.Items[index]
+		owner := metav1.GetControllerOf(endpoint)
+		if owner == nil || owner.Kind != demandGVK.Kind || owner.APIVersion != demandGVK.GroupVersion().String() {
+			continue
+		}
+		if wanted[owner.UID] && endpoint.GetDeletionTimestamp() == nil {
+			continue
+		}
+		revision, _, _ := unstructured.NestedInt64(endpoint.Object, "spec", "revision")
+		if enabled, _, _ := unstructured.NestedBool(endpoint.Object, "spec", "enabled"); enabled {
+			_ = unstructured.SetNestedField(endpoint.Object, false, "spec", "enabled")
+			_ = unstructured.SetNestedField(endpoint.Object, max(revision+1, revisions[owner.UID]), "spec", "revision")
+			result = errors.Join(result, cell.Update(ctx, endpoint))
+			continue
+		}
+		hostname, _, _ := unstructured.NestedString(endpoint.Object, "spec", "hostname")
+		certificate, _, _ := unstructured.NestedString(endpoint.Object, "spec", "certificateRef", "revision")
+		view := endpointView(endpoint.GetName(), hostname, assignment, revision, certificate)
+		if err := cellDriver(cell, assignment, now).applied(ctx, view, view, false); err != nil {
+			result = errors.Join(result, fmt.Errorf("endpoint %s disable not acknowledged: %w", endpoint.GetName(), err))
+			continue
+		}
+		if slices.Contains(endpoint.GetFinalizers(), cellAgentFinalizer) {
+			endpoint.SetFinalizers(slices.DeleteFunc(endpoint.GetFinalizers(), func(name string) bool { return name == cellAgentFinalizer }))
+			if err := cell.Update(ctx, endpoint); err != nil {
+				result = errors.Join(result, err)
+				continue
+			}
+		}
+		if endpoint.GetDeletionTimestamp() == nil {
+			// Pin the delete to the disabled state just acknowledged: a
+			// concurrent re-enable changes the resourceVersion and fails it.
+			uid, version := endpoint.GetUID(), endpoint.GetResourceVersion()
+			result = errors.Join(result, client.IgnoreNotFound(cell.Delete(ctx, endpoint, client.Preconditions{UID: &uid, ResourceVersion: &version})))
+		}
+	}
+	return result
+}
+
+// ownedSpecMatches compares only the fields the agent writes, so server-side
+// defaults on the provider's CRD do not read as drift.
+func ownedSpecMatches(current, desired map[string]any) bool {
+	if current == nil {
+		return false
+	}
+	for field, value := range desired {
+		if !reflect.DeepEqual(current[field], value) {
+			return false
+		}
+	}
+	return true
+}
+
+func cellDriver(cell client.Client, assignment connect.EndpointAssignment, now func() time.Time) *KubernetesDriver {
+	return &KubernetesDriver{Cells: map[string]client.Client{assignment.Cell: cell}, RuntimeNamespace: CellNamespace, Now: now}
+}
+
+// endpointView adapts a request to the ConnectEndpoint shape the managed
+// path's readiness checks consume.
+func endpointView(name, hostname string, assignment connect.EndpointAssignment, revision int64, certificateRevision string) *connect.ConnectEndpoint {
+	return &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: connect.ConnectEndpointSpec{Hostname: hostname, Assignment: assignment}, Status: connect.ConnectEndpointStatus{Revision: revision, CertificateRevision: certificateRevision}}
+}

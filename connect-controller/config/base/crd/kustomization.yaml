@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- bases/connect.datumapis.com_connectors.yaml
+- bases/connect.datumapis.com_connectorclasses.yaml
+- bases/connect.datumapis.com_connectgatewayclasses.yaml
+- bases/connect.datumapis.com_connectoradvertisements.yaml
+- bases/connect.datumapis.com_connectgateways.yaml
+- bases/connect.datumapis.com_connectgatewayplacements.yaml
+- bases/connect.datumapis.com_connectconnectionpolicies.yaml
+- bases/connect.datumapis.com_connectnetworkbindings.yaml

@@ -1,0 +1,268 @@
+package endpoints
+
+import (
+	"context"
+	"fmt"
+	"reflect"
+	"strings"
+	"time"
+
+	connect "go.datum.net/connect-controller/api/v1alpha1"
+	"go.miloapis.com/milo/pkg/downstreamclient"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+)
+
+var placementGVK = connect.GroupVersion.WithKind("ConnectGatewayPlacement")
+var bindingGVK = schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "NetworkBinding"}
+
+const networkUIDLabel = "networking.datumapis.com/network-uid"
+const claimNetworkUID = "connect.datumapis.com/presence-network-uid"
+const presenceManagerLabel = "connect.datumapis.com/presence-manager"
+
+func watchPresence(ctx context.Context, hub client.WithWatch, changed chan<- struct{}) {
+	for ctx.Err() == nil {
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(bindingGVK.GroupVersion().WithKind("NetworkBindingList"))
+		stream, err := hub.Watch(ctx, list, client.MatchingLabels{presenceManagerLabel: "gateway"})
+		if err == nil {
+			for range stream.ResultChan() {
+				select {
+				case changed <- struct{}{}:
+				default:
+				}
+			}
+			stream.Stop()
+		} else {
+			log.FromContext(ctx).Error(err, "watch gateway network bindings")
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (s *Service) mappedNamespace(ctx context.Context, project client.Client, endpoint *connect.ConnectEndpoint) (string, error) {
+	mapper := downstreamclient.NewMappedNamespaceResourceStrategy(endpoint.Spec.CustomerProject, project, s.Demand.Karmada)
+	mapped, err := mapper.GetDownstreamNamespaceNameForUpstreamNamespace(ctx, endpoint.Spec.GatewayNamespace)
+	if err != nil {
+		return "", err
+	}
+	if mapped == "ns-" || mapped == s.Demand.RuntimeNamespace {
+		return "", fmt.Errorf("invalid mapped namespace")
+	}
+	expected := map[string]string{downstreamclient.UpstreamOwnerClusterNameLabel: "cluster-" + strings.ReplaceAll(endpoint.Spec.CustomerProject, "/", "_"), downstreamclient.UpstreamOwnerNamespaceLabel: endpoint.Spec.GatewayNamespace}
+	namespace := &corev1.Namespace{}
+	if err := s.Demand.Karmada.Get(ctx, client.ObjectKey{Name: mapped}, namespace); apierrors.IsNotFound(err) {
+		namespace.Name = mapped
+		namespace.Labels = expected
+		if err := s.Demand.Karmada.Create(ctx, namespace); err != nil {
+			return "", err
+		}
+	} else if err != nil {
+		return "", err
+	}
+	if namespace.UID == "" || namespace.DeletionTimestamp != nil {
+		return "", fmt.Errorf("mapped namespace unavailable")
+	}
+	for key, value := range expected {
+		if namespace.Labels[key] != value {
+			return "", fmt.Errorf("mapped namespace routing mismatch")
+		}
+	}
+	return mapped, nil
+}
+
+func (s *Service) syncPresence(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	project, err := s.Customer(ctx, endpoint.Spec.CustomerProject)
+	if err != nil {
+		return err
+	}
+	gateway := &connect.ConnectGateway{}
+	if err := project.Get(ctx, client.ObjectKey{Namespace: endpoint.Spec.GatewayNamespace, Name: endpoint.Spec.GatewayName}, gateway); err != nil {
+		return err
+	}
+	if string(gateway.UID) != endpoint.Spec.GatewayUID || gateway.DeletionTimestamp != nil {
+		return fmt.Errorf("gateway identity changed")
+	}
+	gone, err := demandLocationGone(ctx, project, gateway, endpoint.Spec.Metro)
+	if err != nil {
+		return err
+	}
+	if gone {
+		return fmt.Errorf("gateway no longer selects Location %s for managed demand", endpoint.Spec.Metro)
+	}
+	networks, err := s.PresenceNetworks(ctx, project, gateway)
+	if err != nil {
+		return err
+	}
+	if len(networks) == 0 {
+		if err := s.removePresence(ctx, endpoint); err != nil {
+			return err
+		}
+		return s.presenceCondition(ctx, endpoint, true, "NoNetworksRequested")
+	}
+	namespace, err := s.mappedNamespace(ctx, project, endpoint)
+	if err != nil {
+		return err
+	}
+	owner := object(placementGVK, namespace, endpoint.Name)
+	owner.Object["spec"] = map[string]interface{}{"gatewayRef": gateway.Name, "locationRef": endpoint.Spec.Metro}
+	for _, receipt := range endpoint.Status.DeliveryReceipts {
+		if receipt.Kind == placementGVK.Kind && receipt.State != "Removed" && receipt.Namespace != namespace {
+			return fmt.Errorf("mapped namespace incarnation changed")
+		}
+	}
+	if err := s.Demand.ensureDemandChild(ctx, endpoint, owner); err != nil {
+		return err
+	}
+	if err := s.Demand.Karmada.Get(ctx, client.ObjectKeyFromObject(owner), owner); err != nil {
+		return err
+	}
+	receipt := deliveryReceipt(endpoint, owner)
+	if receipt == nil || receipt.UID == "" || string(owner.GetUID()) != receipt.UID || owner.GetDeletionTimestamp() != nil {
+		return fmt.Errorf("hub placement owner changed")
+	}
+	ready, err := s.reconcileClaims(ctx, owner, endpoint.Spec.Metro, networks)
+	if err != nil {
+		return err
+	}
+	if ready {
+		return s.presenceCondition(ctx, endpoint, true, "DeclaredNetworksPresent")
+	}
+	return s.presenceCondition(ctx, endpoint, false, "AwaitingNetworkPresence")
+}
+
+func (s *Service) presenceCondition(ctx context.Context, endpoint *connect.ConnectEndpoint, ready bool, reason string) error {
+	state := metav1.ConditionFalse
+	if ready {
+		state = metav1.ConditionTrue
+	}
+	if !meta.SetStatusCondition(&endpoint.Status.Conditions, metav1.Condition{Type: "NetworkPresenceReady", Status: state, ObservedGeneration: endpoint.Generation, Reason: reason, Message: "NSO network presence only; does not grant access"}) {
+		return nil
+	}
+	return s.Reconciler.Project.Status().Update(ctx, endpoint)
+}
+
+func (s *Service) removePresence(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	for _, receipt := range endpoint.Status.DeliveryReceipts {
+		if receipt.Kind != placementGVK.Kind || receipt.APIVersion != placementGVK.GroupVersion().String() || receipt.State == "Removed" {
+			continue
+		}
+		if receipt.Namespace == "" || receipt.Namespace == s.Demand.RuntimeNamespace || receipt.Name != endpoint.Name {
+			return fmt.Errorf("invalid hub placement receipt")
+		}
+		owner := object(placementGVK, receipt.Namespace, receipt.Name)
+		desired := owner.DeepCopy()
+		desired.Object["spec"] = map[string]interface{}{"gatewayRef": endpoint.Spec.GatewayName, "locationRef": endpoint.Spec.Metro}
+		if err := s.Demand.Karmada.Get(ctx, client.ObjectKeyFromObject(owner), owner); apierrors.IsNotFound(err) {
+			if err := s.Demand.markRemoved(ctx, endpoint, owner); err != nil {
+				return err
+			}
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := s.Demand.verifyDemandChild(ctx, endpoint, desired, owner); err != nil {
+			return err
+		}
+		empty, err := s.reconcileClaims(ctx, owner, "", nil)
+		if err != nil {
+			return err
+		}
+		if !empty {
+			return fmt.Errorf("waiting for owned network bindings to terminate")
+		}
+		gone, err := s.Demand.deleteRecordedDelivery(ctx, deliveryReceipt(endpoint, owner), owner)
+		if err != nil {
+			return err
+		}
+		if !gone {
+			return fmt.Errorf("waiting for hub placement to terminate")
+		}
+		if err := s.Demand.markRemoved(ctx, endpoint, owner); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) reconcileClaims(ctx context.Context, owner *unstructured.Unstructured, location string, networks map[string]string) (bool, error) {
+	hub := s.Demand.Karmada
+	desired := map[string]string{}
+	for network := range networks {
+		desired[Name(string(owner.GetUID()), network, "presence")] = network
+	}
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(bindingGVK.GroupVersion().WithKind("NetworkBindingList"))
+	if err := hub.List(ctx, list, client.InNamespace(owner.GetNamespace())); err != nil {
+		return false, err
+	}
+	ready := true
+	remove := func(binding *unstructured.Unstructured) error {
+		uid, rv := binding.GetUID(), binding.GetResourceVersion()
+		if uid == "" || rv == "" {
+			return fmt.Errorf("missing binding identity")
+		}
+		return client.IgnoreNotFound(hub.Delete(ctx, binding, client.Preconditions{UID: &uid, ResourceVersion: &rv}))
+	}
+	for index := range list.Items {
+		binding := &list.Items[index]
+		network, wanted := desired[binding.GetName()]
+		ref := metav1.GetControllerOf(binding)
+		owned := ref != nil && ref.APIVersion == placementGVK.GroupVersion().String() && ref.Kind == placementGVK.Kind && ref.Name == owner.GetName() && ref.UID == owner.GetUID()
+		if !owned {
+			if wanted {
+				return false, fmt.Errorf("network binding name collision")
+			}
+			continue
+		}
+		delete(desired, binding.GetName())
+		if binding.GetDeletionTimestamp() != nil {
+			ready = false
+			continue
+		}
+		spec := presenceSpec(owner.GetName(), network, location)
+		if !wanted || !reflect.DeepEqual(binding.Object["spec"], spec) || binding.GetAnnotations()[claimNetworkUID] != networks[network] {
+			if err := remove(binding); err != nil {
+				return false, err
+			}
+			ready = false
+			continue
+		}
+		if binding.GetLabels()[networkUIDLabel] != networks[network] || !currentConditions(binding, "Ready") {
+			ready = false
+		}
+	}
+	for name, network := range desired {
+		binding := object(bindingGVK, owner.GetNamespace(), name)
+		binding.Object["spec"] = presenceSpec(owner.GetName(), network, location)
+		ref := metav1.NewControllerRef(owner, placementGVK)
+		ref.BlockOwnerDeletion = nil
+		binding.SetOwnerReferences([]metav1.OwnerReference{*ref})
+		binding.SetAnnotations(map[string]string{claimNetworkUID: networks[network]})
+		labels := map[string]string{"networking.datumapis.com/location": location, presenceManagerLabel: "gateway"}
+		if len(validation.IsValidLabelValue(network)) == 0 {
+			labels["networking.datumapis.com/network"] = network
+		}
+		binding.SetLabels(labels)
+		if err := hub.Create(ctx, binding); err != nil {
+			return false, err
+		}
+		ready = false
+	}
+	return ready, nil
+}
+
+func presenceSpec(owner, network, location string) map[string]interface{} {
+	return map[string]interface{}{"network": map[string]interface{}{"name": network}, "location": map[string]interface{}{"name": location}, "consumer": map[string]interface{}{"apiGroup": placementGVK.Group, "kind": placementGVK.Kind, "name": owner}}
+}

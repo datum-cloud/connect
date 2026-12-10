@@ -1,0 +1,291 @@
+package endpoints
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"time"
+
+	connect "go.datum.net/connect-controller/api/v1alpha1"
+	coordinationv1 "k8s.io/api/coordination/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+type InstanceAck struct {
+	InstanceName               string      `json:"instanceName"`
+	ObservedRevision           int64       `json:"observedRevision"`
+	AppliedRevision            int64       `json:"appliedRevision"`
+	AppliedCertificateRevision string      `json:"appliedCertificateRevision"`
+	State                      string      `json:"state"`
+	ForwardingStopped          bool        `json:"forwardingStopped"`
+	LastHeartbeatTime          metav1.Time `json:"lastHeartbeatTime"`
+}
+
+func (d *KubernetesDriver) Applied(ctx context.Context, endpoint *connect.ConnectEndpoint, enabled bool) error {
+	return d.applied(ctx, endpoint, endpoint, enabled)
+}
+
+func (d *KubernetesDriver) ServingView(ctx context.Context, desired *connect.ConnectEndpoint, previous bool) (*connect.ConnectEndpoint, error) {
+	view := desired
+	if previous {
+		prior := desired.Status.PreviousServing
+		if prior == nil || prior.Generation == 0 || prior.Generation != desired.Generation || desired.DeletionTimestamp != nil || desired.Spec.Lifecycle != "Active" || prior.Revision <= 0 || prior.Revision >= desired.Status.Revision || prior.CertificateRevision == "" || !prior.NotAfter.After(d.Now()) {
+			return nil, fmt.Errorf("no eligible previous revision")
+		}
+		view = desired.DeepCopy()
+		view.Status.Revision, view.Status.CertificateRevision, view.Status.NotAfter = prior.Revision, prior.CertificateRevision, &prior.NotAfter
+	}
+	return view, d.applied(ctx, desired, view, true)
+}
+
+func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *connect.ConnectEndpoint, enabled bool) error {
+	cell := d.Cells[endpoint.Spec.Assignment.Cell]
+	if cell == nil {
+		return fmt.Errorf("selected cell unavailable")
+	}
+	registration := object(registrationGVK, d.RuntimeNamespace, endpoint.Name)
+	if err := cell.Get(ctx, client.ObjectKeyFromObject(registration), registration); err != nil {
+		return err
+	}
+	revision, _, _ := unstructured.NestedInt64(registration.Object, "spec", "revision")
+	delivered := desired
+	if revision == endpoint.Status.Revision {
+		delivered = endpoint
+	}
+	if revision != delivered.Status.Revision || registration.GetDeletionTimestamp() != nil {
+		return fmt.Errorf("registration identity or revision not delivered")
+	}
+	for field, wanted := range map[string]string{"hostname": endpoint.Spec.Hostname, "provider": endpoint.Spec.Assignment.Provider} {
+		actual, _, _ := unstructured.NestedString(registration.Object, "spec", field)
+		if actual != wanted {
+			return fmt.Errorf("registration scope differs")
+		}
+	}
+	actualEnabled, _, _ := unstructured.NestedBool(registration.Object, "spec", "enabled")
+	if actualEnabled != enabled {
+		return fmt.Errorf("registration enable state differs")
+	}
+	if enabled {
+		name, _, _ := unstructured.NestedString(registration.Object, "spec", "certificateRef", "name")
+		certificate, _, _ := unstructured.NestedString(registration.Object, "spec", "certificateRef", "revision")
+		if certificate != delivered.Status.CertificateRevision || name != SecretName(delivered) {
+			return fmt.Errorf("registration certificate differs")
+		}
+	}
+	entries, _, _ := unstructured.NestedSlice(registration.Object, "status", "instances")
+	encoded, err := json.Marshal(entries)
+	if err != nil {
+		return err
+	}
+	var acknowledgments []InstanceAck
+	if err := json.Unmarshal(encoded, &acknowledgments); err != nil {
+		return err
+	}
+	acks := map[string]InstanceAck{}
+	for _, ack := range acknowledgments {
+		if _, exists := acks[ack.InstanceName]; exists {
+			return fmt.Errorf("duplicate instance acknowledgment")
+		}
+		acks[ack.InstanceName] = ack
+	}
+	listener, err := d.listener(ctx, endpoint)
+	if err != nil {
+		return err
+	}
+	return d.verifyBackends(ctx, endpoint, listener, func(instance *unstructured.Unstructured, lease *coordinationv1.Lease, now time.Time) (time.Time, error) {
+		ack, exists := acks[instance.GetName()]
+		if !exists || !ack.LastHeartbeatTime.After(instance.GetCreationTimestamp().Time) || !ack.LastHeartbeatTime.After(lease.Spec.AcquireTime.Time) || ack.LastHeartbeatTime.After(now) || now.Sub(ack.LastHeartbeatTime.Time) > 10*time.Second || !ack.matchesRevision(endpoint, delivered, enabled) {
+			return time.Time{}, fmt.Errorf("provider has not acknowledged current registration")
+		}
+		if enabled {
+			if ack.State != "Applied" || ack.ForwardingStopped {
+				return time.Time{}, fmt.Errorf("provider certificate not applied")
+			}
+		} else if ack.State != "Disabled" || !ack.ForwardingStopped {
+			return time.Time{}, fmt.Errorf("provider forwarding has not stopped")
+		}
+		return ack.LastHeartbeatTime.Time, nil
+	})
+}
+
+func (d *KubernetesDriver) verifyBackends(ctx context.Context, endpoint *connect.ConnectEndpoint, listener *unstructured.Unstructured, evidence func(*unstructured.Unstructured, *coordinationv1.Lease, time.Time) (time.Time, error)) error {
+	cell := d.Cells[endpoint.Spec.Assignment.Cell]
+	heartbeats := map[string]time.Time{}
+	instances := &unstructured.UnstructuredList{}
+	instances.SetGroupVersionKind(schema.GroupVersionKind{Group: registrationGVK.Group, Version: registrationGVK.Version, Kind: "EdgeInstanceList"})
+	if err := cell.List(ctx, instances, client.InNamespace(d.RuntimeNamespace)); err != nil {
+		return err
+	}
+	relevant := 0
+	fenced := map[string]unstructured.Unstructured{}
+	for _, instance := range instances.Items {
+		provider, _, _ := unstructured.NestedString(instance.Object, "spec", "providerRef", "name")
+		if provider != endpoint.Spec.Assignment.Provider {
+			continue
+		}
+		relevant++
+		podUID, _, _ := unstructured.NestedString(instance.Object, "spec", "podUID")
+		created := instance.GetCreationTimestamp()
+		if podUID == "" || instance.GetUID() == "" || instance.GetName() != "ei-"+podUID || created.IsZero() || instance.GetDeletionTimestamp() != nil {
+			return fmt.Errorf("invalid provider incarnation")
+		}
+		lease := &coordinationv1.Lease{}
+		if err := cell.Get(ctx, client.ObjectKeyFromObject(&instance), lease); err != nil {
+			return err
+		}
+		ownerMatches := false
+		for _, owner := range lease.OwnerReferences {
+			if owner.UID == instance.GetUID() && owner.Kind == "EdgeInstance" {
+				ownerMatches = true
+			}
+		}
+		now := d.Now()
+		if lease.Spec.AcquireTime == nil || lease.Spec.AcquireTime.IsZero() || lease.Spec.AcquireTime.After(now) || lease.DeletionTimestamp != nil {
+			return fmt.Errorf("provider lease incarnation is not established")
+		}
+		renewStart, renewErr := strconv.ParseInt(lease.Annotations["galactic.datumapis.com/edge-renew-start"], 10, 64)
+		_, sequenceErr := strconv.ParseUint(lease.Annotations["galactic.datumapis.com/edge-sequence"], 10, 64)
+		released, releasedErr := strconv.ParseBool(lease.Annotations["galactic.datumapis.com/edge-released"])
+		if lease.Labels["galactic.datumapis.com/edge-provider"] != provider || renewErr != nil || renewStart < 0 || sequenceErr != nil || releasedErr != nil || released || lease.Spec.LeaseDurationSeconds == nil || *lease.Spec.LeaseDurationSeconds <= 0 || (lease.Spec.LeaseTransitions != nil && *lease.Spec.LeaseTransitions < 0) || (lease.Spec.RenewTime != nil && lease.Spec.RenewTime.Before(lease.Spec.AcquireTime)) {
+			return fmt.Errorf("provider lease record is invalid")
+		}
+		if !ownerMatches || lease.UID == "" || lease.Annotations["galactic.datumapis.com/edge-pod-uid"] != podUID || lease.Annotations["galactic.datumapis.com/edge-released"] == "true" || lease.Spec.RenewTime == nil || lease.Spec.LeaseDurationSeconds == nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" || lease.Spec.RenewTime.After(now) || !now.Before(lease.Spec.RenewTime.Add(time.Duration(*lease.Spec.LeaseDurationSeconds)*time.Second)) {
+			return fmt.Errorf("provider membership is not fresh")
+		}
+		stamp, err := evidence(&instance, lease, now)
+		if err != nil {
+			return err
+		}
+		heartbeats[instance.GetName()] = stamp
+		fenced[instance.GetName()] = instance
+	}
+	if relevant == 0 {
+		return fmt.Errorf("no relevant provider instances")
+	}
+	return d.listenerBackends(ctx, endpoint, listener, fenced, heartbeats)
+}
+
+func (ack InstanceAck) matchesRevision(view, delivered *connect.ConnectEndpoint, enabled bool) bool {
+	if ack.ObservedRevision != view.Status.Revision && ack.ObservedRevision != delivered.Status.Revision || ack.ObservedRevision < ack.AppliedRevision {
+		return false
+	}
+	for _, candidate := range []*connect.ConnectEndpoint{view, delivered} {
+		if ack.AppliedRevision == candidate.Status.Revision && (!enabled || ack.AppliedCertificateRevision == candidate.Status.CertificateRevision) {
+			return true
+		}
+	}
+	return false
+}
+
+type ProbeReport struct {
+	PreviousRevision            int64                      `json:"previousRevision,omitempty"`
+	PreviousCertificateRevision string                     `json:"previousCertificateRevision,omitempty"`
+	AddressChecks               []AddressCheck             `json:"addressChecks"`
+	EndpointUID                 string                     `json:"endpointUID"`
+	Assignment                  connect.EndpointAssignment `json:"assignment"`
+	Listener                    ListenerObservation        `json:"listener"`
+	Kind                        string                     `json:"kind"`
+	EndpointRef                 ProbeEndpointReference     `json:"endpointRef"`
+	Hostname                    string                     `json:"hostname"`
+	Revision                    int64                      `json:"revision"`
+	CertificateRevision         string                     `json:"certificateRevision"`
+	Cell                        string                     `json:"cell"`
+	CheckedAt                   time.Time                  `json:"checkedAt"`
+	HTTP3                       bool                       `json:"h3"`
+	HTTP2                       bool                       `json:"h2"`
+	DNS                         bool                       `json:"dns"`
+}
+
+type AddressCheck struct {
+	Address string `json:"address"`
+	Family  string `json:"family"`
+	HTTP3   bool   `json:"h3"`
+	HTTP2   bool   `json:"h2"`
+}
+
+func VerifiedAddressChecks(addresses connect.EndpointAddresses) []AddressCheck {
+	checks := []AddressCheck{}
+	if addresses.IPv4 != "" {
+		checks = append(checks, AddressCheck{Address: addresses.IPv4, Family: "IPv4", HTTP3: true, HTTP2: true})
+	}
+	if addresses.IPv6 != "" {
+		checks = append(checks, AddressCheck{Address: addresses.IPv6, Family: "IPv6", HTTP3: true, HTTP2: true})
+	}
+	return checks
+}
+
+func validAddressChecks(checks []AddressCheck, addresses connect.EndpointAddresses) bool {
+	expected := VerifiedAddressChecks(addresses)
+	if len(checks) != len(expected) || len(expected) == 0 {
+		return false
+	}
+	seen := map[AddressCheck]bool{}
+	for _, check := range checks {
+		if seen[check] {
+			return false
+		}
+		seen[check] = true
+	}
+	for _, check := range expected {
+		if !seen[check] {
+			return false
+		}
+	}
+	return true
+}
+
+type ProbeEndpointReference struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+}
+
+func HTTPProbe(baseURL, runtimeNamespace string, httpClient *http.Client, now func() time.Time) (func(context.Context, *connect.ConnectEndpoint, ListenerObservation, bool) error, error) {
+	parsed, err := url.Parse(baseURL)
+	if err != nil || runtimeNamespace == "" || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, fmt.Errorf("probe URL must be trusted HTTPS endpoint")
+	}
+	return func(ctx context.Context, endpoint *connect.ConnectEndpoint, listener ListenerObservation, previous bool) error {
+		path := baseURL + "/" + url.PathEscape(runtimeNamespace) + "/" + url.PathEscape(endpoint.Name)
+		if previous {
+			path += "/previous"
+		}
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
+		if err != nil {
+			return err
+		}
+		response, err := httpClient.Do(request)
+		if err != nil {
+			return fmt.Errorf("external probe unavailable")
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			return fmt.Errorf("external probe failed")
+		}
+		var report ProbeReport
+		if err := json.NewDecoder(io.LimitReader(response.Body, 65536)).Decode(&report); err != nil {
+			return fmt.Errorf("invalid probe response")
+		}
+		if previous {
+			prior := endpoint.Status.PreviousServing
+			if prior == nil || report.PreviousRevision != prior.Revision || report.PreviousCertificateRevision != prior.CertificateRevision {
+				return fmt.Errorf("external continuity evidence differs")
+			}
+		} else if report.PreviousRevision != 0 || report.PreviousCertificateRevision != "" {
+			return fmt.Errorf("continuity evidence cannot establish readiness")
+		}
+		if !validAddressChecks(report.AddressChecks, endpoint.Spec.Assignment.Addresses) || report.Kind != "ListenerReachability" || report.EndpointUID != string(endpoint.UID) || report.Assignment != endpoint.Spec.Assignment || report.Listener != listener || listener.UID != endpoint.Spec.Assignment.ListenerRef.UID || listener.Generation <= 0 || listener.ResourceVersion == "" {
+			return fmt.Errorf("external listener evidence differs")
+		}
+		if report.EndpointRef.Namespace != runtimeNamespace || report.EndpointRef.Name != endpoint.Name || report.Hostname != endpoint.Spec.Hostname || report.Revision != endpoint.Status.Revision || report.CertificateRevision != endpoint.Status.CertificateRevision || report.Cell != endpoint.Spec.Assignment.Cell || report.CheckedAt.After(now()) || now().Sub(report.CheckedAt) > 10*time.Second || !report.HTTP3 || !report.HTTP2 || !report.DNS {
+			return fmt.Errorf("external verification incomplete or stale")
+		}
+		return nil
+	}, nil
+}

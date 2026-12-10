@@ -1,0 +1,27 @@
+apiVersion: compute.datumapis.com/v1alpha
+kind: Workload
+metadata:
+  name: smoke-masque-responder
+  namespace: default
+spec:
+  template:
+    metadata:
+      labels:
+        app: smoke-masque-responder
+    spec:
+      runtime:
+        resources:
+          instanceType: datumcloud-d1-standard-2
+        sandbox:
+          containers:
+            - name: responder
+              image: registry.k8s.io/pause@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a
+      networkInterfaces:
+        - network:
+            name: default
+  placements:
+    - name: central
+      locations:
+        - name: us-central-1
+      scaleSettings:
+        minReplicas: 1

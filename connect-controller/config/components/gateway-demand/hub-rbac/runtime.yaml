@@ -1,0 +1,26 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: connect-gateway-demand-runtime
+  namespace: masque-system
+rules:
+  - apiGroups: [connect.datumapis.com]
+    resources: [gatewayprovisioningrequests]
+    verbs: [get, create, update, delete]
+  - apiGroups: [policy.karmada.io]
+    resources: [propagationpolicies]
+    verbs: [get, create, update, delete]
+  # Endpoint certificate delivery. Secrets are immutable once created, so no
+  # update. get lets the controller read before create and confirm deletion;
+  # no list or watch. Admission limits writes.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, delete]
+  # Connector keys authorized on the endpoints. get reads before create and
+  # confirms deletion; update changes only routes. Admission limits writes.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [masqueauthorizedkeys]
+    verbs: [get, create, update, delete]
+  - apiGroups: [work.karmada.io]
+    resources: [resourcebindings]
+    verbs: [list]

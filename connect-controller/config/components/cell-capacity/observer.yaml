@@ -1,0 +1,92 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: connect-cell-capacity, namespace: masque-system}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: connect-cell-capacity, namespace: masque-system}
+rules:
+  - apiGroups: [connect.datumapis.com]
+    resources: [gatewayprovisioningrequests]
+    verbs: [list]
+  - apiGroups: [connect.datumapis.com]
+    resources: [gatewayprovisioningrequests/status]
+    verbs: [update]
+  # Certificate Secret names are content-addressed per request, so access
+  # cannot be pinned by resourceNames; get only, never list or watch.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [masqueendpoints]
+    verbs: [get, list, create, update, delete]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeinstances]
+    verbs: [list]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeattachments]
+    verbs: [get]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: connect-cell-capacity, namespace: masque-system}
+subjects: [{kind: ServiceAccount, namespace: masque-system, name: connect-cell-capacity}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: connect-cell-capacity}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: connect-cell-capacity}
+rules:
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeproviders]
+    resourceNames: [masque]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: connect-cell-capacity}
+subjects: [{kind: ServiceAccount, namespace: masque-system, name: connect-cell-capacity}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: connect-cell-capacity}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: connect-cell-capacity, namespace: galactic-system}
+rules:
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeservices]
+    resourceNames: [masque-ingress]
+    verbs: [get]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgelisteners]
+    resourceNames: [masque-public]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: connect-cell-capacity, namespace: galactic-system}
+subjects: [{kind: ServiceAccount, namespace: masque-system, name: connect-cell-capacity}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: connect-cell-capacity}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: connect-cell-capacity, namespace: masque-system}
+spec:
+  replicas: 0
+  selector: {matchLabels: {app: connect-cell-capacity}}
+  template:
+    metadata: {labels: {app: connect-cell-capacity}}
+    spec:
+      serviceAccountName: connect-cell-capacity
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: observer
+          image: ghcr.io/datum-cloud/connect-controller:cell-capacity-build-required
+          command: [/cell-capacity]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: config, mountPath: /etc/connect, readOnly: true}]
+      volumes:
+        - name: config
+          configMap: {name: connect-cell-capacity}
