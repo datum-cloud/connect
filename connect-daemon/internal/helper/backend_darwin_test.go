@@ -571,6 +571,9 @@ func TestDarwinBackendSweepChecksTokenHolder(t *testing.T) {
 		{"same holder", func(pf *fakePf, tok string) string { return pf.pids[tok] }, nil, true},
 		{"another holder", func(pf *fakePf, tok string) string { return pf.pids[tok] }, func(*fakePf, string) string { return "1" }, false},
 		{"no pid recorded", func(*fakePf, string) string { return "" }, nil, false},
+		// pf lists no holder for the token, which must not count as the
+		// holder of a record that names none.
+		{"no pid recorded or listed", func(*fakePf, string) string { return "" }, func(*fakePf, string) string { return "" }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b, pf, _ := newTestDarwinBackend(t)
@@ -594,6 +597,36 @@ func TestDarwinBackendSweepChecksTokenHolder(t *testing.T) {
 				t.Errorf("the predecessor's token file stays: %v", err)
 			}
 		})
+	}
+}
+
+// A failed listing of pf's references leaves the predecessor's record in
+// place, and the next call gives the reference back.
+func TestDarwinBackendSweepKeepsTokenWhenListingFails(t *testing.T) {
+	b, pf, _ := newTestDarwinBackend(t)
+	token, err := pfEnable(pf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.saveToken(token, pf.pids[token]); err != nil {
+		t.Fatal(err)
+	}
+	pf.fail["-s References"] = errors.New("pfctl: failed")
+	if err := b.Remove("dc0123456789"); err == nil {
+		t.Fatal("Remove succeeded although pf's references could not be listed")
+	}
+	if _, err := os.Stat(filepath.Join(b.stateDir, tokenFile)); err != nil {
+		t.Fatalf("the predecessor's token record is gone: %v", err)
+	}
+	if !pf.tokens[token] {
+		t.Fatal("the token was given back without a listing")
+	}
+	delete(pf.fail, "-s References")
+	if err := b.Remove("dc0123456789"); err != nil {
+		t.Fatal(err)
+	}
+	if pf.tokens[token] {
+		t.Error("the token was not given back once pf could be listed")
 	}
 }
 
