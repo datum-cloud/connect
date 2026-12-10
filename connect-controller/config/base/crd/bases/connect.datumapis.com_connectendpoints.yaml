@@ -264,9 +264,9 @@ spec:
                   properties:
                     apiVersion:
                       type: string
-                    attemptNonce:
-                      type: string
                     contentDigest:
+                      type: string
+                    attemptNonce:
                       type: string
                     kind:
                       type: string
