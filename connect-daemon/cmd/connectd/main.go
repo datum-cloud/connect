@@ -235,7 +235,7 @@ func runTunnel(args []string) int {
 		VPC:       *vpc,
 		Interface: *ifname,
 		HTTP:      masque.HTTP(*httpVersion),
-		Logger:    log,
+		Logger:    log.With("interface", *ifname),
 	}
 	var err error
 	if cfg.Key, err = readKey(*keyFile); err != nil {
