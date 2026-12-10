@@ -164,10 +164,14 @@ func (s *store) tokenCopyDir(project string) string {
 	return filepath.Join(s.dir, "projects", project)
 }
 
-// privateDir creates a directory, with its parents, and makes it 0700.
+// privateDir creates a directory, with its parents, checks that it is the
+// daemon user's and that only that user may write it, and makes it 0700.
 func privateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("daemon: create %s: %w", dir, err)
+	}
+	if err := checkStateDir(dir); err != nil {
+		return err
 	}
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return fmt.Errorf("daemon: protect %s: %w", dir, err)
