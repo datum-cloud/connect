@@ -70,14 +70,16 @@ func main() {
 }
 
 func rootHelp(goos, setupToken string) (string, string) {
-	base := "Connect your device, expose a local service, or open a port to another Connector.\nServices are private unless you explicitly use --public."
-	operations := "\n\n  # Use the project selected in your datumctl context, or pass --project PROJECT\n  datumctl connect serve localhost:8080 --public\n  datumctl connect serve localhost:22 --allow TEAMMATE_CONNECTOR\n  datumctl connect dial SERVER_CONNECTOR:22 --bind 2222\n  datumctl connect status"
 	if goos == "windows" {
+		base := "Connect your device, expose a local service, or open a port to another Connector.\nServices are private unless you explicitly use --public."
+		operations := "\n\n  # Use the project selected in your datumctl context, or pass --project PROJECT\n  datumctl connect serve localhost:8080 --public\n  datumctl connect serve localhost:22 --allow TEAMMATE_CONNECTOR\n  datumctl connect dial SERVER_CONNECTOR:22 --bind 2222\n  datumctl connect status"
 		long := base + "\n\nWindows runs Connect as a LocalSystem service and requires renewable file credentials\n(Connector refresh-token or service-account JSON). Interactive datumctl OIDC is not\navailable to the Windows service. Pass the protected system setup token to\nadministrative commands with --token-file."
 		example := "  # First-time Windows setup (run from elevated PowerShell)\n  datumctl connect daemon install --system --credentials-file C:\\secure\\service-account.json\n  datumctl connect daemon start --system\n  datumctl connect up --token-file \"" + setupToken + "\"" + operations
 		return long, example
 	}
-	long := base + "\n\nStart with serve in an interactive user terminal for guided setup.\nConnect asks before installing a background service, uses datumctl login and\nyour current project, and enrolls this device before sharing.\nUse up for explicit enrollment or reconnecting. Scripts and privileged\nservices require explicit setup and authorization."
-	example := "  # Share an existing application (guides first-time setup)\n  datumctl connect serve localhost:8080\n\n  # Enroll without sharing, or reconnect an existing device\n  datumctl connect up" + operations
+	// The macOS and Linux daemon joins VPC networks; it shares no services
+	// and opens no ports to other Connectors.
+	long := "Connect this device to your project's VPC networks.\n\nStart with up in an interactive user terminal for guided setup.\nConnect asks before installing a background service, uses datumctl login and\nyour current project, and enrolls this device. Then join a network.\nScripts and privileged services require explicit setup and authorization."
+	example := "  # Enroll this device, or reconnect it\n  datumctl connect up\n\n  # Join a VPC network, and leave it\n  datumctl connect join NETWORK\n  datumctl connect leave NETWORK\n\n  # Use the project selected in your datumctl context, or pass --project PROJECT\n  datumctl connect status"
 	return long, example
 }

@@ -305,6 +305,19 @@ func scriptedSetupError(cmd *cobra.Command, opts *options, client *connectapi.Cl
 	return fmt.Errorf("networking for %s needs administrator approval on this device, and this join may not prompt, so nothing was changed.\nReview what it approves, then run as an administrator and retry the join:\n\n%s", network, command)
 }
 
+// joinHelp is the join command's help. Direct Connector attachments,
+// --peer and the traffic flags, need the Windows daemon; the macOS and
+// Linux daemon joins managed networks only.
+func joinHelp(goos string) (string, string) {
+	long := "Join NETWORK, a project network. The daemon uses this device's ConnectNetworkBinding for the network, whatever its name, or creates one through the project's managed gateway, and attaches through the gateway the binding names; it creates no gateway. When more than one managed gateway can serve the network, choose one with --gateway; the daemon remembers the choice for later joins of the network.\n\nThe first join asks for administrator approval of a networking policy for your user that covers that network's assigned addresses and routes, and nothing else. Later joins of networks inside that policy do not prompt. A network outside the policy asks again, for the policy widened by that network's ranges; approving it keeps the networks joined already. A network that makes this device a site router for its LAN asks for an approval of its own. Site routing is never covered by the policy.\n\nJoined networks reconnect when the daemon or project resumes. Scripts never prompt or elevate: when an approval is needed, they print the exact command for an administrator to run."
+	example := "  datumctl connect join staging-vpc\n  datumctl connect join staging-vpc --gateway GATEWAY"
+	if goos == "windows" {
+		long += "\n\n--peer and the traffic flags set up a direct Connector attachment, which needs a daemon that supports direct peers."
+		example += "\n  datumctl connect join friend --peer laptop --allow-tcp 22"
+	}
+	return long, example
+}
+
 // helperReplaceAdvice is how the network helper's approve tells its own
 // user to replace an approval that differs: with its -replace flag.
 const helperReplaceAdvice = "approve again with -replace"
@@ -492,12 +505,13 @@ func hasSubnetRoutes(network networkDisplay) bool {
 }
 
 func newJoin(opts *options) *cobra.Command {
+	joinLong, joinExample := joinHelp(runtime.GOOS)
 	var peer, executable, gateway string
 	var tcp, udp []string
 	var routes, advertise []string
 	var ping, upgrade, replaceApproval, wait, noWait bool
 	var waitTimeout time.Duration
-	cmd := &cobra.Command{Use: "join NETWORK", Short: "Join a VPC gateway or direct Connector", Long: "Join NETWORK, a project network. The daemon uses this device's ConnectNetworkBinding for the network, whatever its name, or creates one through the project's managed gateway, and attaches through the gateway the binding names; it creates no gateway. When more than one managed gateway can serve the network, choose one with --gateway; the daemon remembers the choice for later joins of the network.\n\nThe first join asks for administrator approval of a networking policy for your user that covers that network's assigned addresses and routes, and nothing else. Later joins of networks inside that policy do not prompt. A network outside the policy asks again, for the policy widened by that network's ranges; approving it keeps the networks joined already. A network that makes this device a site router for its LAN asks for an approval of its own. Site routing is never covered by the policy.\n\nJoined networks reconnect when the daemon or project resumes. Scripts never prompt or elevate: when an approval is needed, they print the exact command for an administrator to run.\n\n--peer and the traffic flags set up a direct Connector attachment, which needs a daemon that supports direct peers.", Example: "  datumctl connect join staging-vpc\n  datumctl connect join staging-vpc --gateway GATEWAY\n  datumctl connect join friend --peer laptop --allow-tcp 22", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: "join NETWORK", Short: "Join a VPC gateway or direct Connector", Long: joinLong, Example: joinExample, Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if wait && noWait {
 			return fmt.Errorf("choose either --wait or --no-wait")
 		}

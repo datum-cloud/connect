@@ -13,13 +13,17 @@ import (
 	"go.datum.net/datumctl-plugins/connect/internal/output"
 )
 
-// BootstrapCommand is optional: interactive serve/up invokes the same setup.
+// BootstrapCommand is optional: interactive join and up invoke the same setup.
+// installReadyMessage is what install says once it installed and started
+// the daemon: what to run next.
+const installReadyMessage = "Connect daemon is ready. Enroll this device: datumctl connect up\nThen join a network: datumctl connect join NETWORK\n"
+
 func BootstrapCommand() *cobra.Command {
 	var executable string
 	var upgrade bool
 	cmd := &cobra.Command{
 		Use: "install", Short: "Download, install, and start your local Connect daemon",
-		Long: "Install the matching release daemon as a macOS or Linux user service and wait for readiness.\nThis does not log in, enroll a device, or share applications. When an existing\nuser service runs a different release, install upgrades it and verifies readiness.\nInteractive join, up, and serve do the same automatically. Use --executable for\na local build. For privileged or Windows services, use daemon install instead.",
+		Long: "Install the matching release daemon as a macOS or Linux user service and wait for readiness.\nThis does not log in, enroll a device, or join a network. When an existing\nuser service runs a different release, install upgrades it and verifies readiness.\nInteractive join and up do the same automatically. Use --executable for\na local build. For privileged or Windows services, use daemon install instead.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			baseURL, _ := cmd.Flags().GetString("daemon-url")
@@ -64,7 +68,7 @@ func BootstrapCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return output.Write(cmd, map[string]any{"status": "ready", "system": false, "upgraded": false}, "Connect daemon is ready. Share an application: datumctl connect serve localhost:8080\n")
+			return output.Write(cmd, map[string]any{"status": "ready", "system": false, "upgraded": false}, installReadyMessage)
 		},
 	}
 	cmd.Flags().StringVar(&executable, "executable", "", "Absolute path to a trusted local daemon instead of downloading")

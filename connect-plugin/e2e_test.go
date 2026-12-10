@@ -111,8 +111,12 @@ func TestRemovedCommandsFailWithoutSideEffects(t *testing.T) {
 }
 
 func TestNoArgumentsShowHelp(t *testing.T) {
+	want := "Connect this device to your project's VPC networks"
+	if runtime.GOOS == "windows" {
+		want = "Services are private"
+	}
 	out, err := exec.Command(testPlugin).CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "Services are private") {
+	if err != nil || !strings.Contains(string(out), want) {
 		t.Fatalf("root help: %v\n%s", err, out)
 	}
 }
@@ -127,5 +131,17 @@ func TestRootHelpIsPlatformSpecific(t *testing.T) {
 	unixLong, unixExample := rootHelp("linux", "/unused")
 	if !strings.Contains(unixLong+unixExample, "datumctl login") || strings.Contains(unixLong+unixExample, "LocalSystem") {
 		t.Fatalf("unexpected Unix help: %s\n%s", unixLong, unixExample)
+	}
+	// The macOS and Linux daemon shares no services and opens no forwards.
+	for _, stale := range []string{"serve", "dial", "ping", "--public"} {
+		if strings.Contains(unixLong+unixExample, stale) {
+			t.Errorf("Unix help names %q:\n%s\n%s", stale, unixLong, unixExample)
+		}
+	}
+	if !strings.Contains(unixExample, "datumctl connect join NETWORK") {
+		t.Errorf("Unix help does not show join:\n%s", unixExample)
+	}
+	if !strings.Contains(windowsExample, "datumctl connect serve") {
+		t.Errorf("Windows help lost serve:\n%s", windowsExample)
 	}
 }
