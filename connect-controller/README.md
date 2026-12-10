@@ -2,7 +2,7 @@
 
 This module defines the Connect-owned `connect.datumapis.com/v1alpha1` API and
 the Milo multi-cluster controller. The controller provisions VPC gateways and
-bindings; the Rust daemon and `datumctl` plugin consume the binding API.
+bindings; the Connect daemon and `datumctl` plugin consume the binding API.
 
 ## Shared managed endpoints
 
@@ -95,9 +95,12 @@ Connector and Network; matching policies must explicitly list that Network in
 Endpoint readiness is independent of per-binding VPC reachability. Internal
 grant receipts pin resolved Network and VPC UIDs against name reuse.
 
-The Rust daemon shares one H3 or H2 connection per endpoint and enrolled project
-context, with separately authenticated CONNECT-IP streams. Revoking one binding
-does not revoke its siblings. Local overlapping routes remain prohibited.
+The Rust daemon of earlier releases shared one H3 or H2 connection per endpoint
+and enrolled project context, with separately authenticated CONNECT-IP streams.
+The Go daemon keeps one session per gateway authority, so two networks of one
+device that resolve to the same gateway authority cannot both be attached.
+Revoking one binding does not revoke its siblings. Local overlapping routes
+remain prohibited.
 
 Install `config/components/managed-endpoints/crd` as core-global Milo definitions,
 with Project-local instances. First install the fail-closed admission export;
@@ -229,21 +232,6 @@ Network is NSO-owned. The controller reconciles a gateway into a Compute
 Workload, and the daemon consumes the resulting binding status. A staging
 deployment needs a gateway image with the matching CONNECT-IP transport and
 Compute runtime support for IPv6 forwarding and `NET_ADMIN`.
-
-For a local multi-device data-plane validation, build the Linux daemon, plugin,
-and gateway binaries into `target/connect-ip-linux-bin`, build the lab image
-from `scripts/connect-vpc-multi-device.Dockerfile`, and run:
-
-```sh
-python3 scripts/connect-vpc-multi-device-local.py \
-  --docker-context colima \
-  --binaries target/connect-ip-linux-bin
-```
-
-The disposable lab enrolls two real daemons, attaches both concurrently to one
-gateway, and verifies ICMP, TCP, and UDP both across the gateway's IPv6 VPC
-packet path and directly between the devices. Cloud authorization is simulated;
-TUN devices, iroh sessions, forwarding, and packets are real.
 
 Example resources (replace relay URLs with the operator-configured endpoints):
 

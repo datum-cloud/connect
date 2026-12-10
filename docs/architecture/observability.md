@@ -9,10 +9,9 @@ Sensitive credentials and packet contents are intentionally excluded.
 | Identifier | Scope | Use |
 | --- | --- | --- |
 | `request_id` | One loopback API request | Correlate CLI failure with daemon request log |
-| `traceparent` | Cross-process traced operation | Continue setup/session traces at the gateway |
-| `session_id` | One CONNECT-IP session | Correlate client and gateway health and close events |
-| Connector public key | Device identity | Match discovery, policy, and gateway admission |
-| project, network, service, dial | User intent | Locate desired and observed state |
+| `session_id` | One CONNECT-IP session at the gateway | Correlate gateway health and close events |
+| Connector public key | Device identity | Match policy and gateway admission |
+| project, network | User intent | Locate desired and observed state |
 
 ## CLI Diagnostics
 
@@ -22,24 +21,16 @@ bodies. Transport errors distinguish timeout or reachability failure from a
 daemon HTTP rejection.
 
 `datumctl connect status --output json` is the primary joined view. It includes
-desired and running state, last failure stages, transport diagnostics, native
-adapter names, attachment counters, and current network intent. `doctor` checks
+desired and running state, each network's state, last error and failure stage,
+interface names, packet counters, and current network intent. `doctor` checks
 installation and helper readiness without opening an interface.
 
 ## Structured Logs
 
-The daemon emits structured request completion, enrollment, reconciliation,
-relay, service, dial, and CONNECT-IP lifecycle events. Key network events are:
-
-- `connect_ip_health`, sampled every 10 seconds;
-- `connect_ip_attachment_stopped` on the client;
-- `connect_ip_session_closed` on the gateway;
-- `relay_configuration`, `relay_ready`, and `relay_startup_timeout`.
-
-Health snapshots include packet and byte totals in each direction, QUIC
-datagrams, policy drops, protocol and MTU errors, reconnect count, and the last
-packet timestamp. Logs record rejected fields and stages without printing
-credential values or rejected secrets.
+The daemon writes structured logs of requests, enrollment, and each
+attachment's lifecycle to standard error or its `--log-file`; `--debug` adds
+detail. Logs carry no secret, token or endpoint answer. The gateway emits
+`connect_ip_session_closed` and periodic health events per session.
 
 ## Metrics
 
@@ -59,19 +50,9 @@ data-plane interfaces.
 
 ## Tracing
 
-Tracing is opt-in. Set `DATUM_CONNECT_OTEL_ENDPOINT`,
-`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or `OTEL_EXPORTER_OTLP_ENDPOINT` on both
-client daemon and gateway. Export uses batched OTLP/HTTP protobuf with a
-three-second request timeout.
-
-The client propagates W3C trace context in CONNECT-IP setup. The gateway
-continues the trace and both sides emit setup, session, and periodic health
-snapshot spans. Connect does not create one span per packet. Collector failure
-does not stop forwarding; it is reported separately in logs.
-
-Trace attributes can include project/network names, peer identifiers, and
-connection diagnostics. Collectors therefore need the same retention and
-access care as other infrastructure telemetry.
+The device daemon does not export traces. The Rust daemon of earlier releases
+propagated W3C trace context in CONNECT-IP setup; gateway tracing is
+configured on the gateway.
 
 ## Diagnosing the Packet Path
 
@@ -79,12 +60,12 @@ Compare counters in this order:
 
 | Observation | Likely segment |
 | --- | --- |
-| Client adapter count does not advance | Local route, application, or native adapter |
-| Client send advances; gateway receive does not | QUIC path, relay, admission, or MTU |
+| Client interface count does not advance | Local route, application, or native interface |
+| Client send advances; gateway receive does not | Network path, admission, or MTU |
 | Gateway receive advances; TUN injection does not | Gateway grant or packet policy |
 | Injection advances; NAT/forwarding does not | Gateway OS forwarding, routes, or nftables |
 | NAT advances; return does not | VPC route, firewall, destination, or service |
-| Gateway return advances; client receive does not | Return QUIC path or local adapter |
+| Gateway return advances; client receive does not | Return path or local interface |
 
 Counters identify a segment, not a specific external firewall rule. Combine
 them with VPC and gateway-service telemetry for final diagnosis.

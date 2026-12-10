@@ -5,10 +5,10 @@
 
 LAYOUT_LEFT_RIGHT()
 
-Deployment_Node(device, "User Device", "macOS, Linux, or Windows") {
+Deployment_Node(device, "User Device", "macOS or Linux") {
     Container(cli, "datumctl-connect", "Go CLI plugin", "Runs for each command")
-    Container(daemon, "datum-connectd", "Rust service", "Owns identity, durable intent, and transport sessions")
-    Container(helper, "Network Helper", "Privileged local service", "Optionally owns approved interfaces and routes")
+    Container(daemon, "datum-connectd", "Go user service", "Owns identity, durable intent, and CONNECT-IP tunnels")
+    Container(helper, "Network Helper", "Privileged local service", "Owns approved interfaces and routes")
 }
 
 Deployment_Node(management, "Milo Management Cluster", "Kubernetes") {
@@ -27,19 +27,13 @@ Deployment_Node(project_network, "Project Network", "Datum VPC") {
     Container(vpc, "Project VPC", "Virtual network", "Contains the destinations reached through the gateway")
 }
 
-Deployment_Node(relay_infra, "Shared Relay Infrastructure", "Operator managed") {
-    Container_Ext(relay, "iroh Relay", "Relay service", "Assists encrypted QUIC connectivity")
-}
-
 Rel(cli, daemon, "Calls", "Loopback HTTP")
-Rel(daemon, helper, "Activates approved networking", "Authenticated local IPC")
+Rel(daemon, helper, "Activates approved networking", "Protected local socket")
 Rel(daemon, project_api, "Reconciles identity and intent", "HTTPS")
 Rel(controller, project_api, "Watches and reconciles", "Kubernetes API")
 Rel(project_api, gateway, "Assigns endpoint and grants", "Gateway control plane")
 Rel(gateway, vpc, "Forwards approved packets")
 Rel(daemon, gateway, "Managed network attachment", "CONNECT-IP")
-Rel(daemon, relay, "Uses when direct path is unavailable", "Encrypted QUIC")
-Rel(gateway, relay, "Uses when direct path is unavailable", "Encrypted QUIC")
 
 SHOW_LEGEND()
 @enduml

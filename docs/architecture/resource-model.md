@@ -60,33 +60,26 @@ adopted or overwritten.
 
 ## Local Durable State
 
-The daemon's versioned state is organized by project:
+The daemon's state, `daemon/connectd.json`, is organized by project:
 
 | State | Desired fields | Observed fields |
 | --- | --- | --- |
-| Project | device name, `desired_up`, auth source | running, enrolled, Connector identity, last error |
-| Service | endpoint, protocol, public/hostname, pinned allowlist, `desired_active` | running, ready, hostnames, last error |
-| Dial | pinned key, remote port, requested bind, protocol, `desired_active` | actual local port, running, last error |
-| Managed network | network and `desired_attached` | running, lifecycle state, last error stage |
-| Peer network | approved peer, address, routes, traffic rules | no durable reconnect instruction |
-| Token | role, project/scopes, salted secret hash, expiry/revocation | audit use only |
-| Audit | timestamp, event, project, resource, actor | bounded to the latest 500 entries |
+| Project | Connector name, `desired_up`, auth source | running, enrolled, Connector identity, last error |
+| Managed network | network, chosen gateway and `desired_attached` | running, lifecycle state, last error stage |
 
-Observed runtime flags are reset during process startup. Desired flags survive
-and drive reconciliation. Private keys and credentials live in protected files
-beside the state document rather than inside Kubernetes resources.
+Desired state survives a restart and drives reattachment. Private keys and
+credentials live in protected files beside the state document rather than
+inside Kubernetes resources.
 
 ## Live Runtime State
 
-For each running project, memory holds the current cloud client, iroh endpoint,
-transport policy, active services, loopback dials, network attachments,
-cancellation tokens, and refresh tasks. This state is disposable. The daemon
-reconstructs it from durable intent plus current control-plane status.
+For each running project, memory holds the current cloud client and the
+network attachments. This state is disposable. The daemon reconstructs it from
+durable intent plus current control-plane status.
 
 ## Consistency Model
 
-Local mutations are serialized through a mutation lock and atomically persisted
-before activation. Cloud resources are eventually consistent and reconciled
+Local state is atomically persisted. Cloud resources are eventually consistent and reconciled
 with deterministic names. Create conflicts are followed by a read; resource
 version and ownership checks prevent uncertain requests from producing silent
 adoption or destructive overwrite.
@@ -98,13 +91,11 @@ intent.
 
 ## Deletion Semantics
 
-- Deleting a service removes both its ConnectorAdvertisement and any HTTPProxy
-  after verifying ownership.
 - Deleting a ConnectNetworkBinding removes the gateway grant on reconciliation.
-- Deleting a Connector revokes refresh; the daemon does not recreate it during
-  routine liveness refresh.
-- `leave` closes the local path before attempting remote deletion, so deletion
-  failure cannot leave traffic flowing contrary to local intent.
+- Deleting a Connector revokes the enrollment; `up` does not recreate it.
+- `leave` closes the local path and keeps the binding. `leave --remove-binding`
+  deletes it afterwards, so a deletion failure cannot leave traffic flowing
+  contrary to local intent.
 - Key rotation currently requires resource replacement rather than in-place
   mutation.
 

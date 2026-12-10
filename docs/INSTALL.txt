@@ -1,18 +1,20 @@
 Datum Connect v1.0.0-preview.28: installation with datumctl
 ===========================================================
 
-This archive includes the datumctl plugin and its matching daemon. Install
-datumctl separately first. These instructions are verified with datumctl v0.20.0.
+This archive includes the datumctl plugin, its matching daemon and the
+network helper. Install datumctl separately first. These instructions are
+verified with datumctl v0.20.0.
 You do NOT need "datumctl plugin install connect": install the downloaded
 executable on PATH, then grant explicit trust as described below. Do not install this
 preview over an existing production plugin or daemon without planning migration.
-Windows uses explicit privileged service setup; see docs/headless-preview.md
-in the matching source release for Windows requirements.
 
-On macOS and Linux the daemon in this archive is the Go daemon. It joins
-managed VPC networks (section 7) and nothing else: it does not share or
-dial services (sections 3 and 4), connect peer networks, or create a
-gateway. Windows still ships the Rust daemon with those features.
+Connect runs on macOS and Linux. The daemon joins managed VPC networks
+(section 4). It does not share or dial services, connect peer networks, or
+create a gateway.
+
+Connect does not support Windows yet. The Windows archive holds only the
+plugin, which prints its help and version and refuses every other command.
+See section 7.
 
 Quick install on macOS or Linux
 -------------------------------
@@ -24,18 +26,6 @@ preview binaries in ~/.local/bin, and trusts the datumctl plugin:
 Add ~/.local/bin to PATH in your shell startup file if it is not already
 there. Continue with section 3. The detailed manual flow below includes archive
 verification, isolated preview directories, and troubleshooting.
-
-Quick install on Windows
-------------------------
-Paste this single command into PowerShell. It detects the CPU architecture,
-installs the preview bundle in %USERPROFILE%\.local\bin, trusts the plugin,
-and verifies the installed version:
-
-  $ErrorActionPreference='Stop'; $v='v1.0.0-preview.28'; $arch=switch([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()){'X64'{'x86_64'} 'Arm64'{'arm64'} default {throw "Unsupported architecture: $([Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"}}; $dir=Join-Path $HOME '.local\bin'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $zip=Join-Path $env:TEMP "datumctl-connect-$v.zip"; Invoke-WebRequest -UseBasicParsing "https://github.com/datum-cloud/connect/releases/download/$v/datumctl-connect_Windows_$arch.zip" -OutFile $zip; Expand-Archive -Force $zip $dir; $env:PATH="$dir;$env:PATH"; datumctl plugin trust connect; datumctl connect version
-
-Add %USERPROFILE%\.local\bin to your user PATH for later PowerShell sessions.
-The Windows daemon still requires the privileged service setup described in
-section 8 and docs/headless-preview.md.
 
 1. Verify and extract the platform archive
 
@@ -70,10 +60,10 @@ section 8 and docs/headless-preview.md.
      CONNECT_PREVIEW_DIR="$HOME/.local/share/datum-connect/previews/$CONNECT_VERSION"
      mkdir -p "$CONNECT_PREVIEW_DIR"
      tar -xzf "$CONNECT_DOWNLOAD_DIR/$CONNECT_ARCHIVE" -C "$CONNECT_PREVIEW_DIR"
-     chmod 755 "$CONNECT_PREVIEW_DIR/datumctl-connect" "$CONNECT_PREVIEW_DIR/datum-connectd"
+     chmod 755 "$CONNECT_PREVIEW_DIR/datumctl-connect" "$CONNECT_PREVIEW_DIR/datum-connectd" "$CONNECT_PREVIEW_DIR/datum-connect-network-helper"
 
    If this version is already extracted, reuse its directory. Do not overwrite
-   binaries used by a running service. Keep both binaries together.
+   binaries used by a running service. Keep the binaries together.
 
 2. Let datumctl discover and trust the plugin
 
@@ -85,12 +75,12 @@ section 8 and docs/headless-preview.md.
      command -v datumctl-connect
      datumctl plugin trust connect
      datumctl connect --version
-     datumctl connect serve --help
+     datumctl connect up --help
 
    Expected output: "connect version v1.0.0-preview.28". Check that the trust
    command identifies the executable inside CONNECT_PREVIEW_DIR.
    The daemon reports its release tag with `datumctl connect version`.
-   Keep the two binaries from the same archive together.
+   Keep the binaries from the same archive together.
    The separate plugin registry keeps this preview's trust record isolated from
    your normal plugins. Repeat both exports when using a new terminal. Without
    this registry override, a managed connect plugin in ~/.datumctl/plugins takes
@@ -110,37 +100,38 @@ section 8 and docs/headless-preview.md.
    to your normal plugins, remove the startup lines and open a new terminal.
    Keep the preview directory if a service still references its daemon binary.
 
-3. Share your application
+3. Connect this device
 
-   For staging, sign in and choose the shared project:
+   Sign in to the Datum environment your administrator gave you and select
+   the project:
 
-     datumctl login --hostname auth.staging.env.datum.net
+     datumctl login
      datumctl whoami
 
-   Confirm that whoami shows api.staging.env.datum.net and the intended project.
-   Skip login if your current session is already correct. Use "datumctl ctx"
-   to list available contexts. Both peers need their own account in the SAME
-   environment and project; do not share credential or login files.
+   Confirm that whoami shows the intended API and project. Skip login if your
+   current session is already correct. Use "datumctl ctx" to list available
+   contexts. Do not share credential or login files.
 
-   Start your application first, then run this in an interactive user terminal:
+   Then run this in an interactive user terminal:
 
-     datumctl connect serve localhost:8080
+     datumctl connect up
 
    Accept the background-service installation and enrollment prompts. Connect
-   downloads the matching released daemon, verifies its checksum, starts it,
-   and guides datumctl login and project selection when needed. Services are
-   private by default. Add --public only when you intend public HTTP ingress.
+   downloads the matching released daemon, verifies its checksum, starts it
+   as a service for your user, and guides datumctl login and project selection
+   when needed. Enrollment requires exactly one Ready Connect ConnectorClass
+   whose spec.transports includes masque-v1.
 
    If you received this bundle directly, before its GitHub release is published,
    or need to install the daemon without downloading it again, run this once:
 
      datumctl connect install --executable "$CONNECT_PREVIEW_DIR/datum-connectd"
-     datumctl connect serve localhost:8080
+     datumctl connect up
 
    Keep that directory: the service references the executable by absolute path.
-   Connect checks for a daemon release mismatch before `join`, `up`, `serve`,
-   or `install` and upgrades the standard macOS/Linux user service when needed.
-   You can also check explicitly with:
+   Connect checks for a daemon release mismatch before `join`, `up` or
+   `install` and upgrades the user service when needed. You can also check
+   explicitly with:
 
      datumctl connect install --upgrade
 
@@ -150,58 +141,60 @@ section 8 and docs/headless-preview.md.
    --upgrade to use a local build.
    Do not delete existing daemon state or credentials during migration.
    Do not run these per-user service commands with sudo. Scripts, JSON/YAML
-   output, explicit tokens, custom daemon URLs, root, and Windows do not use the
-   interactive guided setup. For an existing headless preview, see section 6.
+   output, explicit tokens, custom daemon URLs and root do not use the
+   interactive guided setup. For an existing daemon, see section 6.
 
-4. Test with a teammate
+4. Join a VPC and reach a Compute instance
 
-   Both peers need access to the SAME Datum project. Enrollment requires exactly
-   one Ready Connect ConnectorClass whose spec.transports includes masque-v1.
-   A deployed MASQUE gateway is not needed for direct peer traffic, but --public
-   requires a compatible gateway. The bundle does not modify your control plane.
+   A project administrator must install the Connect API/controller, configure
+   compatible Connector and ConnectGateway classes, create the VPC Network,
+   and create a managed ConnectGateway that serves it. The daemon joins
+   through a managed ConnectGateway and creates none; when several serve the
+   Network, choose one with `join NETWORK --gateway GATEWAY`. Your account
+   must be allowed to enroll a Connector and create ConnectNetworkBinding
+   resources. The instance must listen on the target port, and VPC firewall
+   rules must allow the connection. This preview does not create the VPC
+   Network for you.
 
-   Peer A, with an application listening on localhost:8080:
+   Replace NETWORK, PROJECT, the address and the port with the values your
+   administrator provides:
 
-     datumctl connect serve localhost:8080
-     datumctl connect status
+     datumctl connect join NETWORK --project PROJECT
 
-   Peer B:
+   On first use, review the networking policy and routes. Connect asks before
+   it installs the local networking helper, which needs an administrator
+   password once. Approve only the routes you expect to reach through this
+   VPC. When `join` reports that the attachment is connected, access the
+   existing instance by its VPC address:
 
-     datumctl connect up
-     datumctl connect dial PEER_A_CONNECTOR:8080 --bind 18080
-     curl http://localhost:18080
+     curl -g -i 'http://[INSTANCE_IPV6_ADDRESS]:PORT/'
 
-   Replace PEER_A_CONNECTOR with A's actual Connector name from status. After B
-   enrolls, A can explicitly restrict access with --allow PEER_B_CONNECTOR when
-   creating a service. By default, private services allow project devices.
+   The application must accept traffic from the gateway's VPC interface, and
+   the VPC firewall must allow it. Connect-IP carries your device's approved
+   packets to the VPC; the VPC firewall still controls access to workloads.
+   This is private VPC access, not public HTTP ingress.
 
-   You can use the exact dial command printed by serve; it now specifies a local
-   --bind port. Use that port in your client instead of the example's 18080.
-   Skip up if already connected. Change --bind if that local port is occupied.
-   Pass --project YOUR_SHARED_PROJECT to the commands if it is not selected.
-   UDP needs --protocol udp on both serve and dial. TCP is the default.
-   For TLS targets such as google.com:443, preserve the original TLS server
-   name in your client; https://127.0.0.1:LOCALPORT usually fails certificate
-   name verification. A plain HTTP dev server is simpler for the first test.
+   The daemon attaches its joined networks again after a restart. To
+   disconnect, run the command below. It keeps this device's binding for the
+   next join; add --remove-binding to delete it as well:
+
+     datumctl connect leave NETWORK --project PROJECT
+
+   If the join reports no managed gateway, ask your administrator to create
+   one for the Network. If `curl` times out, check `datumctl connect status`,
+   the gateway's status, the instance listener, and VPC firewall rules.
 
 5. Diagnose or stop
 
      datumctl connect status
+     datumctl connect doctor
      datumctl connect daemon status
-     datumctl connect ping PEER_A_CONNECTOR --verbose
-     datumctl connect unserve localhost:8080
-     datumctl connect hangup 18080
      datumctl connect down
 
    Structured logs: daemon.log in the daemon state directory.
    macOS default: ~/Library/Application Support/datumctl/connect/daemon/daemon.log
    Linux default: ~/.local/state/datumctl/connect/daemon/daemon.log
    Do not share setup tokens, credential files, or your datumctl login state.
-   Managed VPC enrollment requires an existing Network and a Ready default
-   ConnectGatewayClass. Join creates the nearest ConnectGateway when needed.
-
-   Run unserve on the sender and hangup on the receiver. If TCP and UDP share
-   one address, use the service ID from status to disambiguate unserve.
 
    Wrong plugin version or old output: run "type -a datumctl-connect" to find
    duplicate PATH copies. Recheck PATH and DATUMCTL_PLUGINS_DIR. A managed
@@ -214,20 +207,13 @@ section 8 and docs/headless-preview.md.
    the project. Installing a plugin does not create this resource. Do not mark
    an incompatible legacy class as MASQUE-capable.
 
-   Staging sessions automatically use the central and east Datum staging relays.
-   Startup waits up to 15 seconds for a relay connection. Inspect
-   relay_configuration, relay_ready, and relay_startup_timeout in daemon.log.
-   Check network connectivity, relay DNS and TLS if it times out. Explicit
-   DATUM_CONNECT_RELAY_URLS overrides belong on the daemon service, not just
-   the shell running datumctl.
+6. Upgrade an existing daemon
 
-6. Upgrade an existing headless preview daemon
-
-   The plugin upgrades the daemon automatically when you run `join`, `up`,
-   `serve`, or `install`. This applies only to the standard per-user macOS/Linux
-   service, not to the legacy desktop app, system service, or tunnel CLI. To
-   check explicitly after installing and trusting the plugin in sections 1-2,
-   run:
+   The plugin upgrades the daemon automatically when you run `join`, `up` or
+   `install`. This applies only to the standard per-user macOS/Linux
+   service, not to the legacy desktop app, a system service, or the tunnel
+   CLI. To check explicitly after installing and trusting the plugin in
+   sections 1-2, run:
 
      datumctl connect install --upgrade
      datumctl connect status
@@ -238,77 +224,41 @@ section 8 and docs/headless-preview.md.
    --executable PATH with --upgrade to install a local build. Custom ports and
    state paths are not supported by this guided upgrade command; use the
    original service manager configuration to upgrade those installations.
+
+   An earlier release's daemon is upgraded the same way. The service keeps its
+   name and state, and the device keeps its Connector key. Shared services,
+   dials and peer networks of that daemon are not carried over. Its joined
+   networks report that they need approval until you run
+   `datumctl connect join NETWORK` for each; the first such join installs the
+   new network helper and removes the earlier one. A system service an
+   earlier release installed is not upgraded: stop and remove it with
+   `sudo datumctl connect daemon uninstall --system`, then run `up`.
+
    If earlier enrollment failed, finish it with:
 
      datumctl connect up
-     datumctl connect serve localhost:8080
 
-   Do not delete state to clear a 409 or 422 error. This release waits for relay
-   readiness, retries conflicting status updates, and identifies invalid fields.
-   If port 47780 is occupied, inspect the existing process/service rather than
-   killing an unknown listener. Stop a manually run daemon with its original
-   terminal or service manager before installing a background service.
+   Do not delete state to clear a 409 or 422 error. If port 47780 is
+   occupied, inspect the existing process/service rather than killing an
+   unknown listener. Stop a manually run daemon with its original terminal or
+   service manager before installing a background service.
 
-7. Join a VPC and reach a Compute instance
+7. Windows
 
-   A project administrator must install the Connect API/controller, configure
-   compatible Connector and ConnectGateway classes, and create the VPC Network.
-   The Go daemon joins through a managed ConnectGateway that serves the
-   Network and creates none; when several serve it, choose one with
-   `join NETWORK --gateway GATEWAY`. Your account must be allowed to enroll a
-   Connector and create ConnectGateway and ConnectNetworkBinding resources.
-   The instance must listen on the target port, and VPC firewall rules must
-   allow the connection. This preview does not create the VPC Network for you.
+   Connect does not support Windows yet. The Windows archive holds only the
+   plugin. `datumctl connect --help` and `datumctl connect version` work;
+   every other command exits with "Connect does not support Windows yet".
 
-   Sign in to the same Datum environment and select the project that owns the
-   Network. Replace the example network, project, address, and port with the
-   values provided by your administrator:
+   If an earlier release installed the Connect service on a Windows computer,
+   remove it from an elevated PowerShell:
 
-     datumctl login --hostname auth.staging.env.datum.net
-     datumctl connect join staging-vpc --project my-project
-
-   On first use, review the assigned address and routes. Connect asks before it
-   installs the local networking helper and adds those routes. Approve only the
-   routes you expect to reach through this VPC. When `join` reports that the
-   attachment is connected, access the existing instance by its VPC address:
-
-     curl -g -i 'http://[fd20:0:27::1:0:0]:8080/'
-
-   Use the instance's actual IPv6 address and application port. The application
-   must accept traffic from the gateway's VPC interface, and the VPC firewall
-   must allow it. Connect-IP carries your device's approved packets to the VPC;
-   the VPC firewall still controls access to workloads. This is private VPC
-   access, not public HTTP ingress.
-
-   The Go daemon attaches its joined networks again after a restart. To
-   disconnect, run the command below. It keeps this device's binding for the
-   next join; add --remove-binding to delete it as well:
-
-     datumctl connect leave staging-vpc --project my-project
-
-   If gateway creation fails, check that the Network exists, the Connect service
-   is enabled, and exactly one Ready ConnectGatewayClass is the default. If
-   `curl` times out, check `datumctl connect status`, the
-   gateway's route and workload status, the instance listener, and VPC firewall
-   rules. For static peer-to-subnet labs, use the separate staging subnet lab
-   guide; that flow is not the managed ConnectGateway workflow.
-
-8. Windows
-
-   Download datumctl-connect_Windows_x86_64.zip or
-   datumctl-connect_Windows_arm64.zip and verify its checksum. The archive
-   includes the plugin, daemon, signed Wintun DLL, and license. PATH discovery
-   and explicit plugin trust also apply, but automatic user-service setup and
-   interactive OIDC do not. Windows needs elevated service installation, a
-   protected executable location, and renewable credential-file authentication.
-   Follow the matching version's Windows platform guide:
-
-   https://github.com/datum-cloud/connect/blob/v1.0.0-preview.28/docs/headless-preview.md
+     sc.exe stop datum-connect-daemon
+     sc.exe delete datum-connect-daemon
 
 Local build qualification
 -------------------------
 If BUILDINFO.txt is present, this is a local evaluation bundle. Read that file
 before sharing it; do not treat it as a verified release build. Official preview
-artifacts use Rust 1.98 and locked dependencies in the release workflow.
+artifacts use locked dependencies in the release workflow.
 Package/CLI smoke tests do not prove that two computers communicate over the
 internet.

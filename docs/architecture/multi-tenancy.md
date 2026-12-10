@@ -2,7 +2,7 @@
 
 Connect isolates cloud resources, local durable state, transport identity, and
 runtime policy by Datum project. A host may participate in several projects,
-but membership in one project never grants discovery or traffic in another.
+but membership in one project never grants access or traffic in another.
 
 ## Project Boundary
 
@@ -11,16 +11,14 @@ bindings for that project. Milo's multicluster runtime reconciles each project
 with a project-scoped client. The controller does not engage those resources in
 the management cluster.
 
-The daemon also maintains an independent project runtime:
+The daemon also keeps each project separate:
 
 - distinct cloud authorization context;
 - distinct Connector key and resource identity;
-- distinct iroh endpoint and transport policy;
-- distinct services, dials, network attachments, and errors;
-- project-scoped local daemon tokens.
+- distinct network attachments and errors.
 
 The CLI must select a project explicitly or inherit it from the current
-`datumctl` context. There is no host-global service publication or network join.
+`datumctl` context. There is no host-global network join.
 
 ## Cluster and Project Resources
 
@@ -32,18 +30,6 @@ for the Project parent context.
 `ConnectGateway.spec.networkRef` is currently a name-only reference to an
 NSO-owned Network in the same project. This is a cross-service contract, not a
 cross-project grant.
-
-## Discovery and Default Access
-
-Peer discovery lists Ready Connectors only within the current project. A
-private service with no explicit allowlist permits eligible project devices but
-excludes gateway identities approved by the Connector class. An explicit
-allowlist resolves selected names to keys and can intentionally include a
-gateway.
-
-The resolved key is persisted. Moving a name to another device or recreating a
-Connector with the same name cannot redirect a saved grant, dial, or peer
-binding.
 
 ## Gateway Isolation
 
@@ -69,17 +55,13 @@ Optional peer routing is confined to other Ready bindings on the same gateway.
 It does not aggregate routes from another project or turn the gateway into
 unrestricted transit.
 
-## Local Delegation
+## Local Authority
 
-Daemon tokens are bound to a project unless they are the protected setup token.
-An operator token may be narrowed further to a single service or dial. Read
-responses are filtered to the actor's scopes; project transport, authentication,
-and network diagnostics are omitted from resource-scoped views.
+The daemon's setup token is local to the device and not bound to a project.
 
-The networking helper's approval is local and exact, not tenant-aware cloud
-authority. Project and network names participate in the approved binding digest,
-while the helper enforces the resulting address, interface, peer, MTU, and
-routes.
+The networking helper's approval is local, not tenant-aware cloud authority.
+Project and network names derive the interface name the approval covers,
+while the helper enforces the resulting address, interface, MTU, and routes.
 
 ## Non-Goals
 
@@ -87,7 +69,6 @@ routes.
 - Sharing one Connector key across projects.
 - Cross-project VPC routing.
 - A global administrator route that bypasses project authorization.
-- Hierarchical inheritance of service allowlists.
 
 ## Related Documentation
 

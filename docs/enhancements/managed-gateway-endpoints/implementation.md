@@ -1,5 +1,12 @@
 # Managed endpoints implementation
 
+> [!NOTE]
+>
+> This is a record of the implementation as it stood. The Rust client it
+> describes, and its tests and packet qualification runner, have since been
+> removed; the Go daemon in `connect-daemon` replaced it and does not use the
+> credential broker or a shared transport pool.
+
 This branch depends on gateway prototype commit
 `73adbc35d08a3599bcd7075ec9e04e2144f8a750`, not the scaffolding on main.
 Design: Connect PR #73. Staging deployment is now explicitly authorized, with
@@ -490,8 +497,7 @@ Nothing in this branch merges, deploys or claims those live results.
 
 ## Shared-transport validation and migration
 
-Run `cd connect-lib && cargo test -p datum-connect-daemon pool_tests --lib` with
-Rust 1.98. The actual Rust client tests use real loopback TLS/TCP and QUIC peers,
+The Rust client's `pool_tests`, since removed, used real loopback TLS/TCP and QUIC peers,
 count physical connections and compare distinct stream IDs. They cover two VPC
 streams, denied third/replayed selectors, one-stream revocation, credential expiry,
 refresh and reconnect after a physical connection failure. No OS adapter is
@@ -536,8 +542,8 @@ exact leaf digest and selected-control-plane replica verification, with before/
 after race checks. Local tests use real TLS/QUIC sockets but are not staging
 evidence. Full controller race/envtest, vet and Linux probe build pass locally.
 
-`tests/e2e/managed-gateways` owns the production Rust client packet qualification
-runner and coordination runbook. It has no cluster-write capability and requires
+`tests/e2e/managed-gateways` held the production Rust client packet qualification
+runner, since removed, and still holds the coordination runbook. It has no cluster-write capability and requires
 real credential APIs and IPv6 responders; local checksum tests do not qualify
 staging. Infra remains the sole staging configuration writer. Public frontend,
 Project/DNS allocation, deployed probe/broker routes, artifact provenance and

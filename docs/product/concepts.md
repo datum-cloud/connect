@@ -11,69 +11,36 @@ current `datumctl` context selects the project unless you pass
 ## Connector
 
 A Connector represents one enrolled device or workload. It has a project-local
-name and a cryptographic identity. Commands such as `dial`, `ping`, and
-`join --peer` accept a Connector name or public key.
-
-Names make interactive use convenient, but saved permissions and forwards pin
-the resolved public key. Reusing a name therefore does not silently redirect an
-existing grant.
+name and a cryptographic identity. The private key stays on the device; a
+Connector of the same name with another key is a conflict, and Connect never
+adopts it.
 
 ## Local daemon
 
-The Connect daemon runs in the background on each participating device. It owns
-the Connector identity, maintains project connectivity, and remembers services,
-forwards, and managed network intent. The `datumctl connect` commands send
+The Connect daemon runs in the background on each participating device, as
+your user. It owns the Connector identity, maintains project connectivity, and
+remembers managed network intent. The `datumctl connect` commands send
 requests to this local daemon.
 
 Use `datumctl connect status` for the product view and
 `datumctl connect doctor` to check daemon and networking-helper health without
 making changes.
 
-## Service
-
-A service maps a Connect endpoint to an application already listening on a
-device. The destination passed to `serve` is where that application listens;
-it is not a new public listen address.
-
-```sh
-datumctl connect serve localhost:8080
-```
-
-Services are private by default. A private service can allow project devices or
-a narrower list of Connectors. A public service is an explicit TCP publication
-through a compatible gateway.
-
-## Local forward
-
-A local forward is a loopback-only port created by `dial`. An application uses
-that local port as if the remote service were local, while Connect authenticates
-and carries the connection to the serving Connector.
-
-```sh
-datumctl connect dial SERVER_CONNECTOR:8080 --bind 18080
-```
-
-The service and forward protocols must match. TCP is the default; private
-services can also use UDP.
-
 ## Network attachment
 
 A network attachment gives the device an approved IP address and routes through
-a native interface. It is broader than a service connection: applications can
-use permitted network addresses directly instead of opening individual local
-forwards.
+a native interface. Applications use permitted network addresses directly.
 
-There are two attachment models:
+A **managed project network** uses a project `ConnectGateway` and a durable
+`ConnectNetworkBinding`. The gateway must exist; join never creates one. A
+successful join reconnects after the daemon or project resumes.
 
-- A **managed project network** uses a project `ConnectGateway` and a durable
-  `ConnectNetworkBinding`. Join selects the nearest location and creates the
-  gateway from the project's default class when needed. A successful join
-  reconnects after the daemon or project resumes.
-- A **direct device network** connects two named Connectors. Both peers approve
-  each other and declare allowed traffic. This preview attachment is ephemeral.
+## Networking policy
 
-Use service sharing when you need one known application. Use a network
-attachment when software must reach addresses or protocols at the IP layer.
+The first join asks an administrator to approve a networking policy for your
+user, built from the network's assigned addresses and routes. Later joins of
+networks inside the policy do not prompt; a network outside it asks for the
+policy widened by that network.
 
 ## Connect Gateway
 
@@ -83,23 +50,18 @@ is designed to use shared multi-tenant capacity by default and, when offered by
 the platform, let users request dedicated single-tenant capacity. That placement
 choice does not change the client workflow or authorization model.
 
-A Connect Gateway can also provide public HTTP ingress when the platform is
-configured for the matching transport profile.
-
 The gateway does not give a device unrestricted transit by default. Its
 configured network, binding, routes, and traffic policy determine what is
 reachable.
 
 ## Saved state and lifecycle
 
-Most service and forward commands describe durable intent:
+- `join` attaches a network and remembers it.
+- `leave` removes a managed network's attachment intent and keeps its binding;
+  `leave --remove-binding` deletes the binding as well.
+- `down` disconnects a project and its networks without erasing the Connector
+  identity.
+- `up` connects the project and reattaches its joined networks.
 
-- `serve` and `dial` remain active after the command exits.
-- `unserve` and `hangup` remove the saved configuration.
-- `down` disconnects a project and stops its services and forwards without
-  erasing the Connector identity.
-- `up` connects the project and resumes saved services and forwards.
-- `leave` removes a managed network's attachment intent and binding.
-
-Run `datumctl connect status` whenever you need to see the Connector, services,
-local forwards, and current connectivity state.
+Run `datumctl connect status` whenever you need to see the Connector, its
+networks, and current connectivity state.

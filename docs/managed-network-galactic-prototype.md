@@ -38,6 +38,11 @@ Galactic, a pod, a workload image, a credential, a VPC selector, or an endpoint.
 
 ## Session behavior
 
+This section and the next describe the Rust daemon of earlier releases, which
+asked the credential broker for a descriptor. The Go daemon in
+`connect-daemon` instead signs its own key token and refuses a binding that
+publishes no transport; see its [README](../connect-daemon/README.md).
+
 The dedicated adapter tries HTTP/3 first and permits HTTP/2 only after an H3
 connectivity failure. HTTP 401 remints once, 403 waits for a binding change, 503
 uses bounded backoff, TLS identity failure is terminal, and any prefix or route
@@ -63,10 +68,8 @@ cd connect-controller
 GOCACHE=/private/tmp/connect-managed-go-cache go test ./...
 make deploy-render
 
-cd ../connect-lib
-PATH="$HOME/.rustup/toolchains/1.98.0-aarch64-apple-darwin/bin:$PATH" \
-  CARGO_TARGET_DIR=/private/tmp/connect-managed-cargo-target \
-  cargo test --locked -p datum-connect-daemon galactic_masque --lib
+cd ../connect-daemon
+go test ./...
 ```
 
 See [the example resources](examples/managed-network-galactic.yaml). Placement

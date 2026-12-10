@@ -7,7 +7,7 @@ cloud resources without treating transient runtime state as durable truth.
 ## Design Goals
 
 - Keep private Connector keys and reusable credentials off the project API.
-- Make `up`, `serve`, `dial`, `join`, `leave`, and `down` idempotent.
+- Make `up`, `join`, `leave`, and `down` idempotent.
 - Persist desired state before reporting a mutation as successful.
 - Resume safe durable intent after process or host restart.
 - Fail visibly when authorization, readiness, or local approval is missing.
@@ -37,9 +37,8 @@ sequenceDiagram
 
 Interactive macOS and Linux setup stores a secret-free reference to the current
 `datumctl` session and asks `datumctl auth get-token` when authorization must be
-refreshed. Credential-file mode imports a validated, refreshable credential
-into daemon-owned private storage. Windows system services require file-based
-credentials.
+refreshed. Credential-file mode uses a validated, refreshable credentials file
+and keeps the rotated refresh token in daemon-owned private storage.
 
 The daemon creates a hostname-derived Connector name unless the user selects
 one. Existing Connector names and keys remain stable. A name collision requires
@@ -63,47 +62,36 @@ Provider and controller leader-election Leases are separate and must be kept.
 
 ## Durable State
 
-The daemon keeps one versioned state document containing:
+The daemon keeps one state document, `daemon/connectd.json`, containing:
 
-- per-project desired and observed enrollment state;
-- the Connector name, UID, and public key;
-- authentication provenance and imported credential location;
-- service and dial intent;
-- managed-network attachment intent;
-- delegated daemon tokens and a bounded local audit trail.
+- each project's desired state;
+- the Connector name and UID;
+- the `datumctl` session or credentials file reference;
+- the joined networks and the gateway chosen for each.
 
-Writes use a copy-on-write transaction. The replacement state file is written
-with private permissions, flushed, atomically renamed, and the parent directory
-is synchronized on Unix. Only then does the daemon publish the new in-memory
-state. A process lock prevents two daemons from opening the same repository.
+The state file is written with private permissions and atomically renamed into
+place. A process lock prevents two daemons from opening the same state
+directory. On its first start after an upgrade, the daemon imports the
+earlier Rust daemon's `daemon/state.json` without writing it.
 
 ## Restart Reconciliation
 
-At startup the daemon resets runtime-only fields and periodically reconciles
-projects whose `desired_up` flag is set. A successful project resume recreates:
+At startup the daemon resumes projects whose `desired_up` flag is set: it
+restores cloud authorization and attaches each joined network again.
 
-1. cloud authorization and the local transport endpoint;
-2. saved services whose `desired_active` flag is set;
-3. saved dials whose `desired_active` flag is set;
-4. managed network attachments whose `desired_attached` flag is set.
-
-The reconciler records the stage and last error instead of erasing intent.
-Retryable resume failures are retried with backoff. Commands remain idempotent:
-repeating an equivalent mutation returns the existing object, while a
-conflicting mutation requires the old intent to be removed first.
-
-> [!IMPORTANT]
->
-> Direct-peer and static `--local-ip-config` attachments do not reconnect after
-> restart. Only controller-managed VPC attachments are durable attachment
-> intent, and the helper's exact approval remains authoritative.
+The daemon records the stage and last error instead of erasing intent.
+Failed attachments retry with backoff. Commands remain idempotent: running
+`up` or `join` again changes nothing when the objects exist, while a
+conflicting request, such as a `--gateway` other than the one a binding
+names, changes nothing and says how to resolve it.
 
 ## Shutdown and Removal
 
-`down` clears running project state and closes services, dials, and attachments.
-It does not silently delete the user's saved configuration. A later interactive
-`serve` can ask whether to restore it. `leave` clears one managed attachment's
-intent and removes its `ConnectNetworkBinding`; repeating `leave` is safe.
+`down` stops the project and closes its attachments. It does not delete the
+saved configuration. A later interactive `join` asks before it reconnects the
+project. `leave` clears one managed attachment's intent and keeps its
+`ConnectNetworkBinding`; `leave --remove-binding` deletes it as well.
+Repeating `leave` is safe.
 
 ## Failure Boundaries
 
@@ -113,7 +101,6 @@ intent and removes its `ConnectNetworkBinding`; repeating `leave` is safe.
 | Connector class is invalid | Connector is not Ready; dependent advertisements and bindings do not become usable |
 | State replacement fails | Mutation is not published in memory |
 | Cloud status update conflicts | Client retries using the latest resource version and ownership checks |
-| Relay is not ready within 15 seconds | Enrollment fails before publishing an unusable endpoint |
 | Local networking approval is missing or stale | Attachment remains desired but no interface is created |
 
 ## Related Documentation
