@@ -2,6 +2,7 @@ package daemonservice
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -333,7 +334,11 @@ func TestGoServiceCarriesTheCredentialsPath(t *testing.T) {
 	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
 		t.Skip("the Go daemon's service runs on macOS and Linux")
 	}
-	dir := t.TempDir()
+	// A space is carried as it is.
+	dir := filepath.Join(t.TempDir(), "Connect State")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(dir, "credentials.json")
 	if err := os.WriteFile(path, []byte(`{"type":"connector","refresh_token":"secret-refresh"}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -363,16 +368,15 @@ func TestGoServiceCarriesTheCredentialsPath(t *testing.T) {
 		t.Fatalf("arguments %q", cfg.Arguments)
 	}
 
-	// Linux: the user unit the plugin's template renders.
-	identity := func(s string) string { return s }
-	tmpl := template.Must(template.New("").Funcs(template.FuncMap{"cmd": identity, "cmdEscape": identity}).Parse(systemdUnit(false)))
-	var unit strings.Builder
-	if err := tmpl.Execute(&unit, map[string]any{"Description": cfg.Description, "Path": exe, "Name": serviceName, "Arguments": cfg.Arguments}); err != nil {
-		t.Fatal(err)
+	// Linux: the user unit the plugin's template renders, read the way
+	// systemd reads it.
+	unit := renderSystemdUnit(t, exe, cfg.Arguments)
+	program, err := systemdParsedExecStart(t, unit)
+	if err != nil || !argumentPair(program, "--credentials-file", path) || program[0] != exe {
+		t.Errorf("systemd program %q, %v:\n%s", program, err, unit)
 	}
-	program, err := systemdProgram([]byte(unit.String()))
-	if err != nil || !argumentPair(program, "--credentials-file", path) {
-		t.Errorf("systemd program %q, %v:\n%s", program, err, unit.String())
+	if program, err := systemdProgram([]byte(unit)); err != nil || !argumentPair(program, "--credentials-file", path) {
+		t.Errorf("the plugin reads the unit's program as %q, %v", program, err)
 	}
 	// macOS: the launchd job's ProgramArguments.
 	plist, err := setLaunchdProgram([]byte(launchdPlist), append([]string{exe}, cfg.Arguments...))
@@ -382,7 +386,7 @@ func TestGoServiceCarriesTheCredentialsPath(t *testing.T) {
 	if program, err := launchdProgram(plist); err != nil || !argumentPair(program, "--credentials-file", path) {
 		t.Errorf("launchd program %q, %v", program, err)
 	}
-	for name, definition := range map[string]string{"systemd": unit.String(), "launchd": string(plist), "arguments": strings.Join(cfg.Arguments, " ")} {
+	for name, definition := range map[string]string{"systemd": unit, "launchd": string(plist), "arguments": strings.Join(cfg.Arguments, " ")} {
 		if strings.Contains(definition, "secret") {
 			t.Errorf("the %s definition carries the credential", name)
 		}
@@ -390,4 +394,116 @@ func TestGoServiceCarriesTheCredentialsPath(t *testing.T) {
 	if entries, _ := os.ReadDir(stateDir); len(entries) != 0 {
 		t.Errorf("the Go service copied %d files into its state directory", len(entries))
 	}
+}
+
+// kardianosTemplateFuncs are the functions github.com/kardianos/service
+// v1.2.4 renders a systemd unit with (tf in service_linux.go), copied
+// because they are unexported and built on Linux only.
+var kardianosTemplateFuncs = template.FuncMap{
+	"cmd": func(s string) string {
+		return `"` + strings.Replace(s, `"`, `\"`, -1) + `"`
+	},
+	"cmdEscape": func(s string) string {
+		return strings.Replace(s, " ", `\x20`, -1)
+	},
+}
+
+// renderSystemdUnit renders the plugin's user unit template as the service
+// library does.
+func renderSystemdUnit(t *testing.T, exe string, arguments []string) string {
+	t.Helper()
+	tmpl := template.Must(template.New("").Funcs(kardianosTemplateFuncs).Parse(systemdUnit(false)))
+	var unit strings.Builder
+	if err := tmpl.Execute(&unit, map[string]any{"Description": "Datum Connect", "Path": exe, "Name": serviceName, "Arguments": arguments}); err != nil {
+		t.Fatal(err)
+	}
+	return unit.String()
+}
+
+// systemdParsedExecStart reads a unit's ExecStart line the way systemd does
+// (systemd.service, "Command lines", and systemd.unit, "Specifiers"): words
+// split at unquoted white space, double or single quotes, C escapes inside
+// and outside quotes, % specifiers and $ variables. A specifier or a
+// variable becomes a marker, since systemd replaces it with something else.
+// A unit with more than one ExecStart line, as a line break in an argument
+// makes, is an error.
+func systemdParsedExecStart(t *testing.T, unit string) ([]string, error) {
+	t.Helper()
+	var line string
+	// systemd ends a line at a carriage return as well as a newline.
+	for _, l := range strings.FieldsFunc(unit, func(r rune) bool { return r == '\n' || r == '\r' }) {
+		if rest, ok := strings.CutPrefix(l, "ExecStart="); ok {
+			if line != "" {
+				return nil, errors.New("more than one ExecStart line")
+			}
+			line = rest
+		}
+	}
+	var words []string
+	for i := 0; i < len(line); {
+		if line[i] == ' ' || line[i] == '\t' {
+			i++
+			continue
+		}
+		var quote byte
+		if line[i] == '"' || line[i] == '\'' {
+			quote = line[i]
+			i++
+		}
+		var b strings.Builder
+		closed := quote == 0
+		for i < len(line) {
+			c := line[i]
+			if quote == 0 && (c == ' ' || c == '\t') {
+				break
+			}
+			if quote != 0 && c == quote {
+				closed = true
+				i++
+				break
+			}
+			switch {
+			case c == '\\' && i+1 < len(line):
+				switch e := line[i+1]; e {
+				case 'n':
+					b.WriteByte('\n')
+				case 't':
+					b.WriteByte('\t')
+				case '\\', '"', '\'', ' ':
+					b.WriteByte(e)
+				case 'x':
+					if i+3 >= len(line) {
+						return nil, errors.New("short \\x escape")
+					}
+					var v byte
+					if _, err := fmt.Sscanf(line[i+2:i+4], "%02x", &v); err != nil {
+						return nil, err
+					}
+					b.WriteByte(v)
+					i += 2
+				default:
+					return nil, fmt.Errorf("unknown escape \\%c", e)
+				}
+				i += 2
+			case c == '%' && i+1 < len(line):
+				if line[i+1] == '%' {
+					b.WriteByte('%')
+				} else {
+					b.WriteString("<specifier %" + string(line[i+1]) + ">")
+				}
+				i += 2
+			case c == '$':
+				b.WriteString("<variable>")
+				i++
+			default:
+				b.WriteByte(c)
+				i++
+			}
+		}
+		if !closed {
+			return nil, errors.New("unterminated quote")
+		}
+		words = append(words, b.String())
+	}
+	return words, nil
 }
