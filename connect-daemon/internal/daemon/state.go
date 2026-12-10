@@ -68,6 +68,11 @@ type projectState struct {
 	// Session names the datumctl login the daemon reads the API with. It
 	// is a reference: datumctl keeps the tokens.
 	Session *sessionState `json:"session,omitempty"`
+	// Credentials names the credentials file the daemon reads the API with
+	// instead of a login session. It is a reference: the secret stays in
+	// the file the user supplied. At most one of Session and Credentials is
+	// set.
+	Credentials *credentialsState `json:"credentials,omitempty"`
 	// Networks are the joined networks, sorted.
 	Networks []string `json:"networks"`
 	// Gateways maps a network to the ConnectGateway its binding last named.
@@ -83,6 +88,16 @@ type sessionState struct {
 	APIEndpoint string `json:"api_endpoint"`
 }
 
+// credentialsState is a credentials file reference: the file's absolute
+// path and the Datum API its credential is for.
+type credentialsState struct {
+	Path        string `json:"path"`
+	APIEndpoint string `json:"api_endpoint"`
+}
+
+// configured reports whether the project has a way to read the API.
+func (p *projectState) configured() bool { return p.Session != nil || p.Credentials != nil }
+
 func (p *projectState) clone() *projectState {
 	c := *p
 	c.Networks = slices.Clone(p.Networks)
@@ -90,6 +105,10 @@ func (p *projectState) clone() *projectState {
 	if p.Session != nil {
 		session := *p.Session
 		c.Session = &session
+	}
+	if p.Credentials != nil {
+		credentials := *p.Credentials
+		c.Credentials = &credentials
 	}
 	return &c
 }
@@ -100,6 +119,8 @@ func (p *projectState) clone() *projectState {
 //	DIR/daemon/.lock                           held while the daemon runs
 //	DIR/daemon/connectd.json                   this daemon's state file
 //	DIR/daemon/projects/PROJECT/connector.key  the Connector's device key
+//	DIR/daemon/projects/PROJECT/rotated-token.BINDING.json
+//	                                           a credential's rotated refresh token, one per credential
 //	DIR/daemon/state.json                      the Rust daemon's state, read only
 //	DIR/daemon/rust-import.json                which state.json was imported; see migrate.go
 type store struct {
@@ -128,6 +149,14 @@ func openStore(stateDir string) (*store, error) {
 func (s *store) close() { s.lock.Close() }
 
 func (s *store) statePath() string { return filepath.Join(s.dir, "connectd.json") }
+
+// tokenCopyDir is the directory of the project's rotated refresh tokens,
+// one copy per credential, when it reads the API with a credentials file.
+// The daemon never writes the file itself. The project ID was checked to be
+// one path component.
+func (s *store) tokenCopyDir(project string) string {
+	return filepath.Join(s.dir, "projects", project)
+}
 
 // privateDir creates a directory, with its parents, and makes it 0700.
 func privateDir(dir string) error {

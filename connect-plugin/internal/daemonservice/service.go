@@ -47,7 +47,7 @@ func InstallCommand() *cobra.Command {
 		return install(cmd, *o)
 	}}
 	addScopeFlag(cmd, &o.system)
-	cmd.Flags().StringVar(&o.credentialsFile, "credentials-file", "", "Credential JSON to copy into service-owned state (Rust daemon only; the macOS and Linux daemon uses your datumctl login)")
+	cmd.Flags().StringVar(&o.credentialsFile, "credentials-file", "", "Connector or service-account credential JSON for a headless machine. On macOS and Linux the service refers to this file, which must be owned by you with mode 0600; the Windows service copies it into service-owned state")
 	cmd.Flags().StringVar(&o.localIPConfig, "local-ip-config", "", "Absolute path to CONNECT-IP approvals (system daemon or approved networking helper)")
 	cmd.Flags().Uint16Var(&o.port, "port", 47780, "Loopback HTTP port")
 	cmd.Flags().StringVar(&o.executable, "executable", "", "Path to datum-connectd (defaults to PATH lookup)")
@@ -268,7 +268,8 @@ func install(cmd *cobra.Command, o installOptions) error {
 	}
 	// Refuse what the Go daemon cannot run before asking for privileges,
 	// so the answer does not depend on sudo.
-	if executableKind(executable) == goDaemon {
+	isGo := executableKind(executable) == goDaemon
+	if isGo {
 		if err := validateGoDaemonInstall(o); err != nil {
 			return err
 		}
@@ -291,15 +292,15 @@ func install(cmd *cobra.Command, o installOptions) error {
 		}
 	}
 	stateDir := serviceStateDir(o.system)
-	credentialCopy := ""
-	if o.credentialsFile != "" {
-		credentialCopy = filepath.Join(stateDir, "credentials.json")
+	credentialCopy, serviceCredentials, err := serviceCredentialsFor(o.credentialsFile, isGo, stateDir)
+	if err != nil {
+		return err
 	}
 	serviceLocalIPConfig := ""
 	if localIPConfig != "" {
 		serviceLocalIPConfig = filepath.Join(stateDir, "local-ip.json")
 	}
-	svc, cfg, err := makeService(o.system, executable, o.port, credentialCopy, serviceLocalIPConfig)
+	svc, cfg, err := makeService(o.system, executable, o.port, serviceCredentials, serviceLocalIPConfig)
 	if err != nil {
 		return err
 	}
@@ -316,7 +317,7 @@ func install(cmd *cobra.Command, o installOptions) error {
 	if err := secureServiceState(stateDir); err != nil {
 		return fmt.Errorf("create daemon state directory: %w", err)
 	}
-	if o.credentialsFile != "" {
+	if credentialCopy != "" {
 		if err := copyCredential(o.credentialsFile, credentialCopy); err != nil {
 			return err
 		}
@@ -335,6 +336,23 @@ func install(cmd *cobra.Command, o installOptions) error {
 	}
 	human := fmt.Sprintf("Installed Connect daemon service (%s).\nState and logs: %s\nNext: %s\n", scopeLabel(o.system), stateDir, start)
 	return output.Write(cmd, map[string]any{"service": serviceName, "action": "installed", "system": o.system, "state_dir": stateDir, "local_ip_config": serviceLocalIPConfig}, human)
+}
+
+// serviceCredentialsFor returns where the service reads a credentials
+// file from, and where the install copies it to first, if anywhere. The Go
+// daemon reads the file where the user keeps it, so the service definition
+// carries its path and no secret is copied. The Rust daemon's service reads
+// a copy in its state directory.
+func serviceCredentialsFor(file string, isGo bool, stateDir string) (copyTo, servicePath string, err error) {
+	switch {
+	case file == "":
+		return "", "", nil
+	case isGo:
+		servicePath, err = goCredentialsFile(file)
+		return "", servicePath, err
+	}
+	copyTo = filepath.Join(stateDir, "credentials.json")
+	return copyTo, copyTo, nil
 }
 
 func validateLocalIPConfig(value string, system, hasCredentials bool) (string, error) {

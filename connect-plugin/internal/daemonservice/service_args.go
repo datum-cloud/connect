@@ -42,25 +42,11 @@ func executableKind(path string) daemonKind {
 	return rustDaemon
 }
 
-// errGoCredentialsFile is the refusal of a headless service for the Go
-// daemon, which reads the Datum API only with a datumctl login session.
-var errGoCredentialsFile = errors.New("this Connect daemon reads the Datum API with your datumctl login session; " +
-	"it does not support --credentials-file service credentials. " +
-	"Install the service for your user without --credentials-file, then run `datumctl connect up`")
-
-// errUpgradeCredentialsFile refuses to move a service that authenticates
-// with a credentials file to the Go daemon.
-var errUpgradeCredentialsFile = errors.New("the service authenticates with --credentials-file, which this release's daemon does not support. " +
-	"To move to it, run `datumctl connect daemon uninstall`, then `datumctl connect install` and `datumctl connect up` with your datumctl login. " +
-	"To keep the current daemon, keep the plugin release you have")
-
 // validateGoDaemonInstall refuses the service modes the Go daemon cannot
 // run in, before anything is written. A service in one of them would exit
 // on every start.
 func validateGoDaemonInstall(o installOptions) error {
 	switch {
-	case o.credentialsFile != "":
-		return errGoCredentialsFile
 	case o.system:
 		return errors.New("this Connect daemon runs as your user and refuses to run as root; omit --system. " +
 			"Only the network helper runs as root, and `datumctl connect join` sets it up")
@@ -97,7 +83,7 @@ var (
 		"site-networks":    {value: true},
 		"helper-socket":    {value: true},
 		"debug":            {},
-		"credentials-file": {value: true, refuse: errUpgradeCredentialsFile},
+		"credentials-file": {value: true},
 		"local-ip-config":  {value: true, drop: true},
 		"relay-urls":       {value: true, drop: true},
 		"masque-config":    {value: true, drop: true},

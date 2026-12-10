@@ -18,6 +18,7 @@ func TestRunPicksTheMode(t *testing.T) {
 		"forward to garbage":        {[]string{"serve", "-forward-networks", "192.168.1.0/24;rm"}, exitConfig},
 		"forward to IPv6":           {[]string{"serve", "-forward-networks", "fd00::/64"}, exitConfig},
 		"sites without forwarding":  {[]string{"serve", "-site-networks", "10.0.5.0/24"}, exitConfig},
+		"relative credentials file": {[]string{"serve", "--credentials-file", "credentials.json"}, exitConfig},
 	} {
 		if got := run(test.args); got != test.code {
 			t.Errorf("%s: exit %d, want %d", name, got, test.code)

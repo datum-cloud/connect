@@ -533,6 +533,8 @@ type fakeControl struct {
 	uid       string
 	// ensureErr and refreshErr fail EnsureConnector and RefreshConnector.
 	ensureErr, refreshErr error
+	// onRefresh, when set, runs at the start of RefreshConnector.
+	onRefresh func()
 	// bindErrs fails EnsureBinding per network.
 	bindErrs map[string]error
 	// bindings are the networks with a binding. RemoveBinding deletes one.
@@ -567,6 +569,12 @@ func (c *fakeControl) EnsureConnector(context.Context) (binding.ConnectorIdentit
 }
 
 func (c *fakeControl) RefreshConnector(context.Context) (binding.ConnectorIdentity, error) {
+	c.mu.Lock()
+	hook := c.onRefresh
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.record("refresh-connector " + c.connector)
@@ -639,6 +647,10 @@ type env struct {
 	siteInterval   time.Duration
 	// backoff, when set, replaces the short test backoff.
 	backoff Backoff
+	// defaultCredentials is the daemon's DefaultCredentialsFile, and log,
+	// when set, its logger.
+	defaultCredentials string
+	log                *slog.Logger
 	// configs are the ResolverConfigs the daemon built resolvers from.
 	mu      sync.Mutex
 	configs []ResolverConfig
@@ -675,7 +687,7 @@ func (e *env) start() {
 			e.mu.Lock()
 			e.configs = append(e.configs, cfg)
 			e.mu.Unlock()
-			if cfg.HelperPath == "" {
+			if cfg.HelperPath == "" && cfg.Tokens == nil {
 				return nil, errors.New("binding: the datumctl helper must have an absolute path")
 			}
 			return e.resolver, nil
@@ -693,7 +705,9 @@ func (e *env) start() {
 		UID:       testUID,
 		Backoff:   cmp.Or(e.backoff, Backoff{Initial: 5 * time.Millisecond, Max: 20 * time.Millisecond}),
 		JoinWait:  5 * time.Second,
-		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:    cmp.Or(e.log, slog.New(slog.NewTextHandler(io.Discard, nil))),
+
+		DefaultCredentialsFile: e.defaultCredentials,
 
 		ForwardNetworks: e.forward,
 		SiteNetworks:    e.sites,
