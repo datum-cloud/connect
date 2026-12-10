@@ -1,4 +1,4 @@
-# Staging managed gateway qualification
+# Managed gateway qualification
 
 ## Installed Linux client lifecycle (separate from transport qualification)
 
@@ -40,54 +40,6 @@ production project, shared guest, existing binding, or foreground daemon.
    by its recorded UID. A 403 is a failed run: correlate the daemon's
    `control_plane_request_rejected` or `managed_credential_mint` stage with
    upstream audit records; do not retry using stronger credentials.
-
-## Passive handoff from an existing operator-run scenario
-
-Use this path only if a trusted lab scenario **already captured** the C attempt
-on the original A/B connection, on both protocols. Nothing in this repository
-issues it. Missing upstream pieces for a capture of its own are a
-supported lab fixture recording that actual attempted C stream, a mapping from
-client attempts (including failed CONNECTs) to provider connection/stream IDs,
-and an authoritative per-stream provider response/stop export. A provider log
-from another connection or a broker 403 cannot supply the missing attempt.
-If these are unavailable, stop at **unqualified**; do not reconstruct C from
-the expected result, replay credentials, or run a new probe to fill the gap.
-
-1. **Infra operator** retains the actual `initial-ready.json`, phase action and
-   check times, endpoint identity, resource UIDs and revisions. **Lab/client
-   operator** retains real attempted stream IDs, per-interval packet evidence,
-   the broker's C decision, HTTP results and cancellation starts. Normalize
-   those captures to `lab.json`: `{"runID":"…","report":{…}}`. `report` uses
-   Infra's `tests/managed-endpoints/sessions.jq` fields, including `streams`,
-   `rejectedGrant`, `rejectedOldGrant` and `rejectedNewStream`, **without** any
-   `observation` objects. A C row means a recorded client attempt, not intent.
-   Use provider connection IDs only after verifying the independent client to
-   provider connection mapping. Preserve the mapping and the clock offset/error
-   bounds; if they do not establish event order, do not submit a report.
-2. **Provider operator** exports only matching denial/stop records from that
-   scenario to `provider.json`: `{"runID":"…","events":[…]}`. Each event has
-   `source` (`provider`), `protocol` (`h2`/`h3`), `stage`, `bindingName`,
-   `connectionID`, `streamID` (strings), UTC epoch `atMs`, and `kind`
-   (`connect-response` with numeric `httpStatus`, or `policy-stop` without it).
-   Use a unique shared run identifier covering the two protocol captures. Keep
-   original records, who captured them, exact commands, times and build SHAs
-   alongside the normalized files in private storage; exclude credentials.
-3. **Handoff reviewer** runs the following offline with a trusted Infra checkout,
-   Python 3 and jq. Use a new output path. The assembler joins records exactly
-   once, checks the session evidence against selected fields in the initial
-   snapshot, and writes the report only on success. It does not rerun readiness
-   validation. Run the check within an hour of each transport's first checkpoint;
-   older captures fail the freshness check. Check provenance separately: a matching
-   ID or a passing JSON check is not authentication or proof of live traffic.
-
-   ```sh
-   python3 tests/e2e/managed-gateways/assemble_sessions.py "$INFRA" \
-     /secure/lab.json /secure/provider.json /secure/initial-ready.json /secure/session-report.json
-   "$INFRA/bin/check-managed-endpoint-sessions" /secure/session-report.json /secure/initial-ready.json
-   ```
-
-Offline contract examples (synthetic, temporary, never use as qualification):
-`bash tests/e2e/managed-gateways/test-assemble.sh "$INFRA"`.
 
 ## Trusted endpoint probe
 
@@ -143,7 +95,7 @@ listener resourceVersion changes. This intentionally retries on status churn.
 Provider/Lease replacement, attachment replacement, stale generation, wrong-cell
 identity, certificate rotation, deletion, and draining fences have local
 controller tests; those fake API observations are not fabric qualification.
-For live drain qualification, keep existing sessions active while Infra drains
+For live drain qualification, keep existing sessions active while the operator drains
 an attachment, rotates/disables the endpoint, and captures every instance's
 fresh certificate/stopped acknowledgment. Never exclude a draining or nonserving
 instance solely from status flags. Unknown eligibility remains fail-closed.
@@ -173,7 +125,7 @@ preserve Milo's catch-all. Require BackendTLSPolicy with the broker serving SAN 
 trusted CA, and a narrow ReferenceGrant for cross-namespace routing. Never trust
 forwarded identity headers or enable plaintext backend fallback. Verify an
 unauthenticated POST is Forbidden, unrelated API paths still reach Milo, and
-valid credentials remain no-store. Public route installation belongs to Infra.
+valid credentials remain no-store. Public route installation belongs to the deployment.
 
 ## Joined Linux client: private DNS acceptance
 

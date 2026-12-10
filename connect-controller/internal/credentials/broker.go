@@ -83,7 +83,7 @@ type IssuedTransport struct {
 	ExpectedPrefix string
 }
 
-// Issuer is the provider boundary. A Galactic staging implementation brokers
+// Issuer is the provider boundary. A Galactic implementation brokers
 // the existing masque-authority grant; the Connect controller never reads or
 // writes Galactic grant records directly.
 type Issuer interface {

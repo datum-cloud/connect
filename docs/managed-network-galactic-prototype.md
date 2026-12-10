@@ -29,8 +29,8 @@ Galactic, a pod, a workload image, a credential, a VPC selector, or an endpoint.
   behind an interface. Responses are `no-store`; credentials have redacted
   string/debug representations and are never persisted in CRD status.
 - Galactic's authority remains the owner of connector UUIDs, retained `/96`
-  allocations, VPC selectors, grant revisions, and bearer credentials. A
-  staging issuer must broker the existing administrative workflow rather than
+  allocations, VPC selectors, grant revisions, and bearer credentials. An
+  issuer must broker the existing administrative workflow rather than
   teaching the Connect controller to write Galactic grant records.
 - The daemon consumes the versioned `masque.connect.datum.net/v1` descriptor.
   It requires WebPKI, `/96`, exact route equality, and MTU 1280 before calling
@@ -65,7 +65,7 @@ legacy contract.
 
 ```sh
 cd connect-controller
-GOCACHE=/private/tmp/connect-managed-go-cache go test ./...
+go test ./...
 make deploy-render
 
 cd ../connect-daemon

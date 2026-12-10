@@ -7,12 +7,11 @@
 > removed; the Go daemon in `connect-daemon` replaced it and does not use the
 > credential broker or a shared transport pool.
 
-This branch depends on gateway prototype commit
-`73adbc35d08a3599bcd7075ec9e04e2144f8a750`, not the scaffolding on main.
-Design: Connect PR #73. Staging deployment is now explicitly authorized, with
-Infra as sole cluster configuration writer. Production and merges are not authorized.
+It builds on the managed-network gateway prototype described in
+[managed-network-galactic-prototype.md](../../managed-network-galactic-prototype.md).
+The deployment owns all cluster configuration.
 
-## Revised shared transport contract (2026-11-20)
+## Revised shared transport contract
 
 Agreed with Galactic, Certificates and Infrastructure: gateways and endpoints
 are independent of networks. Customer bindings explicitly name gateway,
@@ -50,9 +49,9 @@ with separately authenticated streams, refresh and cancellation per binding.
 Local overlapping routes remain unsupported. Server fake-backend tests, actual
 Rust client pooling tests, and deployed packet qualification are separate gates.
 
-The controller and Rust client implement this contract. Certificates dependency is
-`04be06e3c22d3e2a18dd14c049d51ae1126c9b9b` (generic Project/writer/suffix
-authorization; no Connect reservation reader). Qualify deployed Milo isolation
+The controller and Rust client implement this contract. It depends on the
+Certificates service's generic Project/writer/suffix authorization (no Connect
+reservation reader). Qualify deployed Milo isolation
 and grant withdrawal, and inventory legacy requests before changing the schema.
 
 ## Lifecycle contracts
@@ -261,7 +260,7 @@ Opt-in component `connect-controller/config/components/managed-endpoints/runtime
 provides only static read-only mounts/volumes, including the projected Karmada
 token. From `config/base/manager`, select
 `../../components/managed-endpoints/runtime`. It does not enable the feature,
-create credentials, change RBAC or add flags; Infra supplies those separately.
+create credentials, change RBAC or add flags; the deployment supplies those separately.
 
 ```text
 --managed-endpoints
@@ -406,7 +405,7 @@ only operator-provisioned named ledgers, never endpoint fences.
 
 ## Validation and release gates
 
-Keep `--endpoint-provisioning=false` until infra qualifies all three cleanup and
+Keep `--endpoint-provisioning=false` until the deployment qualifies all three cleanup and
 delivery gates:
 
 - Wire the controller's `ObserveWithdrawal` to authoritative DNS evidence. It is
@@ -461,30 +460,25 @@ kubectl kustomize config/components/managed-endpoints/crd
 
 Dependencies:
 
-- Certificates: `04be06e3c22d3e2a18dd14c049d51ae1126c9b9b`, draft PR milo-os/certificates#83.
-  Immutable managedWriterUID, exact authenticated Project/writer scope, managed
-  suffix enforcement and fresh namespaced writer-access reviews replace the
-  reservation handshake. DNS01 and protected-domain checks remain mandatory.
-- Infrastructure: draft PR datum-cloud/infra#9647 owns exact dependency pins and
-  readiness qualification against independently configured writer identity.
-  Its November 30 baseline `eac197770f56eb37d4e634a815cb277b593e2cf0` still had
-  obsolete readiness fixtures; use the corrected source qualification, not that
-  baseline or old artifact digests, for this contract.
-- Galactic: `17bdbfc05e0b061eefbd8ba616f5f0f421eeb5f3`, PR datum-cloud/galactic#1465;
-  Go module `v0.10.1-0.20261201165840-17bdbfc05e0b`, without local replacements.
-  This integrated revision preserves MASQUEEndpoint and the grant facade while
-  incorporating public EdgeListener delivery from main `142957cc`. Endpoint
-  synchronization precedes attachment readiness; Applied acknowledgments are
-  gated on running transports and the current provider Lease. Independent
-  disable processing remains active when listener preparation is unavailable.
-  The configured-cell facade removes request-supplied cell and rejects foreign
-  cell mutations. Administrative ledger scoping is unchanged.
-  This revision removes copied registration placement and provider `--cell`,
-  retaining the name-only facade, local provider selection, instance
-  acknowledgments and authority wire contract. Providers require the get-only
-  tenant service/VPC reader role before upgrade. Previous experimental managed
-  records fail closed; drain them with the old version before upgrading rather
-  than reinterpreting them as legacy grants.
+- Certificates: immutable managedWriterUID, exact authenticated Project/writer
+  scope, managed suffix enforcement and fresh namespaced writer-access reviews
+  replace the reservation handshake. DNS01 and protected-domain checks remain
+  mandatory.
+- Deployment: owns exact dependency pins and readiness qualification against
+  independently configured writer identity.
+- Galactic: a revision that preserves MASQUEEndpoint and the grant facade and
+  includes public EdgeListener delivery. Endpoint synchronization precedes
+  attachment readiness; Applied acknowledgments are gated on running
+  transports and the current provider Lease. Independent disable processing
+  remains active when listener preparation is unavailable. The configured-cell
+  facade removes request-supplied cell and rejects foreign cell mutations.
+  Administrative ledger scoping is unchanged. Registration placement and the
+  provider `--cell` flag are gone; the name-only facade, local provider
+  selection, instance acknowledgments and authority wire contract remain.
+  Providers require the get-only tenant service/VPC reader role before
+  upgrade. Previous experimental managed records fail closed; drain them with
+  the old version before upgrading rather than reinterpreting them as legacy
+  grants.
 
 The Galactic dependency requires Go 1.26.4 and Kubernetes Go modules 0.37.2;
 the controller module follows those minimum versions. Controller generation
@@ -492,8 +486,8 @@ remains pinned to 0.21.0 for consistent existing manifests.
 
 Release remains blocked on qualified image/OCI digests, real trusted probe
 service, authenticated credential frontend routing and live ACME/DNS/Karmada/
-Galactic H3/H2/VPC qualification. Infrastructure wrappers are opt-in/suspended.
-Nothing in this branch merges, deploys or claims those live results.
+Galactic H3/H2/VPC qualification. Deployment wrappers are opt-in.
+This document claims none of those live results.
 
 ## Shared-transport validation and migration
 
@@ -527,24 +521,24 @@ Final local Rust validation: daemon library 41 passed/1 ignored; successor clien
 overlap rejection test passed. The ignored tests are existing opt-in cases, not
 same-connection coverage. No live credentials, interfaces or deployments were used.
 
-## Staging enablement in progress
+## Legacy coexistence and the endpoint probe
 
-The Galactic staging candidate adds explicit default-off legacy coexistence on
-the existing named provider. Only the configured legacy authority/SNI uses its
-file certificate and unscoped legacy grants; managed names still require registry
-and fence validation. Unknown/disabled managed names never fall back. Infra must
+Galactic can run explicit, default-off legacy coexistence on the existing named
+provider. Only the configured legacy authority/SNI uses its file certificate and
+unscoped legacy grants; managed names still require registry and fence
+validation. Unknown/disabled managed names never fall back. A deployment must
 preserve the existing legacy mount/authority and qualify both protocols before
-enabling this option. Candidate GitHub CI is not yet claimed successful.
+enabling this option.
 
-Added a read-only mTLS endpoint probe executable to the controller image and
+The controller image includes a read-only mTLS endpoint probe executable, with
 explicit probe client trust flags. It performs real public DNS, fresh H2/H3 TLS,
 exact leaf digest and selected-control-plane replica verification, with before/
-after race checks. Local tests use real TLS/QUIC sockets but are not staging
-evidence. Full controller race/envtest, vet and Linux probe build pass locally.
+after race checks. Local tests use real TLS/QUIC sockets but are not deployment
+evidence.
 
-`tests/e2e/managed-gateways` held the production Rust client packet qualification
-runner, since removed, and still holds the coordination runbook. It has no cluster-write capability and requires
-real credential APIs and IPv6 responders; local checksum tests do not qualify
-staging. Infra remains the sole staging configuration writer. Public frontend,
-Project/DNS allocation, deployed probe/broker routes, artifact provenance and
-observed lifecycle runs remain pending; no staging success is claimed here.
+`tests/e2e/managed-gateways` held the Rust client packet qualification runner,
+since removed, and still holds the coordination runbook. It has no
+cluster-write capability and requires real credential APIs and IPv6
+responders. Public frontend, Project/DNS allocation, deployed probe/broker
+routes, artifact provenance and observed lifecycle runs are deployment
+qualification steps outside this repository.
