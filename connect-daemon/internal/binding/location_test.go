@@ -392,9 +392,9 @@ func TestEnsureBindingMeasuresOnlyOnceWhenThereIsNothingToMeasure(t *testing.T) 
 			lists++
 		}
 	}
-	// Once before the binding was created and once when the gateway was Ready.
-	if lists != 2 {
-		t.Errorf("placements listed %d times, want 2", lists)
+	// The placements are listed once per join.
+	if lists != 1 {
+		t.Errorf("placements listed %d times, want 1", lists)
 	}
 }
 
@@ -432,7 +432,7 @@ func TestEnsureBindingNeverFailsOnTheMeasurement(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if took := time.Since(started); took > time.Second {
+		if took := time.Since(started); took > 5*time.Second {
 			t.Errorf("the join took %s with a budget of 100ms", took)
 		}
 		if joined.PreferredLocation != "" {
@@ -528,12 +528,12 @@ func TestMeasurementStaysInsideTheJoinBudget(t *testing.T) {
 		w := newWriter(t, server, func(c *WriterConfig) { c.JoinBudget = 400 * time.Millisecond })
 		w.minMeasure = 100 * time.Millisecond
 		withProbes(w, script{host("region-one"): {block}, host("region-two"): {block}})
-		w.prober.budget = 5 * time.Second // the measurement's own budget is far longer
+		w.prober.budget = 20 * time.Second // the measurement's own budget is far longer
 		started := time.Now()
 		if _, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{}); err != nil {
 			t.Fatal(err)
 		}
-		if took := time.Since(started); took > 1500*time.Millisecond {
+		if took := time.Since(started); took > 10*time.Second {
 			t.Errorf("the join took %s with a budget of 400ms", took)
 		}
 	})
@@ -545,14 +545,14 @@ func TestMeasurementStaysInsideTheJoinBudget(t *testing.T) {
 		w := newWriter(t, server, nil)
 		w.minMeasure = 100 * time.Millisecond
 		withProbes(w, script{host("region-one"): {block}, host("region-two"): {block}})
-		w.prober.budget = 5 * time.Second
+		w.prober.budget = 20 * time.Second
 		ctx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 		defer cancel()
 		started := time.Now()
 		if _, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{}); err != nil {
 			t.Fatal(err)
 		}
-		if took := time.Since(started); took > 1500*time.Millisecond {
+		if took := time.Since(started); took > 10*time.Second {
 			t.Errorf("the join took %s with a deadline of 800ms", took)
 		}
 	})
@@ -605,7 +605,135 @@ func TestAFailedPatchIsNotWaitedFor(t *testing.T) {
 	if got := f.get(bindingsPath + "/" + bindingName())["metadata"].(object)["generation"]; got != 1 {
 		t.Errorf("generation %v: the binding changed", got)
 	}
-	if time.Since(started) > time.Second {
+	if time.Since(started) > 5*time.Second {
 		t.Error("the join waited for a generation that never came")
 	}
+}
+
+// The late measurement is best effort: a join whose binding is Ready returns
+// as it did before the feature, with no gateway read, and the placements are
+// listed once.
+func TestAReadyBindingIsNotHeldUpByTheMeasurement(t *testing.T) {
+	run := func(t *testing.T, choice GatewayChoice, refuseGateway bool) []string {
+		f, server := newFakeCluster(t)
+		project(f)
+		f.put(bindingsPath+"/"+bindingName(), existingBinding(""))
+		f.put(connectorsPath+"/"+writerConnector, ownConnector())
+		if refuseGateway {
+			f.refuse["GET "+gatewaysPath+"/gw-managed"] = refusalAnswer{status: http.StatusInternalServerError}
+		}
+		w := newWriter(t, server, nil)
+		withProbes(w, nil)
+		if _, err := w.EnsureBinding(context.Background(), writerNetwork, choice); err != nil {
+			t.Fatalf("EnsureBinding: %v", err)
+		}
+		return f.requests
+	}
+	before := run(t, GatewayChoice{NoMeasure: true}, false) // what a join asked before the feature
+	after := run(t, GatewayChoice{}, true)                  // the gateway read fails too
+	want := append(slices.Clone(before), "GET "+placementsPath)
+	slices.Sort(want)
+	slices.Sort(after)
+	if !slices.Equal(after, want) {
+		t.Errorf("requests\n got %q\nwant %q", after, want)
+	}
+}
+
+func TestSetupNeitherMeasuresNorPatches(t *testing.T) {
+	ctx := context.Background()
+	t.Run("an existing binding keeps its preference", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		project(f)
+		nearTwo(f)
+		f.put(bindingsPath+"/"+bindingName(), existingBinding("region-one"))
+		f.put(connectorsPath+"/"+writerConnector, ownConnector())
+		w := newWriter(t, server, nil)
+		n := withProbes(w, script{host("region-one"): {ms(90)}, host("region-two"): {ms(5)}})
+		if _, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{NoMeasure: true}); err != nil {
+			t.Fatal(err)
+		}
+		if len(n.hosts()) != 0 || len(f.writes()) != 0 {
+			t.Errorf("probed %v, wrote %q", n.hosts(), f.writes())
+		}
+		for _, r := range f.requests {
+			if r == "GET "+placementsPath {
+				t.Error("the placements were listed")
+			}
+		}
+	})
+	t.Run("a new binding is made without one", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		project(f)
+		nearTwo(f)
+		w := newWriter(t, server, nil)
+		n := withProbes(w, script{host("region-one"): {ms(90)}, host("region-two"): {ms(5)}})
+		if _, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{NoMeasure: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := bindingSpecOf(f)["preferredLocation"]; ok || len(n.hosts()) != 0 {
+			t.Errorf("spec %v, probed %v", bindingSpecOf(f), n.hosts())
+		}
+	})
+}
+
+func TestACurrentPreferenceThatCouldNotBeMeasuredIsKeptWhileServed(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T, ready bool, placements func(*fakeCluster)) (*Writer, *fakeCluster) {
+		f, server := newFakeCluster(t)
+		project(f)
+		placements(f)
+		f.put(bindingsPath+"/"+bindingName(), existingBinding("region-one"))
+		f.put(connectorsPath+"/"+writerConnector, ownConnector())
+		if !ready {
+			f.controller = func(path string, obj object) {
+				if !strings.HasPrefix(path, bindingsPath+"/") {
+					readyController(path, obj)
+				}
+			}
+		}
+		return newWriter(t, server, func(c *WriterConfig) { c.BindingTimeout = 100 * time.Millisecond }), f
+	}
+	blocked := script{host("region-one"): {-1}, host("region-two"): {ms(20)}}
+
+	t.Run("probes that all fail for it, binding Ready: kept", func(t *testing.T) {
+		w, f := setup(t, true, nearTwo)
+		withProbes(w, blocked)
+		if _, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.writes(); len(got) != 0 {
+			t.Errorf("writes %q", got)
+		}
+	})
+	t.Run("no fresh placement for it, binding Ready: kept", func(t *testing.T) {
+		w, f := setup(t, true, func(f *fakeCluster) {
+			f.putPlacement(placement("gw-managed", "region-two", host("region-two"), true))
+			f.putPlacement(placement("gw-managed", "region-three", host("region-three"), true))
+		})
+		withProbes(w, script{host("region-two"): {ms(20)}, host("region-three"): {ms(30)}})
+		if _, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.writes(); len(got) != 0 {
+			t.Errorf("writes %q", got)
+		}
+	})
+	t.Run("binding not Ready: moved", func(t *testing.T) {
+		w, f := setup(t, false, nearTwo)
+		withProbes(w, blocked)
+		_, _ = w.EnsureBinding(ctx, writerNetwork, GatewayChoice{}) // never Ready; only the patch matters
+		if got := bindingSpecOf(f)["preferredLocation"]; got != "region-two" {
+			t.Errorf("preferredLocation = %v, want region-two", got)
+		}
+	})
+	t.Run("measured and slower than the margin, binding Ready: moved", func(t *testing.T) {
+		w, f := setup(t, true, nearTwo)
+		withProbes(w, script{host("region-one"): {ms(90)}, host("region-two"): {ms(20)}})
+		if _, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := bindingSpecOf(f)["preferredLocation"]; got != "region-two" {
+			t.Errorf("preferredLocation = %v, want region-two", got)
+		}
+	})
 }

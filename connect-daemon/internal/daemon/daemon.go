@@ -960,8 +960,12 @@ func (d *Daemon) connected(id string) (connection, error) {
 // that still serves it, or the project's only managed gateway for it. The
 // gateway the binding names is then saved, so a later join after a leave,
 // a restart or an upgrade uses it without asking again.
-func (d *Daemon) ensureBinding(ctx context.Context, id, network, gateway string, create bool, c connection) error {
-	choice := binding.GatewayChoice{Name: gateway, Explicit: gateway != "", Create: create}
+//
+// measure is whether the call asks for the nearest location of the gateway,
+// which may change the binding. Only a join does: the setup plan changes
+// nothing.
+func (d *Daemon) ensureBinding(ctx context.Context, id, network, gateway string, create, measure bool, c connection) error {
+	choice := binding.GatewayChoice{Name: gateway, Explicit: gateway != "", Create: create, NoMeasure: !measure}
 	if gateway == "" {
 		d.mu.Lock()
 		if saved := d.state.Projects[id]; saved != nil {
@@ -1020,7 +1024,7 @@ func (d *Daemon) Setup(ctx context.Context, id, network, gateway string) (locala
 	if err != nil {
 		return localapi.SetupPlan{}, err
 	}
-	if err := d.ensureBinding(ctx, id, network, gateway, false, c); err != nil {
+	if err := d.ensureBinding(ctx, id, network, gateway, false, false, c); err != nil {
 		return localapi.SetupPlan{}, err
 	}
 	plan, err := c.resolver.Resolve(ctx, network)
@@ -1058,7 +1062,7 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 		// one its binding names: the binding is read, and a different
 		// gateway is the same 409 a join after a plain leave answers.
 		if options.Gateway != "" {
-			if err := d.ensureBinding(ctx, id, network, options.Gateway, options.CreateGateway, c); err != nil {
+			if err := d.ensureBinding(ctx, id, network, options.Gateway, options.CreateGateway, true, c); err != nil {
 				return localapi.Network{}, err
 			}
 		}
@@ -1068,7 +1072,7 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 		return running.status(), nil
 	}
 
-	if err := d.ensureBinding(ctx, id, network, options.Gateway, options.CreateGateway, c); err != nil {
+	if err := d.ensureBinding(ctx, id, network, options.Gateway, options.CreateGateway, true, c); err != nil {
 		return localapi.Network{}, err
 	}
 	plan, err := c.resolver.Resolve(ctx, network)

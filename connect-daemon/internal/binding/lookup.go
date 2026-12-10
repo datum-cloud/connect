@@ -41,6 +41,10 @@ type GatewayChoice struct {
 	// project without a gateway then gets a *GatewaySetupRequiredError. It
 	// has no effect when a managed gateway exists or the binding does.
 	Create bool
+	// NoMeasure makes the call neither measure the gateway's Locations nor
+	// change the binding's preferredLocation. A call that only prepares a
+	// join, as the setup plan does, sets it; the join measures.
+	NoMeasure bool
 }
 
 // GatewayNotFoundError reports that the gateway the user chose is not a

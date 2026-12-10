@@ -486,7 +486,7 @@ func TestJoinRemembersTheGateway(t *testing.T) {
 	if _, err := e.d.Setup(context.Background(), testProject, "net-a", ""); err != nil {
 		t.Fatal(err)
 	}
-	if calls := e.control.calls(); calls[len(calls)-1] != "ensure-binding net-a via gw-east" {
+	if calls := e.control.calls(); calls[len(calls)-1] != "ensure-binding net-a via gw-east nomeasure" {
 		t.Errorf("setup asked %q", calls)
 	}
 
@@ -1323,5 +1323,26 @@ func TestOnlyAGatewayCreate403MentionsTheAdminRole(t *testing.T) {
 	gateway := controlError("p", "net-a", "laptop", &binding.GatewayPermissionError{Err: &binding.APIError{Status: http.StatusForbidden, Resource: "/apis/x/connectgateways"}})
 	if !strings.Contains(gateway.Error(), "grant the Connect admin role") {
 		t.Errorf("gateway 403: %v", gateway)
+	}
+}
+
+// TestOnlyJoinMeasuresTheNearestLocation: the setup plan changes nothing, so
+// its call to make sure of the binding does not ask for a measurement, which
+// may patch the binding; a join does.
+func TestOnlyJoinMeasuresTheNearestLocation(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	e.network(testPlan("net-a", 1))
+	if _, err := e.d.Setup(context.Background(), testProject, "net-a", ""); err != nil {
+		t.Fatal(err)
+	}
+	calls := e.control.calls()
+	if got := calls[len(calls)-1]; got != "ensure-binding net-a nomeasure" {
+		t.Errorf("Setup made the call %q", got)
+	}
+	e.join("net-a")
+	calls = e.control.calls()
+	if got := calls[len(calls)-1]; strings.Contains(got, "nomeasure") {
+		t.Errorf("Join made the call %q", got)
 	}
 }

@@ -489,13 +489,20 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 		return Joined{}, err
 	}
 	created := false
-	// measured is how many ready Locations the one measurement of this join
-	// saw. The gateway of a first join has none when its binding is created,
-	// and the wait below measures again once it is Ready.
-	var measured int
+	// measure is whether this join asks for the nearest Location. The
+	// placements are listed once per join: at the start when the gateway is
+	// Ready, else in the wait below, once it is.
+	measure := !choice.NoMeasure
+	measuredAtStart := false
+	startMeasure := func(currentLocation string) measurement {
+		if !measure || !current(gateway.Metadata, gateway.Status.Conditions, "Ready") {
+			return measurement{}
+		}
+		measuredAtStart = true
+		return w.nearestLocation(ctx, end, gateway.Metadata.Name, currentLocation)
+	}
 	if !found {
-		m := w.nearestLocation(ctx, end, gateway.Metadata.Name, "")
-		measured = m.seen()
+		m := startMeasure("")
 		desired := newBinding{
 			APIVersion: connectAPI,
 			Kind:       bindingKind,
@@ -523,9 +530,8 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 		if err := owned(&b); err != nil {
 			return Joined{}, err
 		}
-		m := w.nearestLocation(ctx, end, gateway.Metadata.Name, b.Spec.PreferredLocation)
-		measured = m.seen()
-		if m.Location != "" && m.Location != b.Spec.PreferredLocation {
+		m := startMeasure(b.Spec.PreferredLocation)
+		if m.Location != "" && m.Location != b.Spec.PreferredLocation && !keepCurrent(&b, m) {
 			if err := w.preferLocationBy(ctx, end, path, &b, m.Location); err != nil {
 				return Joined{}, err
 			}
@@ -539,25 +545,6 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 	connectorWaitLogged, gatewayWaitLogged := false, false
 	gatewayPath := resource("connectgateways", gateway.Metadata.Name)
 	for {
-		// A first join made the binding before any Location of its gateway
-		// was Ready. Once the gateway is, measure once and ask for the
-		// nearest Location, before the binding's Ready is taken as the
-		// answer: the patch changes its generation.
-		if measured == 0 && b.Spec.PreferredLocation == "" {
-			var gw gatewayItem
-			if _, err := w.api.get(ctx, gatewayPath, &gw); err != nil {
-				return Joined{}, err
-			}
-			if current(gw.Metadata, gw.Status.Conditions, "Ready") {
-				m := w.nearestLocation(ctx, deadline, gateway.Metadata.Name, "")
-				measured = max(m.seen(), 1)
-				if m.Location != "" {
-					if err := w.preferLocationBy(ctx, deadline, path, &b, m.Location); err != nil {
-						return Joined{}, err
-					}
-				}
-			}
-		}
 		conditions := b.Status.Conditions
 		if current(b.Metadata, conditions, "Ready") {
 			return Joined{Binding: name, Gateway: gateway.Metadata.Name, Created: created, PreferredLocation: b.Spec.PreferredLocation}, nil
@@ -582,6 +569,18 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 		var gw gatewayItem
 		if _, err := w.api.get(ctx, gatewayPath, &gw); err != nil {
 			return Joined{}, err
+		}
+		// A binding made before any Location of its gateway was Ready: once
+		// the gateway is, measure once and ask for the nearest Location. Only
+		// a join that is waiting does this, with the gateway read the wait
+		// made anyway, and the binding being Ready was checked first.
+		if measure && !measuredAtStart && b.Spec.PreferredLocation == "" && current(gw.Metadata, gw.Status.Conditions, "Ready") {
+			measuredAtStart = true
+			if m := w.nearestLocation(ctx, deadline, gateway.Metadata.Name, ""); m.Location != "" {
+				if err := w.preferLocationBy(ctx, deadline, path, &b, m.Location); err != nil {
+					return Joined{}, err
+				}
+			}
 		}
 		if stalled := gatewayStalled(gw); stalled != "" {
 			return Joined{}, &UnavailableError{Err: ready(name, b.Metadata.Generation, conditions), Message: fmt.Sprintf(

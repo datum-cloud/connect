@@ -540,6 +540,20 @@ than 5 seconds are left, and the measurement and the patch are cut off at its
 end. A patch that fails leaves the binding at the generation it had, and the
 wait is for that generation.
 
+A join replaces a `preferredLocation` set by hand: it is changed whenever the
+measurement names another Location, except when the binding's current
+Location could not be measured at all this time (its probes all failed, or it
+has no ready placement) and the binding is `Ready` and so served. A blocked
+probe does not rebuild a working tunnel. A preference that was measured and
+lost by more than the margin, or one on a binding that is not `Ready`, is
+replaced. There is no way yet to pin a Location.
+
+At most 16 Locations are probed, the first by name, with the current
+preference always among them when it is a candidate. The placements are
+listed once per join. Only the join measures: the setup plan, which `datumctl
+connect join` asks for just before the join itself, makes sure of the binding
+but neither measures nor patches it.
+
 This is done when a device joins. Nothing measures in the background: a device
 that moves is served from the Location it was given until it joins again. The
 join does nothing new on the tunnel.

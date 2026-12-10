@@ -98,6 +98,22 @@ func (w *Writer) nearestLocation(ctx context.Context, by time.Time, gateway, cur
 	return m
 }
 
+// keepCurrent reports whether the binding keeps the preference it has
+// although m names another Location. It does when the measurement could not
+// time the current preference at all, such as when its probes were blocked,
+// and the binding is Ready and so served: moving would rebuild a working
+// tunnel on a guess. A preference that was measured and lost by more than the
+// margin, or one on a binding that is not Ready, is replaced.
+func keepCurrent(b *bindingObject, m measurement) bool {
+	if b.Spec.PreferredLocation == "" {
+		return false
+	}
+	if _, measured := m.Times[b.Spec.PreferredLocation]; measured {
+		return false
+	}
+	return current(b.Metadata, b.Status.Conditions, "Ready")
+}
+
 // preferLocationBy is preferLocation held to the join's budget. A patch cut
 // off by it leaves the binding as it is, like any other refusal; only the end
 // of the caller's own context fails the join.

@@ -603,6 +603,9 @@ func (c *fakeControl) EnsureBinding(_ context.Context, network string, choice bi
 	if choice.Create {
 		call += " create"
 	}
+	if choice.NoMeasure {
+		call += " nomeasure"
+	}
 	c.record(call)
 	if err := c.bindErrs[network]; err != nil {
 		return binding.Joined{}, err

@@ -82,6 +82,10 @@ joins, not while it stays connected; run `datumctl connect join NETWORK` again
 after you move. A location is kept when it is nearly as fast as the best one,
 so small changes in timing do not move you.
 
+A join replaces a location that someone set by hand on the binding, unless
+the daemon cannot measure that location and the binding is working. There is
+no way yet to pin a location.
+
 The platform does not always move you at once. It can wait up to a minute for
 the location you asked for to be ready to serve you before it falls back to
 another ready location, and join waits for the network to be ready in the
