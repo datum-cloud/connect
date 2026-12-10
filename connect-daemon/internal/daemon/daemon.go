@@ -237,6 +237,10 @@ type project struct {
 	attachments map[string]*attachment
 	lastError   string
 	lastStage   string
+	// tokenURIUnsaved is why the token endpoint tokens fixed could not be
+	// saved, while it is still unsaved; tokens tries again. Empty when
+	// there is nothing to save.
+	tokenURIUnsaved string
 }
 
 var _ localapi.Backend = (*Daemon)(nil)
@@ -421,20 +425,29 @@ func (d *Daemon) projectConfig(id, connector string, key ed25519.PrivateKey, ses
 // endpoint was fixed. It changes nothing when the project reads the API
 // another way now, or its reference already names a token endpoint: only
 // up replaces one. Its error is a save that failed, which the source tries
-// again. d.mu is not held.
+// again; until one works the project's status carries a notice. d.mu is
+// not held.
 func (d *Daemon) pinTokenURI(id string, creds credentialsState, tokenURI string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	unsaved := func(reason string) {
+		if p := d.projects[id]; p != nil {
+			p.tokenURIUnsaved = reason
+		}
+	}
 	saved := d.saved(id)
 	if saved == nil || saved.Credentials == nil || saved.Credentials.TokenURI != "" ||
 		saved.Credentials.Path != creds.Path || saved.Credentials.APIEndpoint != creds.APIEndpoint {
+		unsaved("")
 		return nil
 	}
 	saved.Credentials.TokenURI = tokenURI
 	if err := d.commit(id, saved); err != nil {
 		d.log.Warn("could not save the token endpoint of the credentials file; trying again", "project", id, "err", err)
+		unsaved(err.Error())
 		return err
 	}
+	unsaved("")
 	d.log.Info("saved the token endpoint of the credentials file", "project", id)
 	return nil
 }
@@ -596,7 +609,7 @@ func (d *Daemon) resume(id string) error {
 	defer d.mu.Unlock()
 	p := d.project(id)
 	p.key, p.resolver, p.control, p.tokens = key, resolver, control, tokens
-	p.lastError, p.lastStage = "", ""
+	p.lastError, p.lastStage, p.tokenURIUnsaved = "", "", ""
 	for _, network := range saved.Networks {
 		if p.attachments[network] == nil {
 			p.attachments[network] = d.startAttachment(id, network, p, nil)
@@ -798,6 +811,7 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 	p.key = key
 	if !unchanged {
 		p.resolver, p.control, p.tokens = resolver, control, tokens
+		p.tokenURIUnsaved = ""
 	}
 	p.lastError, p.lastStage = "", ""
 	// An up is how the user takes the device over after a failed import:
@@ -1301,6 +1315,11 @@ func (d *Daemon) Status(_ context.Context, id string) (localapi.ProjectStatus, e
 		if err := p.tokens.Err(); err != nil {
 			status.LastError, status.LastErrorStage = err.Error(), "credentials"
 		}
+	}
+	if p.tokenURIUnsaved != "" {
+		status.Notices = append(status.Notices, fmt.Sprintf(
+			"The token endpoint of the credentials file was not saved: %s. The daemon tries again every minute. Until it is saved, a daemon restart accepts whatever token endpoint the file names then.",
+			strings.TrimSuffix(p.tokenURIUnsaved, ".")))
 	}
 	if saved.Connector != "" && p.key != nil {
 		status.Connector = &localapi.Connector{

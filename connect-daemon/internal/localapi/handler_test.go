@@ -165,6 +165,15 @@ func TestStatusReportsAFailedRustImport(t *testing.T) {
 		`{"networking":{"state":"not_required"},"transport":null,"project":"p1","desired_up":false,"running":false,"enrolled":false,"credential_configured":false,"authentication":null,"connector":null,"services":[],"dials":[],"networks":[],"last_error":null,"last_error_stage":null,"rust_import_error":"the Rust daemon's state.json is not valid JSON of the expected shape"}`)
 }
 
+// A notice is sent as "notices", and left out when there is none, as the
+// Rust daemon has no such field.
+func TestStatusCarriesNotices(t *testing.T) {
+	backend := &fakeBackend{status: ProjectStatus{Notices: []string{"the token endpoint was not saved"}}}
+	recorder := do(newTestHandler(t, backend), request{method: "GET", target: "/v1/status?project=p1", token: testToken})
+	expect(t, recorder, http.StatusOK,
+		`{"networking":{"state":"not_required"},"transport":null,"project":"p1","desired_up":false,"running":false,"enrolled":false,"credential_configured":false,"authentication":null,"connector":null,"services":[],"dials":[],"networks":[],"last_error":null,"last_error_stage":null,"notices":["the token endpoint was not saved"]}`)
+}
+
 func connectedNetwork() Network {
 	return Network{
 		Network: "staging-vpc", Project: "p1", BindingName: "laptop-staging-vpc",

@@ -201,6 +201,10 @@ type ProjectStatus struct {
 	// daemon held may be missing. It concerns the whole daemon, not only
 	// this project. Empty is left out.
 	RustImportFailure string
+	// Notices say what the daemon could not do although the project
+	// works, such as saving the credentials file's token endpoint, and
+	// that it keeps trying. Empty is left out.
+	Notices []string
 }
 
 // Authentication is the provenance of the daemon's credentials.

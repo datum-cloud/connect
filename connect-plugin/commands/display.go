@@ -130,6 +130,9 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 			LastError       string `json:"last_error"`
 			LastErrorStage  string `json:"last_error_stage"`
 			RustImportError string `json:"rust_import_error"`
+			// Notices are the Go daemon's: what it could not do although
+			// the project works.
+			Notices []string `json:"notices"`
 		}
 		if err := json.Unmarshal(data, &value); err != nil {
 			return err
@@ -150,6 +153,9 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 		if value.RustImportError != "" {
 			fmt.Fprintf(&out, "The earlier daemon's state was NOT imported: %s.\n", value.RustImportError)
 			fmt.Fprintf(&out, "  Projects and networks it held are not restored. Run datumctl connect up --project %q and join them again; a successful up clears this notice.\n", value.Project)
+		}
+		for _, notice := range value.Notices {
+			fmt.Fprintf(&out, "Notice: %s\n", notice)
 		}
 		if value.Authentication != nil {
 			switch value.Authentication.Kind {
