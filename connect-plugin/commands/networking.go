@@ -305,6 +305,23 @@ func scriptedSetupError(cmd *cobra.Command, opts *options, client *connectapi.Cl
 	return fmt.Errorf("networking for %s needs administrator approval on this device, and this join may not prompt, so nothing was changed.\nReview what it approves, then run as an administrator and retry the join:\n\n%s", network, command)
 }
 
+// helperReplaceAdvice is how the network helper's approve tells its own
+// user to replace an approval that differs: with its -replace flag.
+const helperReplaceAdvice = "approve again with -replace"
+
+// pluginReplaceAdvice rewrites the helper's advice to pass -replace into
+// the join a plugin user runs. The helper answers that way when the daemon
+// could not ask it what it holds, as before it is installed or while an
+// older one runs, so the plan did not ask for the replacement.
+func pluginReplaceAdvice(err error, network string) error {
+	message := err.Error()
+	if !strings.Contains(message, helperReplaceAdvice) {
+		return err
+	}
+	return errors.New(strings.Replace(message, helperReplaceAdvice,
+		"rerun `datumctl connect join "+shellArg(network)+" --replace-helper-approval`", 1))
+}
+
 // setupPath is the daemon's setup plan endpoint for network, asking for a
 // binding through gateway when one is chosen.
 func setupPath(network, gateway string) string {
@@ -619,7 +636,7 @@ func newJoin(opts *options) *cobra.Command {
 			attempts := 30
 			if plan.goDaemon() {
 				if err := ensureGoNetworking(cmd, cmd.Root().Version, executable, plan.HelperConfig.AllowedUID, plan.HelperApproval, upgradeRequested, replaceRequested); err != nil {
-					return err
+					return pluginReplaceAdvice(err, args[0])
 				}
 				// systemd starts the helper after sudo returns.
 				attempts = 100
