@@ -392,7 +392,7 @@ func (d *Daemon) projectConfig(id, connector string, key ed25519.PrivateKey, ses
 	}
 	if creds != nil {
 		tokens, err := binding.NewFileTokenSource(binding.FileTokenConfig{
-			Path: creds.Path, TokenCopyPath: d.store.tokenCopyPath(id), Project: id,
+			Path: creds.Path, TokenCopyDir: d.store.tokenCopyDir(id), Project: id,
 			APIEndpoint: creds.APIEndpoint, Logger: cfg.Logger,
 		})
 		if err != nil {
@@ -740,12 +740,19 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 		// A new identity or login: nothing running may keep the old one.
 		d.stopProject(id)
 	}
-	if saved.Credentials != nil && creds == nil {
-		// The project reads the API with a login session now: the old
-		// file's rotated refresh token is of no use. Another file's source
-		// removes a copy that is not its own when it reads the file.
-		if err := binding.RemoveTokenCopy(d.store.tokenCopyPath(id)); err != nil {
-			d.log.Warn("could not remove the rotated refresh token copy", "project", id, "err", err)
+	// Only now, with the new authentication saved and the old source
+	// stopped, are the other credentials' rotated tokens of no use: an up
+	// that failed before this point leaves them, so the saved credential
+	// still has its copy after a restart.
+	switch {
+	case creds == nil && saved.Credentials != nil:
+		// The project reads the API with a login session now.
+		if err := binding.RemoveTokenCopies(d.store.tokenCopyDir(id)); err != nil {
+			d.log.Warn("could not remove the rotated refresh token copies", "project", id, "err", err)
+		}
+	case tokens != nil:
+		if err := tokens.RemoveOtherCopies(); err != nil {
+			d.log.Warn("could not remove the rotated refresh tokens of other credentials", "project", id, "err", err)
 		}
 	}
 	d.mu.Lock()

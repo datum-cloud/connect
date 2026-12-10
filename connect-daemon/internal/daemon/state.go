@@ -119,8 +119,8 @@ func (p *projectState) clone() *projectState {
 //	DIR/daemon/.lock                           held while the daemon runs
 //	DIR/daemon/connectd.json                   this daemon's state file
 //	DIR/daemon/projects/PROJECT/connector.key  the Connector's device key
-//	DIR/daemon/projects/PROJECT/rotated-token.json
-//	                                           a credentials file's rotated refresh token
+//	DIR/daemon/projects/PROJECT/rotated-token.BINDING.json
+//	                                           a credential's rotated refresh token, one per credential
 //	DIR/daemon/state.json                      the Rust daemon's state, read only
 //	DIR/daemon/rust-import.json                which state.json was imported; see migrate.go
 type store struct {
@@ -150,11 +150,12 @@ func (s *store) close() { s.lock.Close() }
 
 func (s *store) statePath() string { return filepath.Join(s.dir, "connectd.json") }
 
-// tokenCopyPath is where the project's rotated refresh token is kept when it
-// reads the API with a credentials file. The daemon never writes the file
-// itself. The project ID was checked to be one path component.
-func (s *store) tokenCopyPath(project string) string {
-	return filepath.Join(s.dir, "projects", project, "rotated-token.json")
+// tokenCopyDir is the directory of the project's rotated refresh tokens,
+// one copy per credential, when it reads the API with a credentials file.
+// The daemon never writes the file itself. The project ID was checked to be
+// one path component.
+func (s *store) tokenCopyDir(project string) string {
+	return filepath.Join(s.dir, "projects", project)
 }
 
 // privateDir creates a directory, with its parents, and makes it 0700.

@@ -533,6 +533,8 @@ type fakeControl struct {
 	uid       string
 	// ensureErr and refreshErr fail EnsureConnector and RefreshConnector.
 	ensureErr, refreshErr error
+	// onRefresh, when set, runs at the start of RefreshConnector.
+	onRefresh func()
 	// bindErrs fails EnsureBinding per network.
 	bindErrs map[string]error
 	// bindings are the networks with a binding. RemoveBinding deletes one.
@@ -567,6 +569,12 @@ func (c *fakeControl) EnsureConnector(context.Context) (binding.ConnectorIdentit
 }
 
 func (c *fakeControl) RefreshConnector(context.Context) (binding.ConnectorIdentity, error) {
+	c.mu.Lock()
+	hook := c.onRefresh
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.record("refresh-connector " + c.connector)

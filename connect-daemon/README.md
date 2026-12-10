@@ -332,15 +332,21 @@ seconds before it expires; while the endpoint fails, it keeps using a token
 that has not expired. The daemon never writes your file. When the token
 endpoint rotates a `connector`'s refresh token, the daemon saves the new
 one in its own state directory, as
-`daemon/projects/<project>/rotated-token.json`, mode 0600 in a 0700
-directory. The copy also holds a SHA-256 of your file's refresh token,
-client ID and token endpoint, and the daemon uses it only while your file
-holds that credential. Replace the file with another credential and the
-daemon removes the copy and uses your file. If the token endpoint refuses
-the copy's token, the daemon tries your file's token once before it
-reports the refusal, so a file you issued again works. A rotated token
-that cannot be saved stays in memory, is saved again a minute later, and
-is reported in `status` until then. `up --auth oidc` removes the copy.
+`daemon/projects/<project>/rotated-token.<binding>.json`, mode 0600 in a
+0700 directory. The binding is a SHA-256 of your file's refresh token,
+client ID and token endpoint, so each credential has its own copy, and the
+daemon uses a copy only while your file holds that credential. An `up`
+with another file removes the old file's copy once it succeeds, and
+`up --auth oidc` removes them all. The daemon gives up a rotated token
+only when the token endpoint answers `invalid_grant`: then it removes the
+copy and tries your file's token once, so a file you issued again works.
+Any other refusal keeps the copy. A rotated token that cannot be saved
+stays in memory, is saved again a minute later, and is reported in
+`status` until then.
+
+After a rotation, your file holds a token the endpoint no longer takes, so
+the Rust daemon of an earlier release can no longer use it. To go back to
+that release, issue the credentials file again.
 Logs and errors carry no secret, token or endpoint answer. A failed exchange is in
 `status` as `last_error` with `last_error_stage: credentials`.
 
