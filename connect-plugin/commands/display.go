@@ -478,8 +478,10 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 		fmt.Fprintf(&out, "Leave: datumctl connect leave %s%s\n", shellArg(network.Network), displayProjectFlag(cmd))
 	case "leave":
 		var value struct {
-			Network string `json:"network"`
-			Left    bool   `json:"left"`
+			Network           string `json:"network"`
+			Left              bool   `json:"left"`
+			BindingRemoved    bool   `json:"control_plane_binding_removed"`
+			BindingNotRemoved string `json:"control_plane_binding_not_removed_reason"`
 		}
 		if err := json.Unmarshal(data, &value); err != nil {
 			return err
@@ -488,6 +490,12 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 			return fmt.Errorf("daemon did not confirm network removal")
 		}
 		fmt.Fprintf(&out, "Left %s; local attachment removed.\n", value.Network)
+		switch {
+		case value.BindingRemoved:
+			out.WriteString("ConnectNetworkBinding removed.\n")
+		case value.BindingNotRemoved != "":
+			out.WriteString("ConnectNetworkBinding NOT removed.\n")
+		}
 	case "ping":
 		var value struct {
 			Address string `json:"address"`

@@ -668,22 +668,32 @@ func TestLeaveDeletesTheBindingWhenAsked(t *testing.T) {
 		t.Errorf("Leave of another Connector's binding: %v", err)
 	}
 	e.control.removeErr = nil
-	if result, err := e.d.Leave(ctx, testProject, "net-a", remove); err != nil || !result.BindingRemoved || result.IntentCleared {
+	if result, err := e.d.Leave(ctx, testProject, "net-a", remove); err != nil || !result.BindingRemoved || result.IntentCleared || result.BindingNotRemoved != "" {
 		t.Errorf("Leave after the conflict cleared: %+v, %v", result, err)
 	}
 
-	// While the project is down nothing is deleted, as in the Rust daemon.
+	// While the project is down nothing is deleted, as in the Rust daemon,
+	// but the local leave goes ahead and the result says the binding stayed
+	// and why.
 	e.network(testPlan("net-b", 2))
 	e.join("net-b")
 	if _, err := e.d.Down(ctx, testProject); err != nil {
 		t.Fatal(err)
 	}
 	before := len(e.control.calls())
-	if result, err := e.d.Leave(ctx, testProject, "net-b", remove); err != nil || result.BindingRemoved || !result.IntentCleared {
+	result, err := e.d.Leave(ctx, testProject, "net-b", remove)
+	if err != nil || result.BindingRemoved || !result.IntentCleared || !strings.Contains(result.BindingNotRemoved, "not connected") {
 		t.Errorf("Leave while down: %+v, %v", result, err)
 	}
 	if calls := e.control.calls(); len(calls) != before {
 		t.Errorf("Leave while down called the control plane: %q", calls[before:])
+	}
+	if !e.control.bindings["net-b"] {
+		t.Error("the binding of a leave while down is gone")
+	}
+	// A plain leave keeps the binding by choice: nothing to report.
+	if result, err := e.d.Leave(ctx, testProject, "net-b", localapi.LeaveOptions{}); err != nil || result.BindingNotRemoved != "" {
+		t.Errorf("plain Leave while down: %+v, %v", result, err)
 	}
 }
 

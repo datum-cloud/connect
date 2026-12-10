@@ -301,6 +301,58 @@ func TestLeaveRemovesTheBindingOnlyWhenAsked(t *testing.T) {
 	}
 }
 
+// A leave --remove-binding that the daemon could not carry out for the
+// binding says so, with the reason, in every output format, and exits
+// non-zero. A removal that happened, and a plain leave, succeed.
+func TestLeaveSaysWhenTheBindingWasNotRemoved(t *testing.T) {
+	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
+	const reason = "the project is not connected, so its control plane could not be reached"
+	body := `{"control_plane_binding_not_removed_reason":"` + reason + `","control_plane_binding_removed":false,"left":true,"network":"vpc"}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method != http.MethodDelete:
+			io.WriteString(w, `{"status":"ok"}`)
+		case r.URL.Path == "/v1/networks/removed":
+			io.WriteString(w, `{"control_plane_binding_removed":true,"left":true,"network":"removed"}`)
+		case r.URL.Query().Get("remove_binding") == "true":
+			io.WriteString(w, body)
+		default:
+			io.WriteString(w, `{"control_plane_binding_removed":false,"left":true,"network":"vpc"}`)
+		}
+	}))
+	defer server.Close()
+	run := func(output string, args ...string) (string, error) {
+		var stdout strings.Builder
+		cmd := newLeave(&options{baseURL: server.URL, timeout: time.Second})
+		cmd.Flags().String("project", "demo", "")
+		cmd.Flags().String("output", output, "")
+		cmd.SetOut(&stdout)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return stdout.String(), err
+	}
+	for _, output := range []string{"table", "json", "yaml"} {
+		t.Run(output, func(t *testing.T) {
+			stdout, err := run(output, "vpc", "--remove-binding")
+			if err == nil || !strings.Contains(err.Error(), "NOT removed") || !strings.Contains(err.Error(), reason) {
+				t.Errorf("leave --remove-binding that kept the binding: %v", err)
+			}
+			want := map[string]string{"table": "ConnectNetworkBinding NOT removed", "json": `"control_plane_binding_not_removed_reason":"` + reason, "yaml": "control_plane_binding_not_removed_reason: " + reason}[output]
+			if !strings.Contains(stdout, want) || !strings.Contains(stdout, "vpc") {
+				t.Errorf("output does not say the binding stayed:\n%s", stdout)
+			}
+		})
+	}
+	if stdout, err := run("table", "removed", "--remove-binding"); err != nil || !strings.Contains(stdout, "ConnectNetworkBinding removed") {
+		t.Errorf("leave that removed the binding: %v\n%s", err, stdout)
+	}
+	if stdout, err := run("table", "vpc"); err != nil || strings.Contains(stdout, "Binding") {
+		t.Errorf("plain leave: %v\n%s", err, stdout)
+	}
+}
+
 // TestGoDaemonRejoinOfABlockedNetworkRunsTheSetup: the daemon answers a join
 // of a network that is joined already but waits for the helper with
 // network_setup_required, and the plan's action says what the helper

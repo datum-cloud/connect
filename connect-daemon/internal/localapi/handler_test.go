@@ -512,6 +512,10 @@ func TestLeave(t *testing.T) {
 	if len(backend.calls) != 1 || backend.calls[0] != "leave p1 staging-vpc remove-binding" {
 		t.Errorf("leave with remove_binding: calls = %v", backend.calls)
 	}
+	// A leave that kept the binding it was asked to remove says why.
+	backend = &fakeBackend{left: LeaveResult{BindingNotRemoved: "the project is not connected", IntentCleared: true}}
+	expect(t, do(newTestHandler(t, backend), request{method: "DELETE", target: "/v1/networks/staging-vpc?project=p1&remove_binding=true", token: testToken}),
+		http.StatusOK, `{"control_plane_binding_not_removed_reason":"the project is not connected","control_plane_binding_removed":false,"left":true,"network":"staging-vpc","persistent_intent_cleared":true}`)
 	backend = &fakeBackend{}
 	if recorder := do(newTestHandler(t, backend), request{method: "DELETE", target: "/v1/networks/staging-vpc?project=p1&remove_binding=yes", token: testToken}); recorder.Code != http.StatusBadRequest || len(backend.calls) != 0 {
 		t.Errorf("remove_binding=yes: %d, calls %v", recorder.Code, backend.calls)

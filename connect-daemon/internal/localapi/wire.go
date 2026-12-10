@@ -119,10 +119,13 @@ type wireHelperConfig struct {
 }
 
 type wireLeave struct {
-	ControlPlaneBindingRemoved bool   `json:"control_plane_binding_removed"`
-	Left                       bool   `json:"left"`
-	Network                    string `json:"network"`
-	PersistentIntentCleared    bool   `json:"persistent_intent_cleared,omitempty"`
+	// ControlPlaneBindingNotRemovedReason is LeaveResult.BindingNotRemoved.
+	// The Rust daemon has no such field, so it is left out when empty.
+	ControlPlaneBindingNotRemovedReason string `json:"control_plane_binding_not_removed_reason,omitempty"`
+	ControlPlaneBindingRemoved          bool   `json:"control_plane_binding_removed"`
+	Left                                bool   `json:"left"`
+	Network                             string `json:"network"`
+	PersistentIntentCleared             bool   `json:"persistent_intent_cleared,omitempty"`
 }
 
 func optional(value string) *string {

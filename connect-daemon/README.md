@@ -332,7 +332,11 @@ also deletes it, while the project is up, with its `uid` and
 `resourceVersion` as preconditions, so a binding replaced or changed in the
 meantime is left alone and the leave says to run it again. It never deletes
 another Connector's binding. `control_plane_binding_removed` says whether a
-binding was deleted. While the project is down nothing is deleted.
+binding was deleted. While the project is down the network still leaves the
+host, but the binding is not deleted: the response's
+`control_plane_binding_not_removed_reason` says so and why, and `datumctl
+connect leave --remove-binding` prints it and exits non-zero. Run `up`, then
+the same leave again, to delete it.
 
 Unlike the Rust daemon, `join` never creates a gateway. When the project has
 no managed gateway the Rust daemon creates a `legacy-v1` one in the nearest

@@ -441,10 +441,11 @@ func (h *handler) leave(w http.ResponseWriter, r *http.Request, segment string) 
 		return
 	}
 	writeJSON(w, http.StatusOK, wireLeave{
-		ControlPlaneBindingRemoved: result.BindingRemoved,
-		Left:                       true,
-		Network:                    name,
-		PersistentIntentCleared:    result.IntentCleared,
+		ControlPlaneBindingNotRemovedReason: result.BindingNotRemoved,
+		ControlPlaneBindingRemoved:          result.BindingRemoved,
+		Left:                                true,
+		Network:                             name,
+		PersistentIntentCleared:             result.IntentCleared,
 	})
 }
 

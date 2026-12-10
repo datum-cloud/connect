@@ -410,6 +410,10 @@ type ManagedPolicy struct {
 type LeaveResult struct {
 	// BindingRemoved is whether the ConnectNetworkBinding was deleted.
 	BindingRemoved bool
+	// BindingNotRemoved says why the binding was kept although the leave
+	// asked to remove it. It is empty when the binding was removed, when
+	// there was none, and when removal was not asked for.
+	BindingNotRemoved string
 	// IntentCleared is whether the daemon held a saved intent to attach.
 	// False leaves the field out.
 	IntentCleared bool

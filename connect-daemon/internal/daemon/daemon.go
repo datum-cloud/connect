@@ -1023,14 +1023,24 @@ func (d *Daemon) Leave(ctx context.Context, id, network string, options localapi
 	if a != nil {
 		a.stop()
 	}
-	removed := false
-	if control != nil && options.RemoveBinding {
-		if removed, err = control.RemoveBinding(ctx, network); err != nil {
+	result := localapi.LeaveResult{IntentCleared: had}
+	if options.RemoveBinding {
+		if control == nil {
+			// The local leave stands; only the delete waits for a
+			// connected project, and the caller is told so.
+			result.BindingNotRemoved = bindingNotRemovedDown
+			d.log.Warn("leave kept the binding: the project is not connected", "project", id, "network", network)
+		} else if result.BindingRemoved, err = control.RemoveBinding(ctx, network); err != nil {
 			return localapi.LeaveResult{}, controlError(id, network, connector, err)
 		}
 	}
-	return localapi.LeaveResult{BindingRemoved: removed, IntentCleared: had}, nil
+	return result, nil
 }
+
+// bindingNotRemovedDown is why a leave asked to remove the binding kept it
+// while the project is not connected.
+const bindingNotRemovedDown = "the project is not connected, so its control plane could not be reached; " +
+	"run `datumctl connect up`, then leave again with --remove-binding"
 
 // Status reports a project: whether it is connected, how it authenticates,
 // its Connector, and each joined network's state.

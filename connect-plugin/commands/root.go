@@ -384,7 +384,7 @@ func newHangup(opts *options) *cobra.Command {
 
 func newLeave(opts *options) *cobra.Command {
 	var removeBinding bool
-	cmd := &cobra.Command{Use: "leave NETWORK", Short: "Leave a project VPC network", Long: "Leave detaches this device from NETWORK: the daemon closes the tunnel, removes the local interface, its routes and its private DNS, and forgets that the network should reconnect. It deletes nothing in the project: the ConnectNetworkBinding stays, and joining again reuses it. Use --remove-binding to delete this device's ConnectNetworkBinding for the network as well; the daemon deletes it only if it has not changed since it was read, and never another Connector's. Use serve and dial for individual TCP or UDP services.", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: "leave NETWORK", Short: "Leave a project VPC network", Long: "Leave detaches this device from NETWORK: the daemon closes the tunnel, removes the local interface, its routes and its private DNS, and forgets that the network should reconnect. It deletes nothing in the project: the ConnectNetworkBinding stays, and joining again reuses it. Use --remove-binding to delete this device's ConnectNetworkBinding for the network as well; the daemon deletes it only if it has not changed since it was read, and never another Connector's. While the project is not connected the binding cannot be deleted: the device still leaves, the output says the binding was not removed and why, and the command exits non-zero. Use serve and dial for individual TCP or UDP services.", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		p, err := project(cmd)
 		if err != nil {
 			return err
@@ -393,10 +393,37 @@ func newLeave(opts *options) *cobra.Command {
 		if removeBinding {
 			path += "?remove_binding=true"
 		}
-		return runRequest(cmd, opts, true, http.MethodDelete, path, p, nil)
+		client, err := opts.client(cmd, true)
+		if err != nil {
+			return err
+		}
+		result, err := client.Request(cmd.Context(), http.MethodDelete, path, p, nil)
+		if err != nil {
+			return friendlyError(cmd, opts, p, err)
+		}
+		if err := writeJSON(cmd, result); err != nil {
+			return err
+		}
+		return bindingKept(args[0], removeBinding, result)
 	}}
 	cmd.Flags().BoolVar(&removeBinding, "remove-binding", false, "Also delete this device's ConnectNetworkBinding for the network in the project")
 	return cmd
+}
+
+// bindingKept returns an error when the leave was asked to remove the
+// network's binding and the daemon kept it, so the command exits non-zero.
+// The local leave has happened either way.
+func bindingKept(network string, removeBinding bool, result json.RawMessage) error {
+	if !removeBinding {
+		return nil
+	}
+	var value struct {
+		Reason string `json:"control_plane_binding_not_removed_reason"`
+	}
+	if json.Unmarshal(result, &value) != nil || value.Reason == "" {
+		return nil
+	}
+	return fmt.Errorf("left %s on this device, but its ConnectNetworkBinding was NOT removed: %s", network, value.Reason)
 }
 
 func newPing(opts *options) *cobra.Command {
