@@ -1,10 +1,16 @@
 package daemonservice
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 // TestHelperNames pins every name the helper setup chooses: each is a pure
 // function of the user ID and the helper's digest.
 func TestHelperNames(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the helper runs on macOS and Linux; Windows paths use another separator")
+	}
 	g := &systemdGoHelper{
 		goHelperRequest: goHelperRequest{UID: 1000, Digest: "0123abcd"},
 		ExecutableDir:   "/usr/libexec/datum-connect/1000",
