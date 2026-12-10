@@ -228,7 +228,10 @@ func TestQuotaResourceNamesTheKindNotThePath(t *testing.T) {
 		"project quota exceeded for /apis/connect.datumapis.com/v1alpha1/namespaces/default/connectnetworkbindings; delete unused resources": "network bindings",
 		"project quota exceeded for /apis/x/v1/namespaces/default/connectgateways; delete":                                                   "gateways",
 		"project quota exceeded for /apis/x/v1/namespaces/default/widgets; delete":                                                           "widgets",
-		"something else": "a resource",
+		"something else":                       "a resource",
+		"project quota exceeded for ":          "a resource",
+		"project quota exceeded for ;":         "a resource",
+		"project quota exceeded for  ; delete": "a resource",
 	} {
 		if got := quotaResource(message); got != want {
 			t.Errorf("quotaResource(%q) = %q, want %q", message, got, want)

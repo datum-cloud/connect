@@ -20,8 +20,11 @@ func quotaResource(message string) string {
 		return "a resource"
 	}
 	path, _, _ := strings.Cut(rest, ";")
-	path = strings.TrimSpace(strings.Fields(path + " ")[0])
-	kind := path[strings.LastIndex(path, "/")+1:]
+	fields := strings.Fields(path)
+	if len(fields) == 0 {
+		return "a resource"
+	}
+	kind := fields[0][strings.LastIndex(fields[0], "/")+1:]
 	switch kind {
 	case "":
 		return "a resource"
