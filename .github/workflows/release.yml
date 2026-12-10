@@ -86,7 +86,12 @@ jobs:
             test -s "../dist/rust/windows-$arch/datum-connectd.exe"
           done
       - name: Install Syft CLI
-        run: curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sudo sh -s -- -b /usr/local/bin
+        # The action runs the installer of the pinned Syft release, which
+        # checks the download against the release's checksums, and puts
+        # syft on the PATH for GoReleaser.
+        uses: anchore/sbom-action/download-syft@v0.24.4
+        with:
+          syft-version: v1.57.2
       - name: Stage pinned official signed Windows drivers and licenses
         run: |
           python3 ../scripts/stage-wintun.py --arch amd64 --destination ../dist/wintun-amd64
