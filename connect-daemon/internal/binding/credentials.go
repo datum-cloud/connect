@@ -68,9 +68,9 @@ var ErrCredentialsFile = errors.New("binding: the credentials file cannot be use
 var ErrCredentialsRefused = errors.New("binding: the token endpoint refused the credentials file")
 
 // ExchangeError is a token endpoint's answer other than 2xx. It holds the
-// status and, for a 400, the OAuth error code (RFC 6749 section 5.2) when
-// the body names a plain one. Nothing else of the body is kept: it can echo
-// the credential.
+// status and, for a 400, the OAuth error code when the body names one of
+// RFC 6749 section 5.2, or otherOAuthError for any other. Nothing else of
+// the body is kept: it can echo the credential.
 type ExchangeError struct {
 	Status int
 	Code   string
@@ -103,22 +103,37 @@ func invalidGrant(err error) bool {
 // code.
 const errorBodyMax = 4 << 10
 
+// oauthErrorCodes are the error codes RFC 6749 section 5.2 defines for the
+// token endpoint. The JWT bearer grant (RFC 7523 section 3.1) answers with
+// the same codes, and the daemon uses no grant that defines others.
+var oauthErrorCodes = map[string]bool{
+	"invalid_request":        true,
+	"invalid_client":         true,
+	"invalid_grant":          true,
+	"unauthorized_client":    true,
+	"unsupported_grant_type": true,
+	"invalid_scope":          true,
+}
+
+// otherOAuthError stands for an error code the token endpoint answered that
+// is not one of oauthErrorCodes. The code itself is never kept: an endpoint
+// could echo the credential there.
+const otherOAuthError = "nonstandard_error"
+
 // oauthErrorCode returns the error member of an OAuth error body when it is
-// a short code of letters, digits and underscores, and "" for anything
-// else, so no other part of the body is ever kept.
+// one of oauthErrorCodes, otherOAuthError for any other string, and "" when
+// the body has none, so no other part of the body is ever kept.
 func oauthErrorCode(body []byte) string {
 	var answer struct {
-		Error string `json:"error"`
+		Error any `json:"error"`
 	}
-	if json.Unmarshal(body, &answer) != nil || answer.Error == "" || len(answer.Error) > 64 {
+	if json.Unmarshal(body, &answer) != nil || answer.Error == nil {
 		return ""
 	}
-	for _, r := range answer.Error {
-		if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
-			return ""
-		}
+	if code, ok := answer.Error.(string); ok && oauthErrorCodes[code] {
+		return code
 	}
-	return answer.Error
+	return otherOAuthError
 }
 
 // Refused reports whether the endpoint refused the credential, rather than

@@ -364,7 +364,10 @@ and made 0600.
 After a rotation, your file holds a token the endpoint no longer takes, so
 the Rust daemon of an earlier release can no longer use it. To go back to
 that release, issue the credentials file again.
-Logs and errors carry no secret, token or endpoint answer. A failed exchange is in
+Logs and errors carry no secret, token or endpoint answer. Of a refusal
+they keep the HTTP status and, when the endpoint names one, a standard
+OAuth error code such as `invalid_grant`; any other code shows as
+`nonstandard_error`. A failed exchange is in
 `status` as `last_error` with `last_error_stage: credentials`.
 
 On Linux the user service starts at boot only when the user lingers:

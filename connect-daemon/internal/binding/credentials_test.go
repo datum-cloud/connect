@@ -1794,3 +1794,51 @@ func TestFileTokenSourceRefusesAnotherTokenEndpoint(t *testing.T) {
 		t.Error("accepted a fixed plain http token endpoint")
 	}
 }
+
+// TestOAuthErrorCodeKeepsOnlyStandardCodes checks that only the token
+// endpoint error codes of RFC 6749 section 5.2 are kept from a refusal's
+// body, and anything else becomes one fixed placeholder.
+func TestOAuthErrorCodeKeepsOnlyStandardCodes(t *testing.T) {
+	for _, code := range []string{"invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type", "invalid_scope"} {
+		if got := oauthErrorCode([]byte(`{"error":"` + code + `"}`)); got != code {
+			t.Errorf("%s: %q", code, got)
+		}
+	}
+	for body, want := range map[string]string{
+		`{"error":"secretrefreshtokenvalue"}`: otherOAuthError,
+		`{"error":"Invalid_Grant"}`:           otherOAuthError,
+		`{"error":"invalid_grant "}`:          otherOAuthError,
+		`{"error":"access_denied"}`:           otherOAuthError,
+		`{"error":""}`:                        otherOAuthError,
+		`{"error":7}`:                         otherOAuthError,
+		`{"error":{"code":"invalid_grant"}}`:  otherOAuthError,
+		`{"error":null}`:                      "",
+		`{"error_description":"x"}`:           "",
+		`invalid_grant`:                       "",
+		``:                                    "",
+	} {
+		if got := oauthErrorCode([]byte(body)); got != want {
+			t.Errorf("%s: %q, want %q", body, got, want)
+		}
+	}
+}
+
+// TestFileTokenSourceDoesNotKeepAnEchoedSecret checks that a token endpoint
+// that echoes the refresh token as its error code leaves it out of the
+// error, the log and Err.
+func TestFileTokenSourceDoesNotKeepAnEchoedSecret(t *testing.T) {
+	e := newSourceEnv(t)
+	body := `{"error":"` + strings.ReplaceAll(testRefresh, "-", "_") + `"}`
+	e.server.set(func(s *tokenServer) { s.status, s.body = http.StatusBadRequest, &body })
+	_, err := e.source.Token(context.Background())
+	var exchange *ExchangeError
+	if !errors.As(err, &exchange) || exchange.Code != otherOAuthError || exchange.InvalidGrant() {
+		t.Fatalf("err %v", err)
+	}
+	echoed := strings.ReplaceAll(testRefresh, "-", "_")
+	for _, text := range []string{err.Error(), e.source.Err().Error(), e.logs.String()} {
+		if strings.Contains(text, echoed) {
+			t.Errorf("the echoed secret is in %q", text)
+		}
+	}
+}
