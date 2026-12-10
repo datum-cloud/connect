@@ -57,6 +57,15 @@ spec:
                 - message: network reference is immutable; recreate the binding to
                     change networks
                   rule: self == oldSelf
+              preferredLocation:
+                description: |-
+                  PreferredLocation is the Location the device would like to be served
+                  from. It is a hint, honoured only while the gateway has a ready
+                  placement there; empty means the controller chooses. It may change at
+                  any time, which moves the binding once the new Location is ready.
+                maxLength: 63
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
             required:
             - connectorRef
             - gatewayRef
@@ -124,6 +133,12 @@ spec:
               effectivePolicyRevision:
                 type: string
               endpointID:
+                type: string
+              location:
+                description: |-
+                  Location is the Location of the selected placement, so clients need not
+                  parse the placement name. Demand mode sets it with selectedPlacementRef.
+                  It says where the binding is served only while the binding is Ready.
                 type: string
               networkPlan:
                 properties:
