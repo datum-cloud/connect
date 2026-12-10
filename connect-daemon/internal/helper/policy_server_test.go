@@ -91,9 +91,17 @@ func TestPolicySession(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	h.backend.wait(t, "unsave "+policyRecordName)
-	if _, ok := h.backend.record_(policyRecordName); ok {
-		t.Error("the record outlived the session")
+	// The fake logs the delete before it deletes, so wait for the record
+	// itself to go.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, ok := h.backend.record_(policyRecordName); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the record outlived the session")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 
