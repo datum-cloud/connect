@@ -123,11 +123,23 @@ type WriterConfig struct {
 	// ConnectorTimeout bounds the wait for the Connector to become Ready.
 	// Zero means 60 seconds.
 	ConnectorTimeout time.Duration
-	// BindingTimeout bounds the wait for a binding to become Ready. Zero
-	// means 240 seconds, the plugin's request budget, which leaves a gateway
-	// that starts on demand time to come up.
+	// BindingTimeout bounds the wait for a binding to become Ready, counted
+	// from when the wait starts and capped by JoinBudget. Zero means 240
+	// seconds, so JoinBudget is what ends the wait by default.
 	BindingTimeout time.Duration
+	// JoinBudget bounds the whole EnsureBinding, from its start: gateway
+	// create, Connector wait, binding create and binding wait. The binding
+	// wait ends at the earliest of this, BindingTimeout and the context's
+	// deadline, so the answer reaches a client whose request budget is
+	// longer. Zero means DefaultJoinBudget.
+	JoinBudget time.Duration
 }
+
+// DefaultJoinBudget is the time EnsureBinding may take. The plugin's join
+// request budget is 4 minutes; this leaves it a margin of 40 seconds, more
+// than one API request's timeout, so a join that is still waiting ends with
+// an error the plugin can show, not a client timeout.
+const DefaultJoinBudget = 200 * time.Second
 
 // Writer creates and removes one device's objects in one project's control
 // plane for a managed gateway, the same objects the Rust daemon of earlier
@@ -154,6 +166,7 @@ type Writer struct {
 	poll             time.Duration
 	connectorTimeout time.Duration
 	bindingTimeout   time.Duration
+	joinBudget       time.Duration
 }
 
 // NewWriter returns a Writer. It makes no request.
@@ -176,6 +189,7 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 		poll:             cfg.PollInterval,
 		connectorTimeout: cfg.ConnectorTimeout,
 		bindingTimeout:   cfg.BindingTimeout,
+		joinBudget:       cfg.JoinBudget,
 	}
 	if w.log == nil {
 		w.log = slog.Default()
@@ -188,6 +202,9 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 	}
 	if w.bindingTimeout <= 0 {
 		w.bindingTimeout = 240 * time.Second
+	}
+	if w.joinBudget <= 0 {
+		w.joinBudget = DefaultJoinBudget
 	}
 	return w, nil
 }
@@ -343,6 +360,7 @@ func (w *Writer) connectorClass(ctx context.Context) (string, error) {
 // continues. A gateway whose placement matches no Location is an
 // *UnavailableError at once.
 func (w *Writer) EnsureBinding(ctx context.Context, network string, choice GatewayChoice) (Joined, error) {
+	started := time.Now()
 	if !validName(network) {
 		return Joined{}, errors.New("binding: the network name is not a valid resource name")
 	}
@@ -393,6 +411,7 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 	}
 	name := Name(network, w.connector)
 	var gateway gatewayItem
+	gatewayCreated := false
 	if exists {
 		// A binding that exists already chose its gateway.
 		name = existing.name
@@ -426,7 +445,7 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 			case 0:
 				// Only here, with no managed gateway and no binding, does a
 				// gateway get created, and only when the caller asked for it.
-				if gateway, err = w.setUpGateway(ctx, network, choice.Create); err != nil {
+				if gateway, gatewayCreated, err = w.setUpGateway(ctx, network, choice.Create); err != nil {
 					return Joined{}, err
 				}
 			case 1:
@@ -476,6 +495,15 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 	}
 
 	deadline := time.Now().Add(w.bindingTimeout)
+	if budget := started.Add(w.joinBudget); budget.Before(deadline) {
+		deadline = budget
+	}
+	if d, ok := ctx.Deadline(); ok {
+		// Answer before the caller's own deadline, with time to send it.
+		if d = d.Add(-min(2*time.Second, time.Until(d)/4)); d.Before(deadline) {
+			deadline = d
+		}
+	}
 	connectorWaitLogged, gatewayWaitLogged := false, false
 	gatewayPath := resource("connectgateways", gateway.Metadata.Name)
 	for {
@@ -506,12 +534,16 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 		}
 		if stalled := gatewayStalled(gw); stalled != "" {
 			return Joined{}, &UnavailableError{Err: ready(name, b.Metadata.Generation, conditions), Message: fmt.Sprintf(
-				"ConnectGateway %s can not come up: %s. Nothing will change by waiting; ask an administrator to fix or delete the gateway",
+				"ConnectGateway %s has no location available yet (%s). A location can appear later: run the same join again later, and if it keeps failing ask an administrator to check the gateway",
 				gateway.Metadata.Name, stalled)}
 		}
 		if !time.Now().Before(deadline) {
 			why := ready(name, b.Metadata.Generation, conditions)
-			if !connectorWaitLogged && !current(gw.Metadata, gw.Status.Conditions, "Ready") {
+			gatewayReady := current(gw.Metadata, gw.Status.Conditions, "Ready")
+			// Still being set up only when this join made the gateway or its
+			// status shows progress; any other gateway that is not Ready
+			// needs an administrator, so waiting again would not help.
+			if !connectorWaitLogged && !gatewayReady && (gatewayCreated || gatewayProgressing(gw)) {
 				return Joined{}, &GatewayProvisioningError{Network: network, Gateway: gateway.Metadata.Name, Binding: name, Err: why}
 			}
 			if connectorWaitLogged {
@@ -519,9 +551,13 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 					"ConnectNetworkBinding %s is still rejected because Connector %s is not Ready; check its Ready condition and retry `datumctl connect join %s`",
 					name, w.connector, network)}
 			}
+			notReady := ""
+			if !gatewayReady {
+				notReady = fmt.Sprintf(" ConnectGateway %s is not Ready and shows no progress; ask an administrator to check it.", gateway.Metadata.Name)
+			}
 			return Joined{}, &UnavailableError{Err: why, Message: fmt.Sprintf(
-				"timed out waiting for ConnectNetworkBinding %s approval (%s); the gateway may still be starting. Inspect `datumctl get connectnetworkbindings %s` and retry `datumctl connect join %s`",
-				name, conditionSummary(why), name, network)}
+				"timed out waiting for ConnectNetworkBinding %s approval (%s); the gateway may still be starting.%s Inspect `datumctl get connectnetworkbindings %s` and retry `datumctl connect join %s`",
+				name, conditionSummary(why), notReady, name, network)}
 		}
 		if err := sleep(ctx, w.poll); err != nil {
 			return Joined{}, err

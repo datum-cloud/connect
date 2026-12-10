@@ -464,6 +464,7 @@ func controlError(project, network, connector string, err error) error {
 		duplicate   *binding.DuplicateBindingError
 		setup       *binding.GatewaySetupRequiredError
 		provisional *binding.GatewayProvisioningError
+		denied      *binding.GatewayPermissionError
 		invalid     *binding.ValidationError
 		api         *binding.APIError
 	)
@@ -512,6 +513,13 @@ func controlError(project, network, connector string, err error) error {
 	case errors.As(err, &api) && api.Status == http.StatusUnauthorized:
 		return localapi.NewError(http.StatusForbidden, localapi.CodeCredentialsRequired,
 			"The Datum API refused the daemon's credential. Run `datumctl login`, then `datumctl connect up`, or for a credentials file check the file.")
+	case errors.As(err, &denied):
+		resource := "gateways"
+		if errors.As(denied.Err, &api) {
+			resource = api.Resource
+		}
+		return localapi.NewError(http.StatusBadGateway, "",
+			fmt.Sprintf("The Datum API denied the request to create a gateway for %s (HTTP 403): the daemon's login session or credentials file lacks permission for it in project %s. This account may not create gateways: an administrator can create the gateway, or grant the Connect admin role.", resource, project))
 	case errors.As(err, &api) && api.Status == http.StatusForbidden:
 		return localapi.NewError(http.StatusBadGateway, "",
 			fmt.Sprintf("The Datum API denied the request for %s (HTTP 403): the daemon's login session or credentials file lacks permission for it in project %s.", api.Resource, project))

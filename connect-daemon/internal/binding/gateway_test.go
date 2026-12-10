@@ -196,6 +196,48 @@ func TestEnsureBindingGatewaySetup(t *testing.T) {
 		}
 	})
 
+	t.Run("a name held by another object says how to go on", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		noGatewayProject(f)
+		raced(f, legacyGateway(wantName, writerNetwork))
+		_, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork, GatewayChoice{Create: true})
+		for _, want := range []string{"ConnectGateway \"" + wantName + "\" exists", "not a managed gateway for network", "Delete it", "under another name"} {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("error lacks %q: %v", want, err)
+			}
+		}
+	})
+
+	t.Run("at the quota limit a gateway another device just created is used", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		noGatewayProject(f)
+		f.refuse["POST "+gatewaysPath] = refusalAnswer{http.StatusForbidden, `{"message":"` + quotaMessage + `"}`}
+		f.controller = func(path string, obj object) {
+			readyController(path, obj)
+			if path == networksPath+"/"+writerNetwork {
+				if _, ok := f.objects[gatewaysPath+"/"+wantName]; !ok {
+					f.store(gatewaysPath+"/"+wantName, managedGateway(wantName, writerNetwork))
+				}
+			}
+		}
+		joined, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork, GatewayChoice{Create: true})
+		if err != nil || joined.Gateway != wantName {
+			t.Errorf("EnsureBinding: %+v, %v", joined, err)
+		}
+		// With no such gateway the quota error stands (below).
+	})
+
+	t.Run("a refused create says the account may not create gateways", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		noGatewayProject(f)
+		f.refuse["POST "+gatewaysPath] = refusalAnswer{http.StatusForbidden, `{"message":"forbidden"}`}
+		_, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork, GatewayChoice{Create: true})
+		var denied *GatewayPermissionError
+		if !errors.As(err, &denied) || !errors.Is(err, ErrRefused) {
+			t.Errorf("EnsureBinding: %v", err)
+		}
+	})
+
 	t.Run("quota and permission refusals keep their types", func(t *testing.T) {
 		f, server := newFakeCluster(t)
 		noGatewayProject(f)
@@ -267,18 +309,148 @@ func TestEnsureBindingWaitsForTheGateway(t *testing.T) {
 			started := time.Now()
 			_, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
 			var unavailable *UnavailableError
-			if !errors.As(err, &unavailable) || !strings.Contains(err.Error(), "no location available") || time.Since(started) > time.Second {
+			if !errors.As(err, &unavailable) || !strings.Contains(err.Error(), "no location available yet") || time.Since(started) > time.Second {
 				t.Errorf("%s: %v after %s", name, err, time.Since(started))
 			}
 		}
 	})
 
-	t.Run("a condition from an earlier generation does not fail the wait", func(t *testing.T) {
-		w, _ := setup(t, []any{object{"type": "Degraded", "status": "True", "reason": "NoMatchingLocations", "observedGeneration": 7}}, 50*time.Millisecond)
+	t.Run("a condition from an earlier generation or with none does not fail the wait", func(t *testing.T) {
+		for _, generation := range []int{7, 0} {
+			w, _ := setup(t, []any{
+				object{"type": "Degraded", "status": "True", "reason": "NoMatchingLocations", "observedGeneration": generation},
+				object{"type": "SelectorResolved", "status": "False", "observedGeneration": generation},
+			}, 50*time.Millisecond)
+			_, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
+			var unavailable *UnavailableError
+			if !errors.As(err, &unavailable) || strings.Contains(err.Error(), "no location available yet") {
+				t.Errorf("observedGeneration %d: %v", generation, err)
+			}
+		}
+	})
+
+	t.Run("the no-location message says to try again later", func(t *testing.T) {
+		w, _ := setup(t, []any{object{"type": "Degraded", "status": "True", "reason": "NoMatchingLocations", "observedGeneration": 1}}, time.Minute)
+		_, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
+		if err == nil || !strings.Contains(err.Error(), "run the same join again later") || strings.Contains(err.Error(), "Nothing will change") {
+			t.Errorf("EnsureBinding: %v", err)
+		}
+	})
+
+	t.Run("an existing gateway that is not Ready and shows no progress is not still being set up", func(t *testing.T) {
+		for name, conditions := range map[string][]any{
+			"never reconciled": nil,
+			"unhealthy":        {object{"type": "Ready", "status": "False", "reason": "SomethingElse", "observedGeneration": 1}},
+			"stale progress":   {object{"type": "Progressing", "status": "True", "observedGeneration": 0}},
+		} {
+			w, _ := setup(t, conditions, 50*time.Millisecond)
+			_, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
+			var provisioning *GatewayProvisioningError
+			var unavailable *UnavailableError
+			if errors.As(err, &provisioning) || !errors.As(err, &unavailable) ||
+				!strings.Contains(err.Error(), "ConnectGateway gw-managed is not Ready") || !strings.Contains(err.Error(), "ask an administrator") {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+	})
+
+	t.Run("a gateway that is progressing is still being set up", func(t *testing.T) {
+		w, _ := setup(t, []any{object{"type": "Progressing", "status": "True", "observedGeneration": 1}}, 50*time.Millisecond)
 		_, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
 		var provisioning *GatewayProvisioningError
 		if !errors.As(err, &provisioning) {
 			t.Errorf("EnsureBinding: %v", err)
+		}
+	})
+
+	t.Run("a gateway this join created is being set up even before the controller reports", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		noGatewayProject(f)
+		f.controller = func(path string, obj object) {
+			if strings.HasPrefix(path, connectorsPath+"/") {
+				markReady(obj, "Ready")
+			}
+		}
+		_, err := newWriter(t, server, func(c *WriterConfig) { c.BindingTimeout = 50 * time.Millisecond }).EnsureBinding(ctx, writerNetwork, GatewayChoice{Create: true})
+		var provisioning *GatewayProvisioningError
+		if !errors.As(err, &provisioning) || provisioning.Gateway != GatewayName(writerNetwork) {
+			t.Errorf("EnsureBinding: %v", err)
+		}
+	})
+
+	t.Run("a Connector that is not Ready keeps its error while the gateway is coming up", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		noGatewayProject(f)
+		f.controller = func(path string, obj object) {
+			if strings.HasPrefix(path, connectorsPath+"/") {
+				markReady(obj, "Ready")
+			}
+			if path == bindingsPath+"/"+bindingName() {
+				obj["status"] = object{"conditions": []any{object{"type": "Accepted", "status": "False", "reason": "ConnectorNotReady", "observedGeneration": 1}}}
+			}
+		}
+		_, err := newWriter(t, server, func(c *WriterConfig) { c.BindingTimeout = 50 * time.Millisecond }).EnsureBinding(ctx, writerNetwork, GatewayChoice{Create: true})
+		var unavailable *UnavailableError
+		var provisioning *GatewayProvisioningError
+		if !errors.As(err, &unavailable) || errors.As(err, &provisioning) || !strings.Contains(err.Error(), "because Connector laptop is not Ready") {
+			t.Errorf("EnsureBinding: %v", err)
+		}
+	})
+}
+
+// The whole join ends inside the plugin's request budget of 4 minutes
+// (defaultJoinRequestTimeout in connect-plugin/commands/networking.go), with
+// room for one API request's timeout to finish after the wait.
+func TestJoinBudgetFitsTheClientBudget(t *testing.T) {
+	const pluginRequestBudget = 4 * time.Minute
+	if DefaultJoinBudget+requestTimeout+10*time.Second > pluginRequestBudget {
+		t.Errorf("join budget %s plus a request's %s leaves no margin in %s", DefaultJoinBudget, requestTimeout, pluginRequestBudget)
+	}
+	_, server := newFakeCluster(t)
+	w := newWriter(t, server, func(c *WriterConfig) { c.JoinBudget = 0; c.BindingTimeout = 0 })
+	if w.joinBudget != DefaultJoinBudget {
+		t.Errorf("default budget %s", w.joinBudget)
+	}
+}
+
+func TestBindingWaitEndsAtTheJoinBudgetOrTheContextDeadline(t *testing.T) {
+	waits := func(t *testing.T, ctx context.Context, edit func(*WriterConfig)) (time.Duration, error) {
+		f, server := newFakeCluster(t)
+		noGatewayProject(f)
+		f.controller = func(path string, obj object) {
+			if strings.HasPrefix(path, connectorsPath+"/") {
+				markReady(obj, "Ready")
+			}
+		}
+		w := newWriter(t, server, func(c *WriterConfig) { c.BindingTimeout = time.Minute; edit(c) })
+		started := time.Now()
+		_, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{Create: true})
+		return time.Since(started), err
+	}
+	t.Run("the budget, not the binding timeout", func(t *testing.T) {
+		elapsed, err := waits(t, context.Background(), func(c *WriterConfig) { c.JoinBudget = 150 * time.Millisecond })
+		var provisioning *GatewayProvisioningError
+		if !errors.As(err, &provisioning) || elapsed > 5*time.Second {
+			t.Errorf("%v after %s", err, elapsed)
+		}
+	})
+	t.Run("time spent before the wait counts", func(t *testing.T) {
+		// The Connector is created and waited for first; the budget runs
+		// from the start of EnsureBinding, so a budget already spent ends
+		// the wait at once.
+		elapsed, err := waits(t, context.Background(), func(c *WriterConfig) { c.JoinBudget = time.Nanosecond })
+		var provisioning *GatewayProvisioningError
+		if !errors.As(err, &provisioning) || elapsed > 5*time.Second {
+			t.Errorf("%v after %s", err, elapsed)
+		}
+	})
+	t.Run("the context's deadline, with time to answer", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		elapsed, err := waits(t, ctx, func(c *WriterConfig) { c.JoinBudget = time.Hour })
+		var provisioning *GatewayProvisioningError
+		if !errors.As(err, &provisioning) || elapsed >= 4*time.Second {
+			t.Errorf("%v after %s", err, elapsed)
 		}
 	})
 }
