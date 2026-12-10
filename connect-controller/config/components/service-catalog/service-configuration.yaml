@@ -39,7 +39,7 @@ spec:
       - apiVersion: connect.datumapis.com/v1alpha1
         kind: ConnectorClass
         metadata:
-          name: connect-staging-masque-v1
+          name: connect-masque-v1
         spec:
           capabilities:
           - connect-tcp
@@ -56,9 +56,6 @@ spec:
         spec:
           controllerName: connect.datum.net/gateway-controller
           default: true
-          relayURLs:
-          - https://iroh-relay.us-central-1.datum-staging.net
-          - https://iroh-relay.us-east-1.datum-staging.net
           parametersRef:
             namespace: connect-system
             name: standard-gateway
