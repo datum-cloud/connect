@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"go.datum.net/datumctl-plugins/connect/commands"
+	connectapi "go.datum.net/datumctl-plugins/connect/internal/api"
 	"go.datum.net/datumctl-plugins/connect/internal/daemonservice"
 	"go.datum.net/datumctl/plugin"
 	"go.miloapis.com/service-catalog/pkg/activation"
@@ -57,16 +60,45 @@ func main() {
 		},
 	})
 
-	if err := cmd.Execute(); err != nil {
+	if executed, err := cmd.ExecuteC(); err != nil {
 		// The activation SDK writes its complete user-facing message itself.
 		// Avoid printing the typed error a second time, and retain the SDK's
 		// documented exit codes for automation.
 		var activationErr *activation.Error
 		if !errors.As(err, &activationErr) {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			writeError(os.Stderr, executed, err)
 		}
 		os.Exit(activation.ExitCodeOf(err))
 	}
+}
+
+// writeError reports the failure of the command that ran. With --output
+// json it is one JSON object on a line, {"error": MESSAGE}, the shape of
+// the daemon's own error bodies, with "code" when the daemon gave one, so
+// a script that asked for JSON can parse the failure too. Standard output
+// keeps only what a command wrote on success. Otherwise it is
+// "Error: MESSAGE".
+func writeError(w io.Writer, cmd *cobra.Command, err error) {
+	format := ""
+	if cmd != nil {
+		if flag := cmd.Flag("output"); flag != nil {
+			format = flag.Value.String()
+		}
+	}
+	if format != "json" {
+		fmt.Fprintf(w, "Error: %v\n", err)
+		return
+	}
+	body := struct {
+		Error string `json:"error"`
+		Code  string `json:"code,omitempty"`
+	}{Error: err.Error()}
+	var response *connectapi.HTTPError
+	if errors.As(err, &response) {
+		body.Code = response.Code
+	}
+	data, _ := json.Marshal(body)
+	fmt.Fprintln(w, string(data))
 }
 
 func rootHelp(goos, setupToken string) (string, string) {

@@ -159,3 +159,40 @@ func TestServeBeforeSetupGivesCLIRecovery(t *testing.T) {
 		}
 	}
 }
+
+// A command asked for JSON fails with JSON too: one object on standard
+// error with the message in "error", nothing on standard output, and a
+// non-zero exit. Without --output json the failure stays plain text.
+func TestJSONOutputFailsWithAJSONError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"error":"the network is held by another gateway","code":"gateway_conflict"}`)
+	}))
+	defer server.Close()
+	run := func(args ...string) (string, string, error) {
+		cmd := exec.Command(buildPlugin(t), append([]string{"--daemon-url", server.URL, "--project", "p"}, args...)...)
+		cmd.Env = append(os.Environ(), "DATUM_CONNECT_TOKEN=token")
+		var stdout, stderr strings.Builder
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		err := cmd.Run()
+		return stdout.String(), stderr.String(), err
+	}
+	stdout, stderr, err := run("-o", "json", "leave", "vpc")
+	if err == nil || stdout != "" {
+		t.Fatalf("leave -o json: err %v, stdout %q", err, stdout)
+	}
+	var body map[string]any
+	if json.Unmarshal([]byte(stderr), &body) != nil || len(body) == 0 || !strings.Contains(body["error"].(string), "held by another gateway") {
+		t.Fatalf("stderr %q is not a JSON error", stderr)
+	}
+	// A failure before any request, such as a bad argument, is JSON too.
+	_, stderr, err = run("--output", "json", "leave")
+	if err == nil || json.Unmarshal([]byte(stderr), &body) != nil || body["error"] == "" {
+		t.Fatalf("leave without a network: err %v, stderr %q", err, stderr)
+	}
+	_, stderr, err = run("leave", "vpc")
+	if err == nil || !strings.HasPrefix(stderr, "Error: ") {
+		t.Fatalf("table output: err %v, stderr %q", err, stderr)
+	}
+}

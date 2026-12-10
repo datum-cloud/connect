@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,6 +10,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
+	connectapi "go.datum.net/datumctl-plugins/connect/internal/api"
 )
 
 var testPlugin string
@@ -143,5 +147,21 @@ func TestRootHelpIsPlatformSpecific(t *testing.T) {
 	}
 	if !strings.Contains(windowsExample, "datumctl connect serve") {
 		t.Errorf("Windows help lost serve:\n%s", windowsExample)
+	}
+}
+
+func TestWriteErrorKeepsTheDaemonCode(t *testing.T) {
+	cmd := &cobra.Command{Use: "status"}
+	cmd.Flags().String("output", "json", "")
+	var out strings.Builder
+	writeError(&out, cmd, fmt.Errorf("status: %w", &connectapi.HTTPError{StatusCode: 409, Message: "approval required", Code: "network_setup_required"}))
+	var body map[string]string
+	if err := json.Unmarshal([]byte(out.String()), &body); err != nil || body["code"] != "network_setup_required" || !strings.Contains(body["error"], "approval required") {
+		t.Fatalf("writeError = %q", out.String())
+	}
+	out.Reset()
+	writeError(&out, nil, errors.New("plain"))
+	if out.String() != "Error: plain\n" {
+		t.Fatalf("writeError without a command = %q", out.String())
 	}
 }
