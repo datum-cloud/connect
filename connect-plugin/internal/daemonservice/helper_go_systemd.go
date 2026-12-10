@@ -7,8 +7,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"go.datum.net/datumctl-plugins/connect/internal/daemoninstall"
 )
@@ -289,11 +291,13 @@ func (g *systemdGoHelper) rollback(ctx context.Context, previous string, cause e
 }
 
 // removeRustService stops and removes the service the Rust flow installed
-// for this user. Its approvals file stays, for the record.
+// for this user, and the helper executables it copied. Its approvals file
+// stays, for the record. An executable an earlier run left behind goes
+// even when the service is gone already.
 func (g *systemdGoHelper) removeRustService(ctx context.Context) error {
 	unit := g.rustService()
 	if _, err := os.Lstat(unit); errors.Is(err, os.ErrNotExist) {
-		return nil
+		return g.removeRustExecutables()
 	} else if err != nil {
 		return err
 	}
@@ -311,8 +315,107 @@ func (g *systemdGoHelper) removeRustService(ctx context.Context) error {
 	if err := os.Remove(filepath.Join(g.StateDir, "installed.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	if err := g.removeRustExecutables(); err != nil {
+		return err
+	}
 	fmt.Fprintf(g.Out, "Removed the earlier network helper service %s; its approvals stay in %s.\n", name, filepath.Join(g.StateDir, "approvals.json"))
 	return nil
+}
+
+// rustExecutable is how the Rust flow named the helper it copied into the
+// user's executable directory: "helper-" and its SHA-256.
+var rustExecutable = regexp.MustCompile(`^helper-[0-9a-f]{64}$`)
+
+// removeRustExecutables removes the helper executables the Rust flow left
+// in the user's executable directory, a directory only root can write.
+// Only regular files named as the Rust flow names them are touched.
+func (g *systemdGoHelper) removeRustExecutables() error {
+	return g.removeExecutables(func(name string) bool { return rustExecutable.MatchString(name) })
+}
+
+// removeExecutables removes the regular files in g.ExecutableDir whose
+// names match, after checking that only root can write the directory.
+func (g *systemdGoHelper) removeExecutables(match func(string) bool) error {
+	entries, err := os.ReadDir(g.ExecutableDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := g.Trust(g.ExecutableDir); err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() || !match(entry.Name()) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(g.ExecutableDir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// uninstall stops and removes everything the helper setup installed for
+// the user: the instance, its drop-in, the helper executables and the Rust
+// flow's service. Run again it does nothing and succeeds. The template unit
+// stays, since other users' instances use it. The approvals stay unless
+// removeApprovals is set; then the user's state directory goes too.
+func (g *systemdGoHelper) uninstall(ctx context.Context, removeApprovals bool) error {
+	if g.Out == nil {
+		g.Out = io.Discard
+	}
+	_, dropInErr := os.Lstat(g.dropIn())
+	installed := dropInErr == nil
+	for _, dir := range append([]string{g.UnitDir}, g.TemplateDirs...) {
+		if _, err := os.Lstat(filepath.Join(dir, goHelperUnit+".service")); err == nil {
+			installed = true
+		}
+	}
+	// Without the template and the drop-in systemd knows no such
+	// instance, and stopping it would fail.
+	if installed {
+		if err := g.systemctl(ctx, "disable", "--now", g.instance()); err != nil {
+			return fmt.Errorf("stop the network helper: %w", err)
+		}
+	}
+	if err := os.Remove(g.dropIn()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Remove(filepath.Dir(g.dropIn())); err != nil && !errors.Is(err, os.ErrNotExist) && !isNotEmpty(err) {
+		return err
+	}
+	if err := g.removeRustService(ctx); err != nil {
+		return err
+	}
+	if err := g.removeExecutables(func(name string) bool {
+		return strings.HasPrefix(name, "connect-network-helper-") || rustExecutable.MatchString(name)
+	}); err != nil {
+		return err
+	}
+	if err := os.Remove(g.ExecutableDir); err != nil && !errors.Is(err, os.ErrNotExist) && !isNotEmpty(err) {
+		return err
+	}
+	if installed {
+		if err := g.systemctl(ctx, "daemon-reload"); err != nil {
+			return err
+		}
+	}
+	if removeApprovals {
+		if _, err := os.Lstat(g.StateDir); err == nil {
+			if err := g.Trust(filepath.Dir(g.StateDir)); err != nil {
+				return err
+			}
+			if err := os.RemoveAll(g.StateDir); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func isNotEmpty(err error) bool {
+	return errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST)
 }
 
 // writeUnitFile replaces a unit file in one step, readable by all, as

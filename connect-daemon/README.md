@@ -94,10 +94,17 @@ prints, and runs the copy, so the administrator never runs a program the
 user could swap.
 
 `datumctl connect daemon helper uninstall --uid UID`, run with `sudo`,
-unloads and removes the macOS launchd job. On Linux it removes only a Rust
-helper's service, so stop the systemd instance with
-`systemctl disable --now datum-connect-network-helper@UID.service`. The
-approvals stay in the state directory in both cases.
+stops and removes the user's helper: on macOS the launchd job, on Linux the
+systemd instance, its drop-in and the helper executables under
+`/usr/libexec/datum-connect/UID/`. It removes a Rust helper's service and
+executable too. Run again, it finds nothing and succeeds. The approvals
+stay in the state directory unless you pass `--remove-approvals`. The
+systemd template unit and the macOS helper executable stay, since other
+users' helpers use them.
+
+A setup that replaces the Rust helper removes the Rust helper's service
+and its executable (`helper-<sha256>` in the same root-owned directory) in
+the same `sudo` step.
 
 ## Upgrade from the Rust daemon
 

@@ -68,6 +68,21 @@ func installedGoHelper(uid uint32) string {
 	return executable
 }
 
-// uninstallGoHelper leaves the systemd instance alone: "daemon helper
-// uninstall" removes only the Rust helper's service on Linux.
-func uninstallGoHelper(context.Context, uint32) (bool, string, error) { return false, "", nil }
+// uninstallGoHelper removes the user's systemd instance, its drop-in, the
+// helper executables and the Rust helper's service, and with
+// removeApprovals the state directory. It reports true: nothing is left
+// for the Rust flow's uninstall to do.
+func uninstallGoHelper(ctx context.Context, out io.Writer, uid uint32, removeApprovals bool) (bool, string, error) {
+	g := &systemdGoHelper{
+		goHelperRequest: goHelperRequest{UID: uid},
+		ExecutableDir:   helperExecutableDir(uid),
+		StateDir:        helperStateDir(uid),
+		UnitDir:         systemdUnitDir,
+		TemplateDirs:    []string{"/usr/lib/systemd/system", "/lib/systemd/system"},
+		Run:             systemRunner,
+		Trust:           validatePrivilegedExecutable,
+		Relabel:         restoreSELinuxContext,
+		Out:             out,
+	}
+	return true, g.StateDir, g.uninstall(ctx, removeApprovals)
+}

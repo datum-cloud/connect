@@ -16,4 +16,6 @@ func installGoHelper(context.Context, io.Writer, goHelperRequest) error {
 
 func installedGoHelper(uint32) string { return "" }
 
-func uninstallGoHelper(context.Context, uint32) (bool, string, error) { return false, "", nil }
+func uninstallGoHelper(context.Context, io.Writer, uint32, bool) (bool, string, error) {
+	return false, "", nil
+}

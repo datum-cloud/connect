@@ -275,8 +275,17 @@ func TestGoHelperRemovesTheRustHelperService(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The Rust flow's executable goes with its service; a file it did not
+	// name that way stays.
+	rustExecutable, other := rustHelperFiles(t, f)
 	if err := f.g.run(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(rustExecutable); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the Rust helper executable stayed: %v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("a file the Rust flow did not name was removed: %v", err)
 	}
 	stop := slices.Index(f.system.calls, "systemctl stop datum-connect-network-helper-1000.service")
 	start := slices.Index(f.system.calls, "systemctl start "+goHelperUnit+"1000.service")
@@ -530,5 +539,106 @@ func TestGoHelperManualCommandChecksAUserOwnedPlugin(t *testing.T) {
 	command = GoHelperManualCommand(uid, []byte(document), helper, false, false)
 	if !strings.HasPrefix(command, "sudo -- "+shellQuote(plugin)+" daemon helper approve ") || strings.Contains(command, "mktemp") {
 		t.Fatalf("command for a root-owned plugin:\n%s", command)
+	}
+}
+
+// rustHelperFiles puts the Rust flow's helper executable in the user's
+// executable directory, and beside it a file named otherwise.
+func rustHelperFiles(t *testing.T, f *goHelperFixture) (rust, other string) {
+	t.Helper()
+	if err := os.MkdirAll(f.g.ExecutableDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rust = filepath.Join(f.g.ExecutableDir, "helper-"+strings.Repeat("ab", 32))
+	other = filepath.Join(f.g.ExecutableDir, "helper-notes")
+	for _, path := range []string{rust, other} {
+		if err := os.WriteFile(path, []byte("x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return rust, other
+}
+
+// An executable the Rust flow left after its service was removed goes at
+// the next setup.
+func TestGoHelperRemovesALeftoverRustExecutable(t *testing.T) {
+	f := newGoHelperFixture(t, "helper build one")
+	rustExecutable, other := rustHelperFiles(t, f)
+	if err := f.g.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(rustExecutable); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the Rust helper executable stayed: %v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("a file the Rust flow did not name was removed: %v", err)
+	}
+}
+
+func TestGoHelperUninstall(t *testing.T) {
+	f := newGoHelperFixture(t, "helper build one")
+	if err := f.g.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rust := filepath.Join(f.g.UnitDir, "datum-connect-network-helper-1000.service")
+	if err := os.WriteFile(rust, []byte("[Service]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rustExecutable, other := rustHelperFiles(t, f)
+	approvals := filepath.Join(f.g.StateDir, "networks.json")
+	if err := os.WriteFile(approvals, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.system.calls = nil
+
+	if err := f.g.uninstall(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	instance := goHelperUnit + "1000.service"
+	if !slices.Equal(f.system.calls[:1], []string{"systemctl disable --now " + instance}) ||
+		!slices.Contains(f.system.calls, "systemctl stop datum-connect-network-helper-1000.service") ||
+		f.system.calls[len(f.system.calls)-1] != "systemctl daemon-reload" {
+		t.Fatalf("calls %q", f.system.calls)
+	}
+	for _, gone := range []string{f.g.dropIn(), filepath.Dir(f.g.dropIn()), f.target(), rust, rustExecutable} {
+		if _, err := os.Lstat(gone); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s stayed: %v", gone, err)
+		}
+	}
+	// Another user's instances use the template; a file the setup did not
+	// name, and the approvals, stay.
+	for _, kept := range []string{filepath.Join(f.g.UnitDir, goHelperUnit+".service"), other, approvals} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Errorf("%s was removed: %v", kept, err)
+		}
+	}
+
+	// Run again, with nothing of the user's left, it succeeds. Only the
+	// template is there, so the instance is stopped once more.
+	f.system.calls = nil
+	if err := f.g.uninstall(context.Background(), false); err != nil {
+		t.Fatalf("a second uninstall: %v", err)
+	}
+	// The approvals go only when asked.
+	if err := f.g.uninstall(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(f.g.StateDir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the state directory stayed: %v", err)
+	}
+}
+
+// TestGoHelperUninstallOfNothing: on a host where no helper was ever set up
+// for the user, uninstall calls systemctl not at all and succeeds.
+func TestGoHelperUninstallOfNothing(t *testing.T) {
+	f := newGoHelperFixture(t, "helper build one")
+	// A unit systemd does not know cannot be stopped.
+	f.system.fail["systemctl disable --now "+goHelperUnit+"1000.service"] = errors.New("exit status 5")
+	f.system.fail["systemctl stop datum-connect-network-helper-1000.service"] = errors.New("exit status 5")
+	if err := f.g.uninstall(context.Background(), false); err != nil {
+		t.Fatalf("uninstall: %v", err)
+	}
+	if len(f.system.calls) != 0 {
+		t.Errorf("calls %q", f.system.calls)
 	}
 }

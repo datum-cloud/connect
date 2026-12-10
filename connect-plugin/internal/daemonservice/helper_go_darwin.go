@@ -66,18 +66,27 @@ func installedGoHelper(uid uint32) string {
 	return goHelperExecutable
 }
 
-// uninstallGoHelper unloads and removes the user's helper job. It reports
-// whether there was one. The approvals stay in the helper's state
-// directory.
-func uninstallGoHelper(ctx context.Context, uid uint32) (bool, string, error) {
+// uninstallGoHelper unloads and removes uid's launchd job, and with
+// removeApprovals its state directory. Run again it does nothing and
+// succeeds. It reports false: the Rust helper's job, if any, is the
+// caller's to remove.
+func uninstallGoHelper(ctx context.Context, _ io.Writer, uid uint32, removeApprovals bool) (bool, string, error) {
 	s := newGoHelperService(uid)
 	s.run = systemRunner
-	if _, err := os.Lstat(s.plistPath); errors.Is(err, os.ErrNotExist) {
-		return false, "", nil
-	} else if err != nil {
+	dir := goHelperStateDir(uid)
+	if _, err := os.Lstat(s.plistPath); err == nil {
+		if err := s.Uninstall(ctx); err != nil {
+			return false, "", err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, "", err
 	}
-	return true, goHelperStateDir(uid), s.Uninstall(ctx)
+	if removeApprovals {
+		if err := removeHelperState(dir); err != nil {
+			return false, dir, err
+		}
+	}
+	return false, dir, nil
 }
 
 // launchdGoHelper is the root side on macOS, with every path and command it

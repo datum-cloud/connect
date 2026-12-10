@@ -25,6 +25,7 @@ func HelperCommand() *cobra.Command {
 	for _, action := range []string{"install", "uninstall", "start", "stop", "status"} {
 		var uid uint32
 		var executable, config string
+		var removeApprovals bool
 		cmd := &cobra.Command{Use: action, Args: cobra.NoArgs, Short: descriptions[action], RunE: func(cmd *cobra.Command, _ []string) error {
 			if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 				return fmt.Errorf("the networking helper currently supports macOS and Linux only")
@@ -126,28 +127,44 @@ func HelperCommand() *cobra.Command {
 				}
 				return output.Write(cmd, map[string]any{"action": "stopped", "uid": uid}, fmt.Sprintf("Stopped networking helper for user %d. Its peer-IP interfaces are released.\n", uid))
 			case "uninstall":
-				// The Go helper's launchd job on macOS, then the Rust
-				// helper's service when there is one.
-				removed, goDir, err := uninstallGoHelper(cmd.Context(), uid)
+				// The Go helper first: on Linux its uninstall also removes
+				// the Rust helper's service and executables, on macOS the
+				// launchd job. Then the Rust helper's service, when there
+				// is one. Run again, it finds nothing and succeeds.
+				handled, goDir, err := uninstallGoHelper(cmd.Context(), cmd.ErrOrStderr(), uid, removeApprovals)
 				if err != nil {
 					return err
 				}
-				if removed {
-					if _, err := svc.Status(); errors.Is(err, service.ErrNotInstalled) {
-						return output.Write(cmd, map[string]any{"action": "uninstalled", "uid": uid, "state_dir": goDir}, fmt.Sprintf("Uninstalled networking helper. Administrator approvals remain at %s.\n", goDir))
+				if !handled {
+					if _, err := svc.Status(); !errors.Is(err, service.ErrNotInstalled) {
+						if err := svc.Stop(); err != nil {
+							return fmt.Errorf("stop helper before uninstalling: %w", err)
+						}
+						if err := svc.Uninstall(); err != nil {
+							return err
+						}
+					}
+					if removeApprovals {
+						if err := removeHelperState(dir); err != nil {
+							return err
+						}
 					}
 				}
-				if err := svc.Stop(); err != nil {
-					return fmt.Errorf("stop helper before uninstalling: %w", err)
+				if goDir == "" {
+					goDir = dir
 				}
-				if err := svc.Uninstall(); err != nil {
-					return err
+				remain := fmt.Sprintf("Administrator approvals remain at %s; pass --remove-approvals to delete them.", goDir)
+				if removeApprovals {
+					remain = "Administrator approvals were removed."
 				}
-				return output.Write(cmd, map[string]any{"action": "uninstalled", "uid": uid, "state_dir": dir}, fmt.Sprintf("Uninstalled networking helper. Administrator approvals remain at %s.\n", dir))
+				return output.Write(cmd, map[string]any{"action": "uninstalled", "uid": uid, "state_dir": goDir, "approvals_removed": removeApprovals}, fmt.Sprintf("Uninstalled networking helper. %s\n", remain))
 			}
 			return nil
 		}}
 		cmd.Flags().Uint32Var(&uid, "uid", 0, "Non-root user ID allowed to use this helper (id -u)")
+		if action == "uninstall" {
+			cmd.Flags().BoolVar(&removeApprovals, "remove-approvals", false, "Also delete the administrator approvals and the helper's state for this user")
+		}
 		if action == "install" {
 			cmd.Flags().StringVar(&executable, "executable", "", "Absolute root-owned path to datum-connect-network-helper")
 			cmd.Flags().StringVar(&config, "config", "", "Approval JSON to copy into administrator-owned state")
@@ -155,6 +172,18 @@ func HelperCommand() *cobra.Command {
 		root.AddCommand(cmd)
 	}
 	return root
+}
+
+// removeHelperState deletes a helper state directory after checking that
+// only root can write its parent.
+func removeHelperState(dir string) error {
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err := validatePrivilegedExecutable(filepath.Dir(dir)); err != nil {
+		return err
+	}
+	return os.RemoveAll(dir)
 }
 
 func helperStateDir(uid uint32) string {
