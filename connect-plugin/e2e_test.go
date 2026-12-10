@@ -188,6 +188,22 @@ func TestWriteErrorKeepsTheDaemonCode(t *testing.T) {
 		t.Fatalf("writeError = %q", out.String())
 	}
 	out.Reset()
+	cmd.Flags().Set("output", "json")
+	writeError(&out, cmd, fmt.Errorf("join: %w", &connectapi.HTTPError{StatusCode: 409, Message: "no gateway", Code: "gateway_setup_required",
+		Details: json.RawMessage(`{"network":"net-a","gateway":"net-a"}`)}))
+	var withDetails struct {
+		Code    string          `json:"code"`
+		Details json.RawMessage `json:"details"`
+	}
+	if err := json.Unmarshal([]byte(out.String()), &withDetails); err != nil || withDetails.Code != "gateway_setup_required" || string(withDetails.Details) != `{"network":"net-a","gateway":"net-a"}` {
+		t.Fatalf("writeError with details = %q", out.String())
+	}
+	out.Reset()
+	writeError(&out, cmd, &connectapi.HTTPError{StatusCode: 409, Message: "x", Code: "c"})
+	if strings.Contains(out.String(), "details") {
+		t.Fatalf("details sent when there are none: %q", out.String())
+	}
+	out.Reset()
 	writeError(&out, nil, errors.New("plain"))
 	if out.String() != "Error: plain\n" {
 		t.Fatalf("writeError without a command = %q", out.String())

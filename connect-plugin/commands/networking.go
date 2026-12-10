@@ -42,6 +42,12 @@ type networkPlan struct {
 
 const defaultJoinRequestTimeout = 4 * time.Minute
 
+// daemonJoinBudget is the longest the daemon's join takes, as
+// binding.DefaultJoinBudget in the daemon module says. It must stay well
+// under defaultJoinRequestTimeout, or this client gives up before the daemon
+// can answer gateway_provisioning.
+const daemonJoinBudget = 200 * time.Second
+
 // An on-demand gateway and its ConnectNetworkBinding can take several minutes
 // to provision and reconcile on the first join.
 // Keep the ordinary commands snappy, but don't let the global 30-second
