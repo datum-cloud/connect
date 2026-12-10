@@ -331,6 +331,49 @@ func TestGoHelperRefusedApprovalChangesNoService(t *testing.T) {
 	}
 }
 
+// A refused first approval leaves nothing of the attempt behind: not the
+// executable it copied, and none of the directories it created. A
+// directory that was there before stays.
+func TestGoHelperRefusedApprovalRemovesWhatItCreated(t *testing.T) {
+	f := newGoHelperFixture(t, "helper build one")
+	f.system.fail["helper approve -uid 1000"] = errors.New("the existing policy differs; review it and approve again with -replace")
+	if err := f.g.run(context.Background()); err == nil {
+		t.Fatal("a refused approval succeeded")
+	}
+	for _, dir := range []string{filepath.Join(f.root, "libexec", "datum-connect"), f.g.StateDir} {
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			entries, _ := os.ReadDir(dir)
+			t.Errorf("%s stayed (%v), holding %v", dir, err, entries)
+		}
+	}
+	for _, dir := range []string{filepath.Join(f.root, "libexec"), filepath.Join(f.root, "lib")} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Errorf("a directory that was there before was removed: %v", err)
+		}
+	}
+
+	// A directory that holds something, such as the approvals of an
+	// earlier setup, stays; so does a directory that was there before.
+	f = newGoHelperFixture(t, "helper build one")
+	if err := os.MkdirAll(f.g.StateDir, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	approvals := filepath.Join(f.g.StateDir, "approvals.json")
+	if err := os.WriteFile(approvals, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.system.fail["helper approve -uid 1000"] = errors.New("refused")
+	if err := f.g.run(context.Background()); err == nil {
+		t.Fatal("a refused approval succeeded")
+	}
+	if _, err := os.Stat(approvals); err != nil {
+		t.Errorf("the earlier approvals are gone: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.g.StateDir, "installer")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the installer lock directory stayed: %v", err)
+	}
+}
+
 // A helper that changed after the user verified it never runs as root.
 func TestGoHelperRefusesAChangedExecutable(t *testing.T) {
 	f := newGoHelperFixture(t, "helper build one")
