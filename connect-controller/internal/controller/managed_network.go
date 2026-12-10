@@ -353,7 +353,7 @@ func updateManagedGatewayStatus(ctx context.Context, c client.Client, gateway *c
 		if ready+unserved < matched {
 			set("Progressing", metav1.ConditionTrue, "PlacementsPending", "placements are not all ready")
 		} else if ready < matched {
-			set("Progressing", metav1.ConditionFalse, "LocationsNotServed", "the remaining placements are in Locations Connect does not serve yet")
+			set("Progressing", metav1.ConditionFalse, "LocationsNotServed", "the remaining placements are in Locations with no eligible gateway cluster yet")
 		} else {
 			set("Progressing", metav1.ConditionFalse, "Complete", "all placements are ready")
 		}

@@ -8,6 +8,7 @@ import (
 	"go.datum.net/connect-controller/internal/endpoints"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -103,6 +104,8 @@ func TestDemandUnscheduledOnlyOnNoClusterFitAtCurrentGeneration(t *testing.T) {
 			b.Status.Conditions[0].Reason = bindingapi.BindingReasonUnschedulable
 		}},
 		{"stale generation", func(b *bindingapi.ResourceBinding) { b.Generation++ }},
+		{"previous request's binding", func(b *bindingapi.ResourceBinding) { b.Spec.Resource.UID = "previous-request" }},
+		{"binding with clusters", func(b *bindingapi.ResourceBinding) { b.Spec.Clusters = []bindingapi.TargetCluster{{Name: "cell-a"}} }},
 		{"other placement", func(b *bindingapi.ResourceBinding) {
 			b.Spec.Placement.ClusterAffinity.LabelSelector.MatchLabels["x"] = "y"
 		}},
@@ -167,5 +170,62 @@ func TestManagedGatewayIgnoresUnservedPlacementsWhenProgressing(t *testing.T) {
 				t.Fatalf("status = %+v", gateway.Status)
 			}
 		})
+	}
+}
+
+// A reservation that served before keeps its assignment; losing its cluster
+// is an outage, not an unserved Location.
+func TestDemandServedBeforeIsNeverUnserved(t *testing.T) {
+	world := newDemandWorld(t)
+	world.noCell = true
+	world.gatewayReady()
+	world.sweep(4)
+	endpoint := world.endpoint()
+	endpoint.Spec.Assignment = world.assignment
+	if err := world.store.Update(world.ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	world.requireState("assigned endpoint lost its cluster", "EndpointPending", metav1.ConditionTrue, "PlacementsPending")
+}
+
+// A failed read of the hub's bindings is not "no eligible cluster": every
+// placement stays pending and the loop still updates the later ones.
+func TestDemandBindingReadFailureKeepsPlacementsPending(t *testing.T) {
+	world := newDemandWorld(t)
+	world.noCell = true
+	world.gatewayReady()
+	world.sweep(4)
+	location := unstructuredObject(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", "iad")
+	location.SetUID("iad-uid")
+	location.Object["spec"] = map[string]any{"topology": map[string]any{"region": "iad"}}
+	second := &connectv1alpha1.ConnectGatewayPlacement{ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(world.gateway, connectv1alpha1.GroupVersion.WithKind("ConnectGateway"))}, Namespace: "default", Name: "gw-iad", Labels: map[string]string{"connect.datum.net/gateway": "gw"}}, Spec: connectv1alpha1.ConnectGatewayPlacementSpec{GatewayRef: "gw", LocationRef: "iad"}}
+	for _, object := range []client.Object{location, second} {
+		if err := world.customer.Create(world.ctx, object); err != nil {
+			t.Fatal(err)
+		}
+	}
+	selected := map[string]string{"dfw": "dfw", "iad": "iad"}
+	reason := func(placement *connectv1alpha1.ConnectGatewayPlacement) string {
+		if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(placement), placement); err != nil {
+			t.Fatal(err)
+		}
+		if condition := meta.FindStatusCondition(placement.Status.Conditions, "Ready"); condition != nil {
+			return condition.Reason
+		}
+		return ""
+	}
+	world.failBindingList = true
+	if err := world.service.Sync(world.ctx, world.customer, "customer", world.gateway, selected); err != nil {
+		t.Fatalf("a failed binding read failed the sync: %v", err)
+	}
+	if first, next := reason(world.placement), reason(second); first != "EndpointPending" || next != "EndpointPending" {
+		t.Fatalf("placement reasons with the hub unreadable: %q, %q", first, next)
+	}
+	world.failBindingList = false
+	if err := world.service.Sync(world.ctx, world.customer, "customer", world.gateway, selected); err != nil {
+		t.Fatal(err)
+	}
+	if got := reason(world.placement); got != endpoints.ReasonLocationNotServed {
+		t.Fatalf("placement reason once the hub is readable: %q", got)
 	}
 }

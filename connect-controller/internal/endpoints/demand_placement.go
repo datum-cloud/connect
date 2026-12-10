@@ -66,38 +66,36 @@ func scheduledClusters(bindings []bindingapi.ResourceBinding, apiVersion, kind, 
 }
 
 // ReasonLocationNotServed is the placement Ready reason for a Location where
-// Karmada has no member cluster that can serve the gateway request.
+// Karmada found no eligible gateway cluster for the gateway request. It
+// clears on its own when one becomes eligible.
 const ReasonLocationNotServed = "LocationNotServed"
 
-// requestUnscheduled reports true only when the request's own ResourceBinding
-// belongs to the delivered request, carries the current policy's placement,
-// and Karmada's scheduler finished at the binding's current generation with
-// Scheduled=False, reason NoClusterFit, and no cluster. A missing or stale
-// binding, a SchedulerError or Unschedulable result, and a failed read all
-// mean "not known", never "not served".
-func (d *KubernetesDriver) requestUnscheduled(ctx context.Context, endpoint *connect.ConnectEndpoint) (bool, error) {
+// requestUnscheduled reports true only when the request's own ResourceBinding,
+// among the runtime namespace's bindings, belongs to the delivered request,
+// carries the current policy's placement, and Karmada's scheduler finished at
+// the binding's current generation with Scheduled=False, reason NoClusterFit,
+// and no cluster. A missing or stale binding, a SchedulerError or
+// Unschedulable result, and a failed read (no bindings) all mean "not known",
+// never "no eligible cluster".
+func (d *KubernetesDriver) requestUnscheduled(endpoint *connect.ConnectEndpoint, bindings []bindingapi.ResourceBinding) bool {
 	request, policy := demandChildren(endpoint, d.RuntimeNamespace)
 	receipt := deliveryReceipt(endpoint, request)
 	if receipt == nil || receipt.State != "Created" || receipt.UID == "" {
-		return false, nil
-	}
-	bindings := new(bindingapi.ResourceBindingList)
-	if err := d.Karmada.List(ctx, bindings, client.InNamespace(d.RuntimeNamespace)); err != nil {
-		return false, err
+		return false
 	}
 	var found *bindingapi.ResourceBinding
-	for index := range bindings.Items {
-		ref := bindings.Items[index].Spec.Resource
+	for index := range bindings {
+		ref := bindings[index].Spec.Resource
 		if ref.APIVersion != request.GetAPIVersion() || ref.Kind != request.GetKind() || ref.Namespace != request.GetNamespace() || ref.Name != request.GetName() {
 			continue
 		}
 		if found != nil {
-			return false, nil
+			return false
 		}
-		found = &bindings.Items[index]
+		found = &bindings[index]
 	}
 	if found == nil || found.Spec.Resource.UID != types.UID(receipt.UID) || found.DeletionTimestamp != nil || found.Generation <= 0 || found.Status.SchedulerObservedGeneration != found.Generation || len(found.Spec.Clusters) != 0 {
-		return false, nil
+		return false
 	}
 	var scheduled *metav1.Condition
 	for index := range found.Status.Conditions {
@@ -105,18 +103,18 @@ func (d *KubernetesDriver) requestUnscheduled(ctx context.Context, endpoint *con
 			continue
 		}
 		if scheduled != nil {
-			return false, nil
+			return false
 		}
 		scheduled = &found.Status.Conditions[index]
 	}
 	if scheduled == nil || scheduled.Status != metav1.ConditionFalse || scheduled.Reason != bindingapi.BindingReasonNoClusterFit {
-		return false, nil
+		return false
 	}
 	var authorized policyapi.PropagationSpec
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(policy.Object["spec"].(map[string]any), &authorized); err != nil || !reflect.DeepEqual(found.Spec.Placement, &authorized.Placement) {
-		return false, nil
+		return false
 	}
-	return true, nil
+	return true
 }
 
 // secretPlacement compares the Secret's binding with the request's. Matched

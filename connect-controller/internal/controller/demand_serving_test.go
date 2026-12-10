@@ -86,6 +86,8 @@ type demandWorld struct {
 	// noCell simulates a Location with no gateway-enabled member cluster:
 	// the scheduler finds no cluster fit for the request.
 	noCell bool
+	// failBindingList makes hub ResourceBinding lists fail.
+	failBindingList bool
 }
 
 func newDemandWorld(t *testing.T) *demandWorld {
@@ -256,6 +258,9 @@ func (world *demandWorld) admission() interceptor.Funcs {
 			case *corev1.SecretList:
 				t.Error("the demand identity cannot list Secrets")
 			case *bindingapi.ResourceBindingList:
+				if world.failBindingList {
+					return fmt.Errorf("hub unavailable")
+				}
 				if (&client.ListOptions{}).ApplyOptions(opts).Namespace != endpoints.CellNamespace {
 					t.Error("the demand identity lists bindings only in the runtime namespace")
 				}
