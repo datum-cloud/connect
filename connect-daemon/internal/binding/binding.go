@@ -411,8 +411,9 @@ type placementList struct {
 		Status struct {
 			// Hostname is the gateway's name in this Location. The
 			// control plane sets it before the placement is Ready.
-			Hostname   string      `json:"hostname"`
-			Conditions []condition `json:"conditions"`
+			Hostname           string      `json:"hostname"`
+			ObservedGeneration int64       `json:"observedGeneration"`
+			Conditions         []condition `json:"conditions"`
 		} `json:"status"`
 	} `json:"items"`
 }

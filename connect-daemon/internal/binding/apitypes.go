@@ -66,27 +66,18 @@ type bindingSpec struct {
 	NetworkRef   string `json:"networkRef,omitempty"`
 	GatewayRef   string `json:"gatewayRef"`
 	ConnectorRef string `json:"connectorRef"`
-}
-
-// newBindingSpec is bindingSpec and the optional preferredLocation a new
-// binding is created with: the Location the gateway's measured connection time
-// is least to. It is kept apart from bindingSpec so the check against the
-// controller's types (TestAPITypesMatchController) holds for a control plane
-// that does not have the field yet; TestPreferredLocationMatchesController
-// checks it once the controller source has it.
-type newBindingSpec struct {
-	NetworkRef        string `json:"networkRef,omitempty"`
-	GatewayRef        string `json:"gatewayRef"`
-	ConnectorRef      string `json:"connectorRef"`
+	// PreferredLocation is the Location the device asks to be served from,
+	// the one its measured connection time is least to. It is left out when
+	// there is no preference.
 	PreferredLocation string `json:"preferredLocation,omitempty"`
 }
 
 // newBinding is a ConnectNetworkBinding as the Writer creates it.
 type newBinding struct {
-	APIVersion string         `json:"apiVersion"`
-	Kind       string         `json:"kind"`
-	Metadata   objectMeta     `json:"metadata"`
-	Spec       newBindingSpec `json:"spec"`
+	APIVersion string      `json:"apiVersion"`
+	Kind       string      `json:"kind"`
+	Metadata   objectMeta  `json:"metadata"`
+	Spec       bindingSpec `json:"spec"`
 }
 
 // bindingPatch is the JSON merge patch that sets a binding's

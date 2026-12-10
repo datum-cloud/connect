@@ -7,10 +7,16 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 )
 
 // gatewayLabel is the label a placement carries with its gateway's name.
 const gatewayLabel = "connect.datum.net/gateway"
+
+// defaultMinMeasureTime is the least time left in the join's budget for
+// which it still measures. A measurement takes up to probeBudget, and the
+// join needs time after it to patch and wait.
+const defaultMinMeasureTime = 5 * time.Second
 
 // readyCandidates lists the Locations gateway runs in that can be probed:
 // the ready placements of that gateway that name their Location and
@@ -29,9 +35,15 @@ func (w *Writer) readyCandidates(ctx context.Context, gateway string) []candidat
 		if owner == "" {
 			owner = p.Metadata.Labels[gatewayLabel]
 		}
+		// A condition is fresh when it was reported for the placement's
+		// current generation: its own observedGeneration says so or, when it
+		// has none, the status's does.
 		ready := find(p.Status.Conditions, "Ready")
-		fresh := ready != nil && ready.Status == "True" &&
-			(ready.ObservedGeneration == 0 || ready.ObservedGeneration == p.Metadata.Generation)
+		observed := p.Status.ObservedGeneration
+		if ready != nil && ready.ObservedGeneration != 0 {
+			observed = ready.ObservedGeneration
+		}
+		fresh := ready != nil && ready.Status == "True" && p.Metadata.Generation > 0 && observed == p.Metadata.Generation
 		location := p.Spec.LocationRef
 		if owner != gateway || !fresh || p.Status.Hostname == "" || !validLabel(location) ||
 			slices.ContainsFunc(out, func(c candidate) bool { return c.Location == location }) {
@@ -43,11 +55,29 @@ func (w *Writer) readyCandidates(ctx context.Context, gateway string) []candidat
 	return out
 }
 
+// seen is how many ready Locations the measurement saw. A measurement that
+// was skipped for want of time counts as one, so the join does not try again.
+func (m measurement) seen() int {
+	if m.Skipped {
+		return max(m.Candidates, 1)
+	}
+	return m.Candidates
+}
+
 // nearestLocation measures the gateway's ready Locations and returns the one
 // to prefer, which is empty when there is none. current is the Location the
 // binding prefers now, which the measurement keeps when it is close enough.
-// It never fails: a measurement that finds nothing is no preference.
-func (w *Writer) nearestLocation(ctx context.Context, gateway, current string) measurement {
+// by is when the join must be done: the placement list and the probes stop
+// there, and nothing is measured when less than w.minMeasure is left. It
+// never fails: a measurement that finds nothing is no preference.
+func (w *Writer) nearestLocation(ctx context.Context, by time.Time, gateway, current string) measurement {
+	if time.Until(by) < w.minMeasure {
+		w.log.Info("too little time is left in the join to measure the gateway's locations; the platform will choose one",
+			"gateway", gateway, "stage", "location_measure")
+		return measurement{Skipped: true}
+	}
+	ctx, cancel := context.WithDeadline(ctx, by)
+	defer cancel()
 	candidates := w.readyCandidates(ctx, gateway)
 	m := w.prober.nearest(ctx, candidates, current)
 	switch {
@@ -66,6 +96,20 @@ func (w *Writer) nearestLocation(ctx context.Context, gateway, current string) m
 			"locations", len(candidates), "times", strings.Join(times, " "), "stage", "location_measure")
 	}
 	return m
+}
+
+// preferLocationBy is preferLocation held to the join's budget. A patch cut
+// off by it leaves the binding as it is, like any other refusal; only the end
+// of the caller's own context fails the join.
+func (w *Writer) preferLocationBy(ctx context.Context, by time.Time, path string, b *bindingObject, location string) error {
+	patchCtx, cancel := context.WithDeadline(ctx, by)
+	defer cancel()
+	_, err := w.preferLocation(patchCtx, path, b, location)
+	if err != nil && ctx.Err() == nil {
+		w.log.Info("the join ran out of time to ask for the nearest location; the binding is left as it is", "binding", b.Metadata.Name)
+		return nil
+	}
+	return err
 }
 
 // preferLocation sets the binding's spec.preferredLocation to location with

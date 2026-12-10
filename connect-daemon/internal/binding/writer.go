@@ -168,6 +168,8 @@ type Writer struct {
 	log       *slog.Logger
 	// prober measures the connection time to a gateway's Locations.
 	prober prober
+	// minMeasure is the least time left in the join for which it measures.
+	minMeasure time.Duration
 
 	poll             time.Duration
 	connectorTimeout time.Duration
@@ -193,6 +195,7 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 		publicKey:        hex.EncodeToString(cfg.PublicKey),
 		log:              cfg.Logger,
 		prober:           newProber(),
+		minMeasure:       defaultMinMeasureTime,
 		poll:             cfg.PollInterval,
 		connectorTimeout: cfg.ConnectorTimeout,
 		bindingTimeout:   cfg.BindingTimeout,
@@ -368,6 +371,7 @@ func (w *Writer) connectorClass(ctx context.Context) (string, error) {
 // *UnavailableError at once.
 func (w *Writer) EnsureBinding(ctx context.Context, network string, choice GatewayChoice) (Joined, error) {
 	started := time.Now()
+	end := w.joinEnd(ctx, started)
 	if !validName(network) {
 		return Joined{}, errors.New("binding: the network name is not a valid resource name")
 	}
@@ -490,13 +494,13 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 	// and the wait below measures again once it is Ready.
 	var measured int
 	if !found {
-		m := w.nearestLocation(ctx, gateway.Metadata.Name, "")
-		measured = m.Candidates
+		m := w.nearestLocation(ctx, end, gateway.Metadata.Name, "")
+		measured = m.seen()
 		desired := newBinding{
 			APIVersion: connectAPI,
 			Kind:       bindingKind,
 			Metadata:   objectMeta{Name: name},
-			Spec: newBindingSpec{
+			Spec: bindingSpec{
 				GatewayRef: gateway.Metadata.Name, ConnectorRef: w.connector, NetworkRef: network,
 				PreferredLocation: m.Location,
 			},
@@ -511,7 +515,7 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 		}
 		if !created && m.Location != "" && b.Spec.PreferredLocation != m.Location {
 			// Another join made the binding in between.
-			if _, err := w.preferLocation(ctx, path, &b, m.Location); err != nil {
+			if err := w.preferLocationBy(ctx, end, path, &b, m.Location); err != nil {
 				return Joined{}, err
 			}
 		}
@@ -519,24 +523,18 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 		if err := owned(&b); err != nil {
 			return Joined{}, err
 		}
-		m := w.nearestLocation(ctx, gateway.Metadata.Name, b.Spec.PreferredLocation)
-		measured = m.Candidates
+		m := w.nearestLocation(ctx, end, gateway.Metadata.Name, b.Spec.PreferredLocation)
+		measured = m.seen()
 		if m.Location != "" && m.Location != b.Spec.PreferredLocation {
-			if _, err := w.preferLocation(ctx, path, &b, m.Location); err != nil {
+			if err := w.preferLocationBy(ctx, end, path, &b, m.Location); err != nil {
 				return Joined{}, err
 			}
 		}
 	}
 
 	deadline := time.Now().Add(w.bindingTimeout)
-	if budget := started.Add(w.joinBudget); budget.Before(deadline) {
-		deadline = budget
-	}
-	if d, ok := ctx.Deadline(); ok {
-		// Answer before the caller's own deadline, with time to send it.
-		if d = d.Add(-min(2*time.Second, time.Until(d)/4)); d.Before(deadline) {
-			deadline = d
-		}
+	if end.Before(deadline) {
+		deadline = end
 	}
 	connectorWaitLogged, gatewayWaitLogged := false, false
 	gatewayPath := resource("connectgateways", gateway.Metadata.Name)
@@ -551,10 +549,10 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 				return Joined{}, err
 			}
 			if current(gw.Metadata, gw.Status.Conditions, "Ready") {
-				m := w.nearestLocation(ctx, gateway.Metadata.Name, "")
-				measured = max(m.Candidates, 1)
+				m := w.nearestLocation(ctx, deadline, gateway.Metadata.Name, "")
+				measured = max(m.seen(), 1)
 				if m.Location != "" {
-					if _, err := w.preferLocation(ctx, path, &b, m.Location); err != nil {
+					if err := w.preferLocationBy(ctx, deadline, path, &b, m.Location); err != nil {
 						return Joined{}, err
 					}
 				}
@@ -627,6 +625,19 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 			return Joined{}, err
 		}
 	}
+}
+
+// joinEnd is when EnsureBinding must be done: the join budget from started,
+// or a little before the context's own deadline, whichever is first.
+func (w *Writer) joinEnd(ctx context.Context, started time.Time) time.Time {
+	end := started.Add(w.joinBudget)
+	if d, ok := ctx.Deadline(); ok {
+		// Answer before the caller's own deadline, with time to send it.
+		if d = d.Add(-min(2*time.Second, time.Until(d)/4)); d.Before(end) {
+			end = d
+		}
+	}
+	return end
 }
 
 // RemoveBinding deletes the binding that attaches the Connector to network,

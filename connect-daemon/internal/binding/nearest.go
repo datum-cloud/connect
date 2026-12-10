@@ -43,6 +43,8 @@ type measurement struct {
 	Location string
 	// Candidates is how many Locations were offered.
 	Candidates int
+	// Skipped is set when no measurement was made for want of time.
+	Skipped bool
 	// Times is the fastest connect time seen per Location that answered. It
 	// is empty when one Location was offered and so nothing was measured.
 	Times map[string]time.Duration

@@ -460,9 +460,21 @@ func TestEnsureBindingNeverFailsOnTheMeasurement(t *testing.T) {
 func TestReadyCandidatesSkipsWhatCannotBeProbed(t *testing.T) {
 	f, server := newFakeCluster(t)
 	project(f)
-	stale := placement("gw-managed", "region-stale", host("region-stale"), true)
-	stale["status"].(object)["conditions"].([]any)[0].(object)["observedGeneration"] = 0 // an older generation would be 2
-	f.putPlacement(stale)
+	// No condition generation: fresh only by the status's.
+	noCond := placement("gw-managed", "region-nocond", host("region-nocond"), true)
+	noCond["status"].(object)["conditions"].([]any)[0].(object)["observedGeneration"] = 0
+	noCond["status"].(object)["observedGeneration"] = 1
+	f.putPlacement(noCond)
+	// No generation anywhere: not known to be current.
+	unknown := placement("gw-managed", "region-unknown", host("region-unknown"), true)
+	unknown["status"].(object)["conditions"].([]any)[0].(object)["observedGeneration"] = 0
+	f.putPlacement(unknown)
+	// The status is behind the placement.
+	behind := placement("gw-managed", "region-behind", host("region-behind"), true)
+	behind["status"].(object)["conditions"].([]any)[0].(object)["observedGeneration"] = 0
+	behind["status"].(object)["observedGeneration"] = 0
+	behind["metadata"].(object)["generation"] = 3
+	f.putPlacement(behind)
 	old := placement("gw-managed", "region-old", host("region-old"), true)
 	old["status"].(object)["conditions"].([]any)[0].(object)["observedGeneration"] = 7
 	f.putPlacement(old)
@@ -480,7 +492,120 @@ func TestReadyCandidatesSkipsWhatCannotBeProbed(t *testing.T) {
 	for _, c := range w.readyCandidates(context.Background(), "gw-managed") {
 		got = append(got, c.Location)
 	}
-	if want := []string{"region-label", "region-one", "region-stale"}; !slices.Equal(got, want) {
+	if want := []string{"region-label", "region-nocond", "region-one"}; !slices.Equal(got, want) {
 		t.Errorf("candidates %v, want %v", got, want)
+	}
+}
+
+func TestMeasurementStaysInsideTheJoinBudget(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("with too little time left nothing is measured", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		project(f)
+		nearTwo(f)
+		w := newWriter(t, server, func(c *WriterConfig) { c.JoinBudget = 2 * time.Second })
+		w.minMeasure = 5 * time.Second
+		n := withProbes(w, script{host("region-one"): {ms(5)}, host("region-two"): {ms(1)}})
+		joined, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range f.requests {
+			if r == "GET "+placementsPath {
+				t.Error("the placements were listed with too little time left")
+			}
+		}
+		if len(n.hosts()) != 0 || joined.PreferredLocation != "" {
+			t.Errorf("probed %v, joined %+v", n.hosts(), joined)
+		}
+	})
+
+	t.Run("a measurement is cut off at the end of the budget", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		project(f)
+		nearTwo(f)
+		w := newWriter(t, server, func(c *WriterConfig) { c.JoinBudget = 400 * time.Millisecond })
+		w.minMeasure = 100 * time.Millisecond
+		withProbes(w, script{host("region-one"): {block}, host("region-two"): {block}})
+		w.prober.budget = 5 * time.Second // the measurement's own budget is far longer
+		started := time.Now()
+		if _, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{}); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(started); took > 1500*time.Millisecond {
+			t.Errorf("the join took %s with a budget of 400ms", took)
+		}
+	})
+
+	t.Run("the context's deadline bounds it too", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		project(f)
+		nearTwo(f)
+		w := newWriter(t, server, nil)
+		w.minMeasure = 100 * time.Millisecond
+		withProbes(w, script{host("region-one"): {block}, host("region-two"): {block}})
+		w.prober.budget = 5 * time.Second
+		ctx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+		defer cancel()
+		started := time.Now()
+		if _, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{}); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(started); took > 1500*time.Millisecond {
+			t.Errorf("the join took %s with a deadline of 800ms", took)
+		}
+	})
+
+	t.Run("a late measurement is skipped when the wait is nearly over", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		noGatewayProject(f)
+		gatewayPath := gatewaysPath + "/" + GatewayName(writerNetwork)
+		f.controller = func(path string, obj object) {
+			switch {
+			case strings.HasPrefix(path, connectorsPath+"/"), path == gatewayPath:
+				markReady(obj, "Ready")
+			case path == bindingsPath+"/"+bindingName():
+				markNotReady(obj)
+			}
+		}
+		w := newWriter(t, server, func(c *WriterConfig) { c.BindingTimeout = 200 * time.Millisecond })
+		w.minMeasure = 5 * time.Second
+		n := withProbes(w, nil)
+		_, _ = w.EnsureBinding(ctx, writerNetwork, GatewayChoice{Create: true})
+		lists := 0
+		for _, r := range f.requests {
+			if r == "GET "+placementsPath {
+				lists++
+			}
+		}
+		// Once before the binding was made, when the whole budget was left;
+		// not again once the wait was nearly over.
+		if len(n.hosts()) != 0 || lists != 1 {
+			t.Errorf("probed %v, placements listed %d times, want 1", n.hosts(), lists)
+		}
+	})
+}
+
+// A patch that failed leaves the binding at the generation it had, and the
+// wait is for that generation, not for one the patch would have made.
+func TestAFailedPatchIsNotWaitedFor(t *testing.T) {
+	f, server := newFakeCluster(t)
+	project(f)
+	nearTwo(f)
+	f.put(bindingsPath+"/"+bindingName(), existingBinding("region-one"))
+	f.put(connectorsPath+"/"+writerConnector, ownConnector())
+	f.refuse["PATCH "+bindingsPath+"/"+bindingName()] = refusalAnswer{status: http.StatusInternalServerError}
+	w := newWriter(t, server, func(c *WriterConfig) { c.BindingTimeout = 5 * time.Second })
+	withProbes(w, script{host("region-one"): {ms(90)}, host("region-two"): {ms(5)}})
+	started := time.Now()
+	if _, err := w.EnsureBinding(context.Background(), writerNetwork, GatewayChoice{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.get(bindingsPath + "/" + bindingName())["metadata"].(object)["generation"]; got != 1 {
+		t.Errorf("generation %v: the binding changed", got)
+	}
+	if time.Since(started) > time.Second {
+		t.Error("the join waited for a generation that never came")
 	}
 }

@@ -328,6 +328,8 @@ func newWriter(t *testing.T, server *httptest.Server, edit func(*WriterConfig)) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The tests wait for tens of milliseconds, not seconds.
+	w.minMeasure = 0
 	return w
 }
 
@@ -1024,23 +1026,14 @@ func TestPlacementTypesMatchController(t *testing.T) {
 // TestPreferredLocationMatchesController checks the two fields the nearest
 // location feature adds: ConnectNetworkBindingSpec's preferredLocation, which
 // the daemon sets, and ConnectNetworkBindingStatus's location, which it
-// reads. The controller half of the feature adds them; until its source here
-// has them the test is skipped, and it must then be made to fail instead of
-// skip, by deleting the skip.
+// reads.
 func TestPreferredLocationMatchesController(t *testing.T) {
 	tags := controllerTags(t)
 	if _, ok := tags["ConnectNetworkBindingSpec"]["preferredLocation"]; !ok {
-		t.Skip("the controller source does not have spec.preferredLocation yet")
+		t.Error("ConnectNetworkBindingSpec has no preferredLocation")
 	}
-	for name, typ := range map[string]reflect.Type{
-		"ConnectNetworkBindingSpec": reflect.TypeFor[newBindingSpec](),
-	} {
-		for i := range typ.NumField() {
-			field, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
-			if _, ok := tags[name][field]; !ok {
-				t.Errorf("%s has no JSON field %q", name, field)
-			}
-		}
+	if _, ok := reflect.TypeFor[bindingSpec]().FieldByName("PreferredLocation"); !ok {
+		t.Error("the daemon's bindingSpec has no PreferredLocation")
 	}
 	patch, _ := reflect.TypeFor[bindingPatch]().FieldByName("Spec")
 	if got, _, _ := strings.Cut(patch.Type.Field(0).Tag.Get("json"), ","); tags["ConnectNetworkBindingSpec"][got] == "" {
@@ -1048,5 +1041,10 @@ func TestPreferredLocationMatchesController(t *testing.T) {
 	}
 	if _, ok := tags["ConnectNetworkBindingStatus"]["location"]; !ok {
 		t.Error("ConnectNetworkBindingStatus has no location")
+	}
+	status, _ := reflect.TypeFor[bindingObject]().FieldByName("Status")
+	location, _ := status.Type.FieldByName("Location")
+	if got, _, _ := strings.Cut(location.Tag.Get("json"), ","); tags["ConnectNetworkBindingStatus"][got] == "" {
+		t.Errorf("the daemon reads status.%s, which ConnectNetworkBindingStatus does not have", got)
 	}
 }
