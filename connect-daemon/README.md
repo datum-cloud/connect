@@ -451,8 +451,9 @@ this device's public key.
    `preferredLocation` (see "The nearest location" below). A `--gateway`
    other than the one an existing binding names is a conflict, and nothing is
    changed.
-5. The join waits up to 4 minutes for the binding's `Ready` condition at its
-   current generation. A binding whose `Accepted` condition is `False` for
+5. The join waits for the binding's `Ready` condition at its current
+   generation, until 200 seconds after the join started. A binding whose
+   `Accepted` condition is `False` for
    any reason but `ConnectorNotReady` fails at once with that reason. When
    the wait ends and the gateway the binding uses is not `Ready`, the answer
    is 503 `gateway_provisioning` instead: a first gateway can take minutes
