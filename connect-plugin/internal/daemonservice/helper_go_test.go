@@ -502,6 +502,16 @@ func TestGoHelperManualCommandChecksAUserOwnedPlugin(t *testing.T) {
 	if err := os.MkdirAll(scratch, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// Not every mktemp honours TMPDIR for a directory without a template,
+	// so a stand-in passes one.
+	mktemp, err := exec.LookPath("mktemp")
+	if err != nil {
+		t.Skip(err)
+	}
+	shim := "#!/bin/sh\nexec " + shellQuote(mktemp) + " -d \"$TMPDIR/tmp.XXXXXX\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "mktemp"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	run := func() error {
 		shell := exec.Command("/bin/sh", "-c", command)
 		shell.Env = append(os.Environ(), "PATH="+bin+":/usr/bin:/bin:/usr/sbin:/sbin", "TMPDIR="+scratch)
