@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"testing"
+	"time"
 
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/endpoints"
@@ -271,5 +272,46 @@ func TestDemandBindingIgnoresAPreferredPlacementThatIsNotReady(t *testing.T) {
 	binding := world.reconcile("laptop-default")
 	if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionTrue || binding.Status.Location != "dfw" {
 		t.Fatalf("binding with a preferred placement that is not Ready: %+v", binding.Status)
+	}
+}
+
+// A new binding waits for its preferred Location for a minute, then is served
+// from another Location rather than stranded, and moves once the preferred
+// key is Ready.
+func TestDemandNewBindingFallsBackAfterTheGracePeriod(t *testing.T) {
+	world := newKeyWorld(t)
+	world.sweep(1)
+	world.addLocation("iad")
+	world.bind("laptop-default", "laptop")
+	world.setPreferred("laptop-default", "iad")
+	world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(true, "Authorized", 4))
+	binding := world.reconcile("laptop-default")
+	created := binding.CreationTimestamp.Time
+	at := func(age time.Duration) *connectv1alpha1.ConnectNetworkBinding {
+		world.clock = created.Add(age)
+		return world.reconcile("laptop-default")
+	}
+
+	// Only the preferred Location's key is missing: wait for it.
+	for _, age := range []time.Duration{10 * time.Second, 59 * time.Second} {
+		binding = at(age)
+		if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionFalse || binding.Status.Transport != nil || binding.Status.Location == "dfw" {
+			t.Fatalf("at %s: want not Ready and not served from dfw, got %+v", age, binding.Status)
+		}
+	}
+	binding = at(61 * time.Second)
+	if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionTrue || binding.Status.Location != "dfw" || binding.Status.SelectedPlacementRef != "gw-dfw" {
+		t.Fatalf("after the grace period: want Ready at dfw, got %+v", binding.Status)
+	}
+	// Still waiting for the preferred key: it stays where it is.
+	if binding = at(90 * time.Second); binding.Status.Location != "dfw" || readyCondition(binding).Status != metav1.ConditionTrue {
+		t.Fatalf("fallback not kept: %+v", binding.Status)
+	}
+	world.at("iad", func() {
+		world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(true, "Authorized", 4))
+	})
+	binding = at(95 * time.Second)
+	if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionTrue || binding.Status.Location != "iad" || binding.Status.SelectedPlacementRef != "gw-iad" {
+		t.Fatalf("after the preferred key is Ready: want Ready at iad, got %+v", binding.Status)
 	}
 }
