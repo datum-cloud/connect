@@ -604,6 +604,11 @@ reports no location for it (`Degraded` with `NoMatchingLocations`, or
 `SelectorResolved` `False`) fails the join at once, saying the platform has
 no location available for it yet.
 
+Known limit: when another object already holds the gateway's name and is not
+a managed gateway for the network, the join stops with an error naming it.
+Delete that object, or have an administrator create a managed gateway for
+the network under another name; the join then finds it.
+
 `leave` does not delete the gateway, and nothing deletes it later. Deleting
 it affects every device that uses it.
 

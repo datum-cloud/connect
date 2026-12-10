@@ -804,10 +804,11 @@ func TestEnsureBinding(t *testing.T) {
 				markReady(obj, "Ready")
 			}
 		}
-		ctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		ctx, cancel := context.WithCancel(ctx)
+		time.AfterFunc(20*time.Millisecond, cancel)
 		defer cancel()
 		_, err := newWriter(t, server, func(c *WriterConfig) { c.BindingTimeout = time.Minute }).EnsureBinding(ctx, writerNetwork, GatewayChoice{})
-		if !errors.Is(err, context.DeadlineExceeded) {
+		if !errors.Is(err, context.Canceled) {
 			t.Errorf("EnsureBinding: %v", err)
 		}
 	})

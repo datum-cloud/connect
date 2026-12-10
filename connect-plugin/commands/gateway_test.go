@@ -208,7 +208,30 @@ func TestFriendlyErrorForTheGatewayCodes(t *testing.T) {
 		}
 	}
 	other := &connectapi.HTTPError{StatusCode: 403, Code: "quota_exceeded", Message: "project quota exceeded for /apis/connect.datumapis.com/v1alpha1/namespaces/default/connectnetworkbindings"}
-	if err := friendlyError(cmd, opts, "demo", other); err == nil || strings.Contains(err.Error(), "gateway limit") || !strings.Contains(err.Error(), "quota limit") {
+	if err := friendlyError(cmd, opts, "demo", other); err == nil || strings.Contains(err.Error(), "gateway limit") || !strings.Contains(err.Error(), "quota limit for network bindings") || strings.Contains(err.Error(), "/apis/") {
 		t.Errorf("other quota: %v", err)
+	}
+}
+
+// The daemon's join, by its own budget (binding.DefaultJoinBudget, 200
+// seconds), ends well inside this command's request timeout, so a join still
+// waiting on a gateway ends with the daemon's gateway_provisioning answer and
+// not a client timeout.
+func TestDefaultJoinRequestTimeoutOutlastsTheDaemonBudget(t *testing.T) {
+	if defaultJoinRequestTimeout < daemonJoinBudget+30*time.Second {
+		t.Errorf("request timeout %s leaves less than 30s after the daemon's %s", defaultJoinRequestTimeout, daemonJoinBudget)
+	}
+}
+
+func TestQuotaResourceNamesTheKindNotThePath(t *testing.T) {
+	for message, want := range map[string]string{
+		"project quota exceeded for /apis/connect.datumapis.com/v1alpha1/namespaces/default/connectnetworkbindings; delete unused resources": "network bindings",
+		"project quota exceeded for /apis/x/v1/namespaces/default/connectgateways; delete":                                                   "gateways",
+		"project quota exceeded for /apis/x/v1/namespaces/default/widgets; delete":                                                           "widgets",
+		"something else": "a resource",
+	} {
+		if got := quotaResource(message); got != want {
+			t.Errorf("quotaResource(%q) = %q, want %q", message, got, want)
+		}
 	}
 }

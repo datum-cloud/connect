@@ -212,6 +212,7 @@ func TestJoinErrors(t *testing.T) {
 		{"binding through another gateway", &binding.GatewayConflictError{Network: "net-b", Binding: "b", Gateway: "g1", Chosen: "g2"}, http.StatusConflict, localapi.CodeGatewayConflict, "`datumctl connect leave net-b --remove-binding`"},
 		{"no gateway yet", &binding.GatewaySetupRequiredError{Network: "net-b", Gateway: "net-b"}, http.StatusConflict, localapi.CodeGatewaySetupRequired, "runs in every available location"},
 		{"gateway still being set up", &binding.GatewayProvisioningError{Network: "net-b", Gateway: "gw-new"}, http.StatusServiceUnavailable, localapi.CodeGatewayProvisioning, "Run the same join again"},
+		{"may not create gateways", &binding.GatewayPermissionError{Err: &binding.APIError{Status: http.StatusForbidden, Resource: "/apis/x/connectgateways"}}, http.StatusBadGateway, "", "administrator can create the gateway, or grant the Connect admin role"},
 		{"two bindings", &binding.DuplicateBindingError{Network: "net-b", Bindings: []string{"b1", "b2"}}, http.StatusConflict, "", "b1, b2"},
 		{"not ready in time", &binding.UnavailableError{Message: "timed out waiting for ConnectNetworkBinding b approval"}, http.StatusNotImplemented, "", "timed out"},
 		{"permission denied", &binding.APIError{Status: http.StatusForbidden, Resource: "/apis/x/connectnetworkbindings"}, http.StatusBadGateway, "", "lacks permission"},
@@ -1309,5 +1310,18 @@ func TestJoinLogsThePreferredLocation(t *testing.T) {
 				t.Errorf("the log names the preferred location %d times, want 1:\n%s", got, logs.String())
 			}
 		})
+	}
+}
+
+// Only a refused gateway create gets the sentence about the Connect admin
+// role; other 403s keep their message.
+func TestOnlyAGatewayCreate403MentionsTheAdminRole(t *testing.T) {
+	other := controlError("p", "net-a", "laptop", &binding.APIError{Status: http.StatusForbidden, Resource: "/apis/x/connectnetworkbindings"})
+	if strings.Contains(other.Error(), "admin role") {
+		t.Errorf("another 403: %v", other)
+	}
+	gateway := controlError("p", "net-a", "laptop", &binding.GatewayPermissionError{Err: &binding.APIError{Status: http.StatusForbidden, Resource: "/apis/x/connectgateways"}})
+	if !strings.Contains(gateway.Error(), "grant the Connect admin role") {
+		t.Errorf("gateway 403: %v", gateway)
 	}
 }

@@ -35,8 +35,8 @@ type HTTPError struct {
 	RequestID  string
 	Code       string
 	// Details is the response's "details" member, raw, when the daemon sent
-	// one with the code: the Locations of gateway_setup_required, for
-	// example. Nil otherwise.
+	// one with the code: the network and gateway of gateway_setup_required,
+	// for example. Nil otherwise.
 	Details json.RawMessage
 }
 

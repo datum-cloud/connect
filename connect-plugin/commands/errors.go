@@ -11,6 +11,30 @@ import (
 	"go.datum.net/datumctl/plugin"
 )
 
+// quotaResource names, in plain words, the kind of resource a quota message
+// is about: the last element of the request path the daemon quotes, without
+// the path itself.
+func quotaResource(message string) string {
+	_, rest, ok := strings.Cut(message, "quota exceeded for ")
+	if !ok {
+		return "a resource"
+	}
+	path, _, _ := strings.Cut(rest, ";")
+	path = strings.TrimSpace(strings.Fields(path + " ")[0])
+	kind := path[strings.LastIndex(path, "/")+1:]
+	switch kind {
+	case "":
+		return "a resource"
+	case "connectnetworkbindings":
+		return "network bindings"
+	case "connectgateways":
+		return "gateways"
+	case "connectors":
+		return "Connectors"
+	}
+	return kind
+}
+
 // currentProject is the project of the datumctl context, or empty.
 func currentProject() string { return strings.TrimSpace(plugin.Context().Project) }
 
@@ -63,8 +87,8 @@ func friendlyError(cmd *cobra.Command, opts *options, projectID string, err erro
 				projectID, projectID, projectID)}
 		}
 		return &codedError{cause: response, message: fmt.Sprintf(
-			"Project %q has reached a quota limit: %s\nDelete resources you no longer use, or ask for a higher limit.",
-			projectID, strings.TrimSpace(response.Message))}
+			"Project %q has reached its quota limit for %s.\nDelete ones you no longer use, or ask for a higher limit.",
+			projectID, quotaResource(response.Message))}
 	case "project_down":
 		return fmt.Errorf("Connect is down for project %q.\nRun: %s", projectID, setupCommand(projectID))
 	}

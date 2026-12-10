@@ -96,10 +96,13 @@ func writeError(w io.Writer, cmd *cobra.Command, err error) {
 	body := struct {
 		Error string `json:"error"`
 		Code  string `json:"code,omitempty"`
+		// Details is the daemon's "details" for the code, passed through.
+		Details json.RawMessage `json:"details,omitempty"`
 	}{Error: err.Error()}
 	var response *connectapi.HTTPError
 	if errors.As(err, &response) {
 		body.Code = response.Code
+		body.Details = response.Details
 	}
 	data, _ := json.Marshal(body)
 	fmt.Fprintln(w, string(data))

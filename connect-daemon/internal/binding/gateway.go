@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 )
 
@@ -108,19 +110,31 @@ type newGateway struct {
 // setUpGateway makes the managed gateway for a network that has none. Unless
 // create is set it only returns a *GatewaySetupRequiredError: nothing is
 // created without the user's say.
-func (w *Writer) setUpGateway(ctx context.Context, network string, create bool) (gatewayItem, error) {
+// It reports whether this call created the gateway.
+func (w *Writer) setUpGateway(ctx context.Context, network string, create bool) (gatewayItem, bool, error) {
 	if !create {
-		return gatewayItem{}, &GatewaySetupRequiredError{Network: network, Gateway: GatewayName(network)}
+		return gatewayItem{}, false, &GatewaySetupRequiredError{Network: network, Gateway: GatewayName(network)}
 	}
 	return w.createGateway(ctx, network)
 }
+
+// GatewayPermissionError reports that the account may not create gateways in
+// the project. Err is the *APIError, so it still matches ErrRefused.
+type GatewayPermissionError struct{ Err error }
+
+func (e *GatewayPermissionError) Error() string { return e.Err.Error() }
+func (e *GatewayPermissionError) Unwrap() error { return e.Err }
 
 // createGateway creates the managed gateway for network. It runs in every
 // Location that has a region, and needs one of them Ready. The name is
 // GatewayName's, so a gateway that exists already, the API's 409, is read and
 // used when it is a managed gateway for this network. Another object of the
-// name is an *OwnershipError and is left alone.
-func (w *Writer) createGateway(ctx context.Context, network string) (gatewayItem, error) {
+// name is an *OwnershipError and is left alone. Quota admission runs before
+// the name check, so at the project's limit a second device sees a quota
+// refusal although the first just created the gateway: on one, the gateways
+// are listed once more and a managed gateway for the network is used. It
+// reports whether this call created the gateway.
+func (w *Writer) createGateway(ctx context.Context, network string) (gatewayItem, bool, error) {
 	name := GatewayName(network)
 	desired := newGateway{
 		APIVersion: connectAPI,
@@ -140,17 +154,32 @@ func (w *Writer) createGateway(ctx context.Context, network string) (gatewayItem
 	w.log.Info("creating the ConnectGateway", "network", network, "gateway", name, "stage", "gateway_create")
 	var out gatewayItem
 	created, err := w.create(ctx, "connectgateways", name, desired, &out)
-	if err != nil {
-		return gatewayItem{}, err
+	var quota *QuotaError
+	var api *APIError
+	switch {
+	case errors.As(err, &quota):
+		var list gatewayList
+		if _, listErr := w.api.get(ctx, resource("connectgateways", ""), &list); listErr == nil {
+			for _, g := range list.Items {
+				if servesNetwork(g, network) {
+					return g, false, nil
+				}
+			}
+		}
+		return gatewayItem{}, false, err
+	case errors.As(err, &api) && api.Status == http.StatusForbidden:
+		return gatewayItem{}, false, &GatewayPermissionError{Err: err}
+	case err != nil:
+		return gatewayItem{}, false, err
 	}
 	if !created && !servesNetwork(out, network) {
-		return gatewayItem{}, &OwnershipError{Resource: "connectgateways/" + name,
-			Reason: fmt.Sprintf("a gateway of that name exists and is not a managed gateway for network %q", network)}
+		return gatewayItem{}, false, &OwnershipError{Resource: "connectgateways/" + name,
+			Reason: fmt.Sprintf("ConnectGateway %q exists and is not a managed gateway for network %q. Delete it, or ask an administrator to create a managed gateway for this network under another name; join will then use that one", name, network)}
 	}
 	if out.Metadata.Name == "" {
 		out.Metadata.Name = name
 	}
-	return out, nil
+	return out, created, nil
 }
 
 // servesNetwork reports whether the gateway is a managed gateway that can
@@ -159,19 +188,37 @@ func servesNetwork(g gatewayItem, network string) bool {
 	return g.Spec.ContractVersion == managedContract && (g.Spec.NetworkRef == "" || g.Spec.NetworkRef == network)
 }
 
-// gatewayStalled reports why the gateway can never become Ready as it is:
-// its placement selector matches no Location. It is empty while the gateway
-// may still come up. A condition the controller reported for an earlier
-// generation does not count.
+// freshCondition returns the gateway's condition of the type when the
+// controller reported it for the gateway's current generation. A condition
+// with no observedGeneration is not fresh.
+func freshCondition(g gatewayItem, kind string) *condition {
+	c := find(g.Status.Conditions, kind)
+	if c == nil || g.Metadata.Generation <= 0 || c.ObservedGeneration != g.Metadata.Generation {
+		return nil
+	}
+	return c
+}
+
+// gatewayStalled reports why the gateway has no location to run in yet: its
+// placement matches none. It is empty otherwise. A location can appear
+// later, so this is not final.
 func gatewayStalled(g gatewayItem) string {
-	fresh := func(c *condition) bool {
-		return c != nil && (c.ObservedGeneration == 0 || c.ObservedGeneration == g.Metadata.Generation)
+	if c := freshCondition(g, "Degraded"); c != nil && c.Status == "True" && c.Reason == "NoMatchingLocations" {
+		return "Degraded, NoMatchingLocations"
 	}
-	if c := find(g.Status.Conditions, "Degraded"); fresh(c) && c.Status == "True" && c.Reason == "NoMatchingLocations" {
-		return "the platform has no location available for it yet (Degraded, NoMatchingLocations)"
-	}
-	if c := find(g.Status.Conditions, "SelectorResolved"); fresh(c) && c.Status == "False" {
-		return "the platform has no location available for it yet (SelectorResolved is False)"
+	if c := freshCondition(g, "SelectorResolved"); c != nil && c.Status == "False" {
+		return "SelectorResolved is False"
 	}
 	return ""
+}
+
+// gatewayProgressing reports whether the gateway's status shows it coming
+// up at its current generation: Progressing is True, or Ready is False
+// because too few placements are ready yet.
+func gatewayProgressing(g gatewayItem) bool {
+	if c := freshCondition(g, "Progressing"); c != nil && c.Status == "True" {
+		return true
+	}
+	c := freshCondition(g, "Ready")
+	return c != nil && c.Status == "False" && c.Reason == "InsufficientReady"
 }
