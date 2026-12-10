@@ -219,6 +219,11 @@ func TestJoinSendsTheChosenGateway(t *testing.T) {
 		case "/v1/networks":
 			data, _ := io.ReadAll(r.Body)
 			bodies = append(bodies, string(data))
+			if strings.Contains(string(data), `"gw-c"`) {
+				w.WriteHeader(http.StatusConflict)
+				io.WriteString(w, `{"code":"gateway_conflict","error":"ConnectNetworkBinding b already attaches network \"vpc\" through ConnectGateway gw-b, not gw-c. To choose another gateway, remove the binding with `+"`datumctl connect leave vpc --remove-binding`"+`, then join again with --gateway"}`)
+				return
+			}
 			if !strings.Contains(string(data), `"gateway"`) {
 				w.WriteHeader(http.StatusConflict)
 				io.WriteString(w, `{"code":"gateway_required","error":"more than one managed ConnectGateway can serve network \"vpc\": gw-a, gw-b; choose one with `+"`datumctl connect join vpc --gateway GATEWAY`"+`"}`)
@@ -250,6 +255,12 @@ func TestJoinSendsTheChosenGateway(t *testing.T) {
 	}
 	if last := bodies[len(bodies)-1]; !strings.Contains(last, `"gateway":"gw-b"`) {
 		t.Errorf("join body %s", last)
+	}
+	// A gateway conflict shows the daemon's message, which names the
+	// command that frees the choice, and nothing else.
+	if err := run("--gateway", "gw-c"); err == nil || !strings.Contains(err.Error(), "`datumctl connect leave vpc --remove-binding`") ||
+		strings.Contains(err.Error(), "Retry with --verbose") {
+		t.Errorf("join through a conflicting gateway: %v", err)
 	}
 	if got := setupPath("vpc", "gw-b"); got != "/v1/networks/vpc/setup?gateway=gw-b" {
 		t.Errorf("setupPath = %q", got)

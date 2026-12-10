@@ -307,7 +307,10 @@ this device's public key.
    400 `gateway_not_found`. A saved gateway that no longer serves the
    network is passed over. The gateway the binding names is saved in
    `connectd.json` under `gateways`, also for a binding the upgrade from the
-   Rust daemon brought along, and outlives a leave.
+   Rust daemon brought along, and outlives a leave. A `--gateway` other
+   than the one the binding names, attached or not, answers 409
+   `gateway_conflict` and changes nothing; `leave --remove-binding` frees
+   the choice.
 4. The Connector is created if it is missing, as on `up`, and a missing
    binding is created as `binding-…` (see `binding.Name`) with `gatewayRef`,
    `connectorRef` and `networkRef`. A `--gateway` other than the one an

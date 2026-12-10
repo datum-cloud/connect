@@ -66,8 +66,8 @@ type GatewayConflictError struct {
 }
 
 func (e *GatewayConflictError) Error() string {
-	return fmt.Sprintf("binding: ConnectNetworkBinding %s already attaches network %q through ConnectGateway %s, not %s; leave the network first to choose another gateway",
-		e.Binding, e.Network, e.Gateway, e.Chosen)
+	return fmt.Sprintf("binding: ConnectNetworkBinding %s already attaches network %q through ConnectGateway %s, not %s. To choose another gateway, remove the binding with `datumctl connect leave %s --remove-binding`, then join again with --gateway",
+		e.Binding, e.Network, e.Gateway, e.Chosen, e.Network)
 }
 
 type bindingList struct {

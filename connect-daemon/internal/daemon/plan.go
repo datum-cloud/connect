@@ -387,8 +387,10 @@ func controlError(project, network, connector string, err error) error {
 		return localapi.NewError(http.StatusConflict, localapi.CodeGatewayRequired, strings.TrimPrefix(ambiguous.Error(), "binding: "))
 	case errors.As(err, &missing):
 		return localapi.NewError(http.StatusBadRequest, localapi.CodeGatewayNotFound, strings.TrimPrefix(missing.Error(), "binding: "))
-	case errors.As(err, &conflict), errors.As(err, &duplicate):
-		return localapi.NewError(http.StatusConflict, "", strings.TrimPrefix(err.Error(), "binding: "))
+	case errors.As(err, &conflict):
+		return localapi.NewError(http.StatusConflict, localapi.CodeGatewayConflict, strings.TrimPrefix(conflict.Error(), "binding: "))
+	case errors.As(err, &duplicate):
+		return localapi.NewError(http.StatusConflict, "", strings.TrimPrefix(duplicate.Error(), "binding: "))
 	case errors.As(err, &unavailable):
 		return localapi.NewError(http.StatusNotImplemented, "", unavailable.Message)
 	case errors.Is(err, binding.ErrBindingChanged):

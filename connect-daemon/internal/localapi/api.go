@@ -55,6 +55,9 @@ const (
 	// CodeGatewayNotFound is the code of a join whose chosen gateway cannot
 	// serve the network. The message names the ones that can.
 	CodeGatewayNotFound = "gateway_not_found"
+	// CodeGatewayConflict: the network's binding attaches through another
+	// gateway than the one asked for. Removing the binding frees the choice.
+	CodeGatewayConflict = "gateway_conflict"
 )
 
 // States a network reports in its "state" field. The plugin words its status

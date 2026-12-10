@@ -207,7 +207,7 @@ func TestJoinErrors(t *testing.T) {
 		{"no managed gateway", &binding.UnavailableError{Message: "the project has no managed ConnectGateway"}, http.StatusNotImplemented, "", "no managed ConnectGateway"},
 		{"two managed gateways", &binding.AmbiguousGatewayError{Network: "net-a", Gateways: []string{"g1", "g2"}}, http.StatusConflict, localapi.CodeGatewayRequired, "g1, g2; choose one with `datumctl connect join net-a --gateway GATEWAY`"},
 		{"chosen gateway cannot serve it", &binding.GatewayNotFoundError{Network: "net-b", Gateway: "g3", Candidates: []string{"g1", "g2"}}, http.StatusBadRequest, localapi.CodeGatewayNotFound, "choose one of: g1, g2"},
-		{"binding through another gateway", &binding.GatewayConflictError{Network: "net-b", Binding: "b", Gateway: "g1", Chosen: "g2"}, http.StatusConflict, "", "leave the network first"},
+		{"binding through another gateway", &binding.GatewayConflictError{Network: "net-b", Binding: "b", Gateway: "g1", Chosen: "g2"}, http.StatusConflict, localapi.CodeGatewayConflict, "`datumctl connect leave net-b --remove-binding`"},
 		{"two bindings", &binding.DuplicateBindingError{Network: "net-b", Bindings: []string{"b1", "b2"}}, http.StatusConflict, "", "b1, b2"},
 		{"not ready in time", &binding.UnavailableError{Message: "timed out waiting for ConnectNetworkBinding b approval"}, http.StatusNotImplemented, "", "timed out"},
 		{"permission denied", &binding.APIError{Status: http.StatusForbidden, Resource: "/apis/x/connectnetworkbindings"}, http.StatusBadGateway, "", "lacks permission"},
@@ -439,7 +439,8 @@ func TestJoinOfAnAttachedNetworkChecksTheGateway(t *testing.T) {
 	e.waitState("net-a", localapi.StateConnected)
 	_, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{Gateway: "gw-west"})
 	var api *localapi.Error
-	if !errors.As(err, &api) || api.Status != http.StatusConflict || !strings.Contains(api.Message, "gw-east") {
+	if !errors.As(err, &api) || api.Status != http.StatusConflict || api.Code != localapi.CodeGatewayConflict ||
+		!strings.Contains(api.Message, "datumctl connect leave net-a --remove-binding") {
 		t.Fatalf("Join through another gateway: %v", err)
 	}
 	if got := e.status("net-a"); got.State != localapi.StateConnected || got.GatewayResource != "gw-east" || e.tunnels.started(iface) != 1 {
