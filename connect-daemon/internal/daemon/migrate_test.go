@@ -102,7 +102,7 @@ func TestImportRustStateCarriesIntentOver(t *testing.T) {
 			DesiredUp: true, Connector: "server", ConnectorUID: "00000000-0000-4000-8000-000000000002",
 			// The Rust daemon's own copy, which holds its latest rotated
 			// refresh token, by reference: no secret is copied.
-			Credentials: &credentialsState{Path: filepath.Join(f.dir, "daemon", "projects", "headless", "credentials.json"), APIEndpoint: "https://api.example.com"},
+			Credentials: &credentialsState{Path: filepath.Join(f.dir, "daemon", "projects", "headless", "credentials.json"), APIEndpoint: "https://api.example.com", TokenURI: "https://auth.example.com/token"},
 			Networks:    []string{"net-d"},
 		},
 		"idle": {Networks: []string{}},

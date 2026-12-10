@@ -76,12 +76,13 @@ type rustManagedNetwork struct {
 // rustCredentials is the part of the Rust daemon's
 // DIR/daemon/projects/PROJECT/credentials.json the import reads: a datumctl
 // session descriptor, which names the login and holds no secret, or the
-// type and API endpoint of a renewable credential. The import reads no
-// secret field.
+// type, API endpoint and token endpoint of a renewable credential. The
+// import reads no secret field.
 type rustCredentials struct {
 	Type        string `json:"type"`
 	ProjectID   string `json:"project_id"`
 	APIEndpoint string `json:"api_endpoint"`
+	TokenURI    string `json:"token_uri"`
 	HelperPath  string `json:"helper_path"`
 	Session     string `json:"session"`
 }
@@ -292,7 +293,9 @@ func (s *store) rustAuthentication(id string) (*sessionState, *credentialsState,
 		if creds.ProjectID != id || creds.APIEndpoint == "" {
 			return nil, nil, fmt.Sprintf("project %s: the saved credentials are for another project or name no API endpoint", id)
 		}
-		return nil, &credentialsState{Path: path, APIEndpoint: creds.APIEndpoint}, ""
+		// The Rust daemon's copy was written at its up, so its token
+		// endpoint is the one the user set up.
+		return nil, &credentialsState{Path: path, APIEndpoint: creds.APIEndpoint, TokenURI: creds.TokenURI}, ""
 	}
 	return nil, nil, fmt.Sprintf("project %s: saved credentials of type %q are not supported by this daemon", id, creds.Type)
 }

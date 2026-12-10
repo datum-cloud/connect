@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -1703,5 +1704,93 @@ func TestFileTokenSourceServiceAccount(t *testing.T) {
 	}
 	if text := logs.String(); strings.Contains(text, parts[2]) || strings.Contains(text, "access-1") || strings.Contains(text, "PRIVATE") {
 		t.Errorf("logs carry a secret: %s", text)
+	}
+}
+
+// TestFileTokenSourceRefusesAnotherTokenEndpoint checks that a file
+// replaced with one naming another token endpoint is refused before its
+// refresh token or signed assertion is sent there, whether the endpoint was
+// fixed at up or, for a project set up before that, by the first file the
+// source read.
+func TestFileTokenSourceRefusesAnotherTokenEndpoint(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]func(t *testing.T, path, tokenURI string){
+		"connector": func(t *testing.T, path, tokenURI string) {
+			connectorFile(t, filepath.Dir(path), tokenURI, testRefresh, nil)
+		},
+		"service account": func(t *testing.T, path, tokenURI string) {
+			writeJSONFile(t, path, map[string]any{
+				"type": "datum_service_account", "project_id": "p1", "api_endpoint": testAPI,
+				"token_uri": tokenURI, "client_id": "sa-client", "private_key_id": "kid-1",
+				"private_key": string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})),
+			}, 0o600)
+		},
+	}
+	for kind, write := range files {
+		for _, fixed := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, fixed at up %v", kind, fixed), func(t *testing.T) {
+				first, other := newTokenServer(t), newTokenServer(t)
+				path := filepath.Join(t.TempDir(), "credentials.json")
+				write(t, path, first.URL+"/token")
+				var pins []string
+				cfg := FileTokenConfig{
+					Path: path, TokenCopyDir: t.TempDir(), Project: "p1", APIEndpoint: testAPI,
+					PinTokenURI: func(uri string) { pins = append(pins, uri) },
+					Logger:      slog.New(slog.DiscardHandler),
+				}
+				if fixed {
+					cfg.TokenURI = first.URL + "/token"
+				}
+				source, err := NewFileTokenSource(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := source.Token(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				switch {
+				case fixed && len(pins) != 0:
+					t.Errorf("fixed at up, yet pinned %v", pins)
+				case !fixed && !slices.Equal(pins, []string{first.URL + "/token"}):
+					t.Errorf("pinned %v, want the first file's endpoint once", pins)
+				}
+				if got := source.TokenURI(); got != first.URL+"/token" {
+					t.Errorf("TokenURI %q", got)
+				}
+
+				write(t, path, other.URL+"/token")
+				for range 2 {
+					source.Invalidate()
+					_, err := source.Token(context.Background())
+					if !errors.Is(err, ErrCredentialsFile) || !strings.Contains(err.Error(), "token_uri changed") {
+						t.Errorf("err %v, want the file refused", err)
+					}
+				}
+				if n := len(other.exchanges()); n != 0 {
+					t.Errorf("the new token endpoint was sent %d requests", n)
+				}
+				if n := len(first.exchanges()); n != 1 {
+					t.Errorf("the first token endpoint was sent %d requests, want 1", n)
+				}
+				if !fixed && len(pins) != 1 {
+					t.Errorf("pinned %v, want only the first endpoint", pins)
+				}
+				// The file named the first endpoint again: it is used again.
+				write(t, path, first.URL+"/token")
+				if _, err := source.Token(context.Background()); err != nil {
+					t.Errorf("err %v", err)
+				}
+			})
+		}
+	}
+	if _, err := NewFileTokenSource(FileTokenConfig{Path: "/c.json", TokenCopyDir: "/copies", Project: "p1", TokenURI: "http://auth.example.test/token"}); err == nil {
+		t.Error("accepted a fixed plain http token endpoint")
 	}
 }

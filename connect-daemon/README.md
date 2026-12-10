@@ -322,8 +322,16 @@ The service definition carries the file's path, never its contents, and the
 daemon uses the file for a project that has no saved login. `datumctl
 connect up --credentials-file PATH` names a file for one project instead,
 and `up --auth oidc` replaces a file with your `datumctl` login. The
-daemon's state saves the path and the API endpoint, so a restart reattaches
-with the same file.
+daemon's state saves the path, the API endpoint and the token endpoint, so
+a restart reattaches with the same file.
+
+The daemon refuses a file that later names another API endpoint or token
+endpoint, and sends nothing to the new one, until you run
+`datumctl connect up --credentials-file PATH` again. A project set up with
+an earlier release has no saved token endpoint: the daemon takes the one of
+the first file it reads after the upgrade, saves it at once, and refuses
+any other from then on. A project imported from the Rust daemon takes the
+token endpoint of the Rust daemon's copy of the file.
 
 The daemon reads the file again when it holds another credential, and
 after the token endpoint refuses it, so you rotate a credential by replacing

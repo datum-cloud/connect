@@ -337,6 +337,19 @@ type FileTokenConfig struct {
 	// tokens. A file that names another one is refused, since the tokens
 	// would go to an API the daemon was not set up for.
 	APIEndpoint string
+	// TokenURI is the token endpoint fixed when the user ran up. A file
+	// that names another one is refused before anything is sent to it,
+	// since the refresh token or the signed assertion would go there. When
+	// it is empty, as for a project set up before the endpoint was fixed,
+	// the source fixes the token endpoint of the first file it reads, and
+	// refuses another one after that.
+	TokenURI string
+	// PinTokenURI, when set, is called once the source has fixed the token
+	// endpoint because TokenURI was empty, so the daemon can save it. It is
+	// called at the end of the Token call that read the file, without the
+	// source's lock held, so it may call into the daemon. The source holds
+	// to the endpoint from the moment it read it, saved or not.
+	PinTokenURI func(tokenURI string)
 	// HTTPClient replaces the client that calls the token endpoint.
 	HTTPClient *http.Client
 	// Logger receives the source's logs. Nil means slog.Default.
@@ -384,11 +397,17 @@ type FileTokenSource struct {
 	copyDir     string
 	project     string
 	apiEndpoint string
+	pin         func(string)
 	http        *http.Client
 	log         *slog.Logger
 	now         func() time.Time
 
 	mu sync.Mutex
+	// tokenURI is the fixed token endpoint, "" until the first file is read
+	// when none was given. pinned is set when the source fixed it and pin
+	// was not called for it yet.
+	tokenURI string
+	pinned   bool
 	// creds is nil until the file is read, and after the token endpoint
 	// refused it. Its refresh token can be a rotated one, newer than the
 	// file's.
@@ -453,7 +472,11 @@ func NewFileTokenSource(cfg FileTokenConfig) (*FileTokenSource, error) {
 	}
 	s := &FileTokenSource{
 		path: cfg.Path, copyDir: cfg.TokenCopyDir, project: cfg.Project, apiEndpoint: cfg.APIEndpoint,
-		http: cfg.HTTPClient, log: cfg.Logger, now: cfg.Now,
+		pin: cfg.PinTokenURI, http: cfg.HTTPClient, log: cfg.Logger, now: cfg.Now,
+		tokenURI: cfg.TokenURI,
+	}
+	if s.tokenURI != "" && checkEndpoint(s.tokenURI) != nil {
+		return nil, errors.New("binding: the fixed token endpoint must be an https URL (http only on loopback) without credentials, query or fragment")
 	}
 	if s.http == nil {
 		s.http = &http.Client{
@@ -513,6 +536,29 @@ func (s *FileTokenSource) Retry() {
 // the file holds the same credential, and otherwise exchanges the
 // credential for a new one.
 func (s *FileTokenSource) Token(ctx context.Context) (string, error) {
+	token, err := s.lockedToken(ctx)
+	s.mu.Lock()
+	pinned := ""
+	if s.pinned {
+		pinned, s.pinned = s.tokenURI, false
+	}
+	s.mu.Unlock()
+	if pinned != "" && s.pin != nil {
+		s.pin(pinned)
+	}
+	return token, err
+}
+
+// TokenURI is the token endpoint the source holds to, or "" while it has
+// none: it was given none and has not read the file yet.
+func (s *FileTokenSource) TokenURI() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tokenURI
+}
+
+// lockedToken is Token under s.mu.
+func (s *FileTokenSource) lockedToken(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -619,6 +665,14 @@ func (s *FileTokenSource) reload(now time.Time) error {
 	}
 	if s.apiEndpoint != "" && strings.TrimRight(creds.APIEndpoint, "/") != strings.TrimRight(s.apiEndpoint, "/") {
 		return invalidFile("its api_endpoint changed since `datumctl connect up`; run up again with the file to use the new endpoint")
+	}
+	switch {
+	case s.tokenURI == "":
+		// Set up before the token endpoint was fixed: fix this file's.
+		s.tokenURI, s.pinned = creds.TokenURI, true
+		s.log.Info("fixed the token endpoint of the credentials file", "credentials_file", s.path, "token_uri", creds.TokenURI)
+	case creds.TokenURI != s.tokenURI:
+		return invalidFile("its token_uri changed since `datumctl connect up`; nothing was sent to the new endpoint; run up again with the file to use it")
 	}
 	id := creds.identity()
 	if s.creds != nil && id == s.fileID {

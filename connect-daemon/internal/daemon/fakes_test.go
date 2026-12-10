@@ -654,6 +654,8 @@ type env struct {
 	// configs are the ResolverConfigs the daemon built resolvers from.
 	mu      sync.Mutex
 	configs []ResolverConfig
+	// onResolver, when set, runs each time the daemon builds a resolver.
+	onResolver func()
 }
 
 func newEnv(t *testing.T) *env {
@@ -686,7 +688,11 @@ func (e *env) start() {
 		NewResolver: func(cfg ResolverConfig) (Resolver, error) {
 			e.mu.Lock()
 			e.configs = append(e.configs, cfg)
+			hook := e.onResolver
 			e.mu.Unlock()
+			if hook != nil {
+				hook()
+			}
 			if cfg.HelperPath == "" && cfg.Tokens == nil {
 				return nil, errors.New("binding: the datumctl helper must have an absolute path")
 			}
