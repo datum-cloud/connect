@@ -549,11 +549,11 @@ func TestFileTokenSourceEndpointRefusal(t *testing.T) {
 
 func TestFileTokenSourceRefusesBadAnswers(t *testing.T) {
 	for name, answer := range map[string]string{
-		"not json":          `secret-token`,
-		"not bearer":        `{"access_token":"secret-t","token_type":"mac","expires_in":60}`,
-		"no expiry":         `{"access_token":"secret-t","token_type":"bearer"}`,
-		"too long":          `{"access_token":"secret-t","token_type":"bearer","expires_in":40000000}`,
-		"empty token":       `{"access_token":"","token_type":"bearer","expires_in":60}`,
+		"not json":    `secret-token`,
+		"not bearer":  `{"access_token":"secret-t","token_type":"mac","expires_in":60}`,
+		"no expiry":   `{"access_token":"secret-t","token_type":"bearer"}`,
+		"too long":    `{"access_token":"secret-t","token_type":"bearer","expires_in":40000000}`,
+		"empty token": `{"access_token":"","token_type":"bearer","expires_in":60}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
