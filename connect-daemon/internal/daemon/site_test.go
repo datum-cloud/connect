@@ -152,7 +152,7 @@ func TestSiteLeaveCleansUp(t *testing.T) {
 	e.join("net-a")
 	sess := e.helper.session(iface)
 	siteDev := sess.siteDevice()
-	if _, err := e.d.Leave(context.Background(), testProject, "net-a"); err != nil {
+	if _, err := e.d.Leave(context.Background(), testProject, "net-a", localapi.LeaveOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if !siteDev.isClosed() || !sess.dev.isClosed() || e.helper.session(iface) != nil {

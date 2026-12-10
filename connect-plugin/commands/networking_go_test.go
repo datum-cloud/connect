@@ -255,3 +255,34 @@ func TestJoinSendsTheChosenGateway(t *testing.T) {
 		t.Errorf("setupPath without a gateway = %q", got)
 	}
 }
+
+// A plain leave asks the daemon to keep the binding; --remove-binding asks
+// it to delete it.
+func TestLeaveRemovesTheBindingOnlyWhenAsked(t *testing.T) {
+	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
+	var deletes []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodDelete && r.URL.Path == "/v1/networks/vpc" {
+			deletes = append(deletes, r.URL.Query().Get("remove_binding"))
+			io.WriteString(w, `{"network":"vpc","left":true,"control_plane_binding_removed":false}`)
+			return
+		}
+		io.WriteString(w, `{"status":"ok"}`)
+	}))
+	defer server.Close()
+	for _, args := range [][]string{{"vpc"}, {"vpc", "--remove-binding"}} {
+		cmd := newLeave(&options{baseURL: server.URL, timeout: time.Second})
+		cmd.Flags().String("project", "demo", "")
+		cmd.Flags().String("output", "json", "")
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+	}
+	if len(deletes) != 2 || deletes[0] != "" || deletes[1] != "true" {
+		t.Errorf("remove_binding sent %q", deletes)
+	}
+}

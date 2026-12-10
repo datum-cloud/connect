@@ -74,8 +74,12 @@ func (f *fakeBackend) Join(_ context.Context, project, network string, options J
 	return f.joined, f.err
 }
 
-func (f *fakeBackend) Leave(_ context.Context, project, network string) (LeaveResult, error) {
-	f.calls = append(f.calls, "leave "+project+" "+network)
+func (f *fakeBackend) Leave(_ context.Context, project, network string, options LeaveOptions) (LeaveResult, error) {
+	call := "leave " + project + " " + network
+	if options.RemoveBinding {
+		call += " remove-binding"
+	}
+	f.calls = append(f.calls, call)
 	return f.left, f.err
 }
 
@@ -501,6 +505,17 @@ func TestLeave(t *testing.T) {
 
 	expect(t, do(newTestHandler(t, &fakeBackend{}), request{method: "DELETE", target: "/v1/networks/a.b-c?project=p1", token: testToken}),
 		http.StatusOK, `{"control_plane_binding_removed":false,"left":true,"network":"a.b-c"}`)
+
+	// Only remove_binding=true asks for the binding to be deleted.
+	backend = &fakeBackend{}
+	do(newTestHandler(t, backend), request{method: "DELETE", target: "/v1/networks/staging-vpc?project=p1&remove_binding=true", token: testToken})
+	if len(backend.calls) != 1 || backend.calls[0] != "leave p1 staging-vpc remove-binding" {
+		t.Errorf("leave with remove_binding: calls = %v", backend.calls)
+	}
+	backend = &fakeBackend{}
+	if recorder := do(newTestHandler(t, backend), request{method: "DELETE", target: "/v1/networks/staging-vpc?project=p1&remove_binding=yes", token: testToken}); recorder.Code != http.StatusBadRequest || len(backend.calls) != 0 {
+		t.Errorf("remove_binding=yes: %d, calls %v", recorder.Code, backend.calls)
+	}
 
 	// A network named "prepare" is still a network to leave, as in axum.
 	expect(t, do(newTestHandler(t, &fakeBackend{}), request{method: "DELETE", target: "/v1/networks/prepare?project=p1", token: testToken}),

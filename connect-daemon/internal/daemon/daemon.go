@@ -11,7 +11,8 @@
 //
 // It writes to the control plane what the Rust daemon writes for a managed
 // gateway: `up` creates the device's Connector, `join` its
-// ConnectNetworkBinding, and `leave` deletes that binding. It never creates
+// ConnectNetworkBinding, and `leave` deletes that binding only when asked to;
+// a plain leave keeps it for the next join. It never creates
 // a gateway or assigns an address.
 package daemon
 
@@ -943,11 +944,15 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 
 // Leave detaches the device from a network: the intent is forgotten first,
 // so a restart cannot attach again, and then the attachment is stopped and
-// its interface, routes and DNS are removed. Last, while the project is
-// connected, the network's ConnectNetworkBinding is deleted, preconditioned
-// on the UID and resourceVersion it was read with. That order is the Rust
-// daemon's: a failed delete never leaves traffic flowing.
-func (d *Daemon) Leave(ctx context.Context, id, network string) (localapi.LeaveResult, error) {
+// its interface, routes and DNS are removed. The network's
+// ConnectNetworkBinding stays in the control plane, so a later join reuses
+// it without creating anything; the Rust daemon deletes it on every leave.
+//
+// With options.RemoveBinding, and while the project is connected, the
+// binding is then deleted, preconditioned on the UID and resourceVersion it
+// was read with. That order is the Rust daemon's: a failed delete never
+// leaves traffic flowing.
+func (d *Daemon) Leave(ctx context.Context, id, network string, options localapi.LeaveOptions) (localapi.LeaveResult, error) {
 	d.mutation.Lock()
 	defer d.mutation.Unlock()
 	d.mu.Lock()
@@ -981,7 +986,7 @@ func (d *Daemon) Leave(ctx context.Context, id, network string) (localapi.LeaveR
 		a.stop()
 	}
 	removed := false
-	if control != nil {
+	if control != nil && options.RemoveBinding {
 		if removed, err = control.RemoveBinding(ctx, network); err != nil {
 			return localapi.LeaveResult{}, controlError(id, network, connector, err)
 		}

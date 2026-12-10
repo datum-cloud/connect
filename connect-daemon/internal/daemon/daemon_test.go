@@ -363,7 +363,7 @@ func TestJoinRemembersTheGateway(t *testing.T) {
 	if calls := e.control.calls(); calls[len(calls)-1] != "ensure-binding net-a via gw-east!" {
 		t.Fatalf("join asked the control plane %q", calls)
 	}
-	if _, err := e.d.Leave(context.Background(), testProject, "net-a"); err != nil {
+	if _, err := e.d.Leave(context.Background(), testProject, "net-a", localapi.LeaveOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	e.d.Close()
@@ -412,7 +412,7 @@ func TestRestartReattachesPersistedNetworks(t *testing.T) {
 	e.network(testPlan("net-b", 2))
 	e.join("net-a")
 	e.join("net-b")
-	if _, err := e.d.Leave(context.Background(), testProject, "net-b"); err != nil {
+	if _, err := e.d.Leave(context.Background(), testProject, "net-b", localapi.LeaveOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	e.d.Close()
@@ -487,13 +487,14 @@ func TestLeaveCleansUp(t *testing.T) {
 	e.join("net-a")
 	e.join("net-b")
 
-	result, err := e.d.Leave(context.Background(), testProject, "net-a")
-	if err != nil || !result.BindingRemoved || !result.IntentCleared {
+	before := len(e.control.calls())
+	result, err := e.d.Leave(context.Background(), testProject, "net-a", localapi.LeaveOptions{})
+	if err != nil || result.BindingRemoved || !result.IntentCleared {
 		t.Fatalf("Leave: %+v, %v", result, err)
 	}
-	// The binding is deleted after the host holds nothing of the network.
-	if calls := e.control.calls(); calls[len(calls)-1] != "remove-binding net-a" {
-		t.Errorf("control plane calls %q", calls)
+	// A plain leave keeps the binding: nothing is asked of the control plane.
+	if calls := e.control.calls(); len(calls) != before {
+		t.Errorf("a plain leave called the control plane: %q", calls[before:])
 	}
 	// Leave returns once the host holds nothing of the network.
 	calls := e.helper.calls()
@@ -516,22 +517,43 @@ func TestLeaveCleansUp(t *testing.T) {
 		t.Errorf("the gateway of a network left was forgotten: %s", saved)
 	}
 	// Leaving again, or a network never joined, is not an error.
-	if result, err := e.d.Leave(context.Background(), testProject, "net-a"); err != nil || result.IntentCleared || result.BindingRemoved {
+	if result, err := e.d.Leave(context.Background(), testProject, "net-a", localapi.LeaveOptions{}); err != nil || result.IntentCleared || result.BindingRemoved {
 		t.Errorf("second Leave: %+v, %v", result, err)
 	}
 }
 
-func TestLeaveDeletesTheBinding(t *testing.T) {
+// A join after a plain leave reuses the binding that stayed: it is not
+// created again.
+func TestJoinAfterLeaveReusesTheBinding(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	e.network(testPlan("net-a", 1))
+	e.join("net-a")
+	if _, err := e.d.Leave(context.Background(), testProject, "net-a", localapi.LeaveOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if !e.control.bindings["net-a"] {
+		t.Fatal("a plain leave removed the binding")
+	}
+	e.join("net-a")
+	if calls := e.control.calls(); calls[len(calls)-1] != "ensure-binding net-a via gw-1" || slices.Contains(calls, "remove-binding net-a") {
+		t.Errorf("control plane calls %q", calls)
+	}
+	e.waitState("net-a", localapi.StateConnected)
+}
+
+func TestLeaveDeletesTheBindingWhenAsked(t *testing.T) {
 	ctx := context.Background()
 	e := newEnv(t)
 	e.up()
 	e.network(testPlan("net-a", 1))
 	e.join("net-a")
+	remove := localapi.LeaveOptions{RemoveBinding: true}
 
 	// A binding that changed in between is not deleted, and leave says so.
 	// The local side is gone already, as the Rust daemon orders it.
 	e.control.removeErr = fmt.Errorf("%w: b", binding.ErrBindingChanged)
-	_, err := e.d.Leave(ctx, testProject, "net-a")
+	_, err := e.d.Leave(ctx, testProject, "net-a", remove)
 	var api *localapi.Error
 	if !errors.As(err, &api) || api.Status != http.StatusBadGateway || !strings.Contains(api.Message, "Run leave again") {
 		t.Errorf("Leave of a changed binding: %v", err)
@@ -540,11 +562,11 @@ func TestLeaveDeletesTheBinding(t *testing.T) {
 		t.Errorf("a failed delete kept the attachment: %+v", got)
 	}
 	e.control.removeErr = &binding.OwnershipError{Resource: "connectnetworkbindings/b", Reason: "it belongs to another Connector"}
-	if _, err := e.d.Leave(ctx, testProject, "net-a"); !errors.As(err, &api) || api.Status != http.StatusConflict {
+	if _, err := e.d.Leave(ctx, testProject, "net-a", remove); !errors.As(err, &api) || api.Status != http.StatusConflict {
 		t.Errorf("Leave of another Connector's binding: %v", err)
 	}
 	e.control.removeErr = nil
-	if result, err := e.d.Leave(ctx, testProject, "net-a"); err != nil || !result.BindingRemoved || result.IntentCleared {
+	if result, err := e.d.Leave(ctx, testProject, "net-a", remove); err != nil || !result.BindingRemoved || result.IntentCleared {
 		t.Errorf("Leave after the conflict cleared: %+v, %v", result, err)
 	}
 
@@ -555,7 +577,7 @@ func TestLeaveDeletesTheBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := len(e.control.calls())
-	if result, err := e.d.Leave(ctx, testProject, "net-b"); err != nil || result.BindingRemoved || !result.IntentCleared {
+	if result, err := e.d.Leave(ctx, testProject, "net-b", remove); err != nil || result.BindingRemoved || !result.IntentCleared {
 		t.Errorf("Leave while down: %+v, %v", result, err)
 	}
 	if calls := e.control.calls(); len(calls) != before {
@@ -758,7 +780,7 @@ func TestOneSessionPerGateway(t *testing.T) {
 		t.Error("the second network reached the helper or disturbed the first")
 	}
 	// Leaving the first frees the gateway for the second.
-	if _, err := e.d.Leave(context.Background(), testProject, "net-a"); err != nil {
+	if _, err := e.d.Leave(context.Background(), testProject, "net-a", localapi.LeaveOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if joined := e.join("net-b"); joined.State != localapi.StateConnected || e.helper.session(a) != nil {

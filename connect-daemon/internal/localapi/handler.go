@@ -420,13 +420,22 @@ func (h *handler) leave(w http.ResponseWriter, r *http.Request, segment string) 
 	if !ok {
 		return
 	}
+	var options LeaveOptions
+	switch r.URL.Query().Get("remove_binding") {
+	case "", "false":
+	case "true":
+		options.RemoveBinding = true
+	default:
+		writeError(w, NewError(http.StatusBadRequest, "", "remove_binding must be true or false"))
+		return
+	}
 	unlock, err := h.lock(r.Context())
 	if err != nil {
 		writeError(w, err)
 		return
 	}
 	defer unlock()
-	result, err := h.backend.Leave(r.Context(), project, name)
+	result, err := h.backend.Leave(r.Context(), project, name, options)
 	if err != nil {
 		writeError(w, err)
 		return

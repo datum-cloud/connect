@@ -19,7 +19,8 @@ never runs as root.
 - holds the Connector's device key and signs a key token (`dck1.…`) for every
   connection attempt
 - creates the device's `Connector` on `up` and a network's
-  `ConnectNetworkBinding` on `join`, and deletes the binding on `leave`,
+  `ConnectNetworkBinding` on `join`, and deletes the binding on
+  `leave --remove-binding`,
   with the user's `datumctl` login session
 - reads each network's `ConnectNetworkBinding` from the Datum API with the
   same session, and re-reads it every 30 seconds
@@ -241,6 +242,8 @@ curl -s -H "$auth" -H 'Content-Type: application/json' \
   "$api/v1/networks?project=$project" -d '{"network":"'"$network"'"}'
 curl -s -H "$auth" "$api/v1/status?project=$project"
 curl -s -X DELETE -H "$auth" "$api/v1/networks/$network?project=$project"
+# Add &remove_binding=true to delete the binding as well. A join may name
+# the gateway a new binding uses: {"network":"...","gateway":"..."}.
 curl -s -X POST -H "$auth" "$api/v1/down?project=$project"
 ```
 
@@ -295,12 +298,15 @@ this device's public key.
 Running `up` or `join` again changes nothing when the objects exist. A
 create that project quota refuses answers 403 with `quota_exceeded`.
 
-`leave` forgets the network, removes it from the host, and then, while the
-project is up, deletes the binding with its `uid` and `resourceVersion` as
-preconditions, so a binding replaced or changed in the meantime is left
-alone and the leave says to run it again. `control_plane_binding_removed`
-says whether a binding was deleted. While the project is down nothing is
-deleted.
+`leave` forgets the network and removes it from the host. It leaves the
+binding in the control plane, unlike the Rust daemon, which deletes it on
+every leave, so a later `join` finds and reuses it and creates nothing.
+`leave --remove-binding` (`DELETE /v1/networks/NETWORK?remove_binding=true`)
+also deletes it, while the project is up, with its `uid` and
+`resourceVersion` as preconditions, so a binding replaced or changed in the
+meantime is left alone and the leave says to run it again. It never deletes
+another Connector's binding. `control_plane_binding_removed` says whether a
+binding was deleted. While the project is down nothing is deleted.
 
 Unlike the Rust daemon, `join` never creates a gateway. When the project has
 no managed gateway the Rust daemon creates a `legacy-v1` one in the nearest

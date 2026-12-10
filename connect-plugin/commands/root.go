@@ -382,22 +382,21 @@ func newHangup(opts *options) *cobra.Command {
 	}}
 }
 
-func newLeave(opts *options) *cobra.Command { return networkCommand(opts, "leave", http.MethodDelete) }
-
-func networkCommand(opts *options, name, method string) *cobra.Command {
-	return &cobra.Command{Use: name + " NETWORK", Short: strings.Title(name) + " a project VPC network", Long: "Leave detaches this device from NETWORK: the daemon closes the tunnel, removes the local interface, its routes and its private DNS, and forgets that the network should reconnect. It deletes nothing in the project: the ConnectNetworkBinding stays, and joining again reuses it. Use serve and dial for individual TCP or UDP services.", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+func newLeave(opts *options) *cobra.Command {
+	var removeBinding bool
+	cmd := &cobra.Command{Use: "leave NETWORK", Short: "Leave a project VPC network", Long: "Leave detaches this device from NETWORK: the daemon closes the tunnel, removes the local interface, its routes and its private DNS, and forgets that the network should reconnect. It deletes nothing in the project: the ConnectNetworkBinding stays, and joining again reuses it. Use --remove-binding to delete this device's ConnectNetworkBinding for the network as well; the daemon deletes it only if it has not changed since it was read, and never another Connector's. Use serve and dial for individual TCP or UDP services.", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		p, err := project(cmd)
 		if err != nil {
 			return err
 		}
-		path := "/v1/networks"
-		var body any = map[string]string{"network": args[0]}
-		if method == http.MethodDelete {
-			path += "/" + url.PathEscape(args[0])
-			body = nil
+		path := "/v1/networks/" + url.PathEscape(args[0])
+		if removeBinding {
+			path += "?remove_binding=true"
 		}
-		return runRequest(cmd, opts, true, method, path, p, body)
+		return runRequest(cmd, opts, true, http.MethodDelete, path, p, nil)
 	}}
+	cmd.Flags().BoolVar(&removeBinding, "remove-binding", false, "Also delete this device's ConnectNetworkBinding for the network in the project")
+	return cmd
 }
 
 func newPing(opts *options) *cobra.Command {

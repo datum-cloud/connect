@@ -108,9 +108,9 @@ type Backend interface {
 	// is Ready and attaches the device to the network. When the helper has
 	// not approved the attachment, it returns SetupRequired.
 	Join(ctx context.Context, project, network string, options JoinOptions) (Network, error)
-	// Leave detaches the device, clears the saved intent to attach and
-	// deletes the network's binding.
-	Leave(ctx context.Context, project, network string) (LeaveResult, error)
+	// Leave detaches the device and clears the saved intent to attach. It
+	// leaves the network's binding in place unless RemoveBinding is set.
+	Leave(ctx context.Context, project, network string, options LeaveOptions) (LeaveResult, error)
 }
 
 // JoinOptions are the choices of a join besides the network.
@@ -122,6 +122,13 @@ type JoinOptions struct {
 	// the network's binding, or empty to use the one saved for the network
 	// or the project's only managed gateway for it.
 	Gateway string
+}
+
+// LeaveOptions are the choices of a leave besides the network.
+type LeaveOptions struct {
+	// RemoveBinding also deletes the device's ConnectNetworkBinding for the
+	// network. Without it the binding stays, and a later join reuses it.
+	RemoveBinding bool
 }
 
 // Error is a failure with a place in the wire contract.
