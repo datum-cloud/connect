@@ -56,10 +56,11 @@ the Rust daemon.
    `datum-connectd` as a user service (systemd on Linux, launchd on macOS),
    starts it, and the daemon creates the device's `Connector`.
 3. Run `datumctl connect join NETWORK --project PROJECT` in a terminal. The
-   first join shows what the helper would approve, usually the one-time
-   policy below, and asks once for the administrator password. One `sudo`
-   command then installs the helper, has it approve the document and check
-   its approval file, and starts it. The plugin then retries the join.
+   first join shows what the helper would approve, usually a policy for
+   that network's ranges (see "The policy" below), and asks once for the
+   administrator password. One `sudo` command then installs the helper,
+   has it approve the document and check its approval file, and starts
+   it. The plugin then retries the join.
 
 Where the plugin puts the helper:
 
@@ -153,9 +154,11 @@ instead of failing on it; one it cannot read at all is reported again.
 
 The imported networks attach through the Go helper, which holds none of
 the Rust helper's approvals. Until it does, they report `approval_required`.
-Run `datumctl connect join NETWORK` for one of them. The plugin installs the
-Go helper, removes the Rust helper's service for your user (its approvals
-file stays), and the approved policy then covers the other networks too.
+Run `datumctl connect join NETWORK` for each of them. The first installs
+the Go helper, removes the Rust helper's service for your user (its
+approvals file stays), and approves that network alone: the helper cannot
+be asked what it holds before it runs. Each other network then asks once,
+for a policy of its own ranges or to widen the one held.
 
 ## How an attachment behaves
 
@@ -442,6 +445,15 @@ create that project quota refuses answers 403 with `quota_exceeded`.
 `leave` forgets the network and removes it from the host. It leaves the
 binding in the control plane, unlike the Rust daemon, which deletes it on
 every leave, so a later `join` finds and reuses it and creates nothing.
+Deleting it could disconnect other Connectors, so removal is explicit.
+While the binding stays, the control plane still grants the Connector its
+address and gateway access for the network. A leave that kept a binding
+the attachment had read, and the control plane had not withdrawn, answers
+`control_plane_binding_kept: true`, and `datumctl connect leave` then says
+the binding was kept, what it still grants, and the command that removes
+it. The field is left out otherwise: after a removal, when `--remove-binding`
+could not remove it, and when the daemon knew of no binding, for example
+for a network it never resolved.
 `leave --remove-binding` (`DELETE /v1/networks/NETWORK?remove_binding=true`)
 also deletes it, while the project is up, with its `uid` and
 `resourceVersion` as preconditions, so a binding replaced or changed in the
@@ -475,16 +487,26 @@ sudo ./connect-network-helper approve -uid "$(id -u)" < approval.json
 The plan's `approval_action` says where the helper stands: `install` when it
 cannot be reached, `add` when nothing it holds covers the network,
 `unchanged` when an approval or its policy covers the network, and `replace`
-when its approval of the network does not, with `approval_changes` naming
-what differs. A `replace` needs `approve -replace`, so an approval is never
-widened without being asked for.
+when its approval of the network does not, or when the plan widens its
+policy, with `approval_changes` naming what differs. A `replace` needs
+`approve -replace`, so an approval or a policy is never widened without
+being asked for.
 
 ### The policy
 
 `helper_approval` is a policy rather than a network when the helper holds
 no policy yet. An administrator approves it once, and from then on the
 helper opens any network that fits it with no approval of its own. It is the
-Go form of the Rust helper's `managed_policy`, and bounds the same things:
+Go form of the Rust helper's `managed_policy`, and bounds the same things.
+
+The daemon proposes a policy for the network being joined and nothing
+wider. There is no fixed platform range to name, so the policy is built
+from what the control plane assigned that network: its assigned prefix as
+the one address range, its routes (the network's prefix and, when it has
+one, the resolver's host route) as the route ranges, its shortest route as
+`minimum_route_prefix`, and its private DNS domains. For a network
+assigned `fd20:0:4c::6:0:0/96` with the route `fd20:0:4c::/48` and a
+resolver at `fd53::53`:
 
 ```json
 {
@@ -492,10 +514,10 @@ Go form of the Rust helper's `managed_policy`, and bounds the same things:
   "allowed_uid": 1000,
   "networks": [],
   "policy": {
-    "address_ranges": ["fc00::/7"],
+    "address_ranges": ["fd20:0:4c::6:0:0/96"],
     "minimum_address_prefix": 96,
-    "route_ranges": ["fc00::/7"],
-    "minimum_route_prefix": 16,
+    "route_ranges": ["fd20:0:4c::/48", "fd53::53/128"],
+    "minimum_route_prefix": 48,
     "maximum_routes_per_attachment": 32,
     "minimum_mtu": 1280,
     "maximum_mtu": 1500,
@@ -517,10 +539,59 @@ the packet filter of any other session. Private DNS comes with it only for
 domains in `dns_domains` or below them; otherwise the network attaches
 without it and `status` says why.
 
+When the helper cannot be asked what it holds, as before it is installed
+or while an older one runs, the plan proposes no policy and asks for the
+network alone. That approval is added beside whatever the helper has
+saved. A request for a policy the saved one already covers changes
+nothing, so a wide policy saved by an earlier build stays as it is.
+
+A second network whose ranges lie outside the policy asks again. Its plan
+is `replace`, and `helper_approval` holds the policy widened by exactly
+that network: its address and route ranges added to the held ones, a range
+inside another listed once, the shorter of the two `minimum_route_prefix`
+values, and its DNS domains added. Every network the held policy grants,
+the wider one grants too, so approving it with `approve -replace`
+disconnects nothing. The helper checks this itself: a policy replaces the
+held one only when it grants everything the held one grants, so a plan
+prepared before the policy last changed is refused and the join is run
+again. The `minimum_route_prefix` and the DNS domains belong to the whole
+policy, so after widening they apply to the ranges held before as well. A
+policy holds at most 8 address ranges and 8 route
+ranges. When the widened policy would hold more, the plan fails and
+proposes nothing: approve that network exactly, or prune the policy by
+removing it with `revoke -uid UID -policy`, after which the next join
+proposes a policy for that network alone and each other network asks again
+on its next join. The daemon never falls back to a wider range.
+
 A policy never grants site routing. A network with a `site` member, or one
-the policy does not cover, still needs an approval of its own, and the plan
-then carries that network. Remove the policy with `revoke -uid UID -policy`.
-A session it granted can apply nothing more once it is gone.
+the policy does not cover for any reason but its ranges, such as its MTU,
+still needs an approval of its own, and the plan then carries that network.
+Remove the policy with `revoke -uid UID -policy`. A session it granted can
+apply nothing more once it is gone.
+
+#### A policy from an earlier release
+
+Earlier builds proposed the Rust helper's default policy:
+`address_ranges` and `route_ranges` of `["fc00::/7"]` with a
+`minimum_route_prefix` of 16. That lets any process of the approved user
+ask the helper for a /16 route anywhere in the unique local range, which
+could capture a LAN's unique local traffic. A helper that holds it keeps
+it: the upgrade does not revoke or rewrite an approved policy, and networks
+inside it keep joining with no prompt. It is wider than the policy the
+daemon now proposes. To narrow it, an administrator removes it with the
+installed helper, at the path the table under "Install and join with the
+plugin" names:
+
+```sh
+sudo HELPER revoke -uid UID -policy
+```
+
+The next `datumctl connect join NETWORK` then proposes a policy for that
+network alone, and each other joined network asks once to widen it. Until
+they do, they report `approval_required`. An administrator may also write
+a policy by hand, as wide as the helper's limits allow, and approve it with
+`approve -replace` when it keeps everything the held policy grants. A
+narrower policy replaces a held one only after `revoke -uid UID -policy`.
 
 An approval looks like this:
 

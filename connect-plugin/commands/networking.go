@@ -227,7 +227,15 @@ func writeGoNetworkApproval(out io.Writer, plan networkPlan, doc daemonservice.G
 		}
 	}
 	if p := doc.Policy; p != nil {
-		fmt.Fprintln(out, "\nOne-time networking policy for this user:")
+		if plan.ApprovalAction == "replace" {
+			// The daemon widens the held policy by this network's ranges
+			// and keeps every range it held.
+			fmt.Fprintln(out, "\nWider networking policy for this user, replacing the one it holds:")
+			fmt.Fprintln(out, "  It keeps every range of the current policy and adds this network's.")
+			fmt.Fprintln(out, "  The shortest route and the DNS names below apply to every range, the current ones included.")
+		} else {
+			fmt.Fprintln(out, "\nOne-time networking policy for this user:")
+		}
 		fmt.Fprintf(out, "  User: current user (uid %d)\n", doc.AllowedUID)
 		fmt.Fprintf(out, "  Addresses: %s (/%d or narrower for each network)\n", strings.Join(p.AddressRanges, ", "), p.MinAddressBits)
 		fmt.Fprintf(out, "  Routes: %s (/%d or narrower, up to %d for each network)\n", strings.Join(p.RouteRanges, ", "), p.MinRouteBits, p.MaxRoutes)
@@ -472,7 +480,7 @@ func newJoin(opts *options) *cobra.Command {
 	var routes, advertise []string
 	var ping, upgrade, replaceApproval, wait, noWait bool
 	var waitTimeout time.Duration
-	cmd := &cobra.Command{Use: "join NETWORK", Short: "Join a VPC gateway or direct Connector", Long: "Join NETWORK, a project network. The daemon uses this device's ConnectNetworkBinding for the network, whatever its name, or creates one through the project's managed gateway, and attaches through the gateway the binding names; it creates no gateway. When more than one managed gateway can serve the network, choose one with --gateway; the daemon remembers the choice for later joins of the network.\n\nThe first join asks for one-time administrator approval of a networking policy for your user. Later joins of networks inside that policy do not prompt. A network outside the policy, or one that makes this device a site router for its LAN, asks for an approval of its own. Site routing is never covered by the policy.\n\nJoined networks reconnect when the daemon or project resumes. Scripts never prompt or elevate: when an approval is needed, they print the exact command for an administrator to run.\n\n--peer and the traffic flags set up a direct Connector attachment, which needs a daemon that supports direct peers.", Example: "  datumctl connect join staging-vpc\n  datumctl connect join staging-vpc --gateway GATEWAY\n  datumctl connect join friend --peer laptop --allow-tcp 22", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: "join NETWORK", Short: "Join a VPC gateway or direct Connector", Long: "Join NETWORK, a project network. The daemon uses this device's ConnectNetworkBinding for the network, whatever its name, or creates one through the project's managed gateway, and attaches through the gateway the binding names; it creates no gateway. When more than one managed gateway can serve the network, choose one with --gateway; the daemon remembers the choice for later joins of the network.\n\nThe first join asks for administrator approval of a networking policy for your user that covers that network's assigned addresses and routes, and nothing else. Later joins of networks inside that policy do not prompt. A network outside the policy asks again, for the policy widened by that network's ranges; approving it keeps the networks joined already. A network that makes this device a site router for its LAN asks for an approval of its own. Site routing is never covered by the policy.\n\nJoined networks reconnect when the daemon or project resumes. Scripts never prompt or elevate: when an approval is needed, they print the exact command for an administrator to run.\n\n--peer and the traffic flags set up a direct Connector attachment, which needs a daemon that supports direct peers.", Example: "  datumctl connect join staging-vpc\n  datumctl connect join staging-vpc --gateway GATEWAY\n  datumctl connect join friend --peer laptop --allow-tcp 22", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if wait && noWait {
 			return fmt.Errorf("choose either --wait or --no-wait")
 		}
@@ -598,6 +606,8 @@ func newJoin(opts *options) *cobra.Command {
 			}
 			if upgradeRequested {
 				question = "Upgrade the helper? Active IP attachments will disconnect; services and local ports stay running."
+			} else if plan.goDaemon() && goDocument.Policy != nil && plan.ApprovalAction == "replace" {
+				question = "Widen the networking policy to cover this network? Networks already joined stay connected."
 			} else if replaceRequested {
 				question = "Approve this updated network access? The current IP attachment will reconnect; services and local ports stay running."
 			} else if plan.ApprovalAction == "add" {

@@ -405,7 +405,7 @@ func TestUpgradedDaemonReattachesUnderPolicy(t *testing.T) {
 	}
 	e.d.Close()
 
-	policy := helper.DefaultPolicy(nil)
+	policy := helper.RustDefaultPolicy(nil)
 	e.helper.mu.Lock()
 	e.helper.policy = &policy
 	e.helper.mu.Unlock()

@@ -1161,6 +1161,8 @@ func (d *Daemon) helperReady(ctx context.Context, a *attachment, interactive boo
 // its interface, routes and DNS are removed. The network's
 // ConnectNetworkBinding stays in the control plane, so a later join reuses
 // it without creating anything; the Rust daemon deletes it on every leave.
+// The result's BindingKept says so when the attachment had read a binding
+// the control plane had not withdrawn.
 //
 // With options.RemoveBinding, and while the project is connected, the
 // binding is then deleted, preconditioned on the UID and resourceVersion it
@@ -1196,10 +1198,14 @@ func (d *Daemon) Leave(ctx context.Context, id, network string, options localapi
 	if err != nil {
 		return localapi.LeaveResult{}, err
 	}
+	result := localapi.LeaveResult{IntentCleared: had}
 	if a != nil {
+		// The binding the attachment last read, unless the control plane
+		// withdrew it, is what a plain leave keeps.
+		snap := a.snapshot()
+		result.BindingKept = !options.RemoveBinding && snap.plan != nil && snap.phase != phaseWithdrawn
 		a.stop()
 	}
-	result := localapi.LeaveResult{IntentCleared: had}
 	if options.RemoveBinding {
 		if control == nil {
 			// The local leave stands; only the delete waits for a

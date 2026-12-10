@@ -487,6 +487,9 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 			Left              bool   `json:"left"`
 			BindingRemoved    bool   `json:"control_plane_binding_removed"`
 			BindingNotRemoved string `json:"control_plane_binding_not_removed_reason"`
+			// BindingKept is the Go daemon's: a plain leave left a binding
+			// in place.
+			BindingKept bool `json:"control_plane_binding_kept"`
 		}
 		if err := json.Unmarshal(data, &value); err != nil {
 			return err
@@ -500,6 +503,11 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 			out.WriteString("ConnectNetworkBinding removed.\n")
 		case value.BindingNotRemoved != "":
 			out.WriteString("ConnectNetworkBinding NOT removed.\n")
+		case value.BindingKept:
+			// A plain leave keeps the binding on purpose: deleting it could
+			// disconnect other Connectors. Say what it still grants.
+			fmt.Fprintf(&out, "ConnectNetworkBinding kept: the control plane still grants this Connector its address and gateway access for %s.\n", value.Network)
+			fmt.Fprintf(&out, "To remove it: datumctl connect leave %s --remove-binding%s\n", shellArg(value.Network), displayProjectFlag(cmd))
 		}
 	case "ping":
 		var value struct {

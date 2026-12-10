@@ -531,6 +531,12 @@ func TestLeave(t *testing.T) {
 		t.Errorf("remove_binding=yes: %d, calls %v", recorder.Code, backend.calls)
 	}
 
+	// A plain leave that kept a binding says so; the field is left out
+	// when false, as above.
+	backend = &fakeBackend{left: LeaveResult{BindingKept: true, IntentCleared: true}}
+	expect(t, do(newTestHandler(t, backend), request{method: "DELETE", target: "/v1/networks/staging-vpc?project=p1", token: testToken}),
+		http.StatusOK, `{"control_plane_binding_removed":false,"control_plane_binding_kept":true,"left":true,"network":"staging-vpc","persistent_intent_cleared":true}`)
+
 	// A network named "prepare" is still a network to leave, as in axum.
 	expect(t, do(newTestHandler(t, &fakeBackend{}), request{method: "DELETE", target: "/v1/networks/prepare?project=p1", token: testToken}),
 		http.StatusOK, `{"control_plane_binding_removed":false,"left":true,"network":"prepare"}`)

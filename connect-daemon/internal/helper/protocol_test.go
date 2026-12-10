@@ -36,7 +36,7 @@ func TestFrameRoundTrip(t *testing.T) {
 		&Response{Version: Version, Status: &Status{
 			AllowedUID: 1000,
 			Networks:   []Approval{testApproval()},
-			Policy:     func() *Policy { p := DefaultPolicy([]string{"internal.example"}); return &p }(),
+			Policy:     func() *Policy { p := RustDefaultPolicy([]string{"internal.example"}); return &p }(),
 			Active:     []ActiveSession{{Interface: "dc0123456789", Network: nw}, {Interface: "dcb", Policy: true}},
 		}},
 	}
