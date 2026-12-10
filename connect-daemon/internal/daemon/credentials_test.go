@@ -24,11 +24,15 @@ import (
 const testSecret = "secret-refresh-token"
 
 // fakeTokenEndpoint answers token exchanges with access-N while refuse is
-// false, and with 401 and a body that echoes the request otherwise.
+// false, and with 401 and a body that echoes the request otherwise. While
+// rotate is set, each answer also carries the refresh token rotated-N.
 type fakeTokenEndpoint struct {
 	*httptest.Server
 	refuse    atomic.Bool
+	rotate    atomic.Bool
 	exchanges atomic.Int32
+	// sent is the refresh token of the last exchange.
+	sent atomic.Value
 }
 
 func newFakeTokenEndpoint(t *testing.T) *fakeTokenEndpoint {
@@ -36,13 +40,18 @@ func newFakeTokenEndpoint(t *testing.T) *fakeTokenEndpoint {
 	f := &fakeTokenEndpoint{}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.ParseForm()
+		f.sent.Store(r.PostForm.Get("refresh_token"))
 		n := f.exchanges.Add(1)
 		if f.refuse.Load() {
 			w.WriteHeader(http.StatusUnauthorized)
 			fmt.Fprintf(w, `{"error":"invalid_grant","echo":%q}`, r.PostForm.Encode())
 			return
 		}
-		fmt.Fprintf(w, `{"access_token":"access-%d","token_type":"bearer","expires_in":3600}`, n)
+		rotated := ""
+		if f.rotate.Load() {
+			rotated = fmt.Sprintf(`,"refresh_token":"rotated-%d"`, n)
+		}
+		fmt.Fprintf(w, `{"access_token":"access-%d","token_type":"bearer","expires_in":3600%s}`, n, rotated)
 	}))
 	t.Cleanup(f.Close)
 	return f
@@ -283,10 +292,18 @@ func TestDefaultCredentialsFile(t *testing.T) {
 	if status.Authentication == nil || status.Authentication.Kind != "credential_file" {
 		t.Errorf("first up: %+v", status.Authentication)
 	}
-	// --auth oidc replaces it with the session, and a later auto up keeps
-	// the session rather than going back to the file.
+	// --auth oidc replaces it with the session, removes the file's rotated
+	// token copy, and a later auto up keeps the session rather than going
+	// back to the file.
+	copyPath := filepath.Join(e.dir, "daemon", "projects", testProject, "rotated-token.json")
+	if err := os.WriteFile(copyPath, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if status, err = e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "oidc", Session: testSession}); err != nil || status.Authentication.Kind != "oidc" {
 		t.Fatalf("oidc up: %+v, %v", status.Authentication, err)
+	}
+	if _, err := os.Lstat(copyPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the rotated token copy outlived the switch to a login session: %v", err)
 	}
 	if status, err = e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto"}); err != nil || status.Authentication.Kind != "oidc" {
 		t.Errorf("auto up after oidc: %+v, %v", status.Authentication, err)
@@ -338,5 +355,54 @@ func TestImportedRustCredentialsFileResumes(t *testing.T) {
 	}
 	if token, err := tokens.Token(ctx); err != nil || token != "access-1" {
 		t.Errorf("token %q, %v", token, err)
+	}
+}
+
+// TestRotatedTokenGoesToTheStateDirectory checks that the daemon keeps a
+// rotated refresh token in its own state directory, leaves the operator's
+// file as it was, and uses the rotated token after a restart.
+func TestRotatedTokenGoesToTheStateDirectory(t *testing.T) {
+	ctx := context.Background()
+	endpoint := newFakeTokenEndpoint(t)
+	path := credentialsFile(t, endpoint, testProject)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEnv(t)
+	endpoint.rotate.Store(true)
+	if _, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "auto", CredentialsFile: path}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, before) || now.Mode() != info.Mode() || !now.ModTime().Equal(info.ModTime()) {
+		t.Error("the daemon changed the credentials file")
+	}
+	copyPath := filepath.Join(e.dir, "daemon", "projects", testProject, "rotated-token.json")
+	data, err := os.ReadFile(copyPath)
+	if err != nil || !strings.Contains(string(data), `"rotated-1"`) || strings.Contains(string(data), testSecret) {
+		t.Fatalf("the copy: %v", err)
+	}
+
+	// A restart exchanges the rotated token.
+	endpoint.rotate.Store(false)
+	e.d.Close()
+	e.start()
+	if _, err := e.lastConfig().Tokens.Token(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := endpoint.sent.Load(); got != "rotated-1" {
+		t.Errorf("exchange after a restart sent %q, want the rotated token", got)
 	}
 }

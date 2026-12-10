@@ -329,14 +329,19 @@ The daemon reads the file again when it holds another credential, and
 after the token endpoint refuses it, so you rotate a credential by replacing
 the file. It keeps the access token in memory only, and replaces it 30
 seconds before it expires; while the endpoint fails, it keeps using a token
-that has not expired. When the token endpoint rotates a `connector`'s
-refresh token, the daemon writes it back to the same file, mode 0600,
-through a file beside it that it renames over the original, so the
-directory must be writable by the daemon's user. If you replaced the file
-in the meantime, your file is kept. A rotated token that cannot be saved
-stays in memory, is saved again on a later use, and is reported in
-`status` until then. Nothing else of the file is written anywhere. Logs and
-errors carry no secret, token or endpoint answer. A failed exchange is in
+that has not expired. The daemon never writes your file. When the token
+endpoint rotates a `connector`'s refresh token, the daemon saves the new
+one in its own state directory, as
+`daemon/projects/<project>/rotated-token.json`, mode 0600 in a 0700
+directory. The copy also holds a SHA-256 of your file's refresh token,
+client ID and token endpoint, and the daemon uses it only while your file
+holds that credential. Replace the file with another credential and the
+daemon removes the copy and uses your file. If the token endpoint refuses
+the copy's token, the daemon tries your file's token once before it
+reports the refusal, so a file you issued again works. A rotated token
+that cannot be saved stays in memory, is saved again a minute later, and
+is reported in `status` until then. `up --auth oidc` removes the copy.
+Logs and errors carry no secret, token or endpoint answer. A failed exchange is in
 `status` as `last_error` with `last_error_stage: credentials`.
 
 On Linux the user service starts at boot only when the user lingers:

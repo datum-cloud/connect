@@ -25,9 +25,9 @@ import (
 // it: the import refers to the Rust daemon's copy of the file,
 // DIR/daemon/projects/PROJECT/credentials.json, which holds the latest
 // rotated refresh token, and copies no secret. From then on this daemon
-// reads that file in place and, as the Rust daemon did, writes a refresh
-// token the token endpoint rotates back into it, so either daemon started
-// later on the directory finds the current one.
+// only reads that file. A refresh token the token endpoint rotates goes to
+// this daemon's own copy beside it, so the Rust daemon's file stays as that
+// daemon left it, with a refresh token the endpoint may no longer take.
 //
 // The import itself only reads what the Rust daemon left. It never writes
 // or removes state.json, a credentials file, a Connector key or a token, so

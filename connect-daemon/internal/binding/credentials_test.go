@@ -50,6 +50,9 @@ type tokenServer struct {
 	abort bool
 	// during, when set, runs once while an exchange is answered.
 	during func()
+	// refuse is a refresh token the endpoint answers with 400, as one it
+	// no longer takes.
+	refuse string
 }
 
 func newTokenServer(t *testing.T) *tokenServer {
@@ -70,8 +73,11 @@ func newTokenServer(t *testing.T) *tokenServer {
 		if s.abort {
 			panic(http.ErrAbortHandler)
 		}
-		if s.status != http.StatusOK {
-			w.WriteHeader(s.status)
+		if status := s.status; status != http.StatusOK || (s.refuse != "" && r.PostForm.Get("refresh_token") == s.refuse) {
+			if status == http.StatusOK {
+				status = http.StatusBadRequest
+			}
+			w.WriteHeader(status)
 			fmt.Fprintf(w, `{"error":"invalid_grant","echo":%q}`, r.PostForm.Encode())
 			return
 		}
@@ -176,24 +182,110 @@ func (c *clock) advance(d time.Duration) {
 type sourceEnv struct {
 	server *tokenServer
 	path   string
-	source *FileTokenSource
-	clock  *clock
-	logs   *lockedBuffer
+	// copyPath is the daemon's copy, in a state directory the source
+	// creates.
+	copyPath string
+	source   *FileTokenSource
+	clock    *clock
+	logs     *lockedBuffer
 }
 
 func newSourceEnv(t *testing.T) *sourceEnv {
 	t.Helper()
 	e := &sourceEnv{server: newTokenServer(t), clock: &clock{now: time.Unix(1_800_000_000, 0)}, logs: &lockedBuffer{}}
 	e.path = connectorFile(t, t.TempDir(), e.server.URL+"/token", testRefresh, nil)
+	e.copyPath = filepath.Join(t.TempDir(), "state", "projects", "p1", "rotated-token.json")
+	e.restart(t)
+	return e
+}
+
+// restart replaces the source with a new one on the same files, as a
+// daemon restart does.
+func (e *sourceEnv) restart(t *testing.T) {
+	t.Helper()
 	var err error
 	e.source, err = NewFileTokenSource(FileTokenConfig{
-		Path: e.path, Project: "p1", APIEndpoint: testAPI, Now: e.clock.Now,
+		Path: e.path, TokenCopyPath: e.copyPath, Project: "p1", APIEndpoint: testAPI, Now: e.clock.Now,
 		Logger: slog.New(slog.NewJSONHandler(e.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return e
+}
+
+// lastSent is the refresh token of the last exchange.
+func (e *sourceEnv) lastSent(t *testing.T) string {
+	t.Helper()
+	forms := e.server.exchanges()
+	if len(forms) == 0 {
+		t.Fatal("no exchange")
+	}
+	return forms[len(forms)-1].Get("refresh_token")
+}
+
+// readCopy returns the copy's contents.
+func (e *sourceEnv) readCopy(t *testing.T) tokenCopy {
+	t.Helper()
+	data, err := os.ReadFile(e.copyPath)
+	if err != nil {
+		t.Fatalf("read the copy: %v", err)
+	}
+	var saved tokenCopy
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	return saved
+}
+
+// blockCopy makes the copy impossible to write, by putting a file where
+// its directory goes, and returns the function that undoes it.
+func (e *sourceEnv) blockCopy(t *testing.T) func() {
+	t.Helper()
+	dir := filepath.Dir(e.copyPath)
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// fileSnapshot is a file's bytes and metadata.
+type fileSnapshot struct {
+	data  []byte
+	mode  os.FileMode
+	mtime time.Time
+	ino   uint64
+}
+
+func snapshot(t *testing.T, path string) fileSnapshot {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fileSnapshot{data: data, mode: info.Mode(), mtime: info.ModTime(), ino: uint64(info.Sys().(*syscall.Stat_t).Ino)}
+}
+
+func (f fileSnapshot) same(t *testing.T, path string) {
+	t.Helper()
+	now := snapshot(t, path)
+	if !bytes.Equal(now.data, f.data) || now.mode != f.mode || !now.mtime.Equal(f.mtime) || now.ino != f.ino {
+		t.Errorf("%s changed: mode %v to %v, mtime %v to %v, inode %d to %d, same bytes %v",
+			filepath.Base(path), f.mode, now.mode, f.mtime, now.mtime, f.ino, now.ino, bytes.Equal(now.data, f.data))
+	}
 }
 
 func (e *sourceEnv) token(t *testing.T) string {
@@ -278,83 +370,336 @@ func TestFileTokenSourceReadsAReplacedFile(t *testing.T) {
 	}
 }
 
+// TestFileTokenSourceSavesARotatedRefreshToken checks that a rotated
+// refresh token goes to the daemon's copy, never to the operator's file.
 func TestFileTokenSourceSavesARotatedRefreshToken(t *testing.T) {
 	e := newSourceEnv(t)
 	connectorFile(t, filepath.Dir(e.path), e.server.URL+"/token", testRefresh, map[string]any{"note": "kept"})
+	// An older modification time shows any write, even within the clock's
+	// resolution.
+	old := time.Unix(1_700_000_000, 0)
+	if err := os.Chtimes(e.path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	user := snapshot(t, e.path)
 	e.server.set(func(s *tokenServer) { s.rotate = "secret-refresh-rotated" })
 	e.token(t)
 
-	data, err := os.ReadFile(e.path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var saved map[string]any
-	if err := json.Unmarshal(data, &saved); err != nil {
-		t.Fatal(err)
-	}
-	if saved["refresh_token"] != "secret-refresh-rotated" || saved["note"] != "kept" || saved["client_id"] != "client-1" {
-		t.Errorf("rewritten file %v", saved)
-	}
-	if info, _ := os.Stat(e.path); info.Mode().Perm() != 0o600 {
-		t.Errorf("rewritten file mode %v", info.Mode().Perm())
-	}
+	user.same(t, e.path)
 	if entries, _ := os.ReadDir(filepath.Dir(e.path)); len(entries) != 1 {
-		t.Errorf("the rewrite left %d files beside it", len(entries))
+		t.Errorf("the credentials file's directory holds %d files, want only the file", len(entries))
 	}
-	// Our own write is not mistaken for a rotation by the operator; the
-	// next exchange uses the rotated token.
+	saved := e.readCopy(t)
+	binding := copyBinding(&Credentials{ClientID: "client-1", TokenURI: e.server.URL + "/token", refreshToken: testRefresh})
+	if saved.RefreshToken != "secret-refresh-rotated" || saved.Version != tokenCopyVersion || saved.Binding != fmt.Sprintf("%x", binding) {
+		t.Errorf("copy %+v", saved)
+	}
+	if data, _ := os.ReadFile(e.copyPath); strings.Contains(string(data), testRefresh) {
+		t.Error("the copy holds the file's refresh token in clear")
+	}
+	if info, err := os.Lstat(e.copyPath); err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		t.Errorf("copy mode %v, %v", info.Mode(), err)
+	}
+	if info, err := os.Lstat(filepath.Dir(e.copyPath)); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Errorf("copy directory mode %v, %v", info.Mode(), err)
+	}
+	if entries, _ := os.ReadDir(filepath.Dir(e.copyPath)); len(entries) != 1 {
+		t.Errorf("the save left %d files in the copy's directory", len(entries))
+	}
+	// The next exchange uses the rotated token, and the file stays as it is.
 	if got := e.token(t); got != "access-1" {
-		t.Errorf("token after the rewrite %q, want the cached one", got)
+		t.Errorf("token after the save %q, want the cached one", got)
 	}
 	e.clock.advance(time.Hour)
 	e.token(t)
-	if forms := e.server.exchanges(); forms[1].Get("refresh_token") != "secret-refresh-rotated" {
-		t.Errorf("second exchange used %q", forms[1].Get("refresh_token"))
+	if got := e.lastSent(t); got != "secret-refresh-rotated" {
+		t.Errorf("second exchange used %q", got)
+	}
+	user.same(t, e.path)
+	e.noSecrets(t)
+}
+
+// TestFileTokenSourceCopyDirectoryIsMadePrivate checks that an existing
+// directory for the copy is made 0700.
+func TestFileTokenSourceCopyDirectoryIsMadePrivate(t *testing.T) {
+	e := newSourceEnv(t)
+	dir := filepath.Dir(e.copyPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.server.set(func(s *tokenServer) { s.rotate = "secret-refresh-rotated" })
+	e.token(t)
+	if info, err := os.Lstat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("copy directory mode %v, %v", info.Mode(), err)
+	}
+	if e.readCopy(t).RefreshToken != "secret-refresh-rotated" {
+		t.Error("the rotated token was not saved")
+	}
+}
+
+// TestFileTokenSourceRestartUsesTheCopy checks that a restarted daemon
+// exchanges the rotated token, not the file's older one.
+func TestFileTokenSourceRestartUsesTheCopy(t *testing.T) {
+	e := newSourceEnv(t)
+	e.server.set(func(s *tokenServer) { s.rotate = "secret-refresh-rotated" })
+	e.token(t)
+	e.restart(t)
+	e.token(t)
+	if got := e.lastSent(t); got != "secret-refresh-rotated" {
+		t.Errorf("exchange after a restart sent %q, want the rotated token", got)
+	}
+	// A file that is only touched, or written again with the same
+	// credential, keeps the copy.
+	connectorFile(t, filepath.Dir(e.path), e.server.URL+"/token", testRefresh, map[string]any{"note": "same"})
+	e.restart(t)
+	e.token(t)
+	if got := e.lastSent(t); got != "secret-refresh-rotated" {
+		t.Errorf("exchange after the same credential was written again sent %q", got)
 	}
 	e.noSecrets(t)
 }
 
-func TestFileTokenSourceRotationKeptInMemoryWhenTheFileCannotBeWritten(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root writes to a read-only directory")
+// TestFileTokenSourceDropsTheCopyOfAReplacedCredential checks that a copy
+// of another credential is neither used nor kept, whether the file is
+// replaced while the daemon runs or while it is stopped.
+func TestFileTokenSourceDropsTheCopyOfAReplacedCredential(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart %v", restart), func(t *testing.T) {
+			e := newSourceEnv(t)
+			e.server.set(func(s *tokenServer) { s.rotate = "secret-refresh-rotated" })
+			e.token(t)
+			if e.readCopy(t).RefreshToken != "secret-refresh-rotated" {
+				t.Fatal("no copy")
+			}
+			connectorFile(t, filepath.Dir(e.path), e.server.URL+"/token", "secret-refresh-two", nil)
+			if restart {
+				e.restart(t)
+			}
+			e.token(t)
+			if got := e.lastSent(t); got != "secret-refresh-two" {
+				t.Errorf("exchange after the file was replaced sent %q, want the new file's token", got)
+			}
+			if _, err := os.Lstat(e.copyPath); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the old credential's copy was kept: %v", err)
+			}
+		})
 	}
+	// The same refresh token for another client is another credential.
+	t.Run("another client", func(t *testing.T) {
+		e := newSourceEnv(t)
+		e.server.set(func(s *tokenServer) { s.rotate = "secret-refresh-rotated" })
+		e.token(t)
+		connectorFile(t, filepath.Dir(e.path), e.server.URL+"/token", testRefresh, map[string]any{"client_id": "client-2"})
+		e.restart(t)
+		e.token(t)
+		if got := e.lastSent(t); got != testRefresh {
+			t.Errorf("exchange for another client sent %q", got)
+		}
+	})
+}
+
+// TestFileTokenSourceFallsBackOnceWhenTheCopyIsRefused checks that a
+// refused rotated token is followed by one exchange of the file's own
+// token, and that a refusal of both is reported without asking again until
+// the delay has passed, and then only with the file's token.
+func TestFileTokenSourceFallsBackOnceWhenTheCopyIsRefused(t *testing.T) {
+	t.Run("the file's token works", func(t *testing.T) {
+		e := newSourceEnv(t)
+		e.server.set(func(s *tokenServer) { s.rotate = "secret-refresh-rotated" })
+		e.token(t)
+		e.restart(t)
+		e.server.set(func(s *tokenServer) { s.refuse = "secret-refresh-rotated" })
+		if got := e.token(t); got != "access-3" {
+			t.Errorf("token %q", got)
+		}
+		forms := e.server.exchanges()
+		if len(forms) != 3 || forms[1].Get("refresh_token") != "secret-refresh-rotated" || forms[2].Get("refresh_token") != testRefresh {
+			t.Errorf("exchanges %v, want the rotated token then the file's", forms)
+		}
+		if _, err := os.Lstat(e.copyPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the refused copy was kept: %v", err)
+		}
+		if err := e.source.Err(); err != nil {
+			t.Errorf("Err %v", err)
+		}
+		e.noSecrets(t)
+	})
+	t.Run("both are refused", func(t *testing.T) {
+		e := newSourceEnv(t)
+		e.server.set(func(s *tokenServer) { s.rotate = "secret-refresh-rotated" })
+		e.token(t)
+		e.restart(t)
+		e.server.set(func(s *tokenServer) { s.status = http.StatusBadRequest })
+		if _, err := e.source.Token(context.Background()); !errors.Is(err, ErrCredentialsRefused) {
+			t.Fatalf("err %v", err)
+		}
+		if n := len(e.server.exchanges()); n != 3 {
+			t.Fatalf("%d exchanges, want the first, the copy's and the file's", n)
+		}
+		// The refusal is the answer until the delay has passed.
+		for range 3 {
+			if _, err := e.source.Token(context.Background()); !errors.Is(err, ErrCredentialsRefused) {
+				t.Fatalf("err %v", err)
+			}
+		}
+		if n := len(e.server.exchanges()); n != 3 {
+			t.Errorf("%d exchanges within the delay, want 3", n)
+		}
+		// Then one exchange, of the file's token only.
+		e.clock.advance(exchangeRetryDelay)
+		e.source.Token(context.Background())
+		forms := e.server.exchanges()
+		if len(forms) != 4 || forms[3].Get("refresh_token") != testRefresh {
+			t.Errorf("%d exchanges after the delay, the last with %q; want 4, the file's token", len(forms), forms[len(forms)-1].Get("refresh_token"))
+		}
+	})
+	t.Run("a copy that cannot be removed is not used again", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root removes files from a read-only directory")
+		}
+		e := newSourceEnv(t)
+		e.server.set(func(s *tokenServer) { s.rotate = "secret-refresh-rotated" })
+		e.token(t)
+		e.restart(t)
+		dir := filepath.Dir(e.copyPath)
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(dir, 0o700) })
+		e.server.set(func(s *tokenServer) { s.status = http.StatusBadRequest })
+		e.source.Token(context.Background())
+		if _, err := os.Lstat(e.copyPath); err != nil {
+			t.Fatalf("the copy is gone, so this checks nothing: %v", err)
+		}
+		e.clock.advance(exchangeRetryDelay)
+		e.source.Token(context.Background())
+		forms := e.server.exchanges()
+		if len(forms) != 4 || forms[3].Get("refresh_token") != testRefresh {
+			t.Errorf("%d exchanges, the last with %q; want 4, the file's token", len(forms), forms[len(forms)-1].Get("refresh_token"))
+		}
+	})
+}
+
+// TestFileTokenSourceDoesNotFollowALinkAtTheCopy checks that a symbolic
+// link planted at the copy's path, or in place of its directory, is never
+// read through or written through.
+func TestFileTokenSourceDoesNotFollowALinkAtTheCopy(t *testing.T) {
+	plant := func(t *testing.T, e *sourceEnv) (string, fileSnapshot) {
+		t.Helper()
+		target := filepath.Join(t.TempDir(), "target.json")
+		data, _ := json.Marshal(tokenCopy{Version: tokenCopyVersion, Binding: fmt.Sprintf("%x", e.source.binding), RefreshToken: "secret-refresh-planted"})
+		if err := os.WriteFile(target, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(e.copyPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		os.Remove(e.copyPath)
+		if err := os.Symlink(target, e.copyPath); err != nil {
+			t.Fatal(err)
+		}
+		return target, snapshot(t, target)
+	}
+	t.Run("read", func(t *testing.T) {
+		e := newSourceEnv(t)
+		e.token(t)
+		// The link is bound to the credential, so only the link stops it.
+		target, before := plant(t, e)
+		e.restart(t)
+		e.token(t)
+		if got := e.lastSent(t); got != testRefresh {
+			t.Errorf("exchange sent %q, want the file's token", got)
+		}
+		if _, err := os.Lstat(e.copyPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the link was kept: %v", err)
+		}
+		before.same(t, target)
+	})
+	t.Run("write", func(t *testing.T) {
+		e := newSourceEnv(t)
+		e.token(t)
+		target, before := plant(t, e)
+		e.clock.advance(time.Hour)
+		e.server.set(func(s *tokenServer) { s.rotate = "secret-refresh-rotated" })
+		e.token(t)
+		before.same(t, target)
+		if info, err := os.Lstat(e.copyPath); err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("the copy is not a regular file: %v", err)
+		}
+		if e.readCopy(t).RefreshToken != "secret-refresh-rotated" {
+			t.Error("the rotated token was not saved")
+		}
+	})
+	t.Run("directory", func(t *testing.T) {
+		e := newSourceEnv(t)
+		elsewhere := t.TempDir()
+		dir := filepath.Dir(e.copyPath)
+		if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(elsewhere, dir); err != nil {
+			t.Fatal(err)
+		}
+		e.server.set(func(s *tokenServer) { s.rotate = "secret-refresh-rotated" })
+		e.token(t)
+		var unsaved *UnsavedTokenError
+		if err := e.source.Err(); !errors.As(err, &unsaved) {
+			t.Errorf("Err %v, want the token unsaved", err)
+		}
+		if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
+			t.Errorf("the save wrote %d files through the link", len(entries))
+		}
+	})
+	t.Run("not private", func(t *testing.T) {
+		e := newSourceEnv(t)
+		e.token(t)
+		data, _ := json.Marshal(tokenCopy{Version: tokenCopyVersion, Binding: fmt.Sprintf("%x", e.source.binding), RefreshToken: "secret-refresh-planted"})
+		if err := os.MkdirAll(filepath.Dir(e.copyPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(e.copyPath, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		e.restart(t)
+		e.token(t)
+		if got := e.lastSent(t); got != testRefresh {
+			t.Errorf("exchange sent %q from a copy others can read", got)
+		}
+	})
+}
+
+func TestFileTokenSourceRotationKeptInMemoryWhenTheCopyCannotBeWritten(t *testing.T) {
 	e := newSourceEnv(t)
-	dir := filepath.Dir(e.path)
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	e.blockCopy(t)
+	user := snapshot(t, e.path)
 	e.server.set(func(s *tokenServer) { s.rotate = "secret-refresh-rotated" })
 	if got := e.token(t); got != "access-1" {
 		t.Fatalf("token %q", got)
 	}
-	if err := e.source.Err(); err == nil || !strings.Contains(err.Error(), "credentials file") {
+	if err := e.source.Err(); err == nil || !strings.Contains(err.Error(), "not saved") {
 		t.Errorf("Err after a failed save: %v", err)
 	}
 	e.clock.advance(time.Hour)
 	e.token(t)
-	if forms := e.server.exchanges(); forms[1].Get("refresh_token") != "secret-refresh-rotated" {
-		t.Errorf("second exchange used %q, want the rotated token kept in memory", forms[1].Get("refresh_token"))
+	if got := e.lastSent(t); got != "secret-refresh-rotated" {
+		t.Errorf("second exchange used %q, want the rotated token kept in memory", got)
 	}
+	user.same(t, e.path)
 	e.noSecrets(t, fmt.Sprint(e.source.Err()))
 }
 
 // TestFileTokenSourceKeepsAnUnsavedRotatedTokenThroughFailures is the
 // sequence that once lost a rotated refresh token for good: the rotation
-// succeeds, the file cannot be written, the token expires and the next
+// succeeds, the copy cannot be written, the token expires and the next
 // exchanges fail for a while. Every exchange after the rotation must send
 // the rotated token, the file's old one having been invalidated, and the
-// token is saved once the file can be written.
+// token is saved once the copy can be written.
 func TestFileTokenSourceKeepsAnUnsavedRotatedTokenThroughFailures(t *testing.T) {
-	if os.Geteuid() == 0 {
-		t.Skip("root writes to a read-only directory")
-	}
 	e := newSourceEnv(t)
-	dir := filepath.Dir(e.path)
-	if err := os.Chmod(dir, 0o500); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	unblock := e.blockCopy(t)
 	e.server.set(func(s *tokenServer) { s.rotate = "secret-refresh-rotated" })
 	if got := e.token(t); got != "access-1" {
 		t.Fatalf("token %q", got)
@@ -395,21 +740,24 @@ func TestFileTokenSourceKeepsAnUnsavedRotatedTokenThroughFailures(t *testing.T) 
 		}
 	}
 	if err := e.source.Err(); !errors.As(err, &unsaved) {
-		t.Errorf("Err while the file still cannot be written: %v", err)
+		t.Errorf("Err while the copy still cannot be written: %v", err)
 	}
 
-	// Once the file can be written, a later use saves the token.
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
+	// Once the copy can be written, a use a minute later saves the token,
+	// and not before.
+	unblock()
+	e.clock.advance(saveRetryDelay - time.Second)
+	e.token(t)
+	if _, err := os.Lstat(e.copyPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("saved before the retry delay: %v", err)
 	}
-	e.clock.advance(saveRetryDelay)
+	e.clock.advance(time.Second)
 	e.token(t)
 	if err := e.source.Err(); err != nil {
 		t.Errorf("Err after the save: %v", err)
 	}
-	var saved map[string]any
-	if data, err := os.ReadFile(e.path); err != nil || json.Unmarshal(data, &saved) != nil || saved["refresh_token"] != "secret-refresh-rotated" {
-		t.Errorf("the file after the save: %v, %v", saved, err)
+	if got := e.readCopy(t).RefreshToken; got != "secret-refresh-rotated" {
+		t.Errorf("the copy after the save holds %q", got)
 	}
 	e.noSecrets(t)
 }
@@ -506,11 +854,11 @@ func TestFileTokenSourceUsesAValidTokenWhenAnExchangeFails(t *testing.T) {
 	}
 }
 
-// TestFileTokenSourceDoesNotOverwriteAReplacedFile checks that a file the
-// operator replaces while a rotated refresh token is being saved is kept:
-// a new credential in it wins over the rotated token, and the same
-// credential gets the rotated token.
-func TestFileTokenSourceDoesNotOverwriteAReplacedFile(t *testing.T) {
+// TestFileTokenSourceKeepsAFileReplacedDuringARotation checks that a file
+// the operator replaces while a refresh token rotates is left as the
+// operator wrote it: a new credential in it wins over the rotated token,
+// and the same credential keeps the rotated token.
+func TestFileTokenSourceKeepsAFileReplacedDuringARotation(t *testing.T) {
 	for name, tt := range map[string]struct {
 		replacement, want string
 	}{
@@ -519,31 +867,26 @@ func TestFileTokenSourceDoesNotOverwriteAReplacedFile(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newSourceEnv(t)
+			var operator fileSnapshot
 			e.server.set(func(s *tokenServer) {
 				s.rotate = "secret-refresh-rotated"
 				s.during = func() {
 					connectorFile(t, filepath.Dir(e.path), e.server.URL+"/token", tt.replacement, map[string]any{"note": "operator"})
+					operator = snapshot(t, e.path)
 				}
 			})
 			if got := e.token(t); got != "access-1" {
 				t.Fatalf("token %q", got)
-			}
-			var saved map[string]any
-			if data, err := os.ReadFile(e.path); err != nil || json.Unmarshal(data, &saved) != nil {
-				t.Fatal(err)
-			}
-			if saved["refresh_token"] != tt.want || saved["note"] != "operator" {
-				t.Errorf("the file holds %v, want the operator's file with %s", saved, tt.want)
 			}
 			if err := e.source.Err(); err != nil {
 				t.Errorf("Err %v", err)
 			}
 			e.clock.advance(time.Hour)
 			e.token(t)
-			forms := e.server.exchanges()
-			if got := forms[len(forms)-1].Get("refresh_token"); got != tt.want {
+			if got := e.lastSent(t); got != tt.want {
 				t.Errorf("the next exchange sent %q, want %q", got, tt.want)
 			}
+			operator.same(t, e.path)
 		})
 	}
 }
@@ -610,7 +953,7 @@ func TestFileTokenSourceRefusesBadAnswers(t *testing.T) {
 			}))
 			defer srv.Close()
 			path := connectorFile(t, t.TempDir(), srv.URL, testRefresh, nil)
-			source, err := NewFileTokenSource(FileTokenConfig{Path: path, Project: "p1", Logger: slog.New(slog.DiscardHandler)})
+			source, err := NewFileTokenSource(FileTokenConfig{Path: path, TokenCopyPath: filepath.Join(t.TempDir(), "copy.json"), Project: "p1", Logger: slog.New(slog.DiscardHandler)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -640,7 +983,7 @@ func TestFileTokenSourceDoesNotFollowARedirect(t *testing.T) {
 	}))
 	defer srv.Close()
 	path := connectorFile(t, t.TempDir(), srv.URL, testRefresh, nil)
-	source, err := NewFileTokenSource(FileTokenConfig{Path: path, Project: "p1", Logger: slog.New(slog.DiscardHandler)})
+	source, err := NewFileTokenSource(FileTokenConfig{Path: path, TokenCopyPath: filepath.Join(t.TempDir(), "copy.json"), Project: "p1", Logger: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -804,8 +1147,8 @@ func TestFileTokenSourceChecksProjectAndEndpoint(t *testing.T) {
 	srv := newTokenServer(t)
 	path := connectorFile(t, t.TempDir(), srv.URL, testRefresh, nil)
 	for name, cfg := range map[string]FileTokenConfig{
-		"another project": {Path: path, Project: "p2", Logger: slog.New(slog.DiscardHandler)},
-		"another API":     {Path: path, Project: "p1", APIEndpoint: "https://other.example.test", Logger: slog.New(slog.DiscardHandler)},
+		"another project": {Path: path, TokenCopyPath: filepath.Join(t.TempDir(), "copy.json"), Project: "p2", Logger: slog.New(slog.DiscardHandler)},
+		"another API":     {Path: path, TokenCopyPath: filepath.Join(t.TempDir(), "copy.json"), Project: "p1", APIEndpoint: "https://other.example.test", Logger: slog.New(slog.DiscardHandler)},
 	} {
 		source, err := NewFileTokenSource(cfg)
 		if err != nil {
@@ -818,8 +1161,11 @@ func TestFileTokenSourceChecksProjectAndEndpoint(t *testing.T) {
 	if len(srv.exchanges()) != 0 {
 		t.Error("a mismatched file was sent to the token endpoint")
 	}
-	if _, err := NewFileTokenSource(FileTokenConfig{Path: "relative.json", Project: "p1"}); err == nil {
+	if _, err := NewFileTokenSource(FileTokenConfig{Path: "relative.json", TokenCopyPath: filepath.Join(t.TempDir(), "copy.json"), Project: "p1"}); err == nil {
 		t.Error("accepted a relative path")
+	}
+	if _, err := NewFileTokenSource(FileTokenConfig{Path: path, TokenCopyPath: "copy.json", Project: "p1"}); err == nil {
+		t.Error("accepted a relative copy path")
 	}
 }
 
@@ -841,7 +1187,7 @@ func TestFileTokenSourceServiceAccount(t *testing.T) {
 	logs := &lockedBuffer{}
 	now := time.Unix(1_800_000_000, 0)
 	source, err := NewFileTokenSource(FileTokenConfig{
-		Path: path, Project: "p1", Now: func() time.Time { return now },
+		Path: path, TokenCopyPath: filepath.Join(t.TempDir(), "copy.json"), Project: "p1", Now: func() time.Time { return now },
 		Logger: slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	})
 	if err != nil {

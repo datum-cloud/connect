@@ -392,7 +392,8 @@ func (d *Daemon) projectConfig(id, connector string, key ed25519.PrivateKey, ses
 	}
 	if creds != nil {
 		tokens, err := binding.NewFileTokenSource(binding.FileTokenConfig{
-			Path: creds.Path, Project: id, APIEndpoint: creds.APIEndpoint, Logger: cfg.Logger,
+			Path: creds.Path, TokenCopyPath: d.store.tokenCopyPath(id), Project: id,
+			APIEndpoint: creds.APIEndpoint, Logger: cfg.Logger,
 		})
 		if err != nil {
 			return ResolverConfig{}, nil, err
@@ -738,6 +739,14 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 	if !unchanged {
 		// A new identity or login: nothing running may keep the old one.
 		d.stopProject(id)
+	}
+	if saved.Credentials != nil && creds == nil {
+		// The project reads the API with a login session now: the old
+		// file's rotated refresh token is of no use. Another file's source
+		// removes a copy that is not its own when it reads the file.
+		if err := binding.RemoveTokenCopy(d.store.tokenCopyPath(id)); err != nil {
+			d.log.Warn("could not remove the rotated refresh token copy", "project", id, "err", err)
+		}
 	}
 	d.mu.Lock()
 	p.key = key

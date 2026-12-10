@@ -12,3 +12,7 @@ func readOwnerOnly(path string) ([]byte, fileStamp, error) {
 func statStamp(string) (fileStamp, error) {
 	return fileStamp{}, errors.New("binding: credentials files need a Unix daemon")
 }
+
+func checkPrivateDir(string) error {
+	return errors.New("binding: credentials files need a Unix daemon")
+}

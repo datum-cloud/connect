@@ -4,6 +4,7 @@ package binding
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -89,4 +90,24 @@ func stampOf(info os.FileInfo, st *syscall.Stat_t) fileStamp {
 		mode:  info.Mode(),
 		uid:   st.Uid,
 	}
+}
+
+// checkPrivateDir makes dir, the directory of the rotated token copy, 0700
+// after checking that it is a directory owned by this process's user and
+// not a symbolic link.
+func checkPrivateDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("binding: inspect the directory of the rotated token copy: %w", err)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.IsDir() || int(st.Uid) != os.Geteuid() {
+		return fmt.Errorf("binding: %s must be a directory owned by the daemon's user, not a symbolic link", dir)
+	}
+	if info.Mode().Perm() != 0o700 {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return fmt.Errorf("binding: protect the directory of the rotated token copy: %w", err)
+		}
+	}
+	return nil
 }
