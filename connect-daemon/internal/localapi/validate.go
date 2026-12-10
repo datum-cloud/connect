@@ -7,9 +7,9 @@ import (
 	"unicode"
 )
 
-// validateProject applies the rules of ProjectId in
-// connect-lib/lib/src/identifiers.rs, with the same messages. A project ID is
-// used as one path component of the daemon's state.
+// validateProject applies the Rust daemon's rules for a project ID, with the
+// same messages. A project ID is used as one path component of the daemon's
+// state.
 func validateProject(value string) error {
 	switch {
 	case value == "":
@@ -48,8 +48,8 @@ func lowerAlphanumeric(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
 }
 
-// validNetwork applies the rules of TunnelId in identifiers.rs: a lowercase
-// DNS subdomain.
+// validNetwork applies the Rust daemon's rules for a network name: a
+// lowercase DNS subdomain.
 func validNetwork(value string) bool {
 	if value == "" || len(value) > 253 {
 		return false

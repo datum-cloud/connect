@@ -44,9 +44,8 @@ const rustImportMarker = "rust-import.json"
 // entries, so a real file is far smaller.
 const rustStateLimit = 8 << 20
 
-// rustState is the part of the Rust daemon's DaemonState
-// (connect-lib/daemon/src/model.rs) the import reads. Unknown fields are
-// ignored here and left as they are on disk.
+// rustState is the part of the Rust daemon's state.json the import reads.
+// Unknown fields are ignored here and left as they are on disk.
 type rustState struct {
 	Version  int                    `json:"version"`
 	Projects map[string]rustProject `json:"projects"`

@@ -70,7 +70,7 @@ func (h *handler) ServeHTTP(response http.ResponseWriter, r *http.Request) {
 	h.log.Info("api_request_complete", "request_id", id, "method", r.Method, "path", r.URL.Path, "status", w.status)
 }
 
-// requestID matches short_id in api.rs: 12 hex digits.
+// requestID is a request ID of the form the Rust daemon used: 12 hex digits.
 func requestID() string {
 	var raw [6]byte
 	_, _ = rand.Read(raw[:])
@@ -284,8 +284,8 @@ func (h *handler) up(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, statusBody(request.Project, status))
 }
 
-// upRequest decodes UpRequest in api.rs and applies the checks the Rust
-// handler makes before it touches any state.
+// upRequest decodes an up request and applies the checks the Rust daemon's
+// handler made before it touched any state.
 func upRequest(body object) (UpRequest, error) {
 	var request UpRequest
 	var err error

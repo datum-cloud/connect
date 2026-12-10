@@ -1,7 +1,7 @@
 // Package localapi serves the daemon's local HTTP API, the one the
-// `datumctl connect` plugin drives. It mirrors the wire contract of the Rust
-// daemon (connect-lib/daemon/src/api.rs) for the managed-gateway commands:
-// health, status, up, down, join, leave and the join setup plan.
+// `datumctl connect` plugin drives. It keeps the wire contract of the Rust
+// daemon of earlier releases for the managed-gateway commands: health,
+// status, up, down, join, leave and the join setup plan.
 //
 // The transport is plain HTTP on a loopback TCP port, 127.0.0.1:47780 by
 // default. Every endpoint but /v1/health needs the setup token as a bearer

@@ -23,11 +23,12 @@ func TestSetupTokenFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The form of auth.rs mint: 9 and 32 random bytes, base64url, unpadded.
+	// The form the Rust daemon minted: 9 and 32 random bytes, base64url,
+	// unpadded.
 	if !regexp.MustCompile(`^[A-Za-z0-9_-]{12}\.[A-Za-z0-9_-]{43}$`).MatchString(token) {
 		t.Errorf("token %q is not ID.SECRET", token)
 	}
-	// The plugin reads this path, connect-plugin/internal/state/state.go:52-54.
+	// The plugin reads this path: SetupTokenPath in connect-plugin/internal/state.
 	path := filepath.Join(state, "daemon_auth", "setup.token")
 	if path != SetupTokenPath(state) {
 		t.Errorf("SetupTokenPath = %s", SetupTokenPath(state))
@@ -39,7 +40,7 @@ func TestSetupTokenFile(t *testing.T) {
 	if string(raw) != token+"\n" {
 		t.Errorf("file holds %q", raw)
 	}
-	// PRIVATE_FILE_MODE and PRIVATE_DIR_MODE, connect-lib/lib/src/secure_fs.rs:8-9.
+	// The private file and directory modes the Rust daemon used.
 	mode := func(path string) os.FileMode {
 		info, err := os.Stat(path)
 		if err != nil {

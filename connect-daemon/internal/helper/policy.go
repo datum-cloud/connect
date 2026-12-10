@@ -14,8 +14,7 @@ import (
 // Policy is a standing approval an administrator gives once: the daemon may
 // attach any network that fits it, with no approval of its own, until the
 // administrator removes the policy. It is the Go helper's form of the Rust
-// helper's managed_policy (connect-lib/ip-adapter/src/helper.rs,
-// ManagedPolicy) and bounds the same things:
+// helper's managed policy and bounds the same things:
 //
 //   - the user: the policy sits in the approval file, so it serves only the
 //     file's allowed_uid, and only root can write it

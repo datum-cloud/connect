@@ -28,9 +28,8 @@ import (
 )
 
 // A credentials file lets a machine with no browser and no interactive user
-// read the Datum API. It is the JSON file the Rust daemon's
-// --credentials-file takes (connect-lib/lib/src/successor/credentials.rs),
-// in one of two forms:
+// read the Datum API. It is the JSON file --credentials-file takes, the same
+// file the Rust daemon of earlier releases took, in one of two forms:
 //
 //	{"type": "connector", "project_id": ..., "api_endpoint": ...,
 //	 "token_uri": ..., "client_id": ..., "refresh_token": ...}
