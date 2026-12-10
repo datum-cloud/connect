@@ -452,6 +452,11 @@ type FileTokenSource struct {
 	// holds, returned until retryAt without asking again. It is nil while
 	// a token is still valid.
 	refused error
+	// deadDelay is the spacing after the last invalid_grant that left
+	// nothing to fall back to, doubled by each one up to
+	// deadCredentialMaxDelay. It is reset by a successful exchange, a file
+	// that holds another credential, and Retry.
+	deadDelay time.Duration
 	// unsaved is set while creds holds a rotated refresh token the copy does
 	// not; saveErr is why, and nextSave when the save is tried again.
 	unsaved  bool
@@ -470,6 +475,14 @@ const (
 	exchangeRetryDelay = 5 * time.Second
 	// saveRetryDelay spaces the attempts to save a rotated refresh token.
 	saveRetryDelay = time.Minute
+	// deadCredentialMaxDelay caps the spacing of exchanges after
+	// invalid_grant left nothing to fall back to. The credential will not
+	// work again until the operator replaces the file or runs up, which
+	// the source notices at once, so the wait only bounds how late it
+	// notices a fix made at the identity provider instead. Five minutes
+	// keeps that short while cutting a dead credential's requests from 720
+	// an hour to 12.
+	deadCredentialMaxDelay = 5 * time.Minute
 )
 
 // NewFileTokenSource returns a source for the file. It only checks the
@@ -536,15 +549,16 @@ func (s *FileTokenSource) Invalidate() {
 }
 
 // Retry lets the next Token ask the token endpoint again at once after a
-// refusal, as when a person runs up again. A token that is still valid is
-// kept.
+// refusal, as when a person runs up again, and starts the spacing of a
+// credential refused with invalid_grant over at 5 seconds. A token that is
+// still valid is kept.
 func (s *FileTokenSource) Retry() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.refused != nil {
 		s.refused, s.retryAt = nil, time.Time{}
 	}
-	s.copyRetryAt = time.Time{}
+	s.copyRetryAt, s.deadDelay = time.Time{}, 0
 }
 
 // Token returns the cached token while it is valid for 30 more seconds and
@@ -630,11 +644,20 @@ func (s *FileTokenSource) lockedToken(ctx context.Context) (string, error) {
 		}
 	}
 	if err == nil {
-		s.refused = nil
+		s.refused, s.deadDelay = nil, 0
 		return token, nil
 	}
 	s.lastErr = err
 	s.log.Warn("could not exchange the credentials file for a Datum API token", "credentials_file", s.path, "err", err)
+	delay := exchangeRetryDelay
+	if invalidGrant(err) {
+		// invalid_grant here leaves nothing to fall back to: the file's own
+		// token, or the copy's after the file's, was refused as dead. It
+		// will not come back by itself, so each such refusal waits twice
+		// as long as the last.
+		s.deadDelay = min(max(2*s.deadDelay, exchangeRetryDelay), deadCredentialMaxDelay)
+		delay = s.deadDelay
+	}
 	if errors.Is(err, ErrCredentialsRefused) {
 		// Read the file again next time: the operator may have fixed it. A
 		// rotated token that is not saved yet stays in memory instead, as the
@@ -642,14 +665,14 @@ func (s *FileTokenSource) lockedToken(ctx context.Context) (string, error) {
 		if !s.unsaved {
 			s.creds = nil
 		}
-		s.retryAt = now.Add(exchangeRetryDelay)
+		s.retryAt = now.Add(delay)
 		if !valid {
 			s.refused = err
 		}
 	}
 	if valid {
 		// The token works until it expires; try the exchange again soon.
-		s.retryAt = now.Add(exchangeRetryDelay)
+		s.retryAt = now.Add(delay)
 		return s.token, nil
 	}
 	s.token, s.expires = "", time.Time{}
@@ -703,7 +726,7 @@ func (s *FileTokenSource) reload(now time.Time) error {
 	}
 	if id != s.fileID {
 		// The cached token and the last refusal are the old credential's.
-		s.token, s.expires, s.retryAt, s.refused = "", time.Time{}, time.Time{}, nil
+		s.token, s.expires, s.retryAt, s.refused, s.deadDelay = "", time.Time{}, time.Time{}, nil, 0
 	}
 	s.creds, s.fileID = nil, id
 	s.unsaved, s.saveErr = false, nil

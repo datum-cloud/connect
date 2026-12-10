@@ -348,8 +348,12 @@ with another file removes the old file's copy once it succeeds, and
 `up --auth oidc` removes them all. The daemon gives up a rotated token
 only when the token endpoint answers `invalid_grant`: then it removes the
 copy and tries your file's token once, so a file you issued again works.
-Any other refusal keeps the copy. A rotated token that cannot be saved
-stays in memory, is saved again a minute later, and is reported in
+Any other refusal keeps the copy. When `invalid_grant` leaves nothing to
+fall back to, the daemon asks again after 5 seconds, then twice as long
+each time, up to every 5 minutes. A file that holds another credential,
+`up`, or a successful exchange starts over at 5 seconds. Other refusals
+are asked about again every 5 seconds. A rotated token that cannot be
+saved stays in memory, is saved again a minute later, and is reported in
 `status` until then.
 
 The daemon also removes a copy it did not write: a symbolic link, anything

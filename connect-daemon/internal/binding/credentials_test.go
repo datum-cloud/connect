@@ -1842,3 +1842,120 @@ func TestFileTokenSourceDoesNotKeepAnEchoedSecret(t *testing.T) {
 		}
 	}
 }
+
+// TestFileTokenSourceBacksOffADeadCredential checks that invalid_grant with
+// nothing left to fall back to is asked about again after 5 seconds, then
+// twice as long each time up to 5 minutes, and that a successful
+// exchange, a file holding another credential, or Retry starts over at 5
+// seconds. Other refusals stay 5 seconds apart.
+func TestFileTokenSourceBacksOffADeadCredential(t *testing.T) {
+	// refusedAfter advances the clock by delay less a second, checks that
+	// no exchange is made, then by the second and checks that one is.
+	refusedAfter := func(t *testing.T, e *sourceEnv, delay time.Duration) {
+		t.Helper()
+		n := len(e.server.exchanges())
+		e.clock.advance(delay - time.Second)
+		if _, err := e.source.Token(context.Background()); !errors.Is(err, ErrCredentialsRefused) {
+			t.Fatalf("err %v", err)
+		}
+		if got := len(e.server.exchanges()); got != n {
+			t.Fatalf("asked again %v after the last refusal, want after %v", delay-time.Second, delay)
+		}
+		e.clock.advance(time.Second)
+		if _, err := e.source.Token(context.Background()); !errors.Is(err, ErrCredentialsRefused) {
+			t.Fatalf("err %v", err)
+		}
+		if got := len(e.server.exchanges()); got != n+1 {
+			t.Fatalf("not asked again %v after the last refusal", delay)
+		}
+	}
+	askedNow := func(t *testing.T, e *sourceEnv) {
+		t.Helper()
+		n := len(e.server.exchanges())
+		if _, err := e.source.Token(context.Background()); !errors.Is(err, ErrCredentialsRefused) {
+			t.Fatalf("err %v", err)
+		}
+		if got := len(e.server.exchanges()); got != n+1 {
+			t.Fatal("not asked again at once")
+		}
+	}
+	dead := func(t *testing.T) *sourceEnv {
+		t.Helper()
+		e := newSourceEnv(t)
+		e.server.set(func(s *tokenServer) { s.status = http.StatusBadRequest })
+		if _, err := e.source.Token(context.Background()); !invalidGrant(err) {
+			t.Fatalf("err %v", err)
+		}
+		return e
+	}
+	t.Run("doubles up to the cap", func(t *testing.T) {
+		e := dead(t)
+		for _, delay := range []time.Duration{5, 10, 20, 40, 80, 160, 300, 300} {
+			refusedAfter(t, e, delay*time.Second)
+		}
+		e.noSecrets(t)
+	})
+	t.Run("Retry starts over", func(t *testing.T) {
+		e := dead(t)
+		refusedAfter(t, e, 5*time.Second)
+		refusedAfter(t, e, 10*time.Second)
+		e.source.Retry()
+		askedNow(t, e)
+		refusedAfter(t, e, 5*time.Second)
+	})
+	t.Run("another credential starts over", func(t *testing.T) {
+		e := dead(t)
+		refusedAfter(t, e, 5*time.Second)
+		refusedAfter(t, e, 10*time.Second)
+		connectorFile(t, filepath.Dir(e.path), e.server.URL+"/token", "secret-refresh-two", nil)
+		askedNow(t, e)
+		refusedAfter(t, e, 5*time.Second)
+		if got := e.lastSent(t); got != "secret-refresh-two" {
+			t.Errorf("sent %q, want the new credential", got)
+		}
+	})
+	t.Run("a success starts over", func(t *testing.T) {
+		e := dead(t)
+		refusedAfter(t, e, 5*time.Second)
+		refusedAfter(t, e, 10*time.Second)
+		e.server.set(func(s *tokenServer) { s.status = http.StatusOK })
+		e.clock.advance(20 * time.Second)
+		e.token(t)
+		e.server.set(func(s *tokenServer) { s.status = http.StatusBadRequest })
+		e.source.Invalidate()
+		if _, err := e.source.Token(context.Background()); !invalidGrant(err) {
+			t.Fatalf("err %v", err)
+		}
+		refusedAfter(t, e, 5*time.Second)
+	})
+	t.Run("while a token is valid", func(t *testing.T) {
+		e := newSourceEnv(t)
+		e.token(t)
+		e.server.set(func(s *tokenServer) { s.status = http.StatusBadRequest })
+		e.clock.advance(time.Hour - 29*time.Second)
+		e.token(t)
+		for _, delay := range []time.Duration{5 * time.Second, 10 * time.Second} {
+			n := len(e.server.exchanges())
+			e.clock.advance(delay - time.Second)
+			e.token(t)
+			if got := len(e.server.exchanges()); got != n {
+				t.Fatalf("asked again %v after the last refusal, want after %v", delay-time.Second, delay)
+			}
+			e.clock.advance(time.Second)
+			e.token(t)
+			if got := len(e.server.exchanges()); got != n+1 {
+				t.Fatalf("not asked again %v after the last refusal", delay)
+			}
+		}
+	})
+	t.Run("other refusals stay 5 seconds apart", func(t *testing.T) {
+		e := newSourceEnv(t)
+		e.server.set(func(s *tokenServer) { s.status = http.StatusForbidden })
+		if _, err := e.source.Token(context.Background()); !errors.Is(err, ErrCredentialsRefused) {
+			t.Fatalf("err %v", err)
+		}
+		for range 4 {
+			refusedAfter(t, e, exchangeRetryDelay)
+		}
+	})
+}
