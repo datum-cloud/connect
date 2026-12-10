@@ -9,8 +9,8 @@ executable on PATH, then grant explicit trust as described below. Do not install
 preview over an existing production plugin or daemon without planning migration.
 
 Connect runs on macOS and Linux. The daemon joins managed VPC networks
-(section 4). It does not share or dial services, connect peer networks, or
-create a gateway.
+(section 4). It does not share or dial services or connect peer networks. It
+creates a gateway only when you agree (section 4).
 
 Connect does not support Windows yet. The Windows archive holds only the
 plugin, which prints its help and version and refuses every other command.
@@ -151,9 +151,9 @@ verification, isolated preview directories, and troubleshooting.
 
    A project administrator must install the Connect API/controller, configure
    compatible Connector and ConnectGateway classes, create the VPC Network,
-   and create a managed ConnectGateway that serves it. The daemon joins
-   through a managed ConnectGateway and creates none; when several serve the
-   Network, choose one with `join NETWORK --gateway GATEWAY`. Your account
+   and, unless you want join to create it, a managed ConnectGateway that
+   serves it. The daemon joins through a managed ConnectGateway; when several
+   serve the Network, choose one with `join NETWORK --gateway GATEWAY`. Your account
    must be allowed to enroll a Connector and create ConnectNetworkBinding
    resources. The instance must listen on the target port, and VPC firewall
    rules must allow the connection. This preview does not create the VPC
@@ -183,8 +183,14 @@ verification, isolated preview directories, and troubleshooting.
 
      datumctl connect leave NETWORK --project PROJECT
 
-   If the join reports no managed gateway, ask your administrator to create
-   one for the Network. If `curl` times out, check `datumctl connect status`,
+   If the project has no managed gateway for the Network, join offers to
+   create one. In a terminal it asks a yes or no question; a script
+   passes `--create-gateway`. The gateway runs in every available location,
+   counts against the project's gateway quota, and every device in the
+   project can use it; leave does not delete it, and `datumctl delete connectgateway NAME` does. A new
+   gateway can take a few minutes: if join stops while it is being set up,
+   run the same command again. If you may not create gateways in the project,
+   an administrator must create it. If `curl` times out, check `datumctl connect status`,
    the gateway's status, the instance listener, and VPC firewall rules.
 
 5. Diagnose or stop

@@ -379,6 +379,13 @@ func (h *handler) join(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	createGateway := false
+	if raw, ok := body["create_gateway"]; ok {
+		if json.Unmarshal(raw, &createGateway) != nil || isNull(raw) {
+			writeError(w, unprocessable("create_gateway: invalid type, expected a boolean"))
+			return
+		}
+	}
 	if !validNetwork(network) {
 		writeError(w, NewError(http.StatusBadRequest, "", "Invalid network name"))
 		return
@@ -393,7 +400,7 @@ func (h *handler) join(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer unlock()
-	result, err := h.backend.Join(r.Context(), project, network, JoinOptions{Interactive: interactive, Gateway: gateway})
+	result, err := h.backend.Join(r.Context(), project, network, JoinOptions{Interactive: interactive, Gateway: gateway, CreateGateway: createGateway})
 	if err != nil {
 		writeError(w, err)
 		return
@@ -561,5 +568,5 @@ func writeError(w http.ResponseWriter, err error) {
 	if status < 400 || status > 599 {
 		status = http.StatusInternalServerError
 	}
-	writeJSON(w, status, wireError{Code: optional(api.Code), Error: api.Message})
+	writeJSON(w, status, wireError{Code: optional(api.Code), Error: api.Message, Details: api.Details})
 }

@@ -39,9 +39,9 @@ root-owned approval file allows, and it holds no key and no cloud
 credential.
 
 The daemon writes to the control plane what the Rust daemon writes for a
-managed gateway, described under "Up, join and leave" below. It never creates
-a gateway and never assigns an address: the control plane assigns each
-Connector's addresses.
+managed gateway, described under "Up, join and leave" below. It creates a
+gateway only when a join consents to it, and it never assigns an
+address: the control plane assigns each Connector's addresses.
 
 ## Install and join with the plugin
 
@@ -294,7 +294,10 @@ curl -s -H "$auth" -H 'Content-Type: application/json' \
 curl -s -H "$auth" "$api/v1/status?project=$project"
 curl -s -X DELETE -H "$auth" "$api/v1/networks/$network?project=$project"
 # Add &remove_binding=true to delete the binding as well. A join may name
-# the gateway a new binding uses: {"network":"...","gateway":"..."}.
+# the gateway a new binding uses: {"network":"...","gateway":"..."}. When the
+# project has no gateway for the network, a join answers 409
+# gateway_setup_required; join again with {"network":"...","create_gateway":true}
+# to create one.
 curl -s -X POST -H "$auth" "$api/v1/down?project=$project"
 ```
 
@@ -440,13 +443,19 @@ this device's public key.
    than the one the binding names, attached or not, answers 409
    `gateway_conflict` and changes nothing; `leave --remove-binding` frees
    the choice.
+   With no managed gateway at all, the join creates one only when the
+   request has `create_gateway`; see "A project with no gateway" below.
 4. The Connector is created if it is missing, as on `up`, and a missing
    binding is created as `binding-…` (see `binding.Name`) with `gatewayRef`,
    `connectorRef` and `networkRef`. A `--gateway` other than the one an
    existing binding names is a conflict, and nothing is changed.
-5. The join waits up to 4 minutes for the binding's `Ready` condition at its
-   current generation. A binding whose `Accepted` condition is `False` for
-   any reason but `ConnectorNotReady` fails at once with that reason.
+5. The join waits for the binding's `Ready` condition at its current
+   generation, until 200 seconds after the join started. A binding whose `Accepted` condition is `False` for
+   any reason but `ConnectorNotReady` fails at once with that reason. When
+   the wait ends and the gateway the binding uses is not `Ready`, the answer
+   is 503 `gateway_provisioning` instead: a first gateway can take minutes
+   (certificate, DNS), nothing is wrong, and the same join again continues
+   where it stopped.
 
 Running `up` or `join` again changes nothing when the objects exist. A
 create that project quota refuses answers 403 with `quota_exceeded`.
@@ -482,12 +491,69 @@ the network has left the host, the answer is 200 with the reason in
 A client of this API must read that field; the status code alone does not
 say the binding was removed.
 
-Unlike the Rust daemon, `join` never creates a gateway. When the project has
-no managed gateway the Rust daemon creates a `legacy-v1` one in the nearest
-location, but the control plane publishes no transport for a binding to a
-legacy gateway, so this daemon could not attach through it. An administrator
-creates the managed gateway and the connection policy that lets the
-Connector use it.
+### A project with no gateway
+
+When the project has no managed gateway for the network and the device has no
+binding, `join` does not create one on its own. A gateway counts against the
+project's gateway quota, and in the supported mode every Ready Connector in
+the project may use every gateway in it, so the user decides. The join
+answers 409 `gateway_setup_required` and makes no write. The body names the
+network and the gateway that would be created, as `details`:
+
+```json
+{
+  "code": "gateway_setup_required",
+  "error": "The project has no gateway for network \"net-a\". ...",
+  "details": {"network": "net-a", "gateway": "net-a"}
+}
+```
+
+`details` is sent only by the codes that document it (this one and
+`gateway_provisioning`, which carries `network` and `gateway`); every other
+error body is unchanged.
+
+A join with `"create_gateway": true` (a boolean; any other type is a 422) is
+the consent. When the project still has no gateway and no binding, the daemon
+creates one `ConnectGateway`, in the project's `default` namespace:
+
+```yaml
+spec:
+  contractVersion: managed-network-v1
+  networkRef: NETWORK
+  placement:
+    locationSelector:
+      matchExpressions:
+      - key: topology.datum.net/region
+        operator: Exists
+    availability:
+      minReady: 1
+```
+
+It runs in every Location that has a region, and needs one of them Ready.
+The platform serves each device from one of its ready locations, not
+necessarily the nearest. The join then carries on as above with the Connector
+and the binding. The field has no effect when a managed gateway or the
+binding exists, and it never replaces a gateway chosen with `gateway`. The
+setup plan does not take it: a join makes the binding before the plan is
+read.
+
+The gateway is named after the network: the network's own name when it has at
+most 63 characters, else its first 54 characters (dots as hyphens) and 8 hex
+digits of the SHA-256 of the network. A retry or a second device reaches the
+same object. A create that answers 409 reuses the object only when it is a
+managed gateway for the network, and otherwise answers 409 with its name. A
+create that quota refuses answers 403 `quota_exceeded`. A gateway that
+reports no location for it (`Degraded` with `NoMatchingLocations`, or
+`SelectorResolved` `False`) fails the join at once, saying the platform has
+no location available for it yet.
+
+Known limit: when another object already holds the gateway's name and is not
+a managed gateway for the network, the join stops with an error naming it.
+Delete that object, or have an administrator create a managed gateway for
+the network under another name; the join then finds it.
+
+`leave` does not delete the gateway, and nothing deletes it later. Deleting
+it affects every device that uses it.
 
 ## Approve a network
 

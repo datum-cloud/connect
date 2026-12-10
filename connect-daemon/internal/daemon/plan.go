@@ -462,6 +462,9 @@ func controlError(project, network, connector string, err error) error {
 		missing     *binding.GatewayNotFoundError
 		conflict    *binding.GatewayConflictError
 		duplicate   *binding.DuplicateBindingError
+		setup       *binding.GatewaySetupRequiredError
+		provisional *binding.GatewayProvisioningError
+		denied      *binding.GatewayPermissionError
 		invalid     *binding.ValidationError
 		api         *binding.APIError
 	)
@@ -485,6 +488,21 @@ func controlError(project, network, connector string, err error) error {
 		return localapi.NewError(http.StatusConflict, localapi.CodeGatewayConflict, strings.TrimPrefix(conflict.Error(), "binding: "))
 	case errors.As(err, &duplicate):
 		return localapi.NewError(http.StatusConflict, "", strings.TrimPrefix(duplicate.Error(), "binding: "))
+	case errors.As(err, &setup):
+		// Nothing was created: the project has no gateway for the network,
+		// and making one counts against the project's quota and is usable by
+		// every device in it, so the user is asked first.
+		e := localapi.NewError(http.StatusConflict, localapi.CodeGatewaySetupRequired,
+			fmt.Sprintf("The project has no gateway for network %q. Connect can create one named %q. It runs in every available location, counts against the project's gateway quota, and every device connected to the project can use it. Join again with create_gateway to create it.",
+				setup.Network, setup.Gateway))
+		e.Details = &localapi.GatewaySetupDetails{Network: setup.Network, Gateway: setup.Gateway}
+		return e
+	case errors.As(err, &provisional):
+		e := localapi.NewError(http.StatusServiceUnavailable, localapi.CodeGatewayProvisioning,
+			fmt.Sprintf("ConnectGateway %s for network %q is still being set up, which can take a few minutes. Run the same join again to continue where it left off.",
+				provisional.Gateway, provisional.Network))
+		e.Details = &localapi.GatewayProvisioningDetails{Network: provisional.Network, Gateway: provisional.Gateway}
+		return e
 	case errors.As(err, &unavailable):
 		return localapi.NewError(http.StatusNotImplemented, "", unavailable.Message)
 	case errors.Is(err, binding.ErrBindingChanged):
@@ -495,6 +513,13 @@ func controlError(project, network, connector string, err error) error {
 	case errors.As(err, &api) && api.Status == http.StatusUnauthorized:
 		return localapi.NewError(http.StatusForbidden, localapi.CodeCredentialsRequired,
 			"The Datum API refused the daemon's credential. Run `datumctl login`, then `datumctl connect up`, or for a credentials file check the file.")
+	case errors.As(err, &denied):
+		resource := "gateways"
+		if errors.As(denied.Err, &api) {
+			resource = api.Resource
+		}
+		return localapi.NewError(http.StatusBadGateway, "",
+			fmt.Sprintf("The Datum API denied the request to create a gateway for %s (HTTP 403): the daemon's login session or credentials file lacks permission for it in project %s. This account may not create gateways: an administrator can create the gateway, or grant the Connect admin role.", resource, project))
 	case errors.As(err, &api) && api.Status == http.StatusForbidden:
 		return localapi.NewError(http.StatusBadGateway, "",
 			fmt.Sprintf("The Datum API denied the request for %s (HTTP 403): the daemon's login session or credentials file lacks permission for it in project %s.", api.Resource, project))

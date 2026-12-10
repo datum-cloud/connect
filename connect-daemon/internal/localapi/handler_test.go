@@ -25,14 +25,15 @@ type fakeBackend struct {
 	left   LeaveResult
 	err    error
 
-	calls       []string
-	up          UpRequest
-	interactive bool
-	gateway     string
-	entered     chan struct{}
-	release     chan struct{}
-	active      atomic.Int32
-	overlapped  atomic.Bool
+	calls         []string
+	up            UpRequest
+	interactive   bool
+	gateway       string
+	createGateway bool
+	entered       chan struct{}
+	release       chan struct{}
+	active        atomic.Int32
+	overlapped    atomic.Bool
 }
 
 func (f *fakeBackend) Status(_ context.Context, project string) (ProjectStatus, error) {
@@ -71,6 +72,7 @@ func (f *fakeBackend) Join(_ context.Context, project, network string, options J
 	f.calls = append(f.calls, "join "+project+" "+network)
 	f.interactive = interactive
 	f.gateway = options.Gateway
+	f.createGateway = options.CreateGateway
 	return f.joined, f.err
 }
 
@@ -931,4 +933,46 @@ func TestSetupPlanWithSiteApproval(t *testing.T) {
 			site+`],"managed_policy":`+
 			managedPolicyJSON+`},"helper_socket":"/var/lib/datum-connect-network-1000/helper.sock","managed_approval":`+
 			managedApprovalJSON+`,"managed_gateway":true,"network":"staging-vpc","site_approval":`+site+`}`)
+}
+
+// A join may consent to creating a gateway.
+func TestJoinCarriesCreateGateway(t *testing.T) {
+	backend := &fakeBackend{joined: connectedNetwork()}
+	recorder := do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks?project=p1", token: testToken,
+		body: `{"network":"staging-vpc","create_gateway":true}`})
+	expect(t, recorder, http.StatusOK, connectedNetworkJSON)
+	if !backend.createGateway {
+		t.Error("the consent was dropped")
+	}
+	for _, body := range []string{`{"network":"staging-vpc"}`, `{"network":"staging-vpc","create_gateway":false}`} {
+		backend = &fakeBackend{joined: connectedNetwork()}
+		do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks?project=p1", token: testToken, body: body})
+		if backend.createGateway {
+			t.Errorf("%s: consent was inferred", body)
+		}
+	}
+	for _, body := range []string{`{"network":"staging-vpc","create_gateway":"yes"}`, `{"network":"staging-vpc","create_gateway":null}`} {
+		backend = &fakeBackend{}
+		recorder = do(newTestHandler(t, backend), request{method: "POST", target: "/v1/networks?project=p1", token: testToken, body: body})
+		if recorder.Code != http.StatusUnprocessableEntity || len(backend.calls) != 0 {
+			t.Errorf("%s: %d, calls %v", body, recorder.Code, backend.calls)
+		}
+	}
+}
+
+// The coded errors that carry details send them as "details"; an error
+// without any has no such member.
+func TestErrorDetails(t *testing.T) {
+	setup := NewError(http.StatusConflict, CodeGatewaySetupRequired, "No gateway.")
+	setup.Details = &GatewaySetupDetails{Network: "net-a", Gateway: "net-a"}
+	recorder := do(newTestHandler(t, &fakeBackend{err: setup}), request{method: "POST", target: "/v1/networks?project=p1", token: testToken, body: `{"network":"net-a"}`})
+	expect(t, recorder, http.StatusConflict, `{"code":"gateway_setup_required","error":"No gateway.","details":{"network":"net-a","gateway":"net-a"}}`)
+
+	provisioning := NewError(http.StatusServiceUnavailable, CodeGatewayProvisioning, "Still being set up.")
+	provisioning.Details = &GatewayProvisioningDetails{Network: "net-a", Gateway: "gw-new"}
+	recorder = do(newTestHandler(t, &fakeBackend{err: provisioning}), request{method: "POST", target: "/v1/networks?project=p1", token: testToken, body: `{"network":"net-a"}`})
+	expect(t, recorder, http.StatusServiceUnavailable, `{"code":"gateway_provisioning","error":"Still being set up.","details":{"network":"net-a","gateway":"gw-new"}}`)
+
+	recorder = do(newTestHandler(t, &fakeBackend{err: NewError(http.StatusConflict, CodeGatewayRequired, "Choose one.")}), request{method: "POST", target: "/v1/networks?project=p1", token: testToken, body: `{"network":"net-a"}`})
+	expect(t, recorder, http.StatusConflict, `{"code":"gateway_required","error":"Choose one."}`)
 }

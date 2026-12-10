@@ -81,7 +81,8 @@ A connected project owns:
 
 `join` finds or creates the device's `ConnectNetworkBinding` for the network
 through a managed `ConnectGateway`, waits for it to be Ready, and attaches. It
-never creates a gateway. `leave` detaches and keeps the binding unless asked to
+creates a gateway only when the caller consents, after the project has none
+for the network. `leave` detaches and keeps the binding unless asked to
 remove it. The daemon re-reads each binding every 30 seconds; a change to its
 gateway, VPC, address or routes restarts that one attachment.
 

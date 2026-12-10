@@ -34,6 +34,10 @@ type HTTPError struct {
 	Message    string
 	RequestID  string
 	Code       string
+	// Details is the response's "details" member, raw, when the daemon sent
+	// one with the code: the network and gateway of gateway_setup_required,
+	// for example. Nil otherwise.
+	Details json.RawMessage
 }
 
 // TransportError distinguishes an unreachable daemon from a rejected operation.
@@ -149,11 +153,16 @@ func (c *Client) Request(ctx context.Context, method, path, project string, body
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var envelope struct {
-			Error string `json:"error"`
-			Code  string `json:"code"`
+			Error   string          `json:"error"`
+			Code    string          `json:"code"`
+			Details json.RawMessage `json:"details"`
 		}
 		if json.Unmarshal(data, &envelope) == nil && envelope.Error != "" {
-			return nil, &HTTPError{StatusCode: resp.StatusCode, Message: envelope.Error, RequestID: requestID, Code: envelope.Code}
+			details := envelope.Details
+			if string(bytes.TrimSpace(details)) == "null" {
+				details = nil
+			}
+			return nil, &HTTPError{StatusCode: resp.StatusCode, Message: envelope.Error, RequestID: requestID, Code: envelope.Code, Details: details}
 		}
 		message := strings.TrimSpace(string(data))
 		if message == "" {

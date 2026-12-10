@@ -208,6 +208,9 @@ func TestJoinErrors(t *testing.T) {
 		{"two managed gateways", &binding.AmbiguousGatewayError{Network: "net-a", Gateways: []string{"g1", "g2"}}, http.StatusConflict, localapi.CodeGatewayRequired, "g1, g2; choose one with `datumctl connect join net-a --gateway GATEWAY`"},
 		{"chosen gateway cannot serve it", &binding.GatewayNotFoundError{Network: "net-b", Gateway: "g3", Candidates: []string{"g1", "g2"}}, http.StatusBadRequest, localapi.CodeGatewayNotFound, "choose one of: g1, g2"},
 		{"binding through another gateway", &binding.GatewayConflictError{Network: "net-b", Binding: "b", Gateway: "g1", Chosen: "g2"}, http.StatusConflict, localapi.CodeGatewayConflict, "`datumctl connect leave net-b --remove-binding`"},
+		{"no gateway yet", &binding.GatewaySetupRequiredError{Network: "net-b", Gateway: "net-b"}, http.StatusConflict, localapi.CodeGatewaySetupRequired, "runs in every available location"},
+		{"gateway still being set up", &binding.GatewayProvisioningError{Network: "net-b", Gateway: "gw-new"}, http.StatusServiceUnavailable, localapi.CodeGatewayProvisioning, "Run the same join again"},
+		{"may not create gateways", &binding.GatewayPermissionError{Err: &binding.APIError{Status: http.StatusForbidden, Resource: "/apis/x/connectgateways"}}, http.StatusBadGateway, "", "administrator can create the gateway, or grant the Connect admin role"},
 		{"two bindings", &binding.DuplicateBindingError{Network: "net-b", Bindings: []string{"b1", "b2"}}, http.StatusConflict, "", "b1, b2"},
 		{"not ready in time", &binding.UnavailableError{Message: "timed out waiting for ConnectNetworkBinding b approval"}, http.StatusNotImplemented, "", "timed out"},
 		{"permission denied", &binding.APIError{Status: http.StatusForbidden, Resource: "/apis/x/connectnetworkbindings"}, http.StatusBadGateway, "", "lacks permission"},
@@ -1198,5 +1201,52 @@ func TestStateIsPrivateAndLocked(t *testing.T) {
 	}
 	if _, err := New(Options{StateDir: "relative"}); err == nil {
 		t.Error("a relative state directory was accepted")
+	}
+}
+
+// A join carries the consent to create a gateway to the control plane, and
+// the errors that ask for it or report the wait carry their details.
+func TestJoinCreateGatewayAndDetails(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	e.network(testPlan("net-a", 1))
+	ctx := context.Background()
+	if _, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{CreateGateway: true}); err != nil {
+		t.Fatal(err)
+	}
+	if calls := e.control.calls(); calls[len(calls)-1] != "ensure-binding net-a create" {
+		t.Errorf("Join did not pass the consent: %q", calls)
+	}
+
+	e.control.bindErrs["net-b"] = &binding.GatewaySetupRequiredError{Network: "net-b", Gateway: "net-b"}
+	_, err := e.d.Join(ctx, testProject, "net-b", localapi.JoinOptions{})
+	var api *localapi.Error
+	if !errors.As(err, &api) {
+		t.Fatalf("Join: %v", err)
+	}
+	if want := (&localapi.GatewaySetupDetails{Network: "net-b", Gateway: "net-b"}); !reflect.DeepEqual(api.Details, want) {
+		t.Errorf("details %+v, want %+v", api.Details, want)
+	}
+	if !strings.Contains(api.Message, "quota") {
+		t.Errorf("message does not mention the quota: %q", api.Message)
+	}
+
+	e.control.bindErrs["net-b"] = &binding.GatewayProvisioningError{Network: "net-b", Gateway: "gw-new"}
+	_, err = e.d.Join(ctx, testProject, "net-b", localapi.JoinOptions{CreateGateway: true})
+	if !errors.As(err, &api) || !reflect.DeepEqual(api.Details, &localapi.GatewayProvisioningDetails{Network: "net-b", Gateway: "gw-new"}) {
+		t.Errorf("provisioning details: %v", err)
+	}
+}
+
+// Only a refused gateway create gets the sentence about the Connect admin
+// role; other 403s keep their message.
+func TestOnlyAGatewayCreate403MentionsTheAdminRole(t *testing.T) {
+	other := controlError("p", "net-a", "laptop", &binding.APIError{Status: http.StatusForbidden, Resource: "/apis/x/connectnetworkbindings"})
+	if strings.Contains(other.Error(), "admin role") {
+		t.Errorf("another 403: %v", other)
+	}
+	gateway := controlError("p", "net-a", "laptop", &binding.GatewayPermissionError{Err: &binding.APIError{Status: http.StatusForbidden, Resource: "/apis/x/connectgateways"}})
+	if !strings.Contains(gateway.Error(), "grant the Connect admin role") {
+		t.Errorf("gateway 403: %v", gateway)
 	}
 }

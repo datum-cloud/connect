@@ -36,6 +36,11 @@ type GatewayChoice struct {
 	// is not explicit, such as the choice the daemon saved from an earlier
 	// join, is passed over when it can no longer serve it.
 	Explicit bool
+	// Create is the user's consent to create the managed gateway for the
+	// network when the project has none. False means never create: a
+	// project without a gateway then gets a *GatewaySetupRequiredError. It
+	// has no effect when a managed gateway exists or the binding does.
+	Create bool
 }
 
 // GatewayNotFoundError reports that the gateway the user chose is not a

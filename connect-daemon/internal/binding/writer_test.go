@@ -253,9 +253,9 @@ func ownConnector() object {
 	return object{"metadata": object{"name": writerConnector}, "spec": object{"classRef": "masque", "publicKey": hex.EncodeToString(writerKey)}}
 }
 
-// readyController makes every Connector and binding Ready.
+// readyController makes every Connector, binding and gateway Ready.
 func readyController(path string, obj object) {
-	if strings.HasPrefix(path, connectorsPath+"/") || strings.HasPrefix(path, bindingsPath+"/") {
+	if strings.HasPrefix(path, connectorsPath+"/") || strings.HasPrefix(path, bindingsPath+"/") || strings.HasPrefix(path, gatewaysPath+"/") {
 		markReady(obj, "Ready")
 	}
 }
@@ -571,8 +571,8 @@ func TestEnsureBinding(t *testing.T) {
 				f.mu.Unlock()
 				f.put(gatewaysPath+"/gw-legacy", legacyGateway("gw-legacy", writerNetwork))
 			}, func(err error) bool {
-				var unavailable *UnavailableError
-				return errors.As(err, &unavailable) && strings.Contains(err.Error(), "no managed ConnectGateway")
+				var need *GatewaySetupRequiredError
+				return errors.As(err, &need) && strings.Contains(err.Error(), "no managed ConnectGateway")
 			}},
 			{"two managed gateways", func(f *fakeCluster) {
 				f.put(gatewaysPath+"/gw-second", managedGateway("gw-second", writerNetwork))
@@ -737,7 +737,7 @@ func TestEnsureBinding(t *testing.T) {
 			f, server := newFakeCluster(t)
 			project(f)
 			f.controller = func(path string, obj object) {
-				if strings.HasPrefix(path, connectorsPath+"/") {
+				if strings.HasPrefix(path, connectorsPath+"/") || strings.HasPrefix(path, gatewaysPath+"/") {
 					markReady(obj, "Ready")
 				}
 				if path == bindingsPath+"/"+bindingName() {
@@ -760,10 +760,11 @@ func TestEnsureBinding(t *testing.T) {
 				markReady(obj, "Ready")
 			}
 		}
-		ctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+		ctx, cancel := context.WithCancel(ctx)
+		time.AfterFunc(20*time.Millisecond, cancel)
 		defer cancel()
 		_, err := newWriter(t, server, func(c *WriterConfig) { c.BindingTimeout = time.Minute }).EnsureBinding(ctx, writerNetwork, GatewayChoice{})
-		if !errors.Is(err, context.DeadlineExceeded) {
+		if !errors.Is(err, context.Canceled) {
 			t.Errorf("EnsureBinding: %v", err)
 		}
 	})
@@ -935,6 +936,9 @@ func TestAPITypesMatchController(t *testing.T) {
 	check("ConnectNetworkBindingSpec", reflect.TypeFor[bindingSpec]())
 	class, _ := reflect.TypeFor[connectorClassList]().Field(0).Type.Elem().FieldByName("Spec")
 	check("ConnectorClassSpec", class.Type)
+	check("ConnectGatewaySpec", reflect.TypeFor[gatewaySpec]())
+	check("ConnectGatewayPlacementPolicy", reflect.TypeFor[gatewayPlacement]())
+	check("ConnectGatewayAvailability", reflect.TypeFor[gatewayAvailability]())
 	if _, ok := tags["ConnectGatewaySpec"]["contractVersion"]; !ok {
 		t.Error("ConnectGatewaySpec has no contractVersion")
 	}

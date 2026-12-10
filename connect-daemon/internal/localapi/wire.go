@@ -9,10 +9,13 @@ import (
 // serialize in declaration order, and its json! objects serialize with their
 // keys sorted, so the field order here follows whichever the Rust side uses.
 
-// wireError is ApiError's body: json!({"error", "code"}).
+// wireError is ApiError's body: json!({"error", "code"}). Details is this
+// daemon's addition, sent only by the codes that document it, so a client
+// that reads "error" and "code" sees no difference.
 type wireError struct {
-	Code  *string `json:"code"`
-	Error string  `json:"error"`
+	Code    *string `json:"code"`
+	Error   string  `json:"error"`
+	Details any     `json:"details,omitempty"`
 }
 
 // wireStatus is a project's status, in the form the Rust daemon gave it.

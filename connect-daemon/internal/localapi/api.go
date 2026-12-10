@@ -58,6 +58,16 @@ const (
 	// CodeGatewayConflict: the network's binding attaches through another
 	// gateway than the one asked for. Removing the binding frees the choice.
 	CodeGatewayConflict = "gateway_conflict"
+	// CodeGatewaySetupRequired is the code of a join for a network the
+	// project has no managed gateway for, when the join did not say to
+	// create one. The error's details hold the network and the name of the
+	// gateway that would be created; joining again with
+	// JoinOptions.CreateGateway creates it. The Rust daemon has no such code.
+	CodeGatewaySetupRequired = "gateway_setup_required"
+	// CodeGatewayProvisioning is the code of a join that gave up waiting
+	// because the gateway it attaches through is still being set up. Joining
+	// again continues where it stopped.
+	CodeGatewayProvisioning = "gateway_provisioning"
 )
 
 // States a network reports in its "state" field. The plugin words its status
@@ -128,6 +138,12 @@ type JoinOptions struct {
 	// the network's binding, or empty to use the one saved for the network
 	// or the project's only managed gateway for it.
 	Gateway string
+	// CreateGateway is the user's consent to create the network's managed
+	// gateway when the project has none and the join has to create the
+	// binding. The gateway runs in every available location. Without it the
+	// join answers CodeGatewaySetupRequired and creates nothing. It has no
+	// effect when a gateway or the binding exists.
+	CreateGateway bool
 }
 
 // LeaveOptions are the choices of a leave besides the network.
@@ -145,6 +161,23 @@ type Error struct {
 	Code string
 	// Message is shown to the user.
 	Message string
+	// Details is extra, machine-readable context for the code, sent as the
+	// body's "details" member, which is left out when nil. It is a
+	// *GatewaySetupDetails or a *GatewayProvisioningDetails.
+	Details any
+}
+
+// GatewaySetupDetails are the details of CodeGatewaySetupRequired.
+type GatewaySetupDetails struct {
+	Network string `json:"network"`
+	// Gateway is the name the gateway would be created under.
+	Gateway string `json:"gateway"`
+}
+
+// GatewayProvisioningDetails are the details of CodeGatewayProvisioning.
+type GatewayProvisioningDetails struct {
+	Network string `json:"network"`
+	Gateway string `json:"gateway"`
 }
 
 func (e *Error) Error() string { return e.Message }

@@ -396,6 +396,9 @@ type gatewayItem struct {
 		ContractVersion string `json:"contractVersion"`
 		NetworkRef      string `json:"networkRef"`
 	} `json:"spec"`
+	Status struct {
+		Conditions []condition `json:"conditions"`
+	} `json:"status"`
 }
 
 type advertisementList struct {

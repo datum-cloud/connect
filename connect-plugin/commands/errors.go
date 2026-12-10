@@ -11,8 +11,38 @@ import (
 	"go.datum.net/datumctl/plugin"
 )
 
+// quotaResource names, in plain words, the kind of resource a quota message
+// is about: the last element of the request path the daemon quotes, without
+// the path itself.
+func quotaResource(message string) string {
+	_, rest, ok := strings.Cut(message, "quota exceeded for ")
+	if !ok {
+		return "a resource"
+	}
+	path, _, _ := strings.Cut(rest, ";")
+	fields := strings.Fields(path)
+	if len(fields) == 0 {
+		return "a resource"
+	}
+	kind := fields[0][strings.LastIndex(fields[0], "/")+1:]
+	switch kind {
+	case "":
+		return "a resource"
+	case "connectnetworkbindings":
+		return "network bindings"
+	case "connectgateways":
+		return "gateways"
+	case "connectors":
+		return "Connectors"
+	}
+	return kind
+}
+
+// currentProject is the project of the datumctl context, or empty.
+func currentProject() string { return strings.TrimSpace(plugin.Context().Project) }
+
 func setupCommand(project string) string {
-	if project == "" || project == strings.TrimSpace(plugin.Context().Project) {
+	if project == "" || project == currentProject() {
 		return "datumctl connect up"
 	}
 	return fmt.Sprintf("datumctl connect up --project %q", project)
@@ -47,6 +77,21 @@ func friendlyError(cmd *cobra.Command, opts *options, projectID string, err erro
 		// The message names the gateways that can serve the network and the
 		// --gateway flag that chooses one.
 		return fmt.Errorf("%s\nList them: datumctl get connectgateways --project %q", strings.TrimSpace(response.Message), projectID)
+	case "gateway_setup_required":
+		// Only a join that may not prompt, or a setup plan, gets here: a
+		// guided join asks for consent itself.
+		return gatewaySetupError(response, projectID, "", parseGatewayDetails(response.Details))
+	case "gateway_provisioning":
+		return gatewayProvisioningError(response, projectID, "", parseGatewayDetails(response.Details))
+	case "quota_exceeded":
+		if strings.Contains(response.Message, "connectgateways") {
+			return &codedError{cause: response, message: fmt.Sprintf(
+				"Project %q has reached its gateway limit, so Connect could not create a gateway.\nDelete a gateway you no longer use (datumctl delete connectgateway NAME --project %q), or ask for a higher limit.\nList them: datumctl get connectgateways --project %q",
+				projectID, projectID, projectID)}
+		}
+		return &codedError{cause: response, message: fmt.Sprintf(
+			"Project %q has reached its quota limit for %s.\nDelete ones you no longer use, or ask for a higher limit.",
+			projectID, quotaResource(response.Message))}
 	case "project_down":
 		return fmt.Errorf("Connect is down for project %q.\nRun: %s", projectID, setupCommand(projectID))
 	}
