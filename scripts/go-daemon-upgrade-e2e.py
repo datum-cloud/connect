@@ -6,8 +6,9 @@ daemon with the arguments the plugin's service definition passes, and checks
 through the local API that the project, its Connector and its joined networks
 were carried over, that the setup token still works, and that nothing the
 Rust daemon owns was changed. It then restarts the daemon to check the import
-is not repeated, and checks the daemon refuses the Rust-only
---credentials-file flag the plugin must therefore never pass to it.
+is not repeated, and starts it with the --credentials-file flag a headless
+Rust service passes, to check the daemon takes the flag, uses the file at
+up, and keeps its secret out of the answer and the log.
 
 No control plane is needed or contacted: the saved API endpoint is a closed
 local port, so networks stay in a retry state. This does not test the
@@ -64,16 +65,21 @@ def rust_state_dir(root, api_port):
     return files
 
 
-def request(port, path, token=None):
+def request(port, path, token=None, body=None):
     headers = {'Authorization': f'Bearer {token}'} if token else {}
-    with urllib.request.urlopen(urllib.request.Request(f'http://127.0.0.1:{port}{path}', headers=headers), timeout=2) as r:
+    data = None
+    if body is not None:
+        headers['Content-Type'] = 'application/json'
+        data = json.dumps(body).encode()
+    req = urllib.request.Request(f'http://127.0.0.1:{port}{path}', headers=headers, data=data)
+    with urllib.request.urlopen(req, timeout=10) as r:
         return json.load(r)
 
 
-def start(daemon, state, port):
+def start(daemon, state, port, extra=()):
     log = state / 'daemon.log'
     # The arguments the plugin's service definition passes.
-    proc = subprocess.Popen([str(daemon), '--repo', str(state), '--port', str(port), '--log-file', str(log)],
+    proc = subprocess.Popen([str(daemon), '--repo', str(state), '--port', str(port), '--log-file', str(log), *extra],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
@@ -142,10 +148,35 @@ def main():
         print('PASS a restart does not import again', flush=True)
 
         refused = subprocess.run([str(daemon), '--repo', str(state), '--port', str(free_port()),
-                                  '--credentials-file', str(state / 'credentials.json')],
+                                  '--credentials-file', 'credentials.json'],
                                  capture_output=True, text=True, timeout=20)
         assert refused.returncode == 2, refused
-        print('PASS the daemon refuses --credentials-file, so the plugin must not pass it', flush=True)
+        print('PASS the daemon refuses a relative --credentials-file', flush=True)
+
+        # A headless Rust service passes --credentials-file. The token
+        # endpoint is a closed local port, so up reaches it and fails.
+        secret = 'secret-refresh-e2e'
+        credentials = root / 'credentials.json'
+        write_private(credentials, json.dumps({
+            'type': 'connector', 'project_id': 'headless', 'api_endpoint': f'http://127.0.0.1:{free_port()}',
+            'token_uri': f'http://127.0.0.1:{free_port()}/token', 'client_id': 'client', 'refresh_token': secret,
+        }).encode())
+        proc = start(daemon, state, port, ['--credentials-file', str(credentials)])
+        try:
+            try:
+                request(port, '/v1/up', 'setupid.setupsecret', {'project': 'headless'})
+                raise AssertionError('up reached no token endpoint and still succeeded')
+            except urllib.error.HTTPError as error:
+                answer = error.read().decode()
+            assert 'token endpoint' in answer and secret not in answer, answer
+            headless = request(port, '/v1/status?project=headless', 'setupid.setupsecret')
+            assert headless['last_error_stage'] == 'credentials' and secret not in json.dumps(headless), headless
+        finally:
+            stop(proc)
+        assert secret not in log.read_text(), 'the log carries the credential'
+        saved = (state / 'daemon' / 'connectd.json').read_text()
+        assert secret not in saved, 'the state carries the credential'
+        print('PASS the daemon takes --credentials-file, uses the file at up, and keeps its secret out', flush=True)
 
 
 if __name__ == '__main__':
