@@ -240,7 +240,7 @@ This remains preview implementation, not a production-readiness claim.
 
 Do not add capability annotations to an old gateway to bypass these gates.
 They describe a deployment contract, not a substitute for a compatible gateway.
-This branch makes a clean CLI break: the `tunnel` tree and its supervisor are
+This release makes a clean CLI break: the `tunnel` tree and its supervisor are
 removed, and release archives no longer include the legacy `datum-connect`
 executable. Stop existing legacy background processes with the previous CLI
 before upgrading. Local legacy state is not silently imported or deleted. No

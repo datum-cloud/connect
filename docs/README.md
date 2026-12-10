@@ -64,4 +64,4 @@ Connect runs on macOS and Linux. Connect does not support Windows yet.
 ## Develop and release
 
 - Start with the repository [README](../README.md) for build and test commands.
-- See [release notes](releases/) for version-specific changes. Older notes describe the behavior at that release.
+- Release notes for each version are on its [GitHub release](https://github.com/datum-cloud/connect/releases).

@@ -155,10 +155,10 @@ require CI.
 
 ## Breaking migration
 
-There is no deprecation window on this branch. Replace old `tunnel` commands
+There is no deprecation window. Replace old `tunnel` commands
 with `join`, `status`, and the daemon lifecycle commands. No command silently
 adopts old keys, resources, credentials, or background processes, except that
 the plugin upgrades an installed daemon service of an earlier release.
 
 Release configuration packages the CLI and daemon together. Numbered preview
-releases do not replace the production latest release or declare stable 1.0.0.
+releases are never marked latest and do not declare stable 1.0.0.
