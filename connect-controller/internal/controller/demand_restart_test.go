@@ -180,3 +180,19 @@ func TestDemandRestartDoesNotCarryStaleState(t *testing.T) {
 		})
 	}
 }
+
+// The carry is bounded by the last real verification, not by the restart: a
+// restart 40s after it, with no report, is not Ready 61s after it.
+func TestDemandRestartCarryEndsSixtySecondsAfterVerification(t *testing.T) {
+	world, _ := servedWorld(t)
+	verified := *world.endpoint().Status.VerifiedAt
+	world.clock = verified.Add(40 * time.Second)
+	world.restart()
+	world.sweep(1)
+	world.requireReady(true, "inside the bound")
+	for world.clock.Before(verified.Add(61 * time.Second)) {
+		world.sweep(1)
+	}
+	world.requireReady(false, "61s after the last real verification")
+	world.requireRoutes("carry ended")
+}
