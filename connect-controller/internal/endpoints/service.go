@@ -240,7 +240,9 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 			placement.Status.Hostname = endpoint.Spec.Hostname
 			// In demand mode the endpoint is Ready only on fresh reflected
 			// Serving evidence for its current revision and certificate.
-			if Ready(endpoint, s.Reconciler.Now(), s.Reconciler.ExpiryMargin) {
+			// A restarted process keeps an endpoint its predecessor verified
+			// Ready until the sweep has had a chance to see a fresh report.
+			if Ready(endpoint, s.Reconciler.Now(), s.Reconciler.ExpiryMargin) || s.carryingReady(endpoint) {
 				condition.Status = metav1.ConditionTrue
 				condition.Reason = "EndpointReady"
 				condition.Message = "managed endpoint verified"
