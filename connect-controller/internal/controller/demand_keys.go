@@ -263,7 +263,7 @@ func selectDemandPlacements(ctx context.Context, c client.Client, binding *conne
 		current = previous
 	}
 	if preferredLocation != "" && !known {
-		log.FromContext(ctx).Info("ignoring preferred Location the gateway has no placement in", "binding", binding.Name, "gateway", gateway.Name, "location", preferredLocation)
+		log.FromContext(ctx).V(1).Info("ignoring preferred Location the gateway has no placement in", "binding", binding.Name, "gateway", gateway.Name, "location", preferredLocation)
 	}
 	if preferred != nil {
 		return preferred, current, ready, nil
@@ -489,7 +489,12 @@ func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding
 		switch {
 		case current != nil && current.Name != target.Name && current.Name == binding.Status.SelectedPlacementRef:
 			fallback = current
-		case first != nil && first.Name != target.Name && demandNow(service).Sub(binding.CreationTimestamp.Time) >= demandPreferredGrace:
+		case binding.Spec.PreferredLocation != "" && target.Spec.LocationRef == binding.Spec.PreferredLocation &&
+			first != nil && first.Name != target.Name && demandNow(service).Sub(binding.CreationTimestamp.Time) >= demandPreferredGrace:
+			// Only a binding waiting for the Location it prefers falls back.
+			// One with no preference, or whose preference names no Ready
+			// placement, stays on its placement while the key there is not
+			// Ready, as it did before preferences existed.
 			fallback = first
 		}
 		if fallback != nil {
