@@ -30,6 +30,12 @@ type Backend interface {
 	// Remove deletes a TUN interface an earlier helper process left
 	// behind. It succeeds when there is none.
 	Remove(name string) error
+	// Leftovers returns the attachment interfaces that a helper of this
+	// state directory created and that still exist. It finds them by a
+	// mark the backend puts on each interface it creates, never by name
+	// alone, so it never returns another user's interface or another
+	// program's. A backend that cleans up without names returns none.
+	Leftovers() ([]string, error)
 	// Apply configures the interface with a network inside policy.
 	Apply(name string, nw connect.Network, policy netconfig.RoutePolicy) error
 	// Clear removes what Apply installed for the network.
@@ -165,9 +171,20 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 	}
 	// The interfaces a policy granted are named in a record rather than in
 	// the approvals. Removing them all empties it.
-	leftover, recorded := s.loadPolicyRecord()
+	leftover, recorded, readable := s.loadPolicyRecord()
 	for _, name := range leftover {
 		s.removeLeftover(name)
+	}
+	// Then every interface the backend marked as this helper's: a record
+	// that could not be read, or that an earlier build did not keep, names
+	// nothing, and no session of this process is open yet. When the record
+	// is unreadable this sweep is all there is, so the helper serves only
+	// once it worked.
+	if err := s.removeMarked(leftover); err != nil {
+		if !readable {
+			return fmt.Errorf("helper: the policy interface record cannot be read and the interfaces it may name could not be removed; refusing to serve: %w", err)
+		}
+		s.log().Warn("remove leftover interfaces", "err", err)
 	}
 
 	s.mu.Lock()
@@ -175,7 +192,9 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 	s.conns = make(map[*net.UnixConn]struct{})
 	s.granted = make(map[string]bool)
 	s.mu.Unlock()
-	if recorded {
+	// An unreadable record is kept for the administrator to look at; the
+	// next policy session replaces it.
+	if recorded && readable {
 		if err := s.Backend.DeleteRecord(policyRecordName); err != nil {
 			s.log().Warn("delete policy interface record", "err", err)
 		}
@@ -236,14 +255,34 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 
 // removeLeftover deletes an interface a helper that died left behind, then
 // its packet filter.
-func (s *Server) removeLeftover(name string) {
+func (s *Server) removeLeftover(name string) error {
 	if err := s.Backend.Remove(name); err != nil {
 		s.log().Warn("remove leftover interface", "interface", name, "err", err)
-		return
+		return err
 	}
 	if err := s.Backend.Nftables(attachmentRemoval(name)); err != nil {
 		s.log().Warn("remove leftover packet filter", "interface", name, "err", err)
+		return err
 	}
+	return nil
+}
+
+// removeMarked removes every interface the backend marked as this
+// helper's, apart from those in done, which are removed already.
+func (s *Server) removeMarked(done []string) error {
+	marked, err := s.Backend.Leftovers()
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, name := range marked {
+		if slices.Contains(done, name) || !policyInterface.MatchString(name) {
+			continue
+		}
+		s.log().Info("removing a leftover interface", "interface", name)
+		errs = append(errs, s.removeLeftover(name))
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Server) log() *slog.Logger {

@@ -248,10 +248,10 @@ func TestPfAnchorNames(t *testing.T) {
 			t.Errorf("pfAnchorUtun(%q) = %q, %v; want %q", anchor, got, ok, want)
 		}
 	}
-	if got := pfNamespace("/private/var/db/datum-connect-network-501"); got != "u501" {
+	if got := stateNamespace("/private/var/db/datum-connect-network-501"); got != "u501" {
 		t.Errorf("namespace of the default directory = %q", got)
 	}
-	a, b := pfNamespace("/tmp/a"), pfNamespace("/tmp/b")
+	a, b := stateNamespace("/tmp/a"), stateNamespace("/tmp/b")
 	if a == b || !pfNamespaceRE.MatchString(a) || !strings.HasPrefix(a, "s") {
 		t.Errorf("namespaces of other directories = %q, %q", a, b)
 	}

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func (h *harness) openNetwork(want Approval) *Session {
@@ -244,6 +245,58 @@ func TestPolicyLeftoversAreRemovedAtStart(t *testing.T) {
 	}
 	if slices.Contains(calls, "remove eth0") {
 		t.Errorf("startup followed a hostile record: %q", calls)
+	}
+}
+
+// A record that cannot be read names nothing. The helper then removes the
+// interfaces the backend marked as its own, keeps the record, and serves;
+// one that cannot find them refuses to serve.
+func TestUnreadablePolicyRecordSweepsMarkedInterfaces(t *testing.T) {
+	h := startHarnessWith(t, func(h *harness) {
+		h.cfg = policyConfig()
+		h.backend.records[policyRecordName] = []byte(`{"interfaces":`)
+		h.backend.marked = []string{"dc0123456789", "eth0"}
+	})
+	h.backend.wait(t, "nft remove dc0123456789")
+	if _, err := h.client.Inspect(context.Background()); err != nil {
+		t.Fatalf("the helper does not serve: %v", err)
+	}
+	calls := h.backend.calls()
+	if !slices.Contains(calls, "remove dc0123456789") || slices.Contains(calls, "remove eth0") {
+		t.Errorf("startup calls %q", calls)
+	}
+	if slices.Contains(calls, "unsave "+policyRecordName) {
+		t.Errorf("the unreadable record was deleted: %q", calls)
+	}
+	if data, ok := h.backend.record_(policyRecordName); !ok || string(data) != `{"interfaces":` {
+		t.Errorf("record = %q, %v", data, ok)
+	}
+
+	failed := startHarnessWith(t, func(h *harness) {
+		h.cfg = policyConfig()
+		h.backend.records[policyRecordName] = []byte(`{"interfaces":`)
+		h.backend.markedErr = errors.New("netlink: no")
+	})
+	select {
+	case err := <-failed.served:
+		if err == nil || !strings.Contains(err.Error(), "refusing to serve") {
+			t.Errorf("Serve = %v", err)
+		}
+		failed.served <- err
+	case <-time.After(5 * time.Second):
+		t.Fatal("the helper serves without knowing its leftovers")
+	}
+
+	// A readable record and a sweep that fails: the recorded interfaces
+	// are removed and the helper serves.
+	readable := startHarnessWith(t, func(h *harness) {
+		h.cfg = policyConfig()
+		h.backend.records[policyRecordName] = []byte(`{"interfaces":["dc0123456789"]}`)
+		h.backend.markedErr = errors.New("netlink: no")
+	})
+	readable.backend.wait(t, "unsave "+policyRecordName)
+	if _, err := readable.client.Inspect(context.Background()); err != nil {
+		t.Fatalf("the helper does not serve: %v", err)
 	}
 }
 

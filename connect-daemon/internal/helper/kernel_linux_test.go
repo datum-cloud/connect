@@ -82,6 +82,9 @@ func TestKernelSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("interface missing after Open: %v", err)
 	}
+	if want := interfaceAlias(stateNamespace(dir)); link.Attrs().Alias != want {
+		t.Errorf("alias %q, want the helper's mark %q", link.Attrs().Alias, want)
+	}
 	for _, setting := range []string{"accept_ra", "accept_redirects", "autoconf"} {
 		got, err := os.ReadFile("/proc/sys/net/ipv6/conf/" + name + "/" + setting)
 		if err != nil || string(got) != "0\n" {

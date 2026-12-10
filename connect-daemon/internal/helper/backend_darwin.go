@@ -2,8 +2,6 @@ package helper
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +11,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -100,25 +97,12 @@ type darwinBackend struct {
 func newDarwinBackend(stateDir string, deps darwinDeps) *darwinBackend {
 	return &darwinBackend{
 		stateDir:  stateDir,
-		namespace: pfNamespace(stateDir),
+		namespace: stateNamespace(stateDir),
 		deps:      deps,
 		assigned:  map[string]string{},
 		applied:   map[string]connect.Network{},
 		lingering: map[string]bool{},
 	}
-}
-
-var userStateDir = regexp.MustCompile(`^datum-connect-network-([0-9]{1,10})$`)
-
-// pfNamespace names the anchors of the helper that keeps its state in
-// stateDir: "u" and the user ID for a user's default directory, else "s"
-// and a hash of the directory.
-func pfNamespace(stateDir string) string {
-	if m := userStateDir.FindStringSubmatch(filepath.Base(stateDir)); m != nil {
-		return "u" + m[1]
-	}
-	sum := sha256.Sum256([]byte(stateDir))
-	return "s" + hex.EncodeToString(sum[:4])
 }
 
 func interfaceExists(name string) bool {
@@ -447,6 +431,15 @@ func (b *darwinBackend) Remove(name string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.sweep()
+}
+
+// Leftovers names nothing: a utun interface goes with its last descriptor,
+// and the anchors of this helper's namespace are what it leaves. It deals
+// with those, once, as Remove does.
+func (b *darwinBackend) Leftovers() ([]string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return nil, b.sweep()
 }
 
 func (b *darwinBackend) Apply(name string, nw connect.Network, policy netconfig.RoutePolicy) error {

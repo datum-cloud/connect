@@ -54,6 +54,17 @@ type fakeBackend struct {
 	records map[string][]byte
 	// failOn fails the call whose log entry it names.
 	failOn map[string]error
+	// marked are the interfaces Leftovers reports, and markedErr its error.
+	// Leftovers is not logged: every start calls it.
+	marked    []string
+	markedErr error
+}
+
+func (b *fakeBackend) Leftovers() ([]string, error) {
+	b.mu.Lock()
+	marked, err := slices.Clone(b.marked), b.markedErr
+	b.mu.Unlock()
+	return marked, err
 }
 
 func newFakeBackend() *fakeBackend {

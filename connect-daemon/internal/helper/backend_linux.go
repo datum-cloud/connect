@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/vishvananda/netlink"
 
@@ -25,11 +26,45 @@ func NewKernelBackend(stateDir string) (Backend, error) {
 	if stateDir == "" {
 		return nil, errors.New("helper: the kernel backend needs a state directory")
 	}
-	return kernelBackend{stateDir: stateDir}, nil
+	return kernelBackend{stateDir: stateDir, alias: interfaceAlias(stateNamespace(stateDir))}, nil
 }
 
 type kernelBackend struct {
 	stateDir string
+	// alias marks every interface this backend creates as its own; see
+	// Leftovers.
+	alias string
+}
+
+// interfaceAlias is the alias the helper of a state namespace gives each
+// attachment interface it creates. Only root can set an alias.
+func interfaceAlias(namespace string) string {
+	return "datum-connect-network " + namespace
+}
+
+// Leftovers returns the TUN interfaces of the attachment naming whose alias
+// is this helper's. An interface of another user's helper has another
+// alias, and one of another program has none of this form.
+func (b kernelBackend) Leftovers() ([]string, error) {
+	links, err := netlink.LinkList()
+	if err != nil {
+		return nil, fmt.Errorf("helper: list interfaces: %w", err)
+	}
+	return markedInterfaces(links, b.alias), nil
+}
+
+// markedInterfaces returns the names of the links that are TUN interfaces
+// of the attachment naming with the alias.
+func markedInterfaces(links []netlink.Link, alias string) []string {
+	var names []string
+	for _, link := range links {
+		attrs := link.Attrs()
+		if isTUN(link) && attrs.Alias == alias && policyInterface.MatchString(attrs.Name) {
+			names = append(names, attrs.Name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 func (b kernelBackend) Create(name string, mtu int) (Interface, error) {
@@ -53,6 +88,13 @@ func (b kernelBackend) Create(name string, mtu int) (Interface, error) {
 	}
 	if err == nil {
 		err = harden(name)
+	}
+	if err == nil {
+		// The mark that lets a helper started after a crash find the
+		// interface when nothing else names it.
+		if err = netlink.LinkSetAlias(link, b.alias); err != nil {
+			err = fmt.Errorf("mark the interface: %w", err)
+		}
 	}
 	if err != nil {
 		dev.Close()

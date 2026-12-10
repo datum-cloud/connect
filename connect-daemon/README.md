@@ -582,7 +582,13 @@ The helper keeps `/var/lib/datum-connect-network-<uid>/networks.json`
 interface is open it also keeps `forwarding-ds<digits>.json` there, the
 forwarding settings it changed and their old values, and while the policy
 holds networks open, `policy-interfaces.json`, their interface names, so a
-helper restarted after a crash can remove them.
+helper restarted after a crash can remove them. On Linux the helper also
+gives each interface it creates the alias `datum-connect-network u<uid>`,
+and a restarted helper removes every `dc…` TUN interface with its own
+alias, and that interface's table, whatever the record says. Another
+user's interfaces carry another alias and another program's none. When the
+record cannot be read it is kept, and the helper serves only once that
+sweep worked.
 
 ## macOS
 
