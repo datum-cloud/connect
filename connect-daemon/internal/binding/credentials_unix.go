@@ -12,9 +12,10 @@ import (
 
 // readOwnerOnly opens the credentials file without following a symbolic
 // link and checks the opened file, not the path, so the file cannot be
-// swapped between the check and the read. It must be a regular file of at
-// most 1 MiB, owned by this process's user, with no permission for group or
-// others.
+// swapped between the check and the read. O_NONBLOCK keeps the open of a
+// FIFO from waiting for a writer; the check then refuses it. It must be a
+// regular file of at most 1 MiB, owned by this process's user, with no
+// permission for group or others.
 func readOwnerOnly(path string) ([]byte, fileStamp, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -38,8 +39,11 @@ func readOwnerOnly(path string) ([]byte, fileStamp, error) {
 		return nil, fileStamp{}, err
 	}
 	data, err := io.ReadAll(io.LimitReader(f, credentialsMaxSize+1))
-	if err != nil || len(data) > credentialsMaxSize {
-		return nil, fileStamp{}, invalidFile("%s must be a regular file under 1 MiB", path)
+	if err != nil {
+		return nil, fileStamp{}, invalidFile("%s cannot be read", path)
+	}
+	if len(data) > credentialsMaxSize {
+		return nil, fileStamp{}, invalidFile("%s must be at most 1 MiB", path)
 	}
 	return data, stamp, nil
 }
@@ -47,8 +51,11 @@ func readOwnerOnly(path string) ([]byte, fileStamp, error) {
 // checkOwnerOnly applies the file rules to the file's metadata.
 func checkOwnerOnly(path string, info os.FileInfo) (fileStamp, error) {
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !info.Mode().IsRegular() || info.Size() > credentialsMaxSize {
-		return fileStamp{}, invalidFile("%s must be a regular file under 1 MiB", path)
+	if !ok || !info.Mode().IsRegular() {
+		return fileStamp{}, invalidFile("%s must be a regular file", path)
+	}
+	if info.Size() > credentialsMaxSize {
+		return fileStamp{}, invalidFile("%s must be at most 1 MiB", path)
 	}
 	if int(st.Uid) != os.Geteuid() {
 		return fileStamp{}, invalidFile("%s must be owned by the user the daemon runs as (uid %d)", path, os.Geteuid())

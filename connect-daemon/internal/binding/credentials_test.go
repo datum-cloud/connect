@@ -45,6 +45,11 @@ type tokenServer struct {
 	rotate    string
 	expiresIn int
 	forms     []url.Values
+	// abort, when set, drops the connection instead of answering, as a
+	// network failure would.
+	abort bool
+	// during, when set, runs once while an exchange is answered.
+	during func()
 }
 
 func newTokenServer(t *testing.T) *tokenServer {
@@ -58,6 +63,13 @@ func newTokenServer(t *testing.T) *tokenServer {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.forms = append(s.forms, r.PostForm)
+		if s.during != nil {
+			s.during()
+			s.during = nil
+		}
+		if s.abort {
+			panic(http.ErrAbortHandler)
+		}
 		if s.status != http.StatusOK {
 			w.WriteHeader(s.status)
 			fmt.Fprintf(w, `{"error":"invalid_grant","echo":%q}`, r.PostForm.Encode())
@@ -327,6 +339,166 @@ func TestFileTokenSourceRotationKeptInMemoryWhenTheFileCannotBeWritten(t *testin
 	e.noSecrets(t, fmt.Sprint(e.source.Err()))
 }
 
+// TestFileTokenSourceKeepsAnUnsavedRotatedTokenThroughFailures is the
+// sequence that once lost a rotated refresh token for good: the rotation
+// succeeds, the file cannot be written, the token expires and the next
+// exchanges fail for a while. Every exchange after the rotation must send
+// the rotated token, the file's old one having been invalidated, and the
+// token is saved once the file can be written.
+func TestFileTokenSourceKeepsAnUnsavedRotatedTokenThroughFailures(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes to a read-only directory")
+	}
+	e := newSourceEnv(t)
+	dir := filepath.Dir(e.path)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	e.server.set(func(s *tokenServer) { s.rotate = "secret-refresh-rotated" })
+	if got := e.token(t); got != "access-1" {
+		t.Fatalf("token %q", got)
+	}
+	var unsaved *UnsavedTokenError
+	if err := e.source.Err(); !errors.As(err, &unsaved) || !strings.Contains(err.Error(), "not saved") {
+		t.Fatalf("Err after a failed save: %v", err)
+	}
+	// Touching the file changes its stamp, not the credential it holds.
+	later := e.clock.Now().Add(time.Minute)
+	if err := os.Chtimes(e.path, later, later); err != nil {
+		t.Fatal(err)
+	}
+
+	e.clock.advance(time.Hour)
+	for _, fail := range []func(*tokenServer){
+		func(s *tokenServer) { s.status = http.StatusServiceUnavailable },
+		func(s *tokenServer) { s.status = http.StatusTooManyRequests },
+		func(s *tokenServer) { s.status, s.abort = http.StatusOK, true },
+	} {
+		e.server.set(fail)
+		_, err := e.source.Token(context.Background())
+		if err == nil || errors.Is(err, ErrCredentialsRefused) {
+			t.Fatalf("a failed exchange: %v, want a failure that is not a refusal", err)
+		}
+		if err := e.source.Err(); !errors.As(err, &unsaved) {
+			t.Errorf("Err after a failed exchange drops the unsaved notice: %v", err)
+		}
+	}
+	e.server.set(func(s *tokenServer) { s.status, s.abort = http.StatusOK, false })
+	if got := e.token(t); got != "access-5" {
+		t.Fatalf("token after the failures %q", got)
+	}
+	forms := e.server.exchanges()
+	for i, form := range forms[1:] {
+		if got := form.Get("refresh_token"); got != "secret-refresh-rotated" {
+			t.Errorf("exchange %d after the rotation sent %q, want the rotated token", i+2, got)
+		}
+	}
+	if err := e.source.Err(); !errors.As(err, &unsaved) {
+		t.Errorf("Err while the file still cannot be written: %v", err)
+	}
+
+	// Once the file can be written, a later use saves the token.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e.clock.advance(saveRetryDelay)
+	e.token(t)
+	if err := e.source.Err(); err != nil {
+		t.Errorf("Err after the save: %v", err)
+	}
+	var saved map[string]any
+	if data, err := os.ReadFile(e.path); err != nil || json.Unmarshal(data, &saved) != nil || saved["refresh_token"] != "secret-refresh-rotated" {
+		t.Errorf("the file after the save: %v, %v", saved, err)
+	}
+	e.noSecrets(t)
+}
+
+// TestFileTokenSourceUsesAValidTokenWhenAnExchangeFails checks that a token
+// that has not expired is used while the exchange to replace it fails, and
+// that the failure is reported.
+func TestFileTokenSourceUsesAValidTokenWhenAnExchangeFails(t *testing.T) {
+	e := newSourceEnv(t)
+	e.token(t)
+	e.server.set(func(s *tokenServer) { s.status = http.StatusServiceUnavailable })
+	e.clock.advance(time.Hour - 20*time.Second)
+	if got := e.token(t); got != "access-1" {
+		t.Fatalf("token while the endpoint fails %q, want the valid one", got)
+	}
+	if err := e.source.Err(); err == nil || !strings.Contains(err.Error(), "HTTP 503") || errors.Is(err, ErrCredentialsRefused) {
+		t.Errorf("Err %v", err)
+	}
+	// The exchange is not tried on every use, but again a little later.
+	e.token(t)
+	if n := len(e.server.exchanges()); n != 2 {
+		t.Errorf("%d exchanges, want 2", n)
+	}
+	e.clock.advance(exchangeRetryDelay)
+	e.token(t)
+	if n := len(e.server.exchanges()); n != 3 {
+		t.Errorf("%d exchanges, want 3", n)
+	}
+	// Once it expires, the failure is the answer.
+	e.clock.advance(20 * time.Second)
+	if token, err := e.source.Token(context.Background()); err == nil || token != "" {
+		t.Errorf("token after expiry %q, %v", token, err)
+	}
+	// A refusal is also no reason to stop using a valid token: the API
+	// decides whether it still takes it.
+	e.server.set(func(s *tokenServer) { s.status = http.StatusOK })
+	e.token(t)
+	e.server.set(func(s *tokenServer) { s.status = http.StatusBadRequest })
+	e.clock.advance(time.Hour - 20*time.Second)
+	if got := e.token(t); got == "" {
+		t.Error("a refusal dropped a valid token")
+	}
+	if !errors.Is(e.source.Err(), ErrCredentialsRefused) {
+		t.Errorf("Err after a refusal: %v", e.source.Err())
+	}
+}
+
+// TestFileTokenSourceDoesNotOverwriteAReplacedFile checks that a file the
+// operator replaces while a rotated refresh token is being saved is kept:
+// a new credential in it wins over the rotated token, and the same
+// credential gets the rotated token.
+func TestFileTokenSourceDoesNotOverwriteAReplacedFile(t *testing.T) {
+	for name, tt := range map[string]struct {
+		replacement, want string
+	}{
+		"with another credential":  {"secret-refresh-operator", "secret-refresh-operator"},
+		"with the same credential": {testRefresh, "secret-refresh-rotated"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newSourceEnv(t)
+			e.server.set(func(s *tokenServer) {
+				s.rotate = "secret-refresh-rotated"
+				s.during = func() {
+					connectorFile(t, filepath.Dir(e.path), e.server.URL+"/token", tt.replacement, map[string]any{"note": "operator"})
+				}
+			})
+			if got := e.token(t); got != "access-1" {
+				t.Fatalf("token %q", got)
+			}
+			var saved map[string]any
+			if data, err := os.ReadFile(e.path); err != nil || json.Unmarshal(data, &saved) != nil {
+				t.Fatal(err)
+			}
+			if saved["refresh_token"] != tt.want || saved["note"] != "operator" {
+				t.Errorf("the file holds %v, want the operator's file with %s", saved, tt.want)
+			}
+			if err := e.source.Err(); err != nil {
+				t.Errorf("Err %v", err)
+			}
+			e.clock.advance(time.Hour)
+			e.token(t)
+			forms := e.server.exchanges()
+			if got := forms[len(forms)-1].Get("refresh_token"); got != tt.want {
+				t.Errorf("the next exchange sent %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestFileTokenSourceEndpointRefusal(t *testing.T) {
 	e := newSourceEnv(t)
 	e.server.set(func(s *tokenServer) { s.status = http.StatusUnauthorized })
@@ -382,14 +554,9 @@ func TestFileTokenSourceRefusesBadAnswers(t *testing.T) {
 		"no expiry":         `{"access_token":"secret-t","token_type":"bearer"}`,
 		"too long":          `{"access_token":"secret-t","token_type":"bearer","expires_in":40000000}`,
 		"empty token":       `{"access_token":"","token_type":"bearer","expires_in":60}`,
-		"redirect followed": "",
 	} {
 		t.Run(name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if answer == "" {
-					http.Redirect(w, r, "https://elsewhere.example.test/token", http.StatusTemporaryRedirect)
-					return
-				}
 				w.Write([]byte(answer))
 			}))
 			defer srv.Close()
@@ -403,6 +570,40 @@ func TestFileTokenSourceRefusesBadAnswers(t *testing.T) {
 				t.Errorf("token %q, err %v", token, err)
 			}
 		})
+	}
+}
+
+// TestFileTokenSourceDoesNotFollowARedirect checks that a token endpoint's
+// redirect is not followed, so the credential never reaches the other host,
+// and that it is a refusal.
+func TestFileTokenSourceDoesNotFollowARedirect(t *testing.T) {
+	var reached sync.Mutex
+	hits := 0
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reached.Lock()
+		hits++
+		reached.Unlock()
+		w.Write([]byte(`{"access_token":"access-elsewhere","token_type":"bearer","expires_in":60}`))
+	}))
+	defer elsewhere.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+"/token", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	path := connectorFile(t, t.TempDir(), srv.URL, testRefresh, nil)
+	source, err := NewFileTokenSource(FileTokenConfig{Path: path, Project: "p1", Logger: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := source.Token(context.Background())
+	var exchange *ExchangeError
+	if token != "" || !errors.As(err, &exchange) || exchange.Status != http.StatusTemporaryRedirect || !errors.Is(err, ErrCredentialsRefused) {
+		t.Errorf("token %q, err %v; want a refusal with HTTP 307", token, err)
+	}
+	reached.Lock()
+	defer reached.Unlock()
+	if hits != 0 {
+		t.Errorf("the redirect target was sent %d requests", hits)
 	}
 }
 
@@ -459,7 +660,7 @@ func TestLoadCredentialsFileChecksTheFile(t *testing.T) {
 			case tt.want == "" && err != nil:
 				t.Fatalf("refused: %v", err)
 			case tt.want == "":
-				if s := fmt.Sprintf("%v %+v %#v", creds, creds, creds); strings.Contains(s, "secret") {
+				if s := fmt.Sprintf("%v %+v %#v %v %+v %#v %s", creds, creds, creds, *creds, *creds, *creds, []Credentials{*creds}); strings.Contains(s, "secret") || strings.Contains(s, "BEGIN") {
 					t.Errorf("formatting the credential prints its secret: %s", s)
 				}
 				if data, _ := json.Marshal(creds); strings.Contains(string(data), "secret") {
@@ -481,6 +682,32 @@ func TestLoadCredentialsFileChecksTheFile(t *testing.T) {
 		}
 		if _, err := LoadCredentialsFile(link); !errors.Is(err, ErrCredentialsFile) || !strings.Contains(err.Error(), "symbolic link") {
 			t.Errorf("err %v", err)
+		}
+	})
+	t.Run("directory and FIFO", func(t *testing.T) {
+		fifo := filepath.Join(dir, "fifo.json")
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sub := filepath.Join(dir, "sub.json")
+		if err := os.Mkdir(sub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{fifo, sub} {
+			done := make(chan error, 1)
+			go func() {
+				_, err := LoadCredentialsFile(path)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrCredentialsFile) || !strings.Contains(err.Error(), "must be a regular file") {
+					t.Errorf("%s: %v", filepath.Base(path), err)
+				}
+			case <-time.After(5 * time.Second):
+				// The FIFO has no writer: an open that waits for one hangs.
+				t.Fatalf("%s: the read blocked", filepath.Base(path))
+			}
 		}
 	})
 	t.Run("directory, missing, relative and oversized", func(t *testing.T) {

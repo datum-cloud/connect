@@ -66,16 +66,26 @@ var ErrCredentialsFile = errors.New("binding: the credentials file cannot be use
 // credentials file. An *ExchangeError matches it.
 var ErrCredentialsRefused = errors.New("binding: the token endpoint refused the credentials file")
 
-// ExchangeError is a token endpoint's refusal. It holds the status only:
-// the body of a refusal can echo the credential.
+// ExchangeError is a token endpoint's answer other than 2xx. It holds the
+// status only: the body of a refusal can echo the credential.
 type ExchangeError struct{ Status int }
 
 func (e *ExchangeError) Error() string {
+	if !e.Refused() {
+		return fmt.Sprintf("binding: the token endpoint failed (HTTP %d); the daemon tries again", e.Status)
+	}
 	return fmt.Sprintf("binding: the token endpoint refused the credentials file (HTTP %d)", e.Status)
 }
 
-// Is makes an ExchangeError match ErrCredentialsRefused.
-func (e *ExchangeError) Is(target error) bool { return target == ErrCredentialsRefused }
+// Refused reports whether the endpoint refused the credential, rather than
+// failed for a while: any answer but a 5xx, 408 or 429. A redirect is a
+// refusal, since it is never followed.
+func (e *ExchangeError) Refused() bool {
+	return e.Status < 500 && e.Status != http.StatusRequestTimeout && e.Status != http.StatusTooManyRequests
+}
+
+// Is makes a refusal match ErrCredentialsRefused.
+func (e *ExchangeError) Is(target error) bool { return target == ErrCredentialsRefused && e.Refused() }
 
 // fileError is an ErrCredentialsFile with the rule that failed.
 type fileError struct{ reason string }
@@ -88,7 +98,9 @@ func invalidFile(format string, args ...any) error {
 }
 
 // Credentials is a parsed credentials file. The secret fields are
-// unexported, so neither %v nor encoding/json prints them.
+// unexported, so encoding/json does not print them, and String and
+// GoString, on the value so that both a Credentials and a pointer to one
+// have them, keep fmt from printing them.
 type Credentials struct {
 	Type         string
 	ProjectID    string
@@ -106,12 +118,26 @@ type Credentials struct {
 }
 
 // String names the credential without any secret.
-func (c *Credentials) String() string {
+func (c Credentials) String() string {
 	return fmt.Sprintf("%s credential for project %s", c.Type, c.ProjectID)
 }
 
 // GoString keeps %#v from printing the secret fields.
-func (c *Credentials) GoString() string { return c.String() }
+func (c Credentials) GoString() string { return c.String() }
+
+// identity is a digest of everything the credential is: two files with the
+// same identity hold the same credential, however they are formatted.
+func (c *Credentials) identity() [32]byte {
+	var key []byte
+	if c.privateKey != nil {
+		key = x509.MarshalPKCS1PrivateKey(c.privateKey)
+	}
+	data, _ := json.Marshal([]any{
+		c.Type, c.ProjectID, c.APIEndpoint, c.TokenURI, c.ClientID, c.Scope,
+		c.PrivateKeyID, key, c.refreshToken,
+	})
+	return sha256.Sum256(data)
+}
 
 // fileStamp identifies one version of the credentials file: a change to its
 // contents, its mode, its owner or a replacement of the file changes it.
@@ -276,18 +302,26 @@ type FileTokenConfig struct {
 // FileTokenSource exchanges a credentials file for Datum API tokens and is
 // a TokenSource.
 //
-// It keeps the token in memory and exchanges the file again 30 seconds
-// before the token expires, or at once when the API refuses it. Before each
-// use it checks whether the file changed, by its inode, size, mode, owner
-// and modification time, and reads it again when it did, so an operator
-// rotates the credential by replacing the file. After a failed exchange the
-// file is read again on the next attempt. Each read applies every check of
-// LoadCredentialsFile.
+// It keeps the token in memory and exchanges the credential again 30
+// seconds before the token expires, or at once when the API refuses it.
+// When an exchange fails, a token that has not expired yet is used until
+// it does.
+//
+// Before each use it checks whether the file changed, by its inode, size,
+// mode, owner and modification time, and reads it again when it did. Only a
+// file that holds another credential replaces the one in memory, so an
+// operator rotates the credential by replacing the file, and a file that
+// was only touched changes nothing. Each read applies every check of
+// LoadCredentialsFile. The credential in memory is also dropped, and the
+// file read again on the next attempt, when the token endpoint refuses it;
+// a transport error, a 5xx, 408 or 429 answer keeps it.
 //
 // When the token endpoint rotates a connector's refresh token, the new one
-// is written back to the same file, through a 0600 temporary file renamed
-// over it, as the Rust daemon writes its copy. The secret is never written
-// anywhere else, never logged and never in an error.
+// is written back through a 0600 temporary file renamed over the file, as
+// the Rust daemon writes its copy, unless the file was replaced since it was
+// read: the operator's file then wins. A rotated token that cannot be saved
+// is kept in memory, reported by Err, and saved on a later use. The secret is
+// never written anywhere else, never logged and never in an error.
 type FileTokenSource struct {
 	path        string
 	project     string
@@ -296,13 +330,34 @@ type FileTokenSource struct {
 	log         *slog.Logger
 	now         func() time.Time
 
-	mu      sync.Mutex
-	creds   *Credentials // nil until read, and after a failed exchange
-	stamp   fileStamp    // of the file creds was read from
-	token   string
+	mu sync.Mutex
+	// creds is nil until the file is read, and after the token endpoint
+	// refused it. Its refresh token can be newer than the file's.
+	creds *Credentials
+	// stamp is the version of the file creds was read from or saved to, and
+	// fileID the identity of the credential that version holds.
+	stamp  fileStamp
+	fileID [32]byte
+	token  string
+	// expires is when token expires, and retryAt when a failed exchange is
+	// tried again while token is still valid.
 	expires time.Time
+	retryAt time.Time
 	lastErr error
+	// unsaved is set while creds holds a rotated refresh token the file does
+	// not; saveErr is why, and nextSave when the save is tried again.
+	unsaved  bool
+	saveErr  error
+	nextSave time.Time
 }
+
+const (
+	// exchangeRetryDelay spaces the exchanges tried while a token is still
+	// valid after one failed.
+	exchangeRetryDelay = 5 * time.Second
+	// saveRetryDelay spaces the attempts to save a rotated refresh token.
+	saveRetryDelay = time.Minute
+)
 
 // NewFileTokenSource returns a source for the file. It only checks the
 // configuration: the file is read on first use, so a daemon that starts
@@ -339,70 +394,109 @@ func NewFileTokenSource(cfg FileTokenConfig) (*FileTokenSource, error) {
 func (s *FileTokenSource) Path() string { return s.path }
 
 // Err is the error of the source's last attempt to get a token, or nil when
-// it succeeded. It also reports a rotated refresh token that could not be
-// saved to the file. It never holds a secret.
+// it succeeded. It also reports a rotated refresh token that is not saved
+// to the file yet. It never holds a secret.
 func (s *FileTokenSource) Err() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.lastErr
+	switch {
+	case s.saveErr == nil:
+		return s.lastErr
+	case s.lastErr == nil:
+		return s.saveErr
+	}
+	return fmt.Errorf("%w; %w", s.lastErr, s.saveErr)
 }
 
 // Invalidate drops the cached token, so the next Token exchanges again.
 func (s *FileTokenSource) Invalidate() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.token, s.expires = "", time.Time{}
+	s.token, s.expires, s.retryAt = "", time.Time{}, time.Time{}
 }
 
 // Token returns the cached token while it is valid for 30 more seconds and
-// the file is unchanged, and otherwise exchanges the file for a new one.
+// the file holds the same credential, and otherwise exchanges the
+// credential for a new one.
 func (s *FileTokenSource) Token(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	changed := s.changed()
-	if !changed && s.token != "" && s.expires.After(now.Add(tokenRefreshMargin)) {
-		return s.token, nil
-	}
-	if changed {
-		s.creds = nil
-	}
-	token, err := s.exchange(ctx, now)
-	if err != nil {
-		// Read the file again next time: the operator may have fixed it.
-		s.creds, s.token, s.expires = nil, "", time.Time{}
+	if err := s.reload(); err != nil {
 		s.lastErr = err
-		s.log.Warn("could not exchange the credentials file for a Datum API token", "credentials_file", s.path, "err", err)
+		s.log.Warn("could not read the credentials file", "credentials_file", s.path, "err", err)
 		return "", err
 	}
-	return token, nil
-}
-
-// changed reports whether the file is no longer the one the credential was
-// read from. s.mu is held.
-func (s *FileTokenSource) changed() bool {
-	if s.creds == nil {
-		return true
+	if s.unsaved && !now.Before(s.nextSave) {
+		s.save(now)
 	}
-	stamp, err := statStamp(s.path)
-	return err != nil || stamp != s.stamp
+	valid := s.token != "" && s.expires.After(now)
+	if valid && (s.expires.After(now.Add(tokenRefreshMargin)) || now.Before(s.retryAt)) {
+		return s.token, nil
+	}
+	token, err := s.exchange(ctx, now)
+	if err == nil {
+		return token, nil
+	}
+	s.lastErr = err
+	s.log.Warn("could not exchange the credentials file for a Datum API token", "credentials_file", s.path, "err", err)
+	if errors.Is(err, ErrCredentialsRefused) {
+		// Read the file again next time: the operator may have fixed it. A
+		// rotated token the file does not have was refused with it.
+		if s.unsaved {
+			s.log.Warn("dropped the rotated refresh token the token endpoint refused", "credentials_file", s.path)
+		}
+		s.creds, s.unsaved, s.saveErr = nil, false, nil
+	}
+	if valid {
+		// The token works until it expires; try the exchange again soon.
+		s.retryAt = now.Add(exchangeRetryDelay)
+		return s.token, nil
+	}
+	s.token, s.expires = "", time.Time{}
+	return "", err
 }
 
-// exchange gets a new token. s.mu is held.
-func (s *FileTokenSource) exchange(ctx context.Context, now time.Time) (string, error) {
-	if s.creds == nil {
-		creds, stamp, err := loadCredentials(s.path)
-		if err != nil {
-			return "", err
+// reload reads the file when no credential is in memory or the file's stamp
+// changed, and keeps the credential in memory, with any rotated refresh
+// token, while the file holds the same one. s.mu is held.
+func (s *FileTokenSource) reload() error {
+	if s.creds != nil {
+		if stamp, err := statStamp(s.path); err == nil && stamp == s.stamp {
+			return nil
 		}
-		if creds.ProjectID != s.project {
-			return "", invalidFile("it is for project %s, not %s", creds.ProjectID, s.project)
-		}
-		if s.apiEndpoint != "" && strings.TrimRight(creds.APIEndpoint, "/") != strings.TrimRight(s.apiEndpoint, "/") {
-			return "", invalidFile("its api_endpoint changed since `datumctl connect up`; run up again with the file to use the new endpoint")
-		}
+	}
+	creds, stamp, err := loadCredentials(s.path)
+	if err != nil {
+		return err
+	}
+	if creds.ProjectID != s.project {
+		return invalidFile("it is for project %s, not %s", creds.ProjectID, s.project)
+	}
+	if s.apiEndpoint != "" && strings.TrimRight(creds.APIEndpoint, "/") != strings.TrimRight(s.apiEndpoint, "/") {
+		return invalidFile("its api_endpoint changed since `datumctl connect up`; run up again with the file to use the new endpoint")
+	}
+	id := creds.identity()
+	if s.creds != nil && id == s.fileID {
+		// Touched, given another mode and back, or rewritten with the same
+		// credential: keep its refresh token, which can be a rotated one,
+		// and take the rest of the file as it is now.
+		creds.refreshToken = s.creds.refreshToken
 		s.creds, s.stamp = creds, stamp
+		return nil
 	}
+	if s.unsaved {
+		s.log.Warn("the credentials file holds another credential now; dropped the rotated refresh token that was not saved", "credentials_file", s.path)
+	}
+	s.creds, s.stamp, s.fileID = creds, stamp, id
+	s.unsaved, s.saveErr = false, nil
+	// The cached token is the old credential's.
+	s.token, s.expires, s.retryAt = "", time.Time{}, time.Time{}
+	return nil
+}
+
+// exchange gets a new token with the credential in memory. s.mu is held.
+func (s *FileTokenSource) exchange(ctx context.Context, now time.Time) (string, error) {
 	creds := s.creds
 	form := url.Values{"client_id": {creds.ClientID}}
 	if creds.Type == "connector" {
@@ -454,47 +548,105 @@ func (s *FileTokenSource) exchange(ctx context.Context, now time.Time) (string, 
 		return "", errors.New("binding: the token endpoint's answer needs a bearer access_token and an expires_in of at most a year")
 	}
 	lifetime := time.Duration(answer.ExpiresIn * float64(time.Second))
-	s.token, s.expires, s.lastErr = answer.AccessToken, now.Add(lifetime), nil
+	s.token, s.expires, s.retryAt, s.lastErr = answer.AccessToken, now.Add(lifetime), time.Time{}, nil
 	if answer.RefreshToken != "" && answer.RefreshToken != creds.refreshToken && creds.Type == "connector" {
 		creds.refreshToken = answer.RefreshToken
-		if err := s.saveRefreshToken(creds); err != nil {
-			// The new refresh token lives on in memory, and the file stays
-			// as it was: a restart would use the old one.
-			s.lastErr = err
-			s.log.Error("could not save the rotated refresh token to the credentials file", "credentials_file", s.path, "err", err)
-		} else {
-			s.log.Info("saved the rotated refresh token to the credentials file", "credentials_file", s.path)
-		}
+		s.unsaved = true
 	}
-	return s.token, nil
+	token := s.token
+	if s.unsaved {
+		// A save that finds the operator's new credential in the file drops
+		// the cached token; this one is still good for this use.
+		s.save(now)
+	}
+	return token, nil
 }
 
-// saveRefreshToken writes the credential back to its file with the new
-// refresh token, keeping every other field. s.mu is held.
-func (s *FileTokenSource) saveRefreshToken(creds *Credentials) error {
+// UnsavedTokenError reports a rotated refresh token that is only in memory:
+// a restart before it is saved would use the file's older one, which the
+// token endpoint may no longer take.
+type UnsavedTokenError struct{ Err error }
+
+func (e *UnsavedTokenError) Error() string {
+	return fmt.Sprintf("binding: the rotated refresh token is not saved to the credentials file yet, and a restart would use the old one: %v", e.Err)
+}
+
+func (e *UnsavedTokenError) Unwrap() error { return e.Err }
+
+// errFileReplaced reports a credentials file replaced while the rotated
+// refresh token was being saved.
+var errFileReplaced = errors.New("binding: the credentials file was replaced while the rotated refresh token was being saved")
+
+// save writes the rotated refresh token, and keeps it unsaved with the
+// reason when it cannot. s.mu is held.
+func (s *FileTokenSource) save(now time.Time) {
+	err := s.saveRefreshToken()
+	if errors.Is(err, errFileReplaced) {
+		// The operator's file wins: read it, and save again only if it still
+		// holds the credential the rotated token belongs to.
+		if err = s.reload(); err == nil && s.unsaved {
+			err = s.saveRefreshToken()
+		}
+	}
+	if !s.unsaved {
+		return
+	}
+	if err != nil {
+		s.saveErr = &UnsavedTokenError{Err: err}
+		s.nextSave = now.Add(saveRetryDelay)
+		s.log.Error("could not save the rotated refresh token to the credentials file", "credentials_file", s.path, "err", err)
+		return
+	}
+	s.unsaved, s.saveErr = false, nil
+	s.log.Info("saved the rotated refresh token to the credentials file", "credentials_file", s.path)
+}
+
+// rotatedTokenPath is the one place that decides where a rotated refresh
+// token is written: the operator's own file. A daemon-owned copy would be
+// chosen here.
+func (s *FileTokenSource) rotatedTokenPath() string { return s.path }
+
+// saveRefreshToken writes the credential with its rotated refresh token,
+// keeping every other field, unless the file is no longer the version it was
+// read from. s.mu is held.
+func (s *FileTokenSource) saveRefreshToken() error {
+	creds := s.creds
 	value, err := json.Marshal(creds.refreshToken)
 	if err != nil {
 		return errors.New("binding: could not encode the rotated refresh token")
 	}
-	creds.raw["refresh_token"] = value
-	data, err := json.MarshalIndent(creds.raw, "", "  ")
+	raw := make(map[string]json.RawMessage, len(creds.raw))
+	for k, v := range creds.raw {
+		raw[k] = v
+	}
+	raw["refresh_token"] = value
+	data, err := json.MarshalIndent(raw, "", "  ")
 	if err != nil {
 		return errors.New("binding: could not encode the credentials file")
 	}
-	if err := writeOwnerOnly(s.path, append(data, '\n')); err != nil {
+	path := s.rotatedTokenPath()
+	unchanged := func() error {
+		if stamp, err := statStamp(path); err != nil || stamp != s.stamp {
+			return errFileReplaced
+		}
+		return nil
+	}
+	if err := writeOwnerOnly(path, append(data, '\n'), unchanged); err != nil {
 		return err
 	}
-	stamp, err := statStamp(s.path)
+	stamp, err := statStamp(path)
 	if err != nil {
 		return fmt.Errorf("binding: inspect the rewritten credentials file: %w", err)
 	}
-	s.stamp = stamp
+	creds.raw = raw
+	s.stamp, s.fileID = stamp, creds.identity()
 	return nil
 }
 
 // writeOwnerOnly replaces path with data through a 0600 file beside it, so
-// a reader sees the old file or the new, never a part.
-func writeOwnerOnly(path string, data []byte) error {
+// a reader sees the old file or the new, never a part. check runs just
+// before the rename, and its error stops it.
+func writeOwnerOnly(path string, data []byte, check func() error) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
@@ -514,6 +666,9 @@ func writeOwnerOnly(path string, data []byte) error {
 	}
 	if err != nil {
 		return fmt.Errorf("binding: write the credentials file: %w", err)
+	}
+	if err := check(); err != nil {
+		return err
 	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return fmt.Errorf("binding: replace the credentials file: %w", err)

@@ -306,7 +306,9 @@ The daemon exchanges a `connector` file with the OAuth refresh-token grant,
 and a `datum_service_account` file with a one-minute RS256 assertion and the
 JWT bearer grant. It refuses a file that is not a regular file, is a
 symbolic link, is larger than 1 MiB, is not owned by the user the daemon
-runs as, or that group or others may read or write (`chmod 600`).
+runs as, or that group or others may read or write (`chmod 600`). The
+install also refuses a path with `%`, `$`, a backslash, a double quote or a
+control character, which systemd would read as something else.
 
 ```sh
 chmod 600 /home/me/credentials.json
@@ -323,15 +325,19 @@ and `up --auth oidc` replaces a file with your `datumctl` login. The
 daemon's state saves the path and the API endpoint, so a restart reattaches
 with the same file.
 
-The daemon reads the file again when it changes, and after an exchange
-fails, so you rotate a credential by replacing the file. It keeps the
-access token in memory only, and replaces it 30 seconds before it expires.
-When the token endpoint rotates a `connector`'s refresh token, the daemon
-writes it back to the same file, mode 0600, through a file beside it that it
-renames over the original, so the directory must be writable by the daemon's
-user. Nothing else of the file is written anywhere. Logs and errors carry no
-secret, token or endpoint answer. A refused exchange is in `status` as
-`last_error` with `last_error_stage: credentials`.
+The daemon reads the file again when it holds another credential, and
+after the token endpoint refuses it, so you rotate a credential by replacing
+the file. It keeps the access token in memory only, and replaces it 30
+seconds before it expires; while the endpoint fails, it keeps using a token
+that has not expired. When the token endpoint rotates a `connector`'s
+refresh token, the daemon writes it back to the same file, mode 0600,
+through a file beside it that it renames over the original, so the
+directory must be writable by the daemon's user. If you replaced the file
+in the meantime, your file is kept. A rotated token that cannot be saved
+stays in memory, is saved again on a later use, and is reported in
+`status` until then. Nothing else of the file is written anywhere. Logs and
+errors carry no secret, token or endpoint answer. A failed exchange is in
+`status` as `last_error` with `last_error_stage: credentials`.
 
 On Linux the user service starts at boot only when the user lingers:
 `loginctl enable-linger`, which may need an administrator. On macOS a user

@@ -24,12 +24,15 @@ import (
 // A project the Rust daemon read the API for with a credentials file keeps
 // it: the import refers to the Rust daemon's copy of the file,
 // DIR/daemon/projects/PROJECT/credentials.json, which holds the latest
-// rotated refresh token, and copies no secret.
+// rotated refresh token, and copies no secret. From then on this daemon
+// reads that file in place and, as the Rust daemon did, writes a refresh
+// token the token endpoint rotates back into it, so either daemon started
+// later on the directory finds the current one.
 //
-// The import only reads what the Rust daemon left. It never writes or
-// removes state.json, a credentials file, a Connector key or a token, so the
-// Rust daemon can be started again on the same directory and finds what it
-// left. A marker file records the state.json it imported; while state.json
+// The import itself only reads what the Rust daemon left. It never writes
+// or removes state.json, a credentials file, a Connector key or a token, so
+// the Rust daemon can be started again on the same directory and finds what
+// it left. A marker file records the state.json it imported; while state.json
 // stays the same the import does nothing. When it changes, the Rust daemon
 // ran after the last import and its intent is newer, so it is imported
 // again.
