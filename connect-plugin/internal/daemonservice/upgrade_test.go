@@ -1,9 +1,11 @@
 package daemonservice
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -90,5 +92,60 @@ func TestAutomaticUpgradeSkipsLocalBuilds(t *testing.T) {
 		if got := skipAutomaticUpgrade(test.version, test.executable, test.force); got != test.skip {
 			t.Errorf("skipAutomaticUpgrade(%q, %q, %v) = %v, want %v", test.version, test.executable, test.force, got, test.skip)
 		}
+	}
+}
+
+// TestCorrectingAUnitWithTheSameExecutable: an upgrade that only corrects
+// the unit passes the executable the unit already names. That leaves the
+// unit as it is, the correction rewrites it, the manager reloads and the
+// unit is enabled again, and a unit already correct is left alone.
+func TestCorrectingAUnitWithTheSameExecutable(t *testing.T) {
+	previousGOOS, previousRun := serviceGOOS, userSystemctl
+	t.Cleanup(func() { serviceGOOS, userSystemctl = previousGOOS, previousRun })
+	serviceGOOS = "linux"
+	var calls []string
+	fail := ""
+	userSystemctl = func(args ...string) error {
+		call := strings.Join(args, " ")
+		calls = append(calls, call)
+		if call == fail {
+			return errors.New("exit status 1")
+		}
+		return nil
+	}
+
+	old, same, err := replaceSystemdExecutable([]byte(kardianosUnit), "/home/u/.local/bin/datum-connectd")
+	if err != nil || old != "/home/u/.local/bin/datum-connectd" || string(same) != kardianosUnit {
+		t.Fatalf("replacing the executable with itself: %q, %v", old, err)
+	}
+	corrected := correctSystemdUnit(same, false)
+
+	path := filepath.Join(t.TempDir(), serviceName+".service")
+	if err := os.WriteFile(path, []byte(kardianosUnit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := rewriteServiceDefinition(path, []byte(kardianosUnit), corrected); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != string(corrected) {
+		t.Errorf("unit after the rewrite:\n%s", got)
+	}
+	if want := []string{"daemon-reload", "reenable " + serviceName + ".service"}; !slices.Equal(calls, want) {
+		t.Errorf("systemctl --user %q, want %q", calls, want)
+	}
+	if unitNeedsCorrectionOn("linux", corrected) || !unitNeedsCorrectionOn("linux", []byte(kardianosUnit)) {
+		t.Error("unitNeedsCorrection does not tell the old form from the corrected one")
+	}
+
+	// A failed enable puts the previous unit back.
+	if err := os.WriteFile(path, []byte(kardianosUnit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	calls, fail = nil, "reenable "+serviceName+".service"
+	if err := rewriteServiceDefinition(path, []byte(kardianosUnit), corrected); err == nil {
+		t.Fatal("a failed enable was not reported")
+	}
+	if got, _ := os.ReadFile(path); string(got) != kardianosUnit {
+		t.Errorf("the previous unit was not restored:\n%s", got)
 	}
 }
