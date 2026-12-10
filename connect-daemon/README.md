@@ -41,6 +41,84 @@ managed gateway, described under "Up, join and leave" below. It never creates
 a gateway and never assigns an address: the control plane assigns each
 Connector's addresses.
 
+## Install and join with the plugin
+
+Release archives for Linux and macOS, on amd64 and arm64, hold three
+programs: the `datumctl connect` plugin, this daemon as `datum-connectd`, and
+the helper as `datum-connect-network-helper`. Windows archives still carry
+the Rust daemon.
+
+1. Install the plugin as `docs/INSTALL.txt` describes, and sign in with
+   `datumctl login`.
+2. Run `datumctl connect up --project PROJECT`. The plugin installs
+   `datum-connectd` as a user service (systemd on Linux, launchd on macOS),
+   starts it, and the daemon creates the device's `Connector`.
+3. Run `datumctl connect join NETWORK --project PROJECT` in a terminal. The
+   first join shows what the helper would approve, usually the one-time
+   policy below, and asks once for the administrator password. One `sudo`
+   command then installs the helper, has it approve the document and check
+   its approval file, and starts it. The plugin then retries the join.
+
+Where the plugin puts the helper:
+
+| | Linux | macOS |
+| --- | --- | --- |
+| Executable | `/usr/libexec/datum-connect/<uid>/connect-network-helper-<sha256>`, mode 0700 | `/Library/PrivilegedHelperTools/datum-connect/connect-network-helper`, mode 0755 |
+| Service | systemd instance `datum-connect-network-helper@<uid>.service`, with a drop-in naming the executable | launchd job `net.datum.connect.network-helper.<uid>` in `/Library/LaunchDaemons` |
+| State | `/var/lib/datum-connect-network-<uid>` | `/private/var/db/datum-connect-network-<uid>` |
+
+Root owns each of these paths, and no other user can write to them. The
+plugin downloads the helper from the plugin's own release and checks it
+against the release's `checksums.txt`. Use `--helper-executable PATH` to
+install a local build instead. The plugin first runs the helper's `version`
+as you and refuses a helper of another protocol.
+
+A helper of another build replaces the installed one only with
+`--upgrade-helper`, because the restart disconnects active networks. If the
+new helper does not start, the previous one comes back. On macOS every
+user's job runs the same executable, so another user's helper picks up the
+new build at its next restart.
+
+A join that may not prompt, such as one from a script or with JSON output,
+changes nothing. When the installed helper is current, or the join names
+`--helper-executable`, it prints the exact `sudo` command an administrator
+runs, with the approval document inline, and the join succeeds once that
+command has run. Otherwise it says to run the join once in a terminal.
+
+`datumctl connect daemon helper uninstall --uid UID`, run with `sudo`,
+unloads and removes the macOS launchd job. On Linux it removes only a Rust
+helper's service, so stop the systemd instance with
+`systemctl disable --now datum-connect-network-helper@UID.service`. The
+approvals stay in the state directory in both cases.
+
+## Upgrade from the Rust daemon
+
+`datumctl connect join`, `up` or `install` from a plugin of this release
+replaces an installed Rust user service with this daemon. The service keeps
+its name and state directory, and the device keeps its Connector key. The
+plugin keeps `--repo`, `--port`, `--log-file`, `--forward-networks` and
+`--site-networks`, drops the Rust-only flags with a notice, and refuses to
+upgrade a service started with `--credentials-file`.
+
+On its first start the daemon imports the Rust daemon's `daemon/state.json`
+into `daemon/connectd.json`:
+
+- each project's `desired_up` and joined managed networks
+- the Connector's name and UID, so the next `up` only re-reads that
+  Connector and never creates one
+- the datumctl login session, when the Rust daemon used one
+
+The import never writes `state.json`, a key or a credential. It records the
+SHA-256 of the `state.json` it imported in `daemon/rust-import.json`, and
+imports again only when that file changes. Shared services, dials and peer
+networks are logged and skipped.
+
+The imported networks attach through the Go helper, which holds none of
+the Rust helper's approvals. Until it does, they report `approval_required`.
+Run `datumctl connect join NETWORK` for one of them. The plugin installs the
+Go helper, removes the Rust helper's service for your user (its approvals
+file stays), and the approved policy then covers the other networks too.
+
 ## How an attachment behaves
 
 Each joined network has its own helper session, TUN interface and tunnel.
@@ -453,7 +531,7 @@ network.
    restart the helper and check they are gone and the LAN interface's
    `forwarding` is back to its earlier value.
 4. LAN forwarding through a real gateway. Make the VM a Connector of a
-   staging project, with a second interface on a LAN that has another host,
+   test project, with a second interface on a LAN that has another host,
    for example 192.168.1.20. Advertise 192.168.1.0/24 for the Connector,
    start `connectd serve -forward-networks 192.168.1.0/24`, approve the plan
    and join. From a workload in the project's VPC, reach the host through
@@ -504,8 +582,10 @@ refuses any site request. Host split DNS is not set on a Mac either; the
 network's `warnings` in `status` say which domains to point at which
 resolver.
 
-Build both binaries as above, then install the helper where only root can
-change it and load the launchd job for your user:
+The plugin installs the helper and its launchd job on the first join, as
+described in "Install and join with the plugin". To do it by hand instead,
+build both binaries as above, install the helper where only root can change
+it, and load the launchd job for your user:
 
 ```sh
 sudo mkdir -p /Library/PrivilegedHelperTools/datum-connect
@@ -577,27 +657,25 @@ failed, 2 bad flags, 3 the gateway keeps refusing the key, 4 another session
 took over the Connector, 5 the gateway does not support the SDK's contract
 version.
 
-## What is still missing
+## What is not supported
 
-- The `datumctl connect` plugin sets up this helper on Linux with systemd:
-  it installs the helper under `/usr/libexec/datum-connect/<uid>/` by its
-  SHA-256, pipes `helper_approval` to `approve` through one `sudo`, checks
-  the file, removes a Rust helper service left for the user and starts
-  `datum-connect-network-helper@<uid>`. That flow has not run on a real host
-  yet, and it has no macOS form.
-- Re-reading the Connector when the daemon restarts, as the Rust daemon
-  does. A restarted daemon reattaches from its saved state, and each
-  attachment's watch withdraws a network whose binding was removed.
+- Sharing services, dialing Connectors, ping, peer networks, scoped daemon
+  tokens and the audit log. The API answers these with `not_supported`, and
+  the upgrade from the Rust daemon skips them.
 - Credentials files and service accounts. Only a datumctl login session
-  works, so the daemon cannot run as root or as a system service.
-- Site routing has not run against a real gateway or a real LAN. The
-  kernel tests and the VM plan above are how to check it.
-- Sharing services, dialing Connectors, ping, scoped daemon tokens and the
-  audit log. The API answers these with `not_supported`.
-- Direct peer tunnels over iroh.
-- A helper for Windows.
-- The plugin does not install the macOS helper's launchd job yet. The
-  pieces it needs are in `connect-plugin/internal/daemonservice`, unwired.
+  works, so the daemon cannot run as root or as a system service, and the
+  plugin does not upgrade a Rust service that uses a credentials file.
+- Windows. Windows releases keep the Rust daemon.
 - Site routing and host split DNS on macOS.
+- Direct peer tunnels over iroh.
 - Reacting to the host changing networks. A tunnel on a dead path is found
   by its own timeouts.
+- Re-reading the Connector when the daemon restarts, as the Rust daemon
+  does. A restarted daemon reattaches from its saved state, and each
+  attachment's watch withdraws a network whose binding was removed. `up`
+  does re-read it.
+
+Not yet run on a real host: the plugin's helper setup on Linux and on macOS,
+the upgrade of an installed Rust service, site routing against a real
+gateway and LAN (the kernel tests and the VM plan above check it), and a
+tagged release.
