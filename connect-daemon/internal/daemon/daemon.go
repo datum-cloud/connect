@@ -1169,7 +1169,9 @@ func (d *Daemon) helperReady(ctx context.Context, a *attachment, interactive boo
 // With options.RemoveBinding, and while the project is connected, the
 // binding is then deleted, preconditioned on the UID and resourceVersion it
 // was read with. That order is the Rust daemon's: a failed delete never
-// leaves traffic flowing.
+// leaves traffic flowing. A delete that fails, or cannot be tried while the
+// project is down, leaves the local leave standing; the result's
+// BindingNotRemoved says why the binding stayed.
 func (d *Daemon) Leave(ctx context.Context, id, network string, options localapi.LeaveOptions) (localapi.LeaveResult, error) {
 	d.mutation.Lock()
 	defer d.mutation.Unlock()
@@ -1223,7 +1225,11 @@ func (d *Daemon) Leave(ctx context.Context, id, network string, options localapi
 			result.BindingNotRemoved = bindingNotRemovedDown
 			d.log.Warn("leave kept the binding: the project is not connected", "project", id, "network", network)
 		} else if result.BindingRemoved, err = control.RemoveBinding(ctx, network); err != nil {
-			return localapi.LeaveResult{}, controlError(id, network, connector, err)
+			// The local leave stands here too: the caller is told the
+			// device left, the binding stayed and why, not only why.
+			result.BindingRemoved = false
+			result.BindingNotRemoved = leaveReason(controlError(id, network, connector, err))
+			d.log.Warn("leave kept the binding: the delete failed", "project", id, "network", network, "err", err)
 		}
 	}
 	return result, nil
@@ -1247,6 +1253,16 @@ func (d *Daemon) bindingRemains(ctx context.Context, resolver Resolver, id, netw
 // bindingReadTimeout bounds the read of a binding during a leave, which
 // has already left by then.
 const bindingReadTimeout = 10 * time.Second
+
+// leaveReason is the message of err, a controlError, as a leave reports
+// why it kept the binding.
+func leaveReason(err error) string {
+	var api *localapi.Error
+	if errors.As(err, &api) {
+		return api.Message
+	}
+	return err.Error()
+}
 
 // bindingNotRemovedDown is why a leave asked to remove the binding kept it
 // while the project is not connected.

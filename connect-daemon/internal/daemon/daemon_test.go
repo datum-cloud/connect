@@ -710,20 +710,20 @@ func TestLeaveDeletesTheBindingWhenAsked(t *testing.T) {
 	e.join("net-a")
 	remove := localapi.LeaveOptions{RemoveBinding: true}
 
-	// A binding that changed in between is not deleted, and leave says so.
-	// The local side is gone already, as the Rust daemon orders it.
+	// A binding that changed in between is not deleted, and leave says so:
+	// the device left, the binding stayed, and why. The local side is gone
+	// already, as the Rust daemon orders it.
 	e.control.removeErr = fmt.Errorf("%w: b", binding.ErrBindingChanged)
-	_, err := e.d.Leave(ctx, testProject, "net-a", remove)
-	var api *localapi.Error
-	if !errors.As(err, &api) || api.Status != http.StatusBadGateway || !strings.Contains(api.Message, "Run leave again") {
-		t.Errorf("Leave of a changed binding: %v", err)
+	result, err := e.d.Leave(ctx, testProject, "net-a", remove)
+	if err != nil || !result.IntentCleared || result.BindingRemoved || result.BindingKept || !strings.Contains(result.BindingNotRemoved, "Run leave again") {
+		t.Errorf("Leave of a changed binding: %+v, %v", result, err)
 	}
 	if got := e.status("net-a"); got.Network != "" {
 		t.Errorf("a failed delete kept the attachment: %+v", got)
 	}
 	e.control.removeErr = &binding.OwnershipError{Resource: "connectnetworkbindings/b", Reason: "it belongs to another Connector"}
-	if _, err := e.d.Leave(ctx, testProject, "net-a", remove); !errors.As(err, &api) || api.Status != http.StatusConflict {
-		t.Errorf("Leave of another Connector's binding: %v", err)
+	if result, err := e.d.Leave(ctx, testProject, "net-a", remove); err != nil || result.BindingRemoved || !strings.Contains(result.BindingNotRemoved, "another Connector") {
+		t.Errorf("Leave of another Connector's binding: %+v, %v", result, err)
 	}
 	e.control.removeErr = nil
 	if result, err := e.d.Leave(ctx, testProject, "net-a", remove); err != nil || !result.BindingRemoved || result.IntentCleared || result.BindingNotRemoved != "" || result.BindingKept {
@@ -744,7 +744,7 @@ func TestLeaveDeletesTheBindingWhenAsked(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := len(e.control.calls())
-	result, err := e.d.Leave(ctx, testProject, "net-b", remove)
+	result, err = e.d.Leave(ctx, testProject, "net-b", remove)
 	if err != nil || result.BindingRemoved || !result.IntentCleared || !strings.Contains(result.BindingNotRemoved, "not connected") || result.BindingKept {
 		t.Errorf("Leave while down: %+v, %v", result, err)
 	}
