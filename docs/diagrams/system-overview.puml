@@ -1,0 +1,22 @@
+@startuml system-overview
+!$NEW_C4_STYLE = 1
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Context.puml
+!include datum-theme.puml
+
+LAYOUT_LEFT_RIGHT()
+
+Person(user, "Connect User", "Joins project networks from a device")
+
+System(connect, "Datum Connect", "Maintains device identity and attaches the device to approved project networks")
+
+System_Ext(local_apps, "Local Applications", "TCP, UDP, and IP clients on user devices")
+System_Ext(project_api, "Datum Project Control Plane", "Stores Connect identity, gateway, and binding resources")
+System_Ext(gateway, "Connect Gateway", "Terminates CONNECT-IP and forwards approved traffic into a project VPC")
+
+Rel(user, connect, "Operates", "datumctl connect")
+Rel(local_apps, connect, "Reach the project network through")
+Rel(connect, project_api, "Reconciles identity and desired state", "HTTPS")
+Rel(connect, gateway, "Carries approved IP packets", "CONNECT-IP")
+
+SHOW_LEGEND()
+@enduml

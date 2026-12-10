@@ -1,0 +1,32 @@
+@startuml client-device
+!$NEW_C4_STYLE = 1
+!include https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+!include datum-theme.puml
+
+LAYOUT_LEFT_RIGHT()
+
+Person(user, "User or Automation", "Runs Connect commands and local applications")
+
+System_Boundary(device, "Client Device") {
+    Container(cli, "datumctl-connect", "Go CLI plugin", "Runs for one command and calls the daemon")
+    Container(daemon, "datum-connectd", "Go user service", "Persists intent and owns identity, enrollment, and CONNECT-IP tunnels")
+    Container(helper, "Network Helper", "Privileged local service", "Owns approved interfaces, routes, and packet filters")
+    Container(adapter, "Native IP Interface", "TUN or utun", "Connects approved host routes to CONNECT-IP")
+    Container_Ext(app, "Local Application", "TCP, UDP, or IP", "Reaches the project network through host routes")
+}
+
+System_Ext(project_api, "Project Control Plane", "Stores shared identity and attachment resources")
+System_Ext(remote, "Connect Gateway", "Authenticated CONNECT-IP endpoint")
+
+Rel(user, cli, "Runs")
+Rel(user, app, "Uses")
+Rel(cli, daemon, "Sends authenticated commands", "Loopback HTTP")
+Rel(app, adapter, "Sends packets", "Host routes")
+Rel(daemon, helper, "Requests an approved network", "Protected local socket")
+Rel(helper, adapter, "Creates and owns")
+Rel(daemon, adapter, "Exchanges IP packets")
+Rel(daemon, project_api, "Reconciles Connector resources", "HTTPS")
+Rel(daemon, remote, "Carries IP packets", "CONNECT-IP over HTTP/3 or HTTP/2")
+
+SHOW_LEGEND()
+@enduml

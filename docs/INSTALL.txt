@@ -1,0 +1,267 @@
+Datum Connect: installation with datumctl
+=========================================
+
+This archive includes the datumctl plugin, its matching daemon and the
+network helper. Install datumctl separately first. These instructions are
+verified with datumctl v0.20.0.
+You do NOT need "datumctl plugin install connect": install the downloaded
+executable on PATH, then grant explicit trust as described below. Do not install this
+preview over an existing production plugin or daemon without planning migration.
+
+Connect runs on macOS and Linux. The daemon joins managed VPC networks
+(section 4). It does not share or dial services, connect peer networks, or
+create a gateway.
+
+Connect does not support Windows yet. The Windows archive holds only the
+plugin, which prints its help and version and refuses every other command.
+See section 7.
+
+Quick install on macOS or Linux
+-------------------------------
+Replace VERSION with the tag of the GitHub release this archive came from,
+then paste this into bash. It detects the operating system and CPU, installs
+the preview binaries in ~/.local/bin, and trusts the datumctl plugin. The
+release page shows the same command with its tag already filled in:
+
+  bash -c 'set -e; v=VERSION; os=$(uname -s); case "$os" in Darwin|Linux) ;; *) echo "unsupported OS: $os" >&2; exit 1;; esac; arch=$(uname -m); case "$arch" in x86_64|amd64) arch=x86_64;; arm64|aarch64) arch=arm64;; *) echo "unsupported architecture: $arch" >&2; exit 1;; esac; asset="datumctl-connect_${os}_${arch}.tar.gz"; mkdir -p "$HOME/.local/bin"; curl -fsSL "https://github.com/datum-cloud/connect/releases/download/$v/$asset" | tar -xz -C "$HOME/.local/bin" datumctl-connect datum-connectd datum-connect-network-helper; export PATH="$HOME/.local/bin:$PATH"; datumctl plugin trust connect; datumctl connect version'
+
+Add ~/.local/bin to PATH in your shell startup file if it is not already
+there. Continue with section 3. The detailed manual flow below includes archive
+verification, isolated preview directories, and troubleshooting.
+
+1. Verify and extract the platform archive
+
+   Download the archive and checksums.txt from the SAME tagged GitHub release.
+   Apple Silicon: datumctl-connect_Darwin_arm64.tar.gz
+   Intel Mac:     datumctl-connect_Darwin_x86_64.tar.gz
+   Linux arm64:   datumctl-connect_Linux_arm64.tar.gz
+   Linux amd64:   datumctl-connect_Linux_x86_64.tar.gz
+
+   Example download for an Apple Silicon Mac. Set CONNECT_VERSION to the tag
+   of the release this archive came from and change CONNECT_ARCHIVE for another
+   platform. Check each command succeeds before continuing:
+
+     CONNECT_VERSION=VERSION
+     CONNECT_ARCHIVE=datumctl-connect_Darwin_arm64.tar.gz
+     CONNECT_RELEASE_URL="https://github.com/datum-cloud/connect/releases/download/$CONNECT_VERSION"
+     CONNECT_DOWNLOAD_DIR=$(mktemp -d)
+     curl -fL --retry 3 "$CONNECT_RELEASE_URL/$CONNECT_ARCHIVE" -o "$CONNECT_DOWNLOAD_DIR/$CONNECT_ARCHIVE"
+     curl -fL --retry 3 "$CONNECT_RELEASE_URL/checksums.txt" -o "$CONNECT_DOWNLOAD_DIR/checksums.txt"
+     (cd "$CONNECT_DOWNLOAD_DIR" && awk -v asset="$CONNECT_ARCHIVE" '$2 == asset {print}' checksums.txt | shasum -a 256 -c -)
+
+   Linux can use "sha256sum -c -" instead of "shasum -a 256 -c -". Choose the
+   archive matching "uname -s" and "uname -m" (aarch64 means Linux arm64).
+
+   Stop if verification fails or does not report the expected archive as OK.
+   These are unsigned/unnotarized preview binaries. Checksums verify integrity,
+   not publisher identity. Do not disable Gatekeeper or other OS protections.
+   Use only artifacts whose origin you trust. On macOS, use the normal Privacy
+   & Security approval flow if the OS blocks execution.
+
+   After verification, extract into a persistent, versioned directory:
+
+     CONNECT_PREVIEW_DIR="$HOME/.local/share/datum-connect/previews/$CONNECT_VERSION"
+     mkdir -p "$CONNECT_PREVIEW_DIR"
+     tar -xzf "$CONNECT_DOWNLOAD_DIR/$CONNECT_ARCHIVE" -C "$CONNECT_PREVIEW_DIR"
+     chmod 755 "$CONNECT_PREVIEW_DIR/datumctl-connect" "$CONNECT_PREVIEW_DIR/datum-connectd" "$CONNECT_PREVIEW_DIR/datum-connect-network-helper"
+
+   If this version is already extracted, reuse its directory. Do not overwrite
+   binaries used by a running service. Keep the binaries together.
+
+2. Let datumctl discover and trust the plugin
+
+   Keep the extracted directory in place. The following PATH change applies
+   only to this terminal; repeat it in a new terminal using that same directory.
+
+     export PATH="$CONNECT_PREVIEW_DIR:$PATH"
+     export DATUMCTL_PLUGINS_DIR="$CONNECT_PREVIEW_DIR/plugin-registry"
+     command -v datumctl-connect
+     datumctl plugin trust connect
+     datumctl connect --version
+     datumctl connect up --help
+
+   Expected output: "connect version VERSION", where VERSION is the release
+   tag. Check that the trust command identifies the executable inside CONNECT_PREVIEW_DIR.
+   The daemon reports its release tag with `datumctl connect version`.
+   Keep the binaries from the same archive together.
+   The separate plugin registry keeps this preview's trust record isolated from
+   your normal plugins. Repeat both exports when using a new terminal. Without
+   this registry override, a managed connect plugin in ~/.datumctl/plugins takes
+   precedence over PATH. Do not overwrite its files manually. This override
+   isolates plugin discovery only, not your daemon, projects, or login sessions.
+   After replacing a manually installed binary, explicitly trust it again.
+
+   To keep using this preview in new terminals, repeat these exports or add them
+   to your shell startup file (~/.zshrc on macOS or ~/.bashrc on Linux):
+
+     export CONNECT_PREVIEW_DIR="$HOME/.local/share/datum-connect/previews/VERSION"
+     export PATH="$CONNECT_PREVIEW_DIR:$PATH"
+     export DATUMCTL_PLUGINS_DIR="$CONNECT_PREVIEW_DIR/plugin-registry"
+
+   The registry override affects all plugin discovery in that terminal. Other
+   managed plugins may not appear until you unset DATUMCTL_PLUGINS_DIR. To return
+   to your normal plugins, remove the startup lines and open a new terminal.
+   Keep the preview directory if a service still references its daemon binary.
+
+3. Connect this device
+
+   Sign in to the Datum environment your administrator gave you and select
+   the project:
+
+     datumctl login
+     datumctl whoami
+
+   Confirm that whoami shows the intended API and project. Skip login if your
+   current session is already correct. Use "datumctl ctx" to list available
+   contexts. Do not share credential or login files.
+
+   Then run this in an interactive user terminal:
+
+     datumctl connect up
+
+   Accept the background-service installation and enrollment prompts. Connect
+   downloads the matching released daemon, verifies its checksum, starts it
+   as a service for your user, and guides datumctl login and project selection
+   when needed. Enrollment requires exactly one Ready Connect ConnectorClass
+   whose spec.transports includes masque-v1.
+
+   If you received this bundle directly, before its GitHub release is published,
+   or need to install the daemon without downloading it again, run this once:
+
+     datumctl connect install --executable "$CONNECT_PREVIEW_DIR/datum-connectd"
+     datumctl connect up
+
+   Keep that directory: the service references the executable by absolute path.
+   Connect checks for a daemon release mismatch before `join`, `up` or
+   `install` and upgrades the user service when needed. You can also check
+   explicitly with:
+
+     datumctl connect install --upgrade
+
+   An upgrade briefly restarts the daemon, preserves its service settings and state,
+   and checks readiness. If the new daemon does not become ready, Connect
+   restores the previous service definition. Use --executable PATH with
+   --upgrade to use a local build.
+   Do not delete existing daemon state or credentials during migration.
+   Do not run these per-user service commands with sudo. Scripts, JSON/YAML
+   output, explicit tokens, custom daemon URLs and root do not use the
+   interactive guided setup. For an existing daemon, see section 6.
+
+4. Join a VPC and reach a Compute instance
+
+   A project administrator must install the Connect API/controller, configure
+   compatible Connector and ConnectGateway classes, create the VPC Network,
+   and create a managed ConnectGateway that serves it. The daemon joins
+   through a managed ConnectGateway and creates none; when several serve the
+   Network, choose one with `join NETWORK --gateway GATEWAY`. Your account
+   must be allowed to enroll a Connector and create ConnectNetworkBinding
+   resources. The instance must listen on the target port, and VPC firewall
+   rules must allow the connection. This preview does not create the VPC
+   Network for you.
+
+   Replace NETWORK, PROJECT, the address and the port with the values your
+   administrator provides:
+
+     datumctl connect join NETWORK --project PROJECT
+
+   On first use, review the networking policy and routes. Connect asks before
+   it installs the local networking helper, which needs an administrator
+   password once. Approve only the routes you expect to reach through this
+   VPC. When `join` reports that the attachment is connected, access the
+   existing instance by its VPC address:
+
+     curl -g -i 'http://[INSTANCE_IPV6_ADDRESS]:PORT/'
+
+   The application must accept traffic from the gateway's VPC interface, and
+   the VPC firewall must allow it. Connect-IP carries your device's approved
+   packets to the VPC; the VPC firewall still controls access to workloads.
+   This is private VPC access, not public HTTP ingress.
+
+   The daemon attaches its joined networks again after a restart. To
+   disconnect, run the command below. It keeps this device's binding for the
+   next join; add --remove-binding to delete it as well:
+
+     datumctl connect leave NETWORK --project PROJECT
+
+   If the join reports no managed gateway, ask your administrator to create
+   one for the Network. If `curl` times out, check `datumctl connect status`,
+   the gateway's status, the instance listener, and VPC firewall rules.
+
+5. Diagnose or stop
+
+     datumctl connect status
+     datumctl connect doctor
+     datumctl connect daemon status
+     datumctl connect down
+
+   Structured logs: daemon.log in the daemon state directory.
+   macOS default: ~/Library/Application Support/datumctl/connect/daemon/daemon.log
+   Linux default: ~/.local/state/datumctl/connect/daemon/daemon.log
+   Do not share setup tokens, credential files, or your datumctl login state.
+
+   Wrong plugin version or old output: run "type -a datumctl-connect" to find
+   duplicate PATH copies. Recheck PATH and DATUMCTL_PLUGINS_DIR. A managed
+   Connect plugin takes precedence over PATH without the registry override.
+
+   "Unmanaged plugin has not been trusted" or help-forwarding errors: confirm
+   the path, then run "datumctl plugin trust connect" again after replacement.
+
+   Missing MASQUE ConnectorClass: ask your platform administrator to configure
+   the project. Installing a plugin does not create this resource. Do not mark
+   an incompatible legacy class as MASQUE-capable.
+
+6. Upgrade an existing daemon
+
+   The plugin upgrades the daemon automatically when you run `join`, `up` or
+   `install`. This applies only to the standard per-user macOS/Linux
+   service, not to the legacy desktop app, a system service, or the tunnel
+   CLI. To check explicitly after installing and trusting the plugin in
+   sections 1-2, run:
+
+     datumctl connect install --upgrade
+     datumctl connect status
+
+   An upgrade briefly interrupts tunnels. It preserves saved configuration,
+   credentials, keys, Cloud Connectors, and service settings. If readiness
+   fails, the installer restores the previous service definition. Use
+   --executable PATH with --upgrade to install a local build. Custom ports and
+   state paths are not supported by this guided upgrade command; use the
+   original service manager configuration to upgrade those installations.
+
+   An earlier release's daemon is upgraded the same way. The service keeps its
+   name and state, and the device keeps its Connector key. Shared services,
+   dials and peer networks of that daemon are not carried over. Its joined
+   networks report that they need approval until you run
+   `datumctl connect join NETWORK` for each; the first such join installs the
+   new network helper and removes the earlier one. A system service an
+   earlier release installed is not upgraded: stop and remove it with
+   `sudo datumctl connect daemon uninstall --system`, then run `up`.
+
+   If earlier enrollment failed, finish it with:
+
+     datumctl connect up
+
+   Do not delete state to clear a 409 or 422 error. If port 47780 is
+   occupied, inspect the existing process/service rather than killing an
+   unknown listener. Stop a manually run daemon with its original terminal or
+   service manager before installing a background service.
+
+7. Windows
+
+   Connect does not support Windows yet. The Windows archive holds only the
+   plugin. `datumctl connect --help` and `datumctl connect version` work;
+   every other command exits with "Connect does not support Windows yet".
+
+   If an earlier release installed the Connect service on a Windows computer,
+   remove it from an elevated PowerShell:
+
+     sc.exe stop datum-connect-daemon
+     sc.exe delete datum-connect-daemon
+
+Local build qualification
+-------------------------
+If BUILDINFO.txt is present, this is a local evaluation bundle. Read that file
+before sharing it; do not treat it as a verified release build. Official preview
+artifacts use locked dependencies in the release workflow.
+Package/CLI smoke tests do not prove that two computers communicate over the
+internet.
