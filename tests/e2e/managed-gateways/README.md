@@ -41,166 +41,11 @@ production project, shared guest, existing binding, or foreground daemon.
    `control_plane_request_rejected` or `managed_credential_mint` stage with
    upstream audit records; do not retry using stronger credentials.
 
-This runner uses the production Rust transport pool, the real credential API,
-normal public TLS trust, and ICMPv6 echo traffic inside CONNECT-IP. It creates no
-Kubernetes resources, routes, interfaces, certificates, or policy. Infra is the
-sole staging configuration writer. Never use production credentials or endpoints.
-
-There are two modes. The [Connector key round trip](#connector-key-round-trip)
-signs with the daemon's device key and reads the binding status. The original
-qualification uses the credential broker and is described everywhere else.
-
-## Prerequisites
-
-Use the exact published Connect image/source and record the Galactic, Certificates
-and Infra source/image digests. Infra must first establish the public TCP/UDP 443
-frontend, DNS delegation, real certificate issuance, verified broker backend TLS,
-and the authenticated probe below. Do not enable provisioning with a fake probe.
-
-Coordinate two nonoverlapping allocator-assigned VPCs, two explicitly permitted
-bindings and a third existing binding excluded by policy. Each permitted VPC needs
-a real ICMPv6 responder and return routing to its delegated /96. Network/VPC
-recreation must use the allocator again; never fabricate allocation identifiers.
-The signed-in client security context must be authorized for its bindings and for
-`create connectnetworkbindings/connection-credentials`. Use a short-lived bearer
-file, mode 0600, outside the repository. Do not record tokens or descriptors.
-
-Create a private JSON file with these keys (all are required):
-
-```json
-{
-  "credentialUrls": ["https://API/…/connectnetworkbindings/managed-e2e-a/connection-credentials", "https://API/…/connectnetworkbindings/managed-e2e-b/connection-credentials"],
-  "deniedCredentialUrl": "https://API/…/connectnetworkbindings/managed-e2e-denied/connection-credentials",
-  "tokenFile": "/secure/staging-bearer",
-  "targets": ["ALLOCATED_IPV6_RESPONDER_A", "ALLOCATED_IPV6_RESPONDER_B"],
-  "protocol": "h3"
-}
-```
-
-Replace the illustrative URLs with the full path documented below. Targets must
-fall inside the descriptors' authorized routes. Run from the repository:
-
-```sh
-cd connect-lib
-cargo run -p datum-connect-daemon --example managed-gateway-e2e -- /secure/config.json
-```
-
-## Connector key round trip
-
-Use this mode against a control plane that authorizes the Connector's device
-key on the gateway and publishes the connection details in the binding status.
-It needs no credential broker URL and no gateway secret. It reads one binding
-and its Connector through the project API, then connects with a token signed
-by the Connector key.
-
-```sh
-cd connect-lib
-DATUM_ACCESS_TOKEN="$(datumctl auth get-token)" \
-  cargo run -p datum-connect-daemon --example managed-gateway-e2e -- \
-  --key-auth https://API_ORIGIN PROJECT BINDING /path/to/connector.key TARGET_IPV6 h3
-```
-
-`DATUM_ACCESS_TOKEN` is a project API bearer allowed to read the binding and
-its Connector; it is never sent to the gateway. The key file is the daemon's
-own 32-byte Connector key, stored as
-`daemon/projects/PROJECT/connector.key` in the daemon's repository. Keep it
-private and never copy it into the source tree. `TARGET_IPV6` is a responder
-inside the binding's published routes. The last argument is `h3`, `h2`,
-`auto-h3` or `auto-h2`, with the meanings described below.
-
-The runner waits up to two minutes for `Ready=True` and reports the Ready
-reason if the binding does not get there. It stops if the status publishes no
-transport, or if the key file does not match the Connector's published public
-key. It then attaches twice in turn, each time with a newly signed token, and
-requires a valid ICMPv6 echo reply both times. The second attachment shows
-that a reconnect is accepted without any renewal. A 401 or 403 from the
-gateway is reported as the key not being authorized for the VPC.
-
-This mode proves the device-key path end to end for one binding. The broker
-qualification below remains available for control planes that still mint
-credentials, and remains the only mode that exercises two VPCs on one
-transport and the revocation checkpoints.
-
-## Credential broker qualification
-
-The remaining sections describe the original mode, which reads descriptors
-from the credential broker using the JSON configuration above.
-
-Run separately with `protocol` set to `h3` and `h2`, restoring the isolated fixtures
-between runs. The runner first proves two distinct stream IDs share one actual
-transport object, checks exact provider route/prefix capsules, and validates
-nonce-bearing ICMPv6 replies including pseudoheader checksum. It then tests
-cross-VPC credential replay and explicit third-binding Forbidden, checking both
-permitted siblings still forward. No mocks run in this executable.
-
-Run `auto-h3` with UDP available to exercise production transport selection and
-require actual H3 sessions. Run `auto-h2` in an operator-prepared isolated client
-network where UDP to the selected VIPs is blocked but TCP443 remains available;
-this calls the real H3-first selector and requires actual H2 sessions. The runner
-never changes firewall rules. Do not confuse forced `h2` with fallback evidence.
-Repeat qualification from IPv4-only and IPv6-only client networks to establish
-outer-family coverage; ICMPv6 payloads alone do not establish the outer family.
-Keep independent listener/VIP/DNS/probe evidence for each run.
-
-At each prompt, Infra performs the named operation and observes reconciliation;
-type the exact checkpoint only afterward:
-
-- `binding-a-revoked`: revoke only A, wait for authority refresh; runner checks old
-  stream/reconnect denial and B's continued packets on its original stream.
-- `binding-a-restored`: restore authorization using a new activation/connector as
-  required; runner remints A and checks transport reuse with the surviving B.
-- `network-a-recreated`: replace A's Network/VPC incarnation, leaving its old
-  binding. Old packets/reconnect and credential mint must fail; B must survive.
-- `binding-a-rebound`: explicitly recreate A's binding for the new network. If its
-  allocated responder changed, update `targets` in the JSON before confirming.
-- `certificate-rotated`: rotate through the real issuance pipeline, wait for the
-  trusted probe's exact new digest and all-replica acknowledgments. Runner opens a
-  fresh pool/PKIX TLS connection and proves both VPCs again. Its output alone does
-  not prove the leaf changed; retain the independent authenticated probe report.
-- `endpoint-disabled`: disable the gateway, wait for every relevant instance's
-  stopped acknowledgment. Runner checks packet/reconnect denial. Retain the
-  authoritative stop evidence separately; timeout alone is not that evidence.
-
-Negative stream assertions require an actual HTTP 401/403 from the peer; TLS,
-connectivity, plan, and 5xx failures are inconclusive, not authorization denial.
-The third binding must return HTTP 403, not merely fail to mint. Both legitimate
-streams are reprobed afterward. This is a broker response, not a CONNECT on C.
-The pool's failed CONNECT result also lacks connection and stream IDs. Neither
-can qualify a same-connection denial. The runner cannot independently qualify:
-it exits nonzero even when it finishes collecting client observations.
-
-For Infra's session report, retain a trusted provider CONNECT response (401/403)
-for C on the original A/B connection in the denied-third phase. For revoked A,
-deleted A, and disabled A **and** B, retain the provider's policy-stop event for
-each original stream during that action, before its `client-cancel-start` marker.
-Correlate clocks and client/provider connection identities independently; if
-ordering or identity is ambiguous, leave the phase unqualified. A failed echo,
-EOF, idle stream, 404, broker Forbidden or operator checkpoint is not proof.
-
-JSON lines retain actual nonce-bearing request/reply packet hex, stream IDs and
-process-local client transport IDs, never credentials. These transport IDs identify
-the live Rust transport object, not a server-issued identifier or a portable ID
-across process restarts. Correlate timestamps/stream IDs with provider-side
-connection evidence when collecting the staging report; do not label client IDs
-as independently observed server accepts. A nonzero exit
-is a failed/incomplete run, even if earlier phases passed. Keep stderr and source
-SHAs alongside stdout. Stream Drop cancels attachments on every error path; the
-failure message requires Infra's disable/cleanup rather than silently leaving
-fixtures active. The runner never removes control-plane resources itself. After
-success **or failure**, use Infra's `check-managed-endpoint cleaned` with the
-operator-bound selected-cell kubeconfig and retained receipt inventory. Runner
-completion is not proof of cleanup. Do not delete ledgers, fences or tombstones.
-
-This is real tunneled traffic, not OS adapter qualification: no TUN/device route
-is installed by this runner. OS integration and overlapping device route contexts
-remain separate gates. Local `cargo test --example managed-gateway-e2e` only checks
-packet construction; local pooling/server fixtures are not staging evidence.
-
 ## Passive handoff from an existing operator-run scenario
 
 Use this path only if a trusted lab scenario **already captured** the C attempt
-on the original A/B connection, on both protocols. This repository's runner
-does not issue it. Missing upstream pieces for a runner-only capture are a
+on the original A/B connection, on both protocols. Nothing in this repository
+issues it. Missing upstream pieces for a capture of its own are a
 supported lab fixture recording that actual attempted C stream, a mapping from
 client attempts (including failed CONNECTs) to provider connection/stream IDs,
 and an authoritative per-stream provider response/stop export. A provider log
@@ -304,8 +149,9 @@ fresh certificate/stopped acknowledgment. Never exclude a draining or nonserving
 instance solely from status flags. Unknown eligibility remains fail-closed.
 
 This checks public TLS/protocol endpoint reachability, not authorized packets.
-No circular grant mint is needed to establish endpoint readiness. The packet
-runner independently qualifies per-binding authorization and forwarding.
+No circular grant mint is needed to establish endpoint readiness. Per-binding
+authorization and forwarding are qualified separately, for example with the
+installed client lifecycle above.
 
 ## Credential frontend route
 
