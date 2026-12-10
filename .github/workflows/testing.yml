@@ -8,17 +8,8 @@ on:
       - 'connect-plugin/go.sum'
       - 'connect-controller/**'
       - 'connect-daemon/**'
-      - 'connect-lib/**/*.rs'
-      - 'connect-lib/**/Cargo.toml'
-      - 'connect-lib/Cargo.lock'
-      - 'connect-lib/rust-toolchain.toml'
-      - '.cargo/config.toml'
       - '.github/workflows/testing.yml'
-      - 'scripts/stage-wintun.py'
-      - 'scripts/windows-service-smoke.ps1'
-      - 'scripts/daemon-e2e.py'
       - 'scripts/go-daemon-upgrade-e2e.py'
-      - 'scripts/fixtures/**'
       - 'connect-plugin/.goreleaser.yaml'
       - '.github/workflows/release.yml'
   pull_request:
@@ -28,17 +19,8 @@ on:
       - 'connect-plugin/go.sum'
       - 'connect-controller/**'
       - 'connect-daemon/**'
-      - 'connect-lib/**/*.rs'
-      - 'connect-lib/**/Cargo.toml'
-      - 'connect-lib/Cargo.lock'
-      - 'connect-lib/rust-toolchain.toml'
-      - '.cargo/config.toml'
       - '.github/workflows/testing.yml'
-      - 'scripts/stage-wintun.py'
-      - 'scripts/windows-service-smoke.ps1'
-      - 'scripts/daemon-e2e.py'
       - 'scripts/go-daemon-upgrade-e2e.py'
-      - 'scripts/fixtures/**'
       - 'connect-plugin/.goreleaser.yaml'
       - '.github/workflows/release.yml'
 
@@ -92,9 +74,8 @@ jobs:
         run: go test -race -count=1 -timeout 5m ./...
       - name: Build
         run: go build ./cmd/...
-      # scripts/daemon-e2e.py drives shared services, dials and credential
-      # files, which only the Rust daemon has, so the Go daemon has its own
-      # process check: taking over a Rust daemon's state directory.
+      # A process check of the upgrade path: the Go daemon takes over the
+      # state directory an earlier release's daemon left.
       - name: Verify the Go daemon takes over a Rust state directory
         # Independent of the unit tests, so it reports even when they fail.
         if: ${{ !cancelled() }}
@@ -137,21 +118,9 @@ jobs:
           go version -m "$daemon" | grep -q 'path[[:space:]]*go.datum.net/connect-daemon/cmd/connectd'
           go version -m "$daemon" | grep -q 'CGO_ENABLED=0'
 
-  windows-gnu-link:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.98.0
-        with:
-          targets: x86_64-pc-windows-gnu
-      - name: Install Windows GNU linker
-        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
-      - name: Link the Windows daemon, not only cargo check
-        run: cargo build --locked -p datum-connect-daemon --target x86_64-pc-windows-gnu
-        working-directory: connect-lib
-      - name: Inspect Windows executable imports
-        run: x86_64-w64-mingw32-objdump -p connect-lib/target/x86_64-pc-windows-gnu/debug/datum-connectd.exe
-
+  # The plugin's tests on the other platforms it is built for. On Windows
+  # they check that every daemon command says Connect does not support
+  # Windows yet.
   native-platforms:
     strategy:
       fail-fast: false
@@ -160,74 +129,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.98.0
-        with:
-          components: clippy
       - uses: actions/setup-go@v6
         with:
           go-version-file: connect-plugin/go.mod
           cache-dependency-path: connect-plugin/go.sum
-      - name: Test native CLI and private file permissions
+      - name: Test the plugin
         run: go test ./...
         working-directory: connect-plugin
-      - name: Check native Rust daemon and adapter
-        run: cargo clippy --locked -p datum-connect-daemon -p connect-ip-adapter -p datum-connect-network-helper --all-targets -- -D warnings
-        working-directory: connect-lib
-      - name: Test native storage and adapter
-        if: runner.os == 'macOS'
-        run: cargo test --locked -p connect-lib -p connect-ip-adapter
-        working-directory: connect-lib
-      - name: Test Windows private storage
-        if: runner.os == 'Windows'
-        # Historical library helper tests execute /bin/sh. Windows explicitly
-        # does not support that helper; exercise the native ACL implementation.
-        run: cargo test --locked -p connect-lib secure_fs::windows_tests
-        working-directory: connect-lib
-      - name: Test Windows adapter
-        if: runner.os == 'Windows'
-        run: cargo test --locked -p connect-ip-adapter
-        working-directory: connect-lib
-      - name: Test native service state transitions
-        env:
-          DATUM_CONNECT_RELEASE_VERSION: v1.0.0-test.1
-        run: cargo test --locked -p datum-connect-daemon --bin datum-connectd
-        working-directory: connect-lib
-      - name: Build opt-in native packet tests
-        run: cargo test --locked -p connect-ip-adapter --test native_tun --no-run
-        working-directory: connect-lib
-      - name: Verify macOS IPv4 and IPv6 packet flow and interface cleanup
-        if: runner.os == 'macOS'
-        shell: bash
-        working-directory: connect-lib
-        run: |
-          test_binary=$(cargo test --locked -p connect-ip-adapter --test native_tun --no-run --message-format=json |
-            jq -ser '[.[] | select(.reason == "compiler-artifact" and .target.name == "native_tun") | .executable | select(. != null)] | if length == 1 then .[0] else error("expected one native_tun executable") end')
-          sudo "$test_binary" --ignored --test-threads=1
-      - name: Stage official signed Wintun for Windows packet tests
-        if: runner.os == 'Windows'
-        run: python scripts/stage-wintun.py --arch amd64 --destination connect-lib/target/debug/deps
-      - name: Verify Windows IPv4 and IPv6 packet flow
-        if: runner.os == 'Windows'
-        run: cargo test --locked -p connect-ip-adapter --test native_tun -- --ignored --test-threads=1
-        working-directory: connect-lib
-      - name: Build Windows service and CLI executables
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          cargo build --locked --manifest-path connect-lib/Cargo.toml -p datum-connect-daemon
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Push-Location connect-plugin
-          try {
-            go build -o ../target/windows-amd64/datumctl-connect.exe .
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally { Pop-Location }
-      - name: Verify native Windows service lifecycle and protected storage
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          ./scripts/windows-service-smoke.ps1 `
-            -Plugin (Resolve-Path target/windows-amd64/datumctl-connect.exe) `
-            -Daemon (Resolve-Path connect-lib/target/debug/datum-connectd.exe)
 
   go:
     runs-on: ubuntu-latest
@@ -248,41 +156,3 @@ jobs:
       - name: Test
         run: go test -timeout 5m ./...
         working-directory: connect-plugin
-
-  rust:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: connect-lib
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v6
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.98.0
-        with:
-          components: clippy, rustfmt
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Lint
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Test
-        run: cargo test --workspace --locked
-      - name: Set up Go for daemon process E2E
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: connect-plugin/go.mod
-          cache-dependency-path: connect-plugin/go.sum
-      - name: Build daemon and CLI
-        run: |
-          cargo build --locked -p datum-connect-daemon
-          cd ../connect-plugin
-          go build -o datumctl-connect .
-      - name: Upload Linux daemon for staging validation
-        uses: actions/upload-artifact@v4
-        with:
-          name: datum-connectd-linux-amd64
-          path: connect-lib/target/debug/datum-connectd
-      - name: Verify local CLI, daemon, and transport together
-        run: python3 ../scripts/daemon-e2e.py --daemon target/debug/datum-connectd --plugin ../connect-plugin/datumctl-connect
-      - name: Verify OIDC session enrollment and renewal
-        run: python3 ../scripts/daemon-e2e.py --daemon target/debug/datum-connectd --plugin ../connect-plugin/datumctl-connect --oidc

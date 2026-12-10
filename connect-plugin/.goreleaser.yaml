@@ -4,17 +4,15 @@
 # goreleaser, which builds the plugin and publishes archives + checksums.txt
 # to a GitHub release. Manual PATH installation and trust are documented in INSTALL.txt.
 #
-# Each archive bundles the Go plugin binary (datumctl-connect) and a daemon
-# named datum-connectd, the name installed services and the plugin's
-# upgrade check expect:
+# The macOS and Linux archives bundle the Go plugin binary
+# (datumctl-connect), the Go daemon (connect-daemon/cmd/connectd) under the
+# name datum-connectd, which installed services and the plugin's upgrade
+# check expect, and the Go network helper
+# (connect-daemon/cmd/connect-network-helper).
 #
-#   macOS and Linux: the Go daemon (connect-daemon/cmd/connectd) and the Go
-#   network helper (connect-daemon/cmd/connect-network-helper), built here.
-#
-#   Windows: the Rust daemon and the signed Wintun driver. The workflow's
-#   rust-windows job cross-compiles the daemon and places it at ../dist/rust/
-#   before goreleaser runs. Removing the Rust daemon later means deleting
-#   that job, its staging step and the files marked "Rust (Windows)" below.
+# Connect does not support Windows yet. The Windows archives hold only the
+# plugin, which says so for every command that needs the daemon, so a
+# datumctl install on Windows gets that message instead of a missing asset.
 #
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
 version: 2
@@ -34,22 +32,15 @@ release:
     On macOS and Linux this release ships the new Connect daemon written in Go.
     An existing installation is upgraded in place by the plugin: the service
     keeps its name, the device keeps its Connector key, and joined networks
-    are attached again once the network helper approves them. The new daemon
-    uses your datumctl login; services that authenticate with a credentials
-    file are not upgraded. Sharing local services with serve and dial is not
-    available in this daemon yet. Windows keeps the previous daemon.
+    are attached again once the network helper approves them. A service that
+    authenticates with a credentials file keeps it. Connect does not support
+    Windows yet.
 
     Each archive contains the datumctl plugin and matching daemon. With datumctl
     already installed, paste this into bash on macOS or Linux:
 
     ```sh
     bash -c 'set -e; v={{ .Tag }}; os=$(uname -s); case "$os" in Darwin|Linux) ;; *) echo "unsupported OS: $os" >&2; exit 1;; esac; arch=$(uname -m); case "$arch" in x86_64|amd64) arch=x86_64;; arm64|aarch64) arch=arm64;; *) echo "unsupported architecture: $arch" >&2; exit 1;; esac; asset="datumctl-connect_${os}_${arch}.tar.gz"; mkdir -p "$HOME/.local/bin"; curl -fsSL "https://github.com/datum-cloud/connect/releases/download/$v/$asset" | tar -xz -C "$HOME/.local/bin" datumctl-connect datum-connectd datum-connect-network-helper; export PATH="$HOME/.local/bin:$PATH"; datumctl plugin trust connect; datumctl connect version'
-    ```
-
-    Or paste this into PowerShell on Windows:
-
-    ```powershell
-    $ErrorActionPreference='Stop'; $v='{{ .Tag }}'; $arch=switch([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()){'X64'{'x86_64'} 'Arm64'{'arm64'} default {throw "Unsupported architecture: $([Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"}}; $dir=Join-Path $HOME '.local\bin'; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $zip=Join-Path $env:TEMP "datumctl-connect-$v.zip"; Invoke-WebRequest -UseBasicParsing "https://github.com/datum-cloud/connect/releases/download/$v/datumctl-connect_Windows_$arch.zip" -OutFile $zip; Expand-Archive -Force $zip $dir; $env:PATH="$dir;$env:PATH"; datumctl plugin trust connect; datumctl connect version
     ```
 
     Join a project network:
@@ -59,8 +50,7 @@ release:
     ```
 
     Add the install directory to your persistent `PATH` if needed. Read
-    INSTALL.txt for privileged Windows service setup, detailed installation,
-    VPC access, and troubleshooting.
+    INSTALL.txt for detailed installation, VPC access, and troubleshooting.
     Checksums are not publisher signatures. macOS notarization is not included.
   extra_files:
     - glob: ../docs/INSTALL.txt
@@ -85,8 +75,8 @@ builds:
     ldflags:
       - "-X main.version=v{{.Version}}"
 
-  # The Go daemon, shipped under the Rust daemon's name so installed
-  # services and the plugin's upgrade check find it. It prints
+  # The Go daemon, shipped under the name an earlier release's daemon used
+  # so installed services and the plugin's upgrade check find it. It prints
   # "datum-connectd v{{.Version}}" for --version.
   - id: datum-connectd
     dir: ../connect-daemon
@@ -129,8 +119,8 @@ archives:
       - datumctl-connect
       - datum-connectd
       - datum-connect-network-helper
-    # Windows archives hold only the plugin from these builds; their daemon
-    # is the Rust one, added under files.
+    # Windows archives hold only the plugin; the daemon and helper are not
+    # built for Windows.
     allow_different_binary_count: true
     name_template: >-
       {{ .ProjectName }}_
@@ -147,16 +137,6 @@ archives:
         dst: .
         strip_parent: true
       - src: ../LICENSE
-        dst: .
-        strip_parent: true
-      # Rust (Windows): the daemon and the Wintun driver it loads.
-      - src: '{{ if eq .Os "windows" }}../dist/rust/{{ .Os }}-{{ .Arch }}/datum-connectd.exe{{ else }}__no_rust_files__*{{ end }}'
-        dst: .
-        strip_parent: true
-      - src: '{{ if eq .Os "windows" }}../dist/wintun-{{ .Arch }}/wintun.dll{{ else }}__no_wintun_files__*{{ end }}'
-        dst: .
-        strip_parent: true
-      - src: '{{ if eq .Os "windows" }}../dist/wintun-{{ .Arch }}/WINTUN-LICENSE.txt{{ else }}__no_wintun_files__*{{ end }}'
         dst: .
         strip_parent: true
 
