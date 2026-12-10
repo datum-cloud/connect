@@ -152,8 +152,9 @@ The imported networks attach through the Go helper, which holds none of
 the Rust helper's approvals. Until it does, they report `approval_required`.
 Run `datumctl connect join NETWORK` for each of them. The first installs
 the Go helper, removes the Rust helper's service for your user (its
-approvals file stays), and approves a policy for that network's ranges.
-Each other network then asks once to widen the policy by its own ranges.
+approvals file stays), and approves that network alone: the helper cannot
+be asked what it holds before it runs. Each other network then asks once,
+for a policy of its own ranges or to widen the one held.
 
 ## How an attachment behaves
 
@@ -432,6 +433,12 @@ open. The session is then held to exactly what the daemon asked for, with
 the packet filter of any other session. Private DNS comes with it only for
 domains in `dns_domains` or below them; otherwise the network attaches
 without it and `status` says why.
+
+When the helper cannot be asked what it holds, as before it is installed
+or while an older one runs, the plan proposes no policy and asks for the
+network alone. That approval is added beside whatever the helper has
+saved. A request for a policy the saved one already covers changes
+nothing, so a wide policy saved by an earlier build stays as it is.
 
 A second network whose ranges lie outside the policy asks again. Its plan
 is `replace`, and `helper_approval` holds the policy widened by exactly

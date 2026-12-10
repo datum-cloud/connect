@@ -538,10 +538,16 @@ func TestMergeReplacesAPolicyOnlyWithOneThatKeepsIt(t *testing.T) {
 	if _, _, err := Merge(merged, config(withThird), true); err == nil || !strings.Contains(err.Error(), "does not keep") {
 		t.Errorf("Merge of a stale proposal = %v, want a refusal", err)
 	}
-	// Nor does the first network's policy alone, or an unrelated one.
-	for name, narrower := range map[string]Policy{"narrower": held, "unrelated": NetworkPolicy(third)} {
-		if _, _, err := Merge(merged, config(narrower), true); err == nil {
-			t.Errorf("%s: the policy replaced one it does not keep", name)
+	// Nor does an unrelated one.
+	if _, _, err := Merge(merged, config(NetworkPolicy(third)), true); err == nil {
+		t.Error("the policy was replaced by one that does not keep it")
+	}
+	// A policy the saved one covers changes nothing, asked with or without
+	// replace: it never narrows the saved policy and never fails.
+	for _, replace := range []bool{false, true} {
+		kept, changed, err := Merge(merged, config(held), replace)
+		if err != nil || changed || !kept.Policy.equal(&withSecond) {
+			t.Errorf("replace %v: a covered policy gave %+v, changed %v, %v", replace, kept.Policy, changed, err)
 		}
 	}
 
@@ -572,5 +578,39 @@ func TestMergeReplacesAPolicyOnlyWithOneThatKeepsIt(t *testing.T) {
 	parent.DNSDomains = []string{"example"}
 	if !parent.keeps(withSecond) {
 		t.Error("a parent DNS domain does not keep its subdomains")
+	}
+}
+
+// An upgraded machine holds the wide policy an earlier build proposed,
+// and the helper could not be asked when the plan was made, so the request
+// is the network with or without a policy of its own. Approving it must
+// work, keep the wide policy, and add the network.
+func TestMergeOverASavedWidePolicy(t *testing.T) {
+	wide := RustDefaultPolicy([]string{"internal.example"})
+	saved := Config{Version: ConfigVersion, AllowedUID: 1000, Policy: &wide}
+	want := policyWant()
+	narrow := NetworkPolicy(want)
+	requests := map[string]Config{
+		"the network alone":       {Version: ConfigVersion, AllowedUID: 1000, Networks: []Approval{want}},
+		"a policy of the network": {Version: ConfigVersion, AllowedUID: 1000, Policy: &narrow},
+		"both":                    {Version: ConfigVersion, AllowedUID: 1000, Policy: &narrow, Networks: []Approval{want}},
+	}
+	for name, request := range requests {
+		for _, replace := range []bool{false, true} {
+			merged, changed, err := Merge(saved, request, replace)
+			if err != nil {
+				t.Errorf("%s, replace %v: %v", name, replace, err)
+				continue
+			}
+			if !merged.Policy.equal(&wide) {
+				t.Errorf("%s, replace %v: the saved policy became %+v", name, replace, merged.Policy)
+			}
+			if changed != (len(request.Networks) > 0) || len(merged.Networks) != len(request.Networks) {
+				t.Errorf("%s, replace %v: changed %v, networks %d", name, replace, changed, len(merged.Networks))
+			}
+			if _, _, _, err := merged.Grant(want.Interface, &want); err != nil {
+				t.Errorf("%s, replace %v: the network is not granted: %v", name, replace, err)
+			}
+		}
 	}
 }

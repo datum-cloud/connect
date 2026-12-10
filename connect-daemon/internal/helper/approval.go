@@ -371,9 +371,10 @@ func (a Approval) equal(b Approval) bool {
 // returns the result and whether it differs from existing. An existing file
 // with no user is taken as absent. An approval or policy that differs from
 // the existing one is an error unless replace is set, so an administrator
-// never widens an approval without being told. A policy replaces an
-// existing one only when it grants everything that one grants; narrowing a
-// policy is done by removing it first. A request without a policy keeps
+// never widens an approval without being told. A policy the existing one
+// already covers changes nothing. A policy replaces an existing one only
+// when it grants everything that one grants; narrowing a policy is done by
+// removing it first. A request without a policy keeps
 // the existing one.
 func Merge(existing, requested Config, replace bool) (Config, bool, error) {
 	if err := requested.Validate(); err != nil {
@@ -394,7 +395,11 @@ func Merge(existing, requested Config, replace bool) (Config, bool, error) {
 		Policy:     existing.Policy,
 	}
 	changed := existing.AllowedUID == 0
-	if requested.Policy != nil && !requested.Policy.equal(existing.Policy) {
+	// A saved policy that grants everything the requested one grants stays
+	// as it is: the request asks for nothing new, and a narrower request
+	// never narrows a policy an administrator approved.
+	covered := requested.Policy != nil && existing.Policy != nil && existing.Policy.keeps(*requested.Policy)
+	if requested.Policy != nil && !covered && !requested.Policy.equal(existing.Policy) {
 		if existing.Policy != nil && !replace {
 			return Config{}, false, errors.New("helper: the existing policy differs; review it and approve again with -replace")
 		}

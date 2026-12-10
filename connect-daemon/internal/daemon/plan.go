@@ -263,6 +263,8 @@ func managedPolicy(p helper.Policy) localapi.ManagedPolicy {
 // outside the policy's domains are such cases. policy is the policy in
 // force once the document is approved, the zero Policy when there is none,
 // and widened says the document replaces a held policy with a wider one.
+// When the helper cannot be asked the document holds the network alone and
+// no policy.
 func helperDocument(uid uint32, want helper.Approval, status helper.Status, inspectErr error) (doc helper.Config, policy helper.Policy, widened bool, err error) {
 	doc = helper.Config{Version: helper.ConfigVersion, AllowedUID: uid, Networks: []helper.Approval{}}
 	var held *helper.Policy
@@ -270,6 +272,15 @@ func helperDocument(uid uint32, want helper.Approval, status helper.Status, insp
 	if inspectErr == nil {
 		held = status.Policy
 		_, exact = lookupApproval(status, want.Interface)
+	}
+	if inspectErr != nil {
+		// The helper cannot be asked, as before it is installed or while
+		// an older one runs, so what it holds is unknown. A policy proposed
+		// now could differ from one it has saved, and approving it would
+		// fail or replace that one. Ask for this network alone, which is
+		// added beside whatever is saved.
+		doc.Networks = append(doc.Networks, want)
+		return doc, helper.Policy{}, false, nil
 	}
 	proposed, ok, err := proposedPolicy(want, held, exact)
 	if err != nil {

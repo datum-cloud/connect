@@ -298,3 +298,42 @@ func TestPolicyNeverCoversSiteRouting(t *testing.T) {
 		t.Errorf("document %s", raw)
 	}
 }
+
+// A helper that cannot be asked, as before it is installed or while an
+// older one runs, may hold a policy the daemon cannot see. The plan then
+// asks for the network alone and proposes no policy, so approving it works
+// whatever is saved.
+func TestPlanWithoutAHelperAsksForTheNetworkAlone(t *testing.T) {
+	for name, inspectErr := range map[string]error{
+		"unreachable": errors.New("connect: no such file or directory"),
+		"too old":     helper.ErrVersion,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.up()
+			wide := helper.RustDefaultPolicy([]string{"datum.internal"})
+			e.helper.policy = &wide
+			e.helper.inspectErr = inspectErr
+			plan := dnsPlan("net-a", 0x01, "datum.internal")
+			e.resolver.set(plan)
+			setup, err := e.d.Setup(context.Background(), testProject, "net-a", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			doc := helperDoc(t, setup)
+			if doc.Policy != nil {
+				t.Errorf("a policy was proposed without asking the helper: %s", setup.HelperApproval)
+			}
+			iface := InterfaceName(testProject, "net-a")
+			if len(doc.Networks) != 1 || doc.Networks[0].Interface != iface {
+				t.Fatalf("document %s, want the network alone", setup.HelperApproval)
+			}
+			// Approving it over the saved wide policy works and keeps it.
+			saved := helper.Config{Version: helper.ConfigVersion, AllowedUID: doc.AllowedUID, Policy: &wide}
+			merged, _, err := helper.Merge(saved, doc, false)
+			if err != nil || !reflect.DeepEqual(*merged.Policy, wide) {
+				t.Errorf("approve over the saved policy: %+v, %v", merged.Policy, err)
+			}
+		})
+	}
+}
