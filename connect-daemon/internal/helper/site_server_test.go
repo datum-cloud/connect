@@ -235,6 +235,38 @@ func TestSiteLeftoversRemovedAtStartup(t *testing.T) {
 	}
 }
 
+// TestSiteLeftoverInUseKeepsForwarding: when the leftover site interface's
+// name belongs to another user's helper, its forwarding may serve their
+// live site, so the helper leaves the setting on and keeps the record for
+// a later start. It still removes its own packet filter.
+func TestSiteLeftoverInUseKeepsForwarding(t *testing.T) {
+	record := `{"interface":"ds0123456789","changed":[{"path":"ipv4/conf/eth0/forwarding","previous":"0"}]}`
+	h := startSiteHarness(t, func(h *harness) {
+		h.backend.records[siteRecord] = []byte(record)
+		h.backend.sysctls[lanSysctl] = "1"
+		h.backend.failOn["remove "+siteName] = fmt.Errorf("%s was not created by this helper: %w", siteName, ErrInterfaceInUse)
+	})
+	h.backend.wait(t, "nft remove dc0123456789")
+	want := []string{
+		"remove " + siteName,
+		"nft remove " + siteName,
+		"remove dc0123456789",
+		"nft remove dc0123456789",
+	}
+	if got := h.backend.calls(); !slices.Equal(got, want) {
+		t.Errorf("startup calls:\n got %q\nwant %q", got, want)
+	}
+	h.backend.mu.Lock()
+	value := h.backend.sysctls[lanSysctl]
+	h.backend.mu.Unlock()
+	if value != "1" {
+		t.Errorf("%s = %q; another user's site needs it on", lanSysctl, value)
+	}
+	if data, ok := h.backend.record_(siteRecord); !ok || string(data) != record {
+		t.Errorf("forwarding record = %q, %v; it must stay for a later start", data, ok)
+	}
+}
+
 func TestSiteHostileRecordIsNotFollowed(t *testing.T) {
 	for name, record := range map[string]string{
 		"path escape":     `{"interface":"ds0123456789","changed":[{"path":"ipv4/conf/../../kernel/forwarding","previous":"0"}]}`,

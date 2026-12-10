@@ -127,8 +127,9 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 					Network string `json:"network"`
 				} `json:"saved_attachments"`
 			} `json:"networking"`
-			LastError      string `json:"last_error"`
-			LastErrorStage string `json:"last_error_stage"`
+			LastError       string `json:"last_error"`
+			LastErrorStage  string `json:"last_error_stage"`
+			RustImportError string `json:"rust_import_error"`
 		}
 		if err := json.Unmarshal(data, &value); err != nil {
 			return err
@@ -146,6 +147,10 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 			fmt.Fprintf(&out, "Disconnected from project %q.\n", value.Project)
 		}
 		writeFailure(&out, value.LastErrorStage, value.LastError)
+		if value.RustImportError != "" {
+			fmt.Fprintf(&out, "The earlier daemon's state was NOT imported: %s.\n", value.RustImportError)
+			fmt.Fprintf(&out, "  Projects and networks it held are not restored. Run datumctl connect up --project %q and join them again; a successful up clears this notice.\n", value.Project)
+		}
 		if value.Authentication != nil {
 			switch value.Authentication.Kind {
 			case "oidc":
@@ -478,8 +483,10 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 		fmt.Fprintf(&out, "Leave: datumctl connect leave %s%s\n", shellArg(network.Network), displayProjectFlag(cmd))
 	case "leave":
 		var value struct {
-			Network string `json:"network"`
-			Left    bool   `json:"left"`
+			Network           string `json:"network"`
+			Left              bool   `json:"left"`
+			BindingRemoved    bool   `json:"control_plane_binding_removed"`
+			BindingNotRemoved string `json:"control_plane_binding_not_removed_reason"`
 		}
 		if err := json.Unmarshal(data, &value); err != nil {
 			return err
@@ -488,6 +495,12 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 			return fmt.Errorf("daemon did not confirm network removal")
 		}
 		fmt.Fprintf(&out, "Left %s; local attachment removed.\n", value.Network)
+		switch {
+		case value.BindingRemoved:
+			out.WriteString("ConnectNetworkBinding removed.\n")
+		case value.BindingNotRemoved != "":
+			out.WriteString("ConnectNetworkBinding NOT removed.\n")
+		}
 	case "ping":
 		var value struct {
 			Address string `json:"address"`

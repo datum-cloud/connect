@@ -134,12 +134,21 @@ func trustedPath(path string, directory bool) error {
 		if err := unix.Lstat(p, &st); err != nil {
 			return fmt.Errorf("helper: %w", &os.PathError{Op: "lstat", Path: p, Err: err})
 		}
-		isDir := st.Mode&unix.S_IFMT == unix.S_IFDIR
-		if st.Mode&unix.S_IFMT == unix.S_IFLNK || st.Uid != 0 || st.Mode&0o022 != 0 || ((!first || directory) && !isDir) {
+		if !trustedEntry(uint32(st.Mode), st.Uid, !first || directory) {
 			return fmt.Errorf("helper: %s must be owned by root, not a symlink, and not writable by group or others: %w", p, os.ErrPermission)
 		}
 		if p == "/" {
 			return nil
 		}
 	}
+}
+
+// trustedEntry reports whether one component of a path, as lstat describes
+// it by its mode and owner, is one only root could have put there: owned by
+// root, not a symlink, not writable by group or others, and a directory
+// when mustBeDir is set. trustedPath applies it to each component; it is a
+// function of its own so a test that does not run as root can check it.
+func trustedEntry(mode, uid uint32, mustBeDir bool) bool {
+	kind := mode & unix.S_IFMT
+	return kind != unix.S_IFLNK && uid == 0 && mode&0o022 == 0 && (!mustBeDir || kind == unix.S_IFDIR)
 }

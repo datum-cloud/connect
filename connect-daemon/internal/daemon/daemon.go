@@ -168,6 +168,10 @@ type Options struct {
 	JoinWait time.Duration
 	// Logger receives the daemon's logs. Nil means slog.Default.
 	Logger *slog.Logger
+	// RustImportFailure is why importing the Rust daemon's state failed at
+	// this start (see RustImportFailure), or empty. Every project's status
+	// reports it until an up succeeds.
+	RustImportFailure string
 
 	// ForwardNetworks are the IPv4 networks behind this machine the
 	// project network may reach through it, when the project advertises
@@ -214,6 +218,8 @@ type Daemon struct {
 	// claims maps a gateway authority to the attachment that holds this
 	// device's session there.
 	claims map[string]string
+	// rustImportFailure is Options.RustImportFailure until an up succeeds.
+	rustImportFailure string
 	// ctx is the parent of every attachment. It is nil until Start.
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -268,6 +274,8 @@ func New(options Options) (*Daemon, error) {
 		siteInterval:    options.SiteInterval,
 		projects:        map[string]*project{},
 		claims:          map[string]string{},
+
+		rustImportFailure: options.RustImportFailure,
 	}
 	if d.log == nil {
 		d.log = slog.Default()
@@ -761,6 +769,13 @@ func (d *Daemon) Up(ctx context.Context, request localapi.UpRequest) (localapi.P
 		p.resolver, p.control, p.tokens = resolver, control, tokens
 	}
 	p.lastError, p.lastStage = "", ""
+	// An up is how the user takes the device over after a failed import:
+	// it saves this daemon's own state, which from then on wins over Rust
+	// state that was never imported.
+	if d.rustImportFailure != "" {
+		d.log.Info("an up succeeded; status no longer reports the failed import of the Rust daemon's state")
+		d.rustImportFailure = ""
+	}
 	for _, network := range next.Networks {
 		if p.attachments[network] == nil {
 			p.attachments[network] = d.startAttachment(id, network, p, nil)
@@ -1152,23 +1167,34 @@ func (d *Daemon) Leave(ctx context.Context, id, network string, options localapi
 	if a != nil {
 		a.stop()
 	}
-	removed := false
-	if control != nil && options.RemoveBinding {
-		if removed, err = control.RemoveBinding(ctx, network); err != nil {
+	result := localapi.LeaveResult{IntentCleared: had}
+	if options.RemoveBinding {
+		if control == nil {
+			// The local leave stands; only the delete waits for a
+			// connected project, and the caller is told so.
+			result.BindingNotRemoved = bindingNotRemovedDown
+			d.log.Warn("leave kept the binding: the project is not connected", "project", id, "network", network)
+		} else if result.BindingRemoved, err = control.RemoveBinding(ctx, network); err != nil {
 			return localapi.LeaveResult{}, controlError(id, network, connector, err)
 		}
 	}
-	return localapi.LeaveResult{BindingRemoved: removed, IntentCleared: had}, nil
+	return result, nil
 }
+
+// bindingNotRemovedDown is why a leave asked to remove the binding kept it
+// while the project is not connected.
+const bindingNotRemovedDown = "the project is not connected, so its control plane could not be reached; " +
+	"run `datumctl connect up`, then leave again with --remove-binding"
 
 // Status reports a project: whether it is connected, how it authenticates,
 // its Connector, and each joined network's state.
 func (d *Daemon) Status(_ context.Context, id string) (localapi.ProjectStatus, error) {
 	d.mu.Lock()
 	saved := d.saved(id)
+	importFailure := d.rustImportFailure
 	if saved == nil {
 		d.mu.Unlock()
-		return localapi.ProjectStatus{}, nil
+		return localapi.ProjectStatus{RustImportFailure: importFailure}, nil
 	}
 	p := d.project(id)
 	status := localapi.ProjectStatus{
@@ -1178,6 +1204,7 @@ func (d *Daemon) Status(_ context.Context, id string) (localapi.ProjectStatus, e
 		CredentialConfigured: saved.configured(),
 		LastError:            p.lastError,
 		LastErrorStage:       p.lastStage,
+		RustImportFailure:    importFailure,
 	}
 	switch {
 	case saved.Session != nil:

@@ -32,6 +32,9 @@ type wireStatus struct {
 	Networks             []wireNetwork   `json:"networks"`
 	LastError            *string         `json:"last_error"`
 	LastErrorStage       *string         `json:"last_error_stage"`
+	// RustImportError is ProjectStatus.RustImportFailure. The Rust daemon
+	// has no such field, so it is left out when empty.
+	RustImportError string `json:"rust_import_error,omitempty"`
 }
 
 // wireNetworking is the helper summary for saved direct-peer attachments. A
@@ -119,10 +122,13 @@ type wireHelperConfig struct {
 }
 
 type wireLeave struct {
-	ControlPlaneBindingRemoved bool   `json:"control_plane_binding_removed"`
-	Left                       bool   `json:"left"`
-	Network                    string `json:"network"`
-	PersistentIntentCleared    bool   `json:"persistent_intent_cleared,omitempty"`
+	// ControlPlaneBindingNotRemovedReason is LeaveResult.BindingNotRemoved.
+	// The Rust daemon has no such field, so it is left out when empty.
+	ControlPlaneBindingNotRemovedReason string `json:"control_plane_binding_not_removed_reason,omitempty"`
+	ControlPlaneBindingRemoved          bool   `json:"control_plane_binding_removed"`
+	Left                                bool   `json:"left"`
+	Network                             string `json:"network"`
+	PersistentIntentCleared             bool   `json:"persistent_intent_cleared,omitempty"`
 }
 
 func optional(value string) *string {
@@ -159,6 +165,7 @@ func statusBody(project string, status ProjectStatus) wireStatus {
 		Networks:             networks,
 		LastError:            optional(status.LastError),
 		LastErrorStage:       optional(status.LastErrorStage),
+		RustImportError:      status.RustImportFailure,
 	}
 }
 

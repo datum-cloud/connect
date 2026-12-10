@@ -21,10 +21,18 @@
 
   KeepAlive with PathState stands in for the systemd unit's
   ConditionPathExists: launchd starts the helper once the approval file
-  exists, restarts it whenever it exits while the file is there, and leaves
-  it stopped after "revoke" removes the last approval and the file. A
+  exists and restarts it whenever it exits while the file is there. A
   restarted helper removes the pf anchors its predecessor left for utun
   interfaces that are gone before it serves anyone.
+
+  "revoke" only rewrites the approval file without the approval it names.
+  The file stays, even when no approval is left, so the job keeps running.
+  The helper reads the file again for each request, so from then on a new
+  session needs an approval or a policy still in the file; an open session
+  keeps its interface until it next applies a network or ends. To stop
+  the job, unload it:
+
+    launchctl bootout system/net.datum.connect.network-helper.<uid>
 
   The executable lives in /Library/PrivilegedHelperTools, the directory
   macOS keeps for root-owned helpers. Every directory on the path must be

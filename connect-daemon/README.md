@@ -141,6 +141,16 @@ SHA-256 of the `state.json` it imported in `daemon/rust-import.json`, and
 imports again only when that file changes. Shared services, dials and peer
 networks are logged and skipped.
 
+When the import fails, for example on a `state.json` it cannot read or
+parse, the daemon starts without it and every project's `status` carries
+`rust_import_error`, a short reason without file contents. `datumctl
+connect status` prints it. The next start tries the import again, and a
+start whose import succeeds reports nothing. A successful `up` also clears
+it: that is how you take the device over by hand, and it saves this
+daemon's own state, which from then on wins over Rust state that was never
+imported. A later start then records an unparsable `state.json` as seen
+instead of failing on it; one it cannot read at all is reported again.
+
 The imported networks attach through the Go helper, which holds none of
 the Rust helper's approvals. Until it does, they report `approval_required`.
 Run `datumctl connect join NETWORK` for one of them. The plugin installs the
@@ -411,7 +421,11 @@ also deletes it, while the project is up, with its `uid` and
 `resourceVersion` as preconditions, so a binding replaced or changed in the
 meantime is left alone and the leave says to run it again. It never deletes
 another Connector's binding. `control_plane_binding_removed` says whether a
-binding was deleted. While the project is down nothing is deleted.
+binding was deleted. While the project is down the network still leaves the
+host, but the binding is not deleted: the response's
+`control_plane_binding_not_removed_reason` says so and why, and `datumctl
+connect leave --remove-binding` prints it and exits non-zero. Run `up`, then
+the same leave again, to delete it.
 
 Unlike the Rust daemon, `join` never creates a gateway. When the project has
 no managed gateway the Rust daemon creates a `legacy-v1` one in the nearest
@@ -620,7 +634,10 @@ When the session opens its site interface the helper:
 It undoes all of it when the session ends, and a helper that starts after a
 crash undoes what the record lists. A forwarding setting is put back only
 when it is still 1 and `net.ipv4.conf.all.forwarding` is not 1, so a change
-the administrator made in the meantime stays.
+the administrator made in the meantime stays. When another user's helper
+holds a site interface of the same name at that start, the settings and the
+record stay as they are, since that user's site may need them, and a later
+start puts them back once the name is free.
 
 What the administrator still does:
 

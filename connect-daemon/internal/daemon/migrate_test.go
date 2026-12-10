@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.datum.net/connect-daemon/internal/binding"
 	"go.datum.net/connect-daemon/internal/helper"
@@ -242,10 +244,12 @@ func TestImportRustStateWithNothingToImport(t *testing.T) {
 }
 
 func TestImportRustStateRefusesStateItCannotRead(t *testing.T) {
-	for name, state := range map[string]string{
-		"not JSON":        "{",
-		"another version": `{"version":2,"projects":{}}`,
+	for name, tt := range map[string]struct{ state, reason string }{
+		"not JSON":        {"{", "the Rust daemon's state.json is not valid JSON of the expected shape"},
+		"wrong shape":     {`{"version":1,"projects":"secret-value"}`, "the Rust daemon's state.json is not valid JSON of the expected shape"},
+		"another version": {`{"version":2,"projects":{}}`, "the Rust daemon's state.json has a version this daemon does not support"},
 	} {
+		state := tt.state
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "daemon", "state.json")
@@ -255,8 +259,13 @@ func TestImportRustStateRefusesStateItCannotRead(t *testing.T) {
 			if err := os.WriteFile(path, []byte(state), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := ImportRustState(dir, quietLog()); err == nil {
+			_, err := ImportRustState(dir, quietLog())
+			if err == nil {
 				t.Fatal("imported unreadable Rust state")
+			}
+			// The reason status shows is fixed text: no contents, no path.
+			if got := RustImportFailure(err); got != tt.reason {
+				t.Errorf("RustImportFailure = %q, want %q", got, tt.reason)
 			}
 			for _, name := range []string{"connectd.json", rustImportMarker} {
 				if _, err := os.Stat(filepath.Join(dir, "daemon", name)); !os.IsNotExist(err) {
@@ -267,6 +276,69 @@ func TestImportRustStateRefusesStateItCannotRead(t *testing.T) {
 				t.Error("state.json was changed")
 			}
 		})
+	}
+}
+
+// TestImportRustStateReasonForAnUnreadableFile: a state.json that cannot be
+// read at all fails with a reason that names no path.
+func TestImportRustStateReasonForAnUnreadableFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "daemon", "state.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ImportRustState(dir, quietLog())
+	if got := RustImportFailure(err); got != "the Rust daemon's state.json cannot be read" || strings.Contains(got, dir) {
+		t.Errorf("RustImportFailure(%v) = %q", err, got)
+	}
+}
+
+// TestStatusReportsAFailedImportUntilUp: a daemon whose start could not
+// import the Rust state says so in every project's status, also one it
+// does not know, until an up succeeds. A start with nothing to report
+// says nothing.
+func TestStatusReportsAFailedImportUntilUp(t *testing.T) {
+	const reason = "the Rust daemon's state.json cannot be read"
+	e := &env{t: t, dir: t.TempDir(), resolver: newFakeResolver(), control: newFakeControl(), helper: newFakeHelper(), tunnels: newFakeTunnels(),
+		rustImportFailure: reason}
+	e.start()
+	ctx := context.Background()
+	for _, project := range []string{testProject, "other"} {
+		if status, err := e.d.Status(ctx, project); err != nil || status.RustImportFailure != reason {
+			t.Errorf("status of %s before up: %+v, %v", project, status, err)
+		}
+	}
+	// An up that fails does not dismiss it.
+	if _, err := e.d.Up(ctx, localapi.UpRequest{Project: testProject, Auth: "stored"}); err == nil {
+		t.Fatal("up without a session succeeded")
+	}
+	if status, _ := e.d.Status(ctx, testProject); status.RustImportFailure != reason {
+		t.Errorf("a failed up dismissed the import failure: %+v", status)
+	}
+	if status := e.up(); status.RustImportFailure != "" {
+		t.Errorf("up still reports the import failure: %q", status.RustImportFailure)
+	}
+	if status, _ := e.d.Status(ctx, "other"); status.RustImportFailure != "" {
+		t.Errorf("status after up still reports the import failure: %q", status.RustImportFailure)
+	}
+	// A project the daemon knows reports a failed import as well.
+	e.d.Close()
+	e.rustImportFailure = reason
+	e.start()
+	if status, err := e.d.Status(ctx, testProject); err != nil || status.RustImportFailure != reason || !status.Enrolled {
+		t.Errorf("status of a known project: %+v, %v", status, err)
+	}
+	// The up saved this daemon's own state, which wins over Rust state that
+	// was never imported: the next start does not fail on it again.
+	e.d.Close()
+	if err := os.WriteFile(filepath.Join(e.dir, "daemon", "state.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ImportRustState(e.dir, quietLog()); err != nil {
+		t.Errorf("the start after up failed the import again: %v", err)
+	}
+
+	if status, _ := newEnv(t).d.Status(ctx, testProject); status.RustImportFailure != "" {
+		t.Errorf("a daemon without a failed import reports one: %q", status.RustImportFailure)
 	}
 }
 
@@ -372,5 +444,28 @@ func TestMigratedUpRereadsConnector(t *testing.T) {
 	}
 	if slices.ContainsFunc(e.control.calls(), func(c string) bool { return strings.HasPrefix(c, "ensure-connector") }) {
 		t.Errorf("a missing Connector was created: %q", e.control.calls())
+	}
+}
+
+// A record of the import that cannot be written loses no state, so status
+// has nothing to report: the reason is empty and the full error is kept
+// for the log.
+func TestImportRecordFailureIsNotAFailedImport(t *testing.T) {
+	// A file where the state directory should be: the record cannot be
+	// written below it.
+	blocked := filepath.Join(t.TempDir(), "blocked")
+	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := &store{dir: blocked}
+	err := s.saveMarker("digest", time.Unix(0, 0))
+	if err == nil {
+		t.Fatal("the record was written below a file")
+	}
+	if got := RustImportFailure(err); got != "" {
+		t.Errorf("reason %q, want none", got)
+	}
+	if got := RustImportFailure(errors.New("other")); got == "" {
+		t.Error("an unknown import error has no reason")
 	}
 }

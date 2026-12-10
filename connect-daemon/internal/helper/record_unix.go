@@ -53,7 +53,11 @@ func saveRecord(stateDir, name string, data []byte) error {
 }
 
 // loadRecord reads a record that root owns and nobody else can read.
-func loadRecord(stateDir, name string) ([]byte, error) {
+func loadRecord(stateDir, name string) ([]byte, error) { return loadRecordOwnedBy(stateDir, name, 0) }
+
+// loadRecordOwnedBy is loadRecord with the owner as an argument, so a test
+// can read a record it owns.
+func loadRecordOwnedBy(stateDir, name string, owner uint32) ([]byte, error) {
 	path, err := recordPath(stateDir, name)
 	if err != nil {
 		return nil, err
@@ -68,8 +72,8 @@ func loadRecord(stateDir, name string) ([]byte, error) {
 	if err := unix.Fstat(fd, &st); err != nil {
 		return nil, fmt.Errorf("helper: stat record: %w", err)
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != 0 || st.Mode&0o077 != 0 || st.Size > MaxConfigSize {
-		return nil, fmt.Errorf("helper: record %s must be a private regular file that root owns: %w", path, os.ErrPermission)
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != owner || st.Mode&0o077 != 0 || st.Size > MaxConfigSize {
+		return nil, fmt.Errorf("helper: record %s must be a private regular file of user %d: %w", path, owner, os.ErrPermission)
 	}
 	data := make([]byte, st.Size)
 	if _, err := f.ReadAt(data, 0); err != nil {

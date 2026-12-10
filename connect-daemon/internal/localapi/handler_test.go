@@ -155,6 +155,16 @@ func TestStatusEmptyProject(t *testing.T) {
 	}
 }
 
+// A failed import of the Rust daemon's state is reported on every status,
+// also of a project the daemon does not know, as an upgraded device that
+// lost its projects has none.
+func TestStatusReportsAFailedRustImport(t *testing.T) {
+	backend := &fakeBackend{status: ProjectStatus{RustImportFailure: "the Rust daemon's state.json is not valid JSON of the expected shape"}}
+	recorder := do(newTestHandler(t, backend), request{method: "GET", target: "/v1/status?project=p1", token: testToken})
+	expect(t, recorder, http.StatusOK,
+		`{"networking":{"state":"not_required"},"transport":null,"project":"p1","desired_up":false,"running":false,"enrolled":false,"credential_configured":false,"authentication":null,"connector":null,"services":[],"dials":[],"networks":[],"last_error":null,"last_error_stage":null,"rust_import_error":"the Rust daemon's state.json is not valid JSON of the expected shape"}`)
+}
+
 func connectedNetwork() Network {
 	return Network{
 		Network: "staging-vpc", Project: "p1", BindingName: "laptop-staging-vpc",
@@ -512,6 +522,10 @@ func TestLeave(t *testing.T) {
 	if len(backend.calls) != 1 || backend.calls[0] != "leave p1 staging-vpc remove-binding" {
 		t.Errorf("leave with remove_binding: calls = %v", backend.calls)
 	}
+	// A leave that kept the binding it was asked to remove says why.
+	backend = &fakeBackend{left: LeaveResult{BindingNotRemoved: "the project is not connected", IntentCleared: true}}
+	expect(t, do(newTestHandler(t, backend), request{method: "DELETE", target: "/v1/networks/staging-vpc?project=p1&remove_binding=true", token: testToken}),
+		http.StatusOK, `{"control_plane_binding_not_removed_reason":"the project is not connected","control_plane_binding_removed":false,"left":true,"network":"staging-vpc","persistent_intent_cleared":true}`)
 	backend = &fakeBackend{}
 	if recorder := do(newTestHandler(t, backend), request{method: "DELETE", target: "/v1/networks/staging-vpc?project=p1&remove_binding=yes", token: testToken}); recorder.Code != http.StatusBadRequest || len(backend.calls) != 0 {
 		t.Errorf("remove_binding=yes: %d, calls %v", recorder.Code, backend.calls)

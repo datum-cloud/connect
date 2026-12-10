@@ -196,6 +196,11 @@ type ProjectStatus struct {
 	// Empty is sent as null.
 	LastError      string
 	LastErrorStage string
+	// RustImportFailure says why this daemon could not import the earlier
+	// Rust daemon's state when it started, so projects and networks that
+	// daemon held may be missing. It concerns the whole daemon, not only
+	// this project. Empty is left out.
+	RustImportFailure string
 }
 
 // Authentication is the provenance of the daemon's credentials.
@@ -410,6 +415,10 @@ type ManagedPolicy struct {
 type LeaveResult struct {
 	// BindingRemoved is whether the ConnectNetworkBinding was deleted.
 	BindingRemoved bool
+	// BindingNotRemoved says why the binding was kept although the leave
+	// asked to remove it. It is empty when the binding was removed, when
+	// there was none, and when removal was not asked for.
+	BindingNotRemoved string
 	// IntentCleared is whether the daemon held a saved intent to attach.
 	// False leaves the field out.
 	IntentCleared bool
