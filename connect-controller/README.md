@@ -212,8 +212,8 @@ those remaining cross-service contracts.
 
 The Network reference remains a name-only cross-service reference because
 Network is NSO-owned. The controller reconciles a gateway into a Compute
-Workload, and the daemon consumes the resulting binding status. A staging
-deployment needs a gateway image with the matching CONNECT-IP transport and
+Workload, and the daemon consumes the resulting binding status. A deployment
+needs a gateway image with the matching CONNECT-IP transport and
 Compute runtime support for IPv6 forwarding and `NET_ADMIN`.
 
 Example resources (replace relay URLs with the operator-configured endpoints):
@@ -269,4 +269,4 @@ spec:
 Creating the ConnectNetworkBinding is the project authorization boundary. Its
 status publishes the client and gateway `/128` addresses, gateway endpoint ID,
 configured routes, and relay URLs. Use an image and relay that match the daemon's
-CONNECT-IP transport. Do not use placeholder values in a staging deployment.
+CONNECT-IP transport. Do not use placeholder values in a real deployment.
