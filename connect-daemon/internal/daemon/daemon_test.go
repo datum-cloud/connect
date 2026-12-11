@@ -459,7 +459,18 @@ func TestDNSSuffixChangeReopensTheSession(t *testing.T) {
 // binding event, reopens the session with the new suffix and clears the
 // warning.
 func TestDNSSuffixApprovedAfterTheChange(t *testing.T) {
+	t.Run("recheck", func(t *testing.T) { testDNSSuffixApprovedAfterTheChange(t, false) })
+	// With an hour between rechecks, only the join can pick up the approval.
+	t.Run("join", func(t *testing.T) { testDNSSuffixApprovedAfterTheChange(t, true) })
+}
+
+func testDNSSuffixApprovedAfterTheChange(t *testing.T, slow bool) {
 	e := newEnv(t)
+	if slow {
+		e.d.Close()
+		e.backoff = Backoff{Initial: time.Hour, Max: time.Hour}
+		e.start()
+	}
 	e.up()
 	resolver := netip.MustParseAddr("fd20:db8:1::53")
 	plan := testPlan("net-a", 1)
