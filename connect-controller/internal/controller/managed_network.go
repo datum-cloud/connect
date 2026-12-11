@@ -218,7 +218,7 @@ func listPlacementLocations(ctx context.Context, c client.Client) ([]placementLo
 // it owns only selector expansion and the bounded parent summary.
 func reconcileManagedGatewayPlacements(ctx context.Context, c client.Client, gateway *connectv1alpha1.ConnectGateway, locations []placementLocation, deferSummary bool) error {
 	if err := validateManagedGatewaySpec(gateway.Spec); err != nil {
-		return updateManagedGatewayStatus(ctx, c, gateway, 0, 0, 0, false, err.Error())
+		return updateManagedGatewayStatus(ctx, c, gateway, 0, 0, 0, 0, false, err.Error())
 	}
 	selector, _ := metav1.LabelSelectorAsSelector(&gateway.Spec.Placement.LocationSelector)
 	matched := map[string]placementLocation{}
@@ -269,7 +269,14 @@ func reconcileManagedGatewayPlacements(ctx context.Context, c client.Client, gat
 	if deferSummary {
 		return nil
 	}
-	return updateManagedGatewayStatus(ctx, c, gateway, count, ready, count-ready, true, "selector resolved")
+	return updateManagedGatewayStatus(ctx, c, gateway, count, ready, count-ready, 0, true, "selector resolved")
+}
+
+// placementUnserved reports a placement the endpoint service marked as being
+// in a Location no Connect cell serves.
+func placementUnserved(placement *connectv1alpha1.ConnectGatewayPlacement) bool {
+	condition := meta.FindStatusCondition(placement.Status.Conditions, "Ready")
+	return condition != nil && condition.Status == metav1.ConditionFalse && condition.Reason == endpoints.ReasonLocationNotServed && condition.ObservedGeneration == placement.Generation
 }
 
 func selectedEndpointLocations(selector labels.Selector, locations []placementLocation) map[string]string {
@@ -303,11 +310,20 @@ func updateManagedEndpointStatus(ctx context.Context, customer client.Client, ga
 			ready++
 		}
 	}
+	// A placement whose Location no Connect cell serves is not pending: it
+	// stays unavailable, but it must not keep the gateway Progressing.
+	var unserved int32
+	for _, placement := range placements.Items {
+		metro, selected := locations[placement.Spec.LocationRef]
+		if selected && !metros[metro] && connectv1alpha1.OwnsPlacement(gateway, &placement) && placement.DeletionTimestamp.IsZero() && placement.Status.Metro == metro && placementUnserved(&placement) {
+			unserved++
+		}
+	}
 	matched := int32(len(metros))
-	return updateManagedGatewayStatus(ctx, customer, gateway, matched, ready, matched-ready, true, "selector resolved to distinct location endpoints")
+	return updateManagedGatewayStatus(ctx, customer, gateway, matched, ready, matched-ready, unserved, true, "selector resolved to distinct location endpoints")
 }
 
-func updateManagedGatewayStatus(ctx context.Context, c client.Client, gateway *connectv1alpha1.ConnectGateway, matched, ready, unavailable int32, resolved bool, message string) error {
+func updateManagedGatewayStatus(ctx context.Context, c client.Client, gateway *connectv1alpha1.ConnectGateway, matched, ready, unavailable, unserved int32, resolved bool, message string) error {
 	gateway.Status.ObservedGeneration = gateway.Generation
 	gateway.Status.ClassRef = ""
 	gateway.Status.Phase = ""
@@ -334,8 +350,10 @@ func updateManagedGatewayStatus(ctx context.Context, c client.Client, gateway *c
 		} else {
 			set("Ready", metav1.ConditionFalse, "InsufficientReady", "waiting for ready placements")
 		}
-		if ready < matched {
+		if ready+unserved < matched {
 			set("Progressing", metav1.ConditionTrue, "PlacementsPending", "placements are not all ready")
+		} else if ready < matched {
+			set("Progressing", metav1.ConditionFalse, "LocationsNotServed", "the remaining placements are in Locations with no eligible gateway cluster yet")
 		} else {
 			set("Progressing", metav1.ConditionFalse, "Complete", "all placements are ready")
 		}

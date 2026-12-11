@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -222,6 +223,10 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 	if err := customer.List(ctx, &placements, client.InNamespace(gateway.Namespace), client.MatchingLabels{"connect.datum.net/gateway": gateway.Name}); err != nil {
 		return err
 	}
+	// The request bindings are listed at most once per Sync, and only when
+	// a placement needs them.
+	var bindings []bindingapi.ResourceBinding
+	bindingsRead := false
 	for index := range placements.Items {
 		placement := &placements.Items[index]
 		if !connect.OwnsPlacement(gateway, placement) {
@@ -244,6 +249,25 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 				condition.Status = metav1.ConditionTrue
 				condition.Reason = "EndpointReady"
 				condition.Message = "managed endpoint verified"
+			} else if s.Demand != nil && endpoint.Spec.Assignment.Cell == "" {
+				// An endpoint that never served has no assignment. Karmada
+				// finding no fit cluster for its request at the current
+				// generation means no eligible gateway cluster is available
+				// for the Location. A failed read is "not known": the
+				// placement stays pending and the loop goes on.
+				if !bindingsRead {
+					bindingsRead = true
+					list := new(bindingapi.ResourceBindingList)
+					if err := s.Demand.Karmada.List(ctx, list, client.InNamespace(s.Demand.RuntimeNamespace)); err != nil {
+						log.FromContext(ctx).V(1).Info("gateway request scheduling unavailable", "reason", err.Error())
+					} else {
+						bindings = list.Items
+					}
+				}
+				if s.Demand.requestUnscheduled(endpoint, bindings) {
+					condition.Reason = ReasonLocationNotServed
+					condition.Message = "no eligible gateway cluster is available for this Location yet"
+				}
 			}
 		}
 		placement.Status.ObservedGeneration = placement.Generation

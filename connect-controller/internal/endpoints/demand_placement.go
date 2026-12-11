@@ -2,15 +2,18 @@ package endpoints
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
 
+	policyapi "github.com/karmada-io/api/policy/v1alpha1"
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -60,6 +63,58 @@ func scheduledClusters(bindings []bindingapi.ResourceBinding, apiVersion, kind, 
 	}
 	slices.Sort(clusters)
 	return found, clusters, true
+}
+
+// ReasonLocationNotServed is the placement Ready reason for a Location where
+// Karmada found no eligible gateway cluster for the gateway request. It
+// clears on its own when one becomes eligible.
+const ReasonLocationNotServed = "LocationNotServed"
+
+// requestUnscheduled reports true only when the request's own ResourceBinding,
+// among the runtime namespace's bindings, belongs to the delivered request,
+// carries the current policy's placement, and Karmada's scheduler finished at
+// the binding's current generation with Scheduled=False, reason NoClusterFit,
+// and no cluster. A missing or stale binding, a SchedulerError or
+// Unschedulable result, and a failed read (no bindings) all mean "not known",
+// never "no eligible cluster".
+func (d *KubernetesDriver) requestUnscheduled(endpoint *connect.ConnectEndpoint, bindings []bindingapi.ResourceBinding) bool {
+	request, policy := demandChildren(endpoint, d.RuntimeNamespace)
+	receipt := deliveryReceipt(endpoint, request)
+	if receipt == nil || receipt.State != "Created" || receipt.UID == "" {
+		return false
+	}
+	var found *bindingapi.ResourceBinding
+	for index := range bindings {
+		ref := bindings[index].Spec.Resource
+		if ref.APIVersion != request.GetAPIVersion() || ref.Kind != request.GetKind() || ref.Namespace != request.GetNamespace() || ref.Name != request.GetName() {
+			continue
+		}
+		if found != nil {
+			return false
+		}
+		found = &bindings[index]
+	}
+	if found == nil || found.Spec.Resource.UID != types.UID(receipt.UID) || found.DeletionTimestamp != nil || found.Generation <= 0 || found.Status.SchedulerObservedGeneration != found.Generation || len(found.Spec.Clusters) != 0 {
+		return false
+	}
+	var scheduled *metav1.Condition
+	for index := range found.Status.Conditions {
+		if found.Status.Conditions[index].Type != bindingapi.Scheduled {
+			continue
+		}
+		if scheduled != nil {
+			return false
+		}
+		scheduled = &found.Status.Conditions[index]
+	}
+	if scheduled == nil || scheduled.Status != metav1.ConditionFalse || scheduled.Reason != bindingapi.BindingReasonNoClusterFit {
+		return false
+	}
+	var authorized policyapi.PropagationSpec
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(policy.Object["spec"].(map[string]any), &authorized); err != nil || !reflect.DeepEqual(found.Spec.Placement, &authorized.Placement) {
+		return false
+	}
+	return true
 }
 
 // secretPlacement compares the Secret's binding with the request's. Matched
