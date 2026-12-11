@@ -25,6 +25,37 @@ Earlier releases shipped a Rust daemon that did; the plugin upgrades an
 installed Rust daemon to the Go daemon, as the
 [daemon guide](connect-daemon/README.md#upgrade-from-the-rust-daemon) describes.
 
+## Published releases
+
+This README describes the Go daemon on `main`. No published release ships it
+yet. Every published preview through `v1.0.0-preview.34` ships the Rust
+daemon, whose commands and behavior differ: for example, it shares and dials
+services. To follow this quickstart today, build from source with
+`task install`, then run
+`datumctl connect install --executable "$HOME/.datumctl/plugins/datum-connectd"`
+before `up`. A published release's notes and its `INSTALL.txt` describe that
+release.
+
+The daemon's `--version` line, which `datumctl connect version` repeats, is
+the same for both daemons. Check the build instead:
+
+```sh
+go version -m "$(command -v datum-connectd)"
+```
+
+The Go daemon reports `path go.datum.net/connect-daemon/cmd/connectd`; the Rust
+daemon reports `not a Go executable`.
+
+Before pointing this quickstart at a release, check that each macOS and Linux
+archive holds the Go plugin, daemon and helper built for its tag:
+
+```sh
+bash scripts/verify-release-archive.sh datumctl-connect_Linux_x86_64.tar.gz v1.0.0-preview.N
+```
+
+The release workflow runs the same check on every macOS and Linux archive
+before anyone publishes the draft.
+
 ## Quickstart
 
 Install and trust the Connect plugin and sign in with `datumctl`. Then run:

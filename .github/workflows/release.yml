@@ -50,3 +50,12 @@ jobs:
           workdir: connect-plugin
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # The daemon's --version line is the same for the Go daemon and the
+      # earlier Rust daemon. Read build information instead, so a draft whose
+      # archives lack the Go daemon or helper fails before anyone publishes it.
+      - name: Check every macOS and Linux archive holds the Go binaries
+        working-directory: .
+        run: |
+          for archive in connect-plugin/dist/datumctl-connect_{Darwin,Linux}_*.tar.gz; do
+            bash scripts/verify-release-archive.sh "$archive" "$GITHUB_REF_NAME"
+          done
