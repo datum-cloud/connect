@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // newLaunchdFixture is the macOS root side in a directory of its own, with
@@ -31,11 +32,12 @@ func newLaunchdFixture(t *testing.T, contents string) (*launchdGoHelper, *fakeLa
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256([]byte(contents))
-	f := &fakeLaunchctl{loaded: map[string]bool{}}
+	f := &fakeLaunchctl{t: t, loaded: map[string]bool{}}
 	s := newGoHelperService(1000)
 	s.run = f.run
 	s.plistPath = filepath.Join(jobs, goHelperLabel(1000)+".plist")
 	s.validate = func(string) error { return nil }
+	s.sleep = func(context.Context, time.Duration) error { return nil }
 	s.Executable = filepath.Join(root, "tools", "datum-connect", "connect-network-helper")
 	out := &bytes.Buffer{}
 	g := &launchdGoHelper{
@@ -184,6 +186,24 @@ func TestLaunchdGoHelperUpgradeNeedsConsentAndRollsBack(t *testing.T) {
 	}
 	if _, err := os.Stat(g.Executable + ".previous"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the previous build stayed: %v", err)
+	}
+}
+
+func TestLaunchdGoHelperRollbackNamesRecoveryCommand(t *testing.T) {
+	g, f, _ := newLaunchdFixture(t, "helper build one")
+	if err := g.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	next, _, _ := newLaunchdFixture(t, "helper build two")
+	g.Source, g.Digest = next.Source, next.Digest
+	g.Upgrade = true
+	f.bootstrapIO = true
+	err := g.run(context.Background())
+	if err == nil {
+		t.Fatal("a failed reload reported success")
+	}
+	if want := "sudo launchctl bootstrap system " + g.Service.plistPath; strings.Count(err.Error(), want) < 2 {
+		t.Errorf("error %q should name %q for the upgrade and the rollback", err, want)
 	}
 }
 
