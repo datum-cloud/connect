@@ -170,7 +170,7 @@ func (s *Service) WaitReachabilityChecks() {
 func servingSince(endpoint *connect.ConnectEndpoint, now time.Time) time.Time {
 	condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready")
 	verified := endpoint.Status.VerifiedAt
-	if condition == nil || condition.Status != metav1.ConditionTrue || (condition.Reason != "Serving" && condition.Reason != demandCarriedReason) || condition.ObservedGeneration != endpoint.Generation || verified == nil || verified.After(now) {
+	if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != "Serving" || condition.ObservedGeneration != endpoint.Generation || verified == nil || verified.After(now) {
 		return time.Time{}
 	}
 	return verified.Time
