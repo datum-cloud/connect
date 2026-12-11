@@ -1,7 +1,4 @@
-# Only an identity granted updatepolicylabels on the object may add, change
-# or remove its policy.connect.datum.net/* labels. Connection policy selectors
-# and the daemon's default gateway read these labels, so an ordinary update
-# permission must not reach them.
+# Policy selectors and the default gateway trust these labels, so update alone must not write them.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

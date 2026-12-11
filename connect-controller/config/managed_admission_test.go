@@ -329,6 +329,7 @@ func testPolicyLabelAdmission(t *testing.T, admin client.Client, actor func(user
 				{"editor adds a policy label", editor, `{"` + policyLabel + `":"true"}`, true},
 				{"editor changes another label", editor, `{"team":"edge"}`, false},
 				{"administrator adds a policy label", administrator, `{"` + policyLabel + `":"true"}`, false},
+				{"editor resends an unchanged policy label", editor, `{"` + policyLabel + `":"true","team":"edge"}`, false},
 				{"editor changes a policy label", editor, `{"` + policyLabel + `":"false"}`, true},
 				{"editor removes a policy label", editor, `{"` + policyLabel + `":null}`, true},
 				{"editor changes another label beside a policy label", editor, `{"team":"core"}`, false},
