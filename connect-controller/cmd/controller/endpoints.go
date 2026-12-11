@@ -126,6 +126,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		service.PresenceNetworks = controller.GatewayPresenceNetworks
 		service.PrivateDNS = options.PrivateDNS
 		service.CheckReachability = demandReachabilityCheck(options.DemandReachability)
+		service.ReachabilityDisabled = !options.DemandReachability
 		service.AuthorizedKeys = func(ctx context.Context, customer client.Client, endpoint *connect.ConnectEndpoint) (endpoints.DesiredKeys, error) {
 			return controller.DemandAuthorizedKeys(ctx, customer, service, endpoint)
 		}

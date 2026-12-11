@@ -114,6 +114,9 @@ func (probes *demandProbes) get(uid types.UID) demandProbe {
 // its current revision, certificate and addresses, starting a check when one
 // is due. It never waits for a check.
 func (s *Service) demandReachable(ctx context.Context, endpoint *connect.ConnectEndpoint, now time.Time) error {
+	if s.ReachabilityDisabled {
+		return nil
+	}
 	if s.CheckReachability == nil {
 		return fmt.Errorf("no external reachability check is configured")
 	}
@@ -170,7 +173,7 @@ func (s *Service) WaitReachabilityChecks() {
 func servingSince(endpoint *connect.ConnectEndpoint, now time.Time) time.Time {
 	condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready")
 	verified := endpoint.Status.VerifiedAt
-	if condition == nil || condition.Status != metav1.ConditionTrue || (condition.Reason != "Serving" && condition.Reason != demandCarriedReason) || condition.ObservedGeneration != endpoint.Generation || verified == nil || verified.After(now) {
+	if condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != "Serving" || condition.ObservedGeneration != endpoint.Generation || verified == nil || verified.After(now) {
 		return time.Time{}
 	}
 	return verified.Time

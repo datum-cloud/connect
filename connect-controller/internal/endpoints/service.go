@@ -134,6 +134,11 @@ type Service struct {
 	// RunReachabilityCheck runs one reachability check; nil starts it on its
 	// own goroutine. Tests run checks inline to make results deterministic.
 	RunReachabilityCheck func(check func())
+
+	// ReachabilityDisabled skips the external reachability gate, so provider
+	// acknowledgments alone establish Serving and a programmed endpoint stays
+	// Ready across a controller restart.
+	ReachabilityDisabled bool
 }
 
 // DesiredKeys is the set of keys a demand endpoint should carry. An error
