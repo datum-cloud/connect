@@ -279,10 +279,14 @@ create credentials, change RBAC or add flags; the deployment supplies those sepa
 --endpoint-zone=<existing-DNSZone-name>
 --karmada-kubeconfig=<delivery-kubeconfig>
 --certificate-kubeconfig=/etc/connect/certificates/kubeconfig.yaml
---certificate-namespace=<central-certificate-secret-namespace>
+--certificate-namespace=<service-project-certificate-namespace>
 --endpoint-runtime-namespace=masque-system
 --endpoint-config=<operator-config.json>
 ```
+
+`--certificate-namespace` must hold only the service Project's certificates,
+never the certificate service's shared namespace; see the gateway-demand
+component README.
 
 `--endpoint-provisioning=false` stops new reservation creation/reactivation,
 not renewal or cleanup. Configuration shape (all values operator supplied):
