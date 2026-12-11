@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -71,6 +72,11 @@ type snapshot struct {
 	cause error
 	// warnings came with the last applied network.
 	warnings []string
+	// dns is the private DNS the helper's approval sets up for the
+	// session, which may differ from the plan's, or nil. dnsKnown is false
+	// when the daemon could not ask the helper.
+	dns      *binding.DNS
+	dnsKnown bool
 	// site is the session's site routing, or nil.
 	site *siteRouting
 	// pending is the plan the control plane moved the binding to while the
@@ -214,12 +220,12 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 
 		changed, attached, err := a.session(ctx, *plan, events)
 		a.update(func(s *snapshot) {
-			s.network, s.transport, s.warnings, s.site = connect.Network{}, "", nil, nil
 			// A move that still waits stays in the status, so a join
 			// still walks the administrator through its approval.
 			if a.carried == nil {
 				s.pending = nil
 			}
+			s.network, s.transport, s.warnings, s.site, s.dns, s.dnsKnown = connect.Network{}, "", nil, nil, nil, false
 		})
 		switch {
 		case changed != nil:
@@ -418,8 +424,9 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 	}
 	defer a.d.release(plan.Authority, a.id())
 
+	want := openRequest(a.iface, plan, a.d.forwardNetworks, a.d.siteNetworks)
 	openCtx, cancelOpen := context.WithTimeout(ctx, a.d.helperTimeout)
-	sess, err := a.d.helper.Open(openCtx, a.iface, openRequest(a.iface, plan, a.d.forwardNetworks, a.d.siteNetworks))
+	sess, err := a.d.helper.Open(openCtx, a.iface, want)
 	cancelOpen()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -434,6 +441,9 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 			a.log.Debug("close the helper session", "err", cerr)
 		}
 	}()
+
+	dns, dnsKnown := a.grantedDNS(ctx, want)
+	a.update(func(s *snapshot) { s.dns, s.dnsKnown = dns, dnsKnown })
 
 	// The site router sits between the interface and the tunnel. Losing it
 	// costs site routing only: the attachment runs on the interface alone
@@ -523,6 +533,24 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 	// attachment.
 	var pending *binding.Event
 	var recheck <-chan time.Time
+	startRecheck := func() {
+		if recheck == nil {
+			ticker := time.NewTicker(a.d.backoff.Max)
+			stopTicker, recheck = ticker.Stop, ticker.C
+		}
+	}
+	// dnsWait is a plan whose private DNS the helper's approval does not
+	// set up yet. The session keeps its plan's other fields and its DNS,
+	// and reopens once an approval sets up the new DNS. No binding event
+	// announces that approval, so it is looked for like a pending move.
+	var dnsWait *binding.Event
+	dnsReady := func() bool {
+		if dnsWait == nil {
+			return false
+		}
+		granted, ok := a.grantedDNS(ctx, openRequest(a.iface, dnsWait.Plan, a.d.forwardNetworks, a.d.siteNetworks))
+		return ok && !samePlanDNS(granted, dns)
+	}
 	wait := func(ev binding.Event) {
 		if pending == nil {
 			a.log.Warn("the binding moved, and the helper holds no approval for the new network; staying attached until an administrator approves it",
@@ -531,10 +559,7 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 		pending = &ev
 		next := ev.Plan
 		a.update(func(s *snapshot) { s.pending = &next })
-		if recheck == nil {
-			ticker := time.NewTicker(a.d.backoff.Max)
-			stopTicker, recheck = ticker.Stop, ticker.C
-		}
+		startRecheck()
 	}
 	// moveTo reports whether a plan change ends the session now. A
 	// location move the helper is known to hold no approval for waits.
@@ -587,10 +612,18 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 				halt()
 				return pending, wasUp(), nil
 			}
+			if dnsReady() {
+				halt()
+				return dnsWait, wasUp(), nil
+			}
 		case <-recheck:
 			if ready() {
 				halt()
 				return pending, wasUp(), nil
+			}
+			if dnsReady() {
+				halt()
+				return dnsWait, wasUp(), nil
 			}
 		case err := <-result:
 			switch {
@@ -607,14 +640,20 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 			}
 			return nil, wasUp(), &stageError{stageHelper, errHelperLost}
 		case ev := <-events:
-			if !ev.Withdrawn() && ev.Plan.SameAttachment(plan) {
-				// Only DNS, site or informational fields changed, or the
-				// binding came back from a move that was still waiting. The
-				// session, its address and its routes stay as they are.
+			if !ev.Withdrawn() && ev.Plan.SameAttachment(plan) && a.sameSessionDNS(ctx, plan, ev.Plan, dns, dnsKnown) {
+				// Only site or informational fields changed, or a DNS
+				// change the helper's approval would not set up anyway, or
+				// the binding came back from a move that was still waiting.
+				// The session, its address and its routes stay as they are.
 				clearPending()
 				next := ev.Plan
 				plan = next
 				a.update(func(s *snapshot) { s.plan = &next })
+				dnsWait = nil
+				if dnsKnown && !samePlanDNS(next.DNS, dns) {
+					dnsWait = &ev
+					startRecheck()
+				}
 				continue
 			}
 			// A withdrawal ends the session at once. A move the helper has
@@ -622,6 +661,8 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 			// unattended device stays connected until an administrator
 			// approves the new network.
 			if !ev.Withdrawn() && !moveTo(ev) {
+				// The waiting move opens under the newest DNS too.
+				dnsWait = nil
 				continue
 			}
 			halt()
@@ -631,6 +672,71 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 			return nil, wasUp(), nil
 		}
 	}
+}
+
+// sameSessionDNS reports whether a plan change leaves the session's
+// private DNS as it is. The helper sets up DNS from the approval a session
+// opened under, so a new resolver or suffix needs a new session, unless
+// the approval the new plan would open under sets up the DNS the session
+// has now: then a new session would change nothing but cut the traffic.
+func (a *attachment) sameSessionDNS(ctx context.Context, plan, next binding.Plan, active *binding.DNS, known bool) bool {
+	if samePlanDNS(plan.DNS, next.DNS) {
+		return true
+	}
+	if !known {
+		return false
+	}
+	granted, ok := a.grantedDNS(ctx, openRequest(a.iface, next, a.d.forwardNetworks, a.d.siteNetworks))
+	return ok && samePlanDNS(granted, active)
+}
+
+// samePlanDNS reports whether two plans ask for the same private DNS. DNS
+// without domains is no DNS.
+func samePlanDNS(a, b *binding.DNS) bool {
+	if a != nil && len(a.Domains) == 0 {
+		a = nil
+	}
+	if b != nil && len(b.Domains) == 0 {
+		b = nil
+	}
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Resolver == b.Resolver && slices.Equal(a.Domains, b.Domains)
+}
+
+// grantedDNS returns the private DNS the helper sets up for a session
+// opened for want: that of the approval it grants, deciding as the helper
+// does (helper.Config.Grant). The administrator's policy leaves out DNS it
+// does not cover, and an exact approval keeps the DNS it was approved
+// with, which can be an earlier plan's. ok is false when the helper could
+// not be asked.
+func (a *attachment) grantedDNS(ctx context.Context, want *helper.Approval) (dns *binding.DNS, ok bool) {
+	inspectCtx, cancel := context.WithTimeout(ctx, a.d.helperTimeout)
+	defer cancel()
+	status, err := a.d.helper.Inspect(inspectCtx)
+	if err != nil {
+		a.log.Warn("the helper cannot be asked which private DNS it sets up", "err", err)
+		return nil, false
+	}
+	cfg := helper.Config{Version: helper.ConfigVersion, AllowedUID: status.AllowedUID, Networks: status.Networks, Policy: status.Policy}
+	granted, _, _, err := cfg.Grant(a.iface, want)
+	if err != nil {
+		a.log.Warn("the helper's approvals no longer grant the session", "err", err)
+		return nil, false
+	}
+	if granted.DNS == nil {
+		return nil, true
+	}
+	return &binding.DNS{Resolver: granted.DNS.Resolver, Domains: slices.Clone(granted.DNS.Domains)}, true
+}
+
+// resolverOf shows private DNS as the API's resolver, or nil.
+func resolverOf(dns *binding.DNS) *localapi.Resolver {
+	if dns == nil || len(dns.Domains) == 0 {
+		return nil
+	}
+	return &localapi.Resolver{Host: netip.PrefixFrom(dns.Resolver, 128).String(), Suffix: dns.Domains[0]}
 }
 
 // sessionHost is the helper session as the tunnel's host. It carries the
@@ -704,12 +810,7 @@ func (a *attachment) status() localapi.Network {
 			stats := s.stats()
 			n.PacketsSent, n.PacketsReceived = stats.PacketsOut, stats.PacketsIn
 		}
-		if s.plan != nil && s.plan.DNS != nil && len(s.plan.DNS.Domains) > 0 {
-			n.Resolver = &localapi.Resolver{
-				Host:   netip.PrefixFrom(s.plan.DNS.Resolver, 128).String(),
-				Suffix: s.plan.DNS.Domains[0],
-			}
-		}
+		a.dnsStatus(&n, s)
 	case phaseWithdrawn:
 		// Nothing of the network is on the host while it is withdrawn.
 		n.State, n.Running = localapi.StateInactive, false
@@ -725,4 +826,59 @@ func (a *attachment) status() localapi.Network {
 		n.Warnings = append(slices.Clone(n.Warnings), pendingWarning(*s.plan, *s.pending))
 	}
 	return n
+}
+
+// dnsStatus fills an attached network's private DNS: the DNS the helper's
+// approval sets up and, when the host does not have the binding's DNS, the
+// binding's and a warning that says why. The helper's own warning, when it
+// gave one, already says why.
+func (a *attachment) dnsStatus(n *localapi.Network, s snapshot) {
+	var want *binding.DNS
+	if s.plan != nil {
+		want = s.plan.DNS
+	}
+	if !s.dnsKnown {
+		// Without the helper's answer the binding's DNS is the best guess.
+		n.Resolver = resolverOf(want)
+		if want != nil && len(want.Domains) > 0 {
+			n.RequestedResolver = resolverOf(want)
+			n.Warnings = append(slices.Clone(n.Warnings), fmt.Sprintf(
+				"the network helper could not be asked whether it set up private DNS for %s", strings.Join(want.Domains, ", ")))
+		}
+		return
+	}
+	n.Resolver = resolverOf(s.dns)
+	if samePlanDNS(s.dns, want) {
+		if len(s.warnings) > 0 {
+			n.RequestedResolver = resolverOf(want)
+		}
+		return
+	}
+	n.RequestedResolver = resolverOf(want)
+	if len(s.warnings) > 0 {
+		return
+	}
+	var warning string
+	switch {
+	case want == nil || len(want.Domains) == 0:
+		warning = fmt.Sprintf("the binding asks for no private DNS, but the helper's approval sets up %s through [%s]:53; an administrator can remove it from the approval",
+			strings.Join(s.dns.Domains, ", "), s.dns.Resolver)
+	case !a.dnsRequestable(*s.plan):
+		warning = fmt.Sprintf("private DNS for %s is not set up: the network helper would refuse the binding's resolver %s, for example because the network does not route it",
+			strings.Join(want.Domains, ", "), want.Resolver)
+	case s.dns == nil:
+		warning = fmt.Sprintf("private DNS for %s is not set up: the helper's approval does not include it; an administrator has to approve it",
+			strings.Join(want.Domains, ", "))
+	default:
+		warning = fmt.Sprintf("private DNS for %s is not set up: the helper's approval sets up %s through [%s]:53 instead; an administrator has to approve the new private DNS",
+			strings.Join(want.Domains, ", "), strings.Join(s.dns.Domains, ", "), s.dns.Resolver)
+	}
+	n.Warnings = []string{warning}
+}
+
+// dnsRequestable reports whether the daemon asks the helper for the plan's
+// private DNS: approvalFor leaves out DNS the helper would refuse.
+func (a *attachment) dnsRequestable(plan binding.Plan) bool {
+	want, err := approvalFor(a.iface, plan, a.d.forwardNetworks, a.d.siteNetworks)
+	return err == nil && want.DNS != nil
 }

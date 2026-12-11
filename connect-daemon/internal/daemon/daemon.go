@@ -1249,6 +1249,9 @@ func (d *Daemon) helperReady(ctx context.Context, a *attachment, interactive boo
 		// the new network: the setup is for that one.
 		s.plan = s.pending
 	} else if !s.phase.blocked() {
+		// An attached session may wait for an approval of private DNS, which
+		// no binding event announces.
+		a.wake()
 		return false, nil
 	}
 	status, err := d.helper.Inspect(ctx)

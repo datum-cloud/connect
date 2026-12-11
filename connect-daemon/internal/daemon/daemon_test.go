@@ -321,7 +321,8 @@ func TestPlanChangeRestartsOnlyThatNetwork(t *testing.T) {
 	e.join("net-a")
 	e.join("net-b")
 
-	// A change that leaves the session alone, such as DNS, restarts nothing.
+	// A change that leaves the session alone, such as the placement,
+	// restarts nothing.
 	withDNS := planA
 	withDNS.Placement = "placement-2"
 	e.resolver.set(withDNS)
@@ -355,6 +356,196 @@ func TestPlanChangeRestartsOnlyThatNetwork(t *testing.T) {
 	calls := e.helper.calls()
 	if clear, reopen := slices.Index(calls, "close "+a), lastIndex(calls, "open "+a); clear < 0 || reopen < clear {
 		t.Errorf("helper calls %q", calls)
+	}
+}
+
+// TestDNSSuffixChangeReopensTheSession: the helper sets up private DNS from
+// the approval a session opened under, so a plan that changes only the DNS
+// suffix closes the session, which withdraws the old DNS, and opens one
+// under the new approval. Status reports the DNS the approval sets up, and
+// the binding's own when the host does not have it.
+func TestDNSSuffixChangeReopensTheSession(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	resolver := netip.MustParseAddr("fd20:db8:1::53")
+	plan := testPlan("net-a", 1)
+	plan.DNS = &binding.DNS{Resolver: resolver, Domains: []string{"old.internal"}}
+	a := e.network(plan)
+	b := e.network(testPlan("net-b", 2))
+	e.join("net-a")
+	e.join("net-b")
+	first := e.status("net-a")
+	if first.Resolver == nil || first.Resolver.Suffix != "old.internal" || first.RequestedResolver != nil {
+		t.Fatalf("first status %+v", first)
+	}
+	withSuffix := func(suffix string) binding.Plan {
+		next := plan
+		next.DNS = &binding.DNS{Resolver: resolver, Domains: []string{suffix}}
+		return next
+	}
+	sessionDNS := func() []string {
+		if s := e.helper.session(a); s != nil && s.approval.DNS != nil {
+			return s.approval.DNS.Domains
+		}
+		return nil
+	}
+
+	// Approved: the old session is cleared and closed, and a new one opens
+	// with the new suffix.
+	approved := withSuffix("new.internal")
+	approval, _ := approvalFor(a, approved, nil, nil)
+	e.helper.approve(approval)
+	e.resolver.set(approved)
+	eventually(t, "net-a to reopen with the new suffix", func() bool {
+		got := e.status("net-a")
+		return e.helper.opened(a) == 2 && got.State == localapi.StateConnected &&
+			got.Resolver != nil && got.Resolver.Suffix == "new.internal"
+	})
+	if got := sessionDNS(); !slices.Equal(got, []string{"new.internal"}) {
+		t.Errorf("the new session sets up DNS for %v", got)
+	}
+	calls := e.helper.calls()
+	if clear, closed, reopen := slices.Index(calls, "clear "+a), slices.Index(calls, "close "+a), lastIndex(calls, "open "+a); clear < 0 || closed < clear || reopen < closed {
+		t.Errorf("helper calls %q", calls)
+	}
+	if got := e.status("net-a"); got.RequestedResolver != nil || got.Warnings != nil {
+		t.Errorf("approved status %+v", got)
+	}
+	if e.helper.opened(b) != 1 || e.tunnels.started(b) != 1 {
+		t.Error("a DNS change of net-a disturbed net-b")
+	}
+
+	// Not approved: the exact approval still covers the network, with the
+	// suffix it was approved with, so a new session would change nothing
+	// and the session stays. Status tells the two suffixes apart.
+	e.resolver.set(withSuffix("third.internal"))
+	eventually(t, "the unapproved suffix to show as requested", func() bool {
+		got := e.status("net-a")
+		return got.RequestedResolver != nil && got.RequestedResolver.Suffix == "third.internal"
+	})
+	got := e.status("net-a")
+	if got.State != localapi.StateConnected || got.Resolver == nil || got.Resolver.Suffix != "new.internal" ||
+		*got.RequestedResolver != (localapi.Resolver{Host: "fd20:db8:1::53/128", Suffix: "third.internal"}) ||
+		len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0], "third.internal") || !strings.Contains(got.Warnings[0], "new.internal") {
+		t.Errorf("unapproved status %+v", got)
+	}
+	if e.helper.opened(a) != 2 || !slices.Equal(sessionDNS(), []string{"new.internal"}) {
+		t.Errorf("an unapproved suffix reopened the session: %d opens, DNS %v", e.helper.opened(a), sessionDNS())
+	}
+
+	// Approved, but the helper cannot set it up: the approval sets up the
+	// requested DNS and the helper's warning says the host lacks it.
+	e.helper.mu.Lock()
+	e.helper.warning = "private DNS is not set up: resolvectl failed"
+	e.helper.mu.Unlock()
+	failing := withSuffix("fourth.internal")
+	approval, _ = approvalFor(a, failing, nil, nil)
+	e.helper.approve(approval)
+	e.resolver.set(failing)
+	eventually(t, "net-a to reopen with the approved suffix and the warning", func() bool {
+		got := e.status("net-a")
+		return e.helper.opened(a) == 3 && got.State == localapi.StateConnected && len(got.Warnings) == 1 &&
+			got.Resolver != nil && got.Resolver.Suffix == "fourth.internal"
+	})
+	failed := e.status("net-a")
+	if failed.RequestedResolver == nil || failed.RequestedResolver.Suffix != "fourth.internal" ||
+		!strings.Contains(failed.Warnings[0], "resolvectl failed") {
+		t.Errorf("failed apply status %+v", failed)
+	}
+}
+
+// TestDNSSuffixApprovedAfterTheChange: a suffix the helper holds no approval
+// for leaves the session as it is, and an approval that comes later, with no
+// binding event, reopens the session with the new suffix and clears the
+// warning.
+func TestDNSSuffixApprovedAfterTheChange(t *testing.T) {
+	t.Run("recheck", func(t *testing.T) { testDNSSuffixApprovedAfterTheChange(t, false) })
+	// With an hour between rechecks, only the join can pick up the approval.
+	t.Run("join", func(t *testing.T) { testDNSSuffixApprovedAfterTheChange(t, true) })
+}
+
+func testDNSSuffixApprovedAfterTheChange(t *testing.T, slow bool) {
+	e := newEnv(t)
+	if slow {
+		e.d.Close()
+		e.backoff = Backoff{Initial: time.Hour, Max: time.Hour}
+		e.start()
+	}
+	e.up()
+	resolver := netip.MustParseAddr("fd20:db8:1::53")
+	plan := testPlan("net-a", 1)
+	plan.DNS = &binding.DNS{Resolver: resolver, Domains: []string{"old.internal"}}
+	a := e.network(plan)
+	e.join("net-a")
+	next := plan
+	next.DNS = &binding.DNS{Resolver: resolver, Domains: []string{"new.internal"}}
+	e.resolver.set(next)
+	eventually(t, "the unapproved suffix to show as requested", func() bool {
+		got := e.status("net-a")
+		return got.RequestedResolver != nil && got.RequestedResolver.Suffix == "new.internal" && len(got.Warnings) == 1
+	})
+	if got := e.status("net-a"); got.Resolver == nil || got.Resolver.Suffix != "old.internal" || e.helper.opened(a) != 1 {
+		t.Fatalf("unapproved status %+v, %d opens", got, e.helper.opened(a))
+	}
+
+	approval, _ := approvalFor(a, next, nil, nil)
+	e.helper.approve(approval)
+	e.join("net-a")
+	eventually(t, "net-a to reopen with the approved suffix", func() bool {
+		got := e.status("net-a")
+		return e.helper.opened(a) == 2 && got.State == localapi.StateConnected &&
+			got.Resolver != nil && got.Resolver.Suffix == "new.internal"
+	})
+	if got := e.status("net-a"); got.RequestedResolver != nil || got.Warnings != nil {
+		t.Errorf("approved status %+v", got)
+	}
+}
+
+// TestDNSStatus covers the private DNS an attached network reports when the
+// helper's approval differs from the binding in ways a session change does
+// not reach.
+func TestDNSStatus(t *testing.T) {
+	resolver := netip.MustParseAddr("fd20:db8:1::53")
+	dns := func(suffix string) *binding.DNS { return &binding.DNS{Resolver: resolver, Domains: []string{suffix}} }
+	withDNS := func(d *binding.DNS) *binding.Plan {
+		plan := testPlan("net-a", 1)
+		plan.DNS = d
+		return &plan
+	}
+	unrouted := withDNS(&binding.DNS{Resolver: netip.MustParseAddr("fd99::53"), Domains: []string{"vpc.internal"}})
+	tests := []struct {
+		name      string
+		s         snapshot
+		active    string
+		requested string
+		warning   string
+	}{
+		{"applied", snapshot{plan: withDNS(dns("vpc.internal")), dns: dns("vpc.internal"), dnsKnown: true}, "vpc.internal", "", ""},
+		{"no DNS anywhere", snapshot{plan: withDNS(nil), dnsKnown: true}, "", "", ""},
+		{"empty domains are no DNS", snapshot{plan: withDNS(&binding.DNS{Resolver: resolver}), dnsKnown: true}, "", "", ""},
+		{"helper not asked", snapshot{plan: withDNS(dns("vpc.internal"))}, "vpc.internal", "vpc.internal", "could not be asked"},
+		{"binding dropped DNS", snapshot{plan: withDNS(nil), dns: dns("old.internal"), dnsKnown: true}, "old.internal", "", "asks for no private DNS"},
+		{"resolver the helper would refuse", snapshot{plan: unrouted, dnsKnown: true}, "", "vpc.internal", "would refuse"},
+		{"not approved", snapshot{plan: withDNS(dns("vpc.internal")), dnsKnown: true}, "", "vpc.internal", "does not include it"},
+	}
+	a := &attachment{d: &Daemon{}, iface: InterfaceName(testProject, "net-a")}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var n localapi.Network
+			a.dnsStatus(&n, tt.s)
+			suffix := func(r *localapi.Resolver) string {
+				if r == nil {
+					return ""
+				}
+				return r.Suffix
+			}
+			if suffix(n.Resolver) != tt.active || suffix(n.RequestedResolver) != tt.requested {
+				t.Errorf("resolver %q, requested %q; want %q, %q", suffix(n.Resolver), suffix(n.RequestedResolver), tt.active, tt.requested)
+			}
+			if tt.warning == "" && n.Warnings != nil || tt.warning != "" && (len(n.Warnings) != 1 || !strings.Contains(n.Warnings[0], tt.warning)) {
+				t.Errorf("warnings %q, want one with %q", n.Warnings, tt.warning)
+			}
+		})
 	}
 }
 

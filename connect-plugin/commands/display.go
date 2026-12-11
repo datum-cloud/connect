@@ -11,31 +11,51 @@ import (
 
 const noAttachmentDNS = "Private DNS: no resolver configuration reported for this attachment."
 
-func (network networkDisplay) dnsSummary() string {
+// dnsSummary is the attachment's private DNS, one line each: what the
+// attachment authorizes and, when the device does not have it, the DNS the
+// binding asks for and why.
+func (network networkDisplay) dnsSummary() []string {
+	summary := []string{noAttachmentDNS}
 	if lease := network.AttachmentResolver; lease != nil && lease.Host != "" && lease.Suffix != "" {
-		return fmt.Sprintf("Private DNS: attachment authorizes %s for %s; guest resolver setup is separate.", lease.Host, lease.Suffix)
+		summary[0] = fmt.Sprintf("Private DNS: attachment authorizes %s for %s; guest resolver setup is separate.", lease.Host, lease.Suffix)
 	}
-	return noAttachmentDNS
+	if want := network.RequestedResolver; want != nil && want.Host != "" && want.Suffix != "" {
+		if lease := network.AttachmentResolver; lease != nil && *lease == *want {
+			summary[0] = fmt.Sprintf("Private DNS: attachment authorizes %s for %s, but it is not set up on this device.", want.Host, want.Suffix)
+		} else {
+			summary = append(summary, fmt.Sprintf("Private DNS requested by the binding, not set up on this device: %s for %s.", want.Host, want.Suffix))
+		}
+		for _, warning := range network.Warnings {
+			summary = append(summary, "Warning: "+warning)
+		}
+	}
+	return summary
+}
+
+type resolverDisplay struct {
+	Host   string `json:"host"`
+	Suffix string `json:"suffix"`
 }
 
 type networkDisplay struct {
-	AttachmentResolver *struct {
-		Host   string `json:"host"`
-		Suffix string `json:"suffix"`
-	} `json:"attachment_resolver"`
-	Network         string   `json:"network"`
-	Gateway         string   `json:"gateway_resource"`
-	GatewayLocation string   `json:"gateway_location"`
-	Connected       *bool    `json:"connected"`
-	State           string   `json:"state"`
-	Address         string   `json:"assigned_address"`
-	Interface       string   `json:"interface_name"`
-	Routes          []string `json:"routes"`
-	Running         bool     `json:"running"`
-	Persistent      bool     `json:"persistent"`
-	DesiredAttached bool     `json:"desired_attached"`
-	LastError       string   `json:"last_error"`
-	LastErrorStage  string   `json:"last_error_stage"`
+	AttachmentResolver *resolverDisplay `json:"attachment_resolver"`
+	// RequestedResolver is set while the device does not have the private
+	// DNS the binding asks for; Warnings then say why.
+	RequestedResolver *resolverDisplay `json:"requested_resolver"`
+	Warnings          []string         `json:"warnings"`
+	Network           string           `json:"network"`
+	Gateway           string           `json:"gateway_resource"`
+	GatewayLocation   string           `json:"gateway_location"`
+	Connected         *bool            `json:"connected"`
+	State             string           `json:"state"`
+	Address           string           `json:"assigned_address"`
+	Interface         string           `json:"interface_name"`
+	Routes            []string         `json:"routes"`
+	Running           bool             `json:"running"`
+	Persistent        bool             `json:"persistent"`
+	DesiredAttached   bool             `json:"desired_attached"`
+	LastError         string           `json:"last_error"`
+	LastErrorStage    string           `json:"last_error_stage"`
 }
 
 // connected reports whether the network is attached and its session to the
@@ -187,7 +207,9 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 				fmt.Fprintf(&out, "  Routes: %s\n", strings.Join(network.Routes, ", "))
 			}
 			if network.Running {
-				fmt.Fprintf(&out, "  %s\n", network.dnsSummary())
+				for _, line := range network.dnsSummary() {
+					fmt.Fprintf(&out, "  %s\n", line)
+				}
 			}
 			stage := "connect_ip"
 			if network.LastErrorStage != "" {
@@ -219,7 +241,9 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 		if network.Gateway != "" && network.GatewayLocation != "" {
 			fmt.Fprintf(&out, "VPC gateway: %s (%s).\n", network.Gateway, network.GatewayLocation)
 		}
-		fmt.Fprintln(&out, network.dnsSummary())
+		for _, line := range network.dnsSummary() {
+			fmt.Fprintln(&out, line)
+		}
 		if len(network.Routes) > 0 {
 			if len(network.Routes) == 1 {
 				fmt.Fprintf(&out, "Route: %s\n", network.Routes[0])
