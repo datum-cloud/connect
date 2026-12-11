@@ -319,7 +319,7 @@ func newWriter(t *testing.T, server *httptest.Server, edit func(*WriterConfig)) 
 		APIURL: server.URL, Project: testProject, Connector: writerConnector, PublicKey: writerKey,
 		Tokens:       &fakeTokens{tokens: []string{"token-1"}},
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
-		PollInterval: time.Millisecond, ConnectorTimeout: 50 * time.Millisecond, BindingTimeout: 50 * time.Millisecond,
+		PollInterval: time.Millisecond, ConnectorTimeout: 50 * time.Millisecond, ConnectorClassTimeout: 50 * time.Millisecond, BindingTimeout: 50 * time.Millisecond,
 	}
 	if edit != nil {
 		edit(&cfg)
@@ -442,20 +442,56 @@ func TestEnsureConnector(t *testing.T) {
 	})
 
 	t.Run("class problems", func(t *testing.T) {
-		for name, classes := range map[string][]object{
-			"none":     nil,
-			"two":      {readyClass("a", "masque-v1"), readyClass("b", "masque-v1")},
-			"no ready": {func() object { c := readyClass("a", "masque-v1"); delete(c, "status"); return c }()},
+		for name, tc := range map[string]struct {
+			classes []object
+			want    string
+		}{
+			"none":     {nil, "connector class is not ready yet; retry in a minute"},
+			"two":      {[]object{readyClass("a", "masque-v1"), readyClass("b", "masque-v1")}, "expected one Ready Connect ConnectorClass advertising masque-v1"},
+			"no ready": {[]object{func() object { c := readyClass("a", "masque-v1"); delete(c, "status"); return c }()}, "connector class is not ready yet; retry in a minute"},
 		} {
 			f, server := newFakeCluster(t)
-			for _, class := range classes {
+			for _, class := range tc.classes {
 				f.put(classesPath+"/"+class["metadata"].(object)["name"].(string), class)
 			}
 			_, err := newWriter(t, server, nil).EnsureConnector(ctx)
 			var unavailable *UnavailableError
-			if !errors.As(err, &unavailable) || !strings.Contains(err.Error(), "expected one Ready Connect ConnectorClass advertising masque-v1") || len(f.writes()) != 0 {
+			if !errors.As(err, &unavailable) || !strings.Contains(err.Error(), tc.want) || len(f.writes()) != 0 {
 				t.Errorf("%s: %v, writes %q", name, err, f.writes())
 			}
+		}
+	})
+
+	t.Run("two classes fail without waiting", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		f.put(classesPath+"/a", readyClass("a", "masque-v1"))
+		f.put(classesPath+"/b", readyClass("b", "masque-v1"))
+		start := time.Now()
+		_, err := newWriter(t, server, func(c *WriterConfig) {
+			c.PollInterval, c.ConnectorClassTimeout = time.Hour, time.Hour
+		}).EnsureConnector(ctx)
+		if err == nil || time.Since(start) > 5*time.Second {
+			t.Errorf("EnsureConnector with two classes: %v after %v", err, time.Since(start))
+		}
+	})
+
+	t.Run("waits for the class on a fresh project", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		f.controller = readyController
+		lists := 0
+		_, err := newWriter(t, server, func(c *WriterConfig) {
+			c.ConnectorClassTimeout = 10 * time.Second
+			c.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/connectorclasses") {
+					if lists++; lists == 3 {
+						f.put(classesPath+"/masque", readyClass("masque", "masque-v1"))
+					}
+				}
+				return http.DefaultTransport.RoundTrip(r)
+			})}
+		}).EnsureConnector(ctx)
+		if err != nil || lists < 3 {
+			t.Errorf("EnsureConnector: %v after %d class lists", err, lists)
 		}
 	})
 
@@ -1137,3 +1173,7 @@ func TestPreferredLocationMatchesController(t *testing.T) {
 		t.Errorf("the daemon reads status.%s, which ConnectNetworkBindingStatus does not have", got)
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
