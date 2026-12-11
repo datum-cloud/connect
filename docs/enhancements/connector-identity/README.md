@@ -81,9 +81,10 @@ The daemon's API calls today set the grants:
 | `ConnectGateway` | get, list, create | get and list, project wide. No create |
 | `ConnectNetworkBinding` | create, get, patch, delete | all four, narrowed by the admission policy below |
 
-The account cannot create a gateway. A device on its own account that joins a
-network with no gateway gets a clear refusal, and the project administrator,
-or gateway demand where it is on, provides the gateway.
+The account cannot create a gateway. When a device on its own account joins a
+network with no gateway, the daemon has to turn the refusal into a message
+saying that the project administrator, or gateway demand where it is on,
+provides the gateway.
 
 ### Controller
 
@@ -177,6 +178,7 @@ Each item becomes its own issue once this design is agreed:
 
 1. API fields, the CEL rule and the controller reconciler with its finalizer.
 2. The binding admission policy.
-3. Daemon enrollment, the read-back and the switch to the per-Connector key.
+3. Daemon enrollment, the read-back, the switch to the per-Connector key and
+   the message for a refused gateway create.
 4. Docs: identity and authorization, the headless preview and the daemon
    guide.
