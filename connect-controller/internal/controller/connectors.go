@@ -373,10 +373,10 @@ func reconcileConnector(ctx context.Context, c, classClient client.Client, obj *
 }
 
 // duplicateKeyRefusal says why obj may not hold its public key because another
-// Connector in the project holds it, or returns "" when obj may hold it. The oldest Connector
-// with a key keeps it; every later one is refused. A Connector refused for its
-// key stays refused until its spec changes, so deleting the original does not
-// hand its key to a copy.
+// Connector in the project holds it, or returns "" when obj may hold it. The
+// oldest Connector with a key keeps it and every later one is refused. A
+// refused Connector stays refused until its spec changes, so deleting the
+// original does not hand its key to a copy, and it never blocks another.
 func duplicateKeyRefusal(ctx context.Context, c client.Client, obj *connectv1alpha1.Connector) (string, error) {
 	if previous := meta.FindStatusCondition(obj.Status.Conditions, "Accepted"); previous != nil && previous.Reason == "DuplicatePublicKey" && previous.ObservedGeneration == obj.Generation {
 		return previous.Message, nil
@@ -396,6 +396,11 @@ func duplicateKeyRefusal(ctx context.Context, c client.Client, obj *connectv1alp
 	for index := range connectors.Items {
 		other := &connectors.Items[index]
 		if client.ObjectKeyFromObject(other) == self || normalizedPublicKey(other) != key {
+			continue
+		}
+		// A refused copy holds nothing, so it cannot lock out the device
+		// that owns the key when that device registers again.
+		if refused := meta.FindStatusCondition(other.Status.Conditions, "Accepted"); refused != nil && refused.Reason == "DuplicatePublicKey" {
 			continue
 		}
 		if earlier(other) {

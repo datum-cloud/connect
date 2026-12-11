@@ -147,6 +147,15 @@ func TestReconcileConnectorRefusesDuplicatePublicKey(t *testing.T) {
 	if got := reconcile(copied); meta.IsStatusConditionTrue(got.Status.Conditions, "Ready") {
 		t.Fatalf("copy took the deleted original's key: %v", got.Status.Conditions)
 	}
+	// The device that owns the key can register again; the refused copy does
+	// not block it.
+	again := &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Name: "laptop-again", Namespace: "default", CreationTimestamp: metav1.NewTime(created.Add(2 * time.Hour))}, Spec: connectv1alpha1.ConnectorSpec{ClassRef: "masque", PublicKey: key}}
+	if err := projectClient.Create(ctx, again); err != nil {
+		t.Fatal(err)
+	}
+	if got := reconcile(again); !meta.IsStatusConditionTrue(got.Status.Conditions, "Ready") {
+		t.Fatalf("re-registered original refused: %v", got.Status.Conditions)
+	}
 }
 
 func TestReconcileProjectedConnectorClassProjectsBackingReadiness(t *testing.T) {

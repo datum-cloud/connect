@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -74,7 +75,7 @@ func demandAddressSpec(gateway *connectv1alpha1.ConnectGateway, network, locatio
 // label alone is not enough, since anyone who can write claims can set them.
 func isDemandAddressClaim(claim *unstructured.Unstructured, gateway *connectv1alpha1.ConnectGateway, publicKey, network, location string) bool {
 	owner := metav1.GetControllerOfNoCopy(claim)
-	if owner == nil || owner.UID != gateway.UID || owner.Kind != "ConnectGateway" || owner.APIVersion != connectv1alpha1.GroupVersion.String() {
+	if owner == nil || owner.UID != gateway.UID || owner.Kind != "ConnectGateway" || !strings.HasPrefix(owner.APIVersion, connectv1alpha1.GroupVersion.Group+"/") {
 		return false
 	}
 	labels := claim.GetLabels()
