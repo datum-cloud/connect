@@ -187,6 +187,16 @@ func newStatus(opts *options) *cobra.Command {
 	}}
 }
 
+// upRequestOptions returns opts with the timeout up needs: on a project where
+// Connect was just enabled the daemon waits for the connector class, then
+// for the Connector, so the default timeout would end the request first. It
+// follows join's rule, so an explicit --timeout stays authoritative.
+func upRequestOptions(cmd *cobra.Command, opts *options) *options {
+	upOpts := *opts
+	upOpts.timeout = joinRequestTimeout(cmd, opts)
+	return &upOpts
+}
+
 func newUp(opts *options) *cobra.Command {
 	var credentialsFile string
 	var auth string
@@ -233,7 +243,7 @@ func newUp(opts *options) *cobra.Command {
 		if err := ensureDaemonForUp(cmd, opts); err != nil {
 			return err
 		}
-		client, err := opts.client(cmd, true)
+		client, err := upRequestOptions(cmd, opts).client(cmd, true)
 		if err != nil {
 			return err
 		}

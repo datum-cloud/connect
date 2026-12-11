@@ -227,7 +227,9 @@ verification, isolated preview directories, and troubleshooting.
 
    Missing MASQUE ConnectorClass: ask your platform administrator to configure
    the project. Installing a plugin does not create this resource. Do not mark
-   an incompatible legacy class as MASQUE-capable.
+   an incompatible legacy class as MASQUE-capable. On a project where Connect
+   was just enabled, "up" waits up to a minute for the class; if it still
+   fails with "retry in a minute", run "up" again.
 
 6. Upgrade an existing daemon
 

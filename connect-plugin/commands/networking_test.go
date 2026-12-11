@@ -42,6 +42,37 @@ func TestJoinRequestTimeoutCoversFreshBindingReconciliation(t *testing.T) {
 	}
 }
 
+func TestUpRequestTimeoutCoversConnectorClassWait(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		provided bool
+		value    time.Duration
+		want     time.Duration
+	}{
+		{name: "default", value: 30 * time.Second, want: 4 * time.Minute},
+		{name: "explicit", provided: true, value: 20 * time.Second, want: 20 * time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opts := &options{timeout: test.value}
+			root := &cobra.Command{Use: "datumctl"}
+			root.PersistentFlags().DurationVar(&opts.timeout, "timeout", 30*time.Second, "")
+			up := newUp(opts)
+			root.AddCommand(up)
+			if test.provided {
+				if err := root.PersistentFlags().Set("timeout", test.value.String()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := upRequestOptions(up, opts).timeout; got != test.want {
+				t.Fatalf("up timeout = %s, want %s", got, test.want)
+			}
+			if opts.timeout != test.value {
+				t.Fatalf("the shared options changed to %s", opts.timeout)
+			}
+		})
+	}
+}
+
 func TestJoinReportsMissingNetworkWithDatumctlLookup(t *testing.T) {
 	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
