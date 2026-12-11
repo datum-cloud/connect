@@ -134,7 +134,7 @@ func (resolver ManagedBindingResolver) Resolve(ctx context.Context, name string)
 	if err := resolver.Customer.Get(ctx, client.ObjectKey{Namespace: resolver.Namespace, Name: binding.Spec.NetworkRef}, network); err != nil {
 		return credentials.Binding{}, err
 	}
-	if endpoint.Spec.CustomerProjectUID != string(project.GetUID()) || endpoint.Spec.GatewayUID != string(gateway.UID) || network.GetUID() == "" || !network.GetDeletionTimestamp().IsZero() || !endpoints.Ready(endpoint, resolver.Now(), 5*time.Minute) {
+	if endpoint.Spec.CustomerProjectUID != string(project.GetUID()) || endpoint.Spec.GatewayUID != string(gateway.UID) || network.GetUID() == "" || !network.GetDeletionTimestamp().IsZero() || !endpoints.ServingReady(endpoint, resolver.Now(), 5*time.Minute) {
 		return credentials.Binding{}, credentials.ErrUnavailable
 	}
 	vpc, err := resolver.Service.ResolveVPC(string(network.GetUID()), endpoint.Spec.Assignment.Cell)

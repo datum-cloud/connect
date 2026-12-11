@@ -41,7 +41,7 @@ func (issuer *ManagedIssuer) Mint(ctx context.Context, binding Binding) (IssuedT
 	if err := issuer.Project.Get(ctx, client.ObjectKeyFromObject(binding.Endpoint), endpoint); err != nil {
 		return IssuedTransport{}, err
 	}
-	if endpoint.UID != binding.Endpoint.UID || !endpoints.Ready(endpoint, issuer.Now(), 5*time.Minute) {
+	if endpoint.UID != binding.Endpoint.UID || !endpoints.ServingReady(endpoint, issuer.Now(), 5*time.Minute) {
 		return IssuedTransport{}, ErrUnavailable
 	}
 	authority := issuer.Authorities[endpoint.Spec.Assignment.Cell]
@@ -99,7 +99,7 @@ func (issuer *ManagedIssuer) Mint(ctx context.Context, binding Binding) (IssuedT
 		_ = authority.Retire(ctx, connector)
 		return IssuedTransport{}, ErrUnavailable
 	}
-	if err := issuer.Project.Get(ctx, client.ObjectKeyFromObject(endpoint), endpoint); err != nil || endpoint.UID != binding.Endpoint.UID || endpoint.Status.ActivationRevision != activation || !endpoints.Ready(endpoint, issuer.Now(), 5*time.Minute) {
+	if err := issuer.Project.Get(ctx, client.ObjectKeyFromObject(endpoint), endpoint); err != nil || endpoint.UID != binding.Endpoint.UID || endpoint.Status.ActivationRevision != activation || !endpoints.ServingReady(endpoint, issuer.Now(), 5*time.Minute) {
 		_ = authority.Retire(ctx, connector)
 		return IssuedTransport{}, ErrUnavailable
 	}
