@@ -141,6 +141,19 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	if err := driver.syncDemand(ctx, endpoint); err != nil {
 		return err
 	}
+	// A request Karmada found no cluster for is retried here, and the
+	// endpoint reports that instead of a pending certificate. A failed
+	// binding read is "not known": the endpoint goes on as before.
+	unscheduled := false
+	if bindings, ok := s.requestBindings(ctx); ok {
+		var err error
+		if unscheduled, err = driver.retryUnscheduled(ctx, endpoint, bindings); err != nil {
+			return err
+		}
+		if unscheduled && s.sweepBindings != nil {
+			s.sweepBindings.unscheduled++
+		}
+	}
 	if endpoint.Status.CertificateRef.Name == "" {
 		endpoint.Status.CertificateRef.Name = endpoint.Name
 		setReady(endpoint, false, "CertificatePending")
@@ -163,9 +176,15 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 				return err
 			}
 			certificateErr = fmt.Errorf("issued certificate is not yet placed with the request")
+			if unscheduled {
+				certificateErr = fmt.Errorf("issued certificate waits for the request, which Karmada scheduled to no cluster")
+			}
 		}
 	}
 	if endpoint.Status.CertificateRevision == "" {
+		if unscheduled {
+			return s.demandNotReadyMessage(ctx, endpoint, ReasonLocationNotServed, locationNotServedMessage, nil)
+		}
 		return s.demandNotReady(ctx, endpoint, "CertificatePending", certificateErr)
 	}
 	if certificateErr != nil {
