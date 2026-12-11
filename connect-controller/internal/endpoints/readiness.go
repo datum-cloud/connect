@@ -99,9 +99,9 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 	if err != nil {
 		return err
 	}
-	return d.verifyBackends(ctx, endpoint, listener, func(instance *unstructured.Unstructured, lease *coordinationv1.Lease, now time.Time) (time.Time, error) {
+	return d.verifyBackends(ctx, endpoint, listener, enabled, func(instance *unstructured.Unstructured, lease *coordinationv1.Lease, now time.Time) (time.Time, error) {
 		ack, exists := acks[instance.GetName()]
-		if !exists || !ack.LastHeartbeatTime.After(instance.GetCreationTimestamp().Time) || !ack.LastHeartbeatTime.After(lease.Spec.AcquireTime.Time) || ack.LastHeartbeatTime.After(now) || now.Sub(ack.LastHeartbeatTime.Time) > 10*time.Second || !ack.matchesRevision(endpoint, delivered, enabled) {
+		if !exists || !ack.LastHeartbeatTime.After(instance.GetCreationTimestamp().Time) || !ack.LastHeartbeatTime.After(lease.Spec.AcquireTime.Time) || ack.LastHeartbeatTime.After(now.Add(providerClockSkew)) || now.Sub(ack.LastHeartbeatTime.Time) > 10*time.Second || !ack.matchesRevision(endpoint, delivered, enabled) {
 			return time.Time{}, fmt.Errorf("provider has not acknowledged current registration")
 		}
 		if enabled {
@@ -115,7 +115,19 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 	})
 }
 
-func (d *KubernetesDriver) verifyBackends(ctx context.Context, endpoint *connect.ConnectEndpoint, listener *unstructured.Unstructured, evidence func(*unstructured.Unstructured, *coordinationv1.Lease, time.Time) (time.Time, error)) error {
+// providerClockSkew bounds how far a provider's heartbeat and lease
+// timestamps may run ahead of this controller's clock. Providers stamp them
+// with their own clocks, so a strict comparison rejects fresh evidence from a
+// provider whose clock is slightly ahead.
+const providerClockSkew = 2 * time.Second
+
+// verifyBackends checks every live instance of the endpoint's provider and
+// the listener's backends. When enabling, an instance that is being deleted
+// is no longer live and is skipped, and only serving backends are checked:
+// during a provider rollout Galactic still lists draining and unallocated
+// attachments. A disable still checks every instance and backend, so each
+// one has to show that forwarding stopped.
+func (d *KubernetesDriver) verifyBackends(ctx context.Context, endpoint *connect.ConnectEndpoint, listener *unstructured.Unstructured, enabling bool, evidence func(*unstructured.Unstructured, *coordinationv1.Lease, time.Time) (time.Time, error)) error {
 	cell := d.Cells[endpoint.Spec.Assignment.Cell]
 	heartbeats := map[string]time.Time{}
 	instances := &unstructured.UnstructuredList{}
@@ -130,10 +142,13 @@ func (d *KubernetesDriver) verifyBackends(ctx context.Context, endpoint *connect
 		if provider != endpoint.Spec.Assignment.Provider {
 			continue
 		}
+		if enabling && instance.GetDeletionTimestamp() != nil {
+			continue
+		}
 		relevant++
 		podUID, _, _ := unstructured.NestedString(instance.Object, "spec", "podUID")
 		created := instance.GetCreationTimestamp()
-		if podUID == "" || instance.GetUID() == "" || instance.GetName() != "ei-"+podUID || created.IsZero() || instance.GetDeletionTimestamp() != nil {
+		if podUID == "" || instance.GetUID() == "" || instance.GetName() != "ei-"+podUID || created.IsZero() {
 			return fmt.Errorf("invalid provider incarnation")
 		}
 		lease := &coordinationv1.Lease{}
@@ -147,7 +162,7 @@ func (d *KubernetesDriver) verifyBackends(ctx context.Context, endpoint *connect
 			}
 		}
 		now := d.Now()
-		if lease.Spec.AcquireTime == nil || lease.Spec.AcquireTime.IsZero() || lease.Spec.AcquireTime.After(now) || lease.DeletionTimestamp != nil {
+		if lease.Spec.AcquireTime == nil || lease.Spec.AcquireTime.IsZero() || lease.Spec.AcquireTime.After(now.Add(providerClockSkew)) || lease.DeletionTimestamp != nil {
 			return fmt.Errorf("provider lease incarnation is not established")
 		}
 		renewStart, renewErr := strconv.ParseInt(lease.Annotations["galactic.datumapis.com/edge-renew-start"], 10, 64)
@@ -156,7 +171,7 @@ func (d *KubernetesDriver) verifyBackends(ctx context.Context, endpoint *connect
 		if lease.Labels["galactic.datumapis.com/edge-provider"] != provider || renewErr != nil || renewStart < 0 || sequenceErr != nil || releasedErr != nil || released || lease.Spec.LeaseDurationSeconds == nil || *lease.Spec.LeaseDurationSeconds <= 0 || (lease.Spec.LeaseTransitions != nil && *lease.Spec.LeaseTransitions < 0) || (lease.Spec.RenewTime != nil && lease.Spec.RenewTime.Before(lease.Spec.AcquireTime)) {
 			return fmt.Errorf("provider lease record is invalid")
 		}
-		if !ownerMatches || lease.UID == "" || lease.Annotations["galactic.datumapis.com/edge-pod-uid"] != podUID || lease.Annotations["galactic.datumapis.com/edge-released"] == "true" || lease.Spec.RenewTime == nil || lease.Spec.LeaseDurationSeconds == nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" || lease.Spec.RenewTime.After(now) || !now.Before(lease.Spec.RenewTime.Add(time.Duration(*lease.Spec.LeaseDurationSeconds)*time.Second)) {
+		if !ownerMatches || lease.UID == "" || lease.Annotations["galactic.datumapis.com/edge-pod-uid"] != podUID || lease.Annotations["galactic.datumapis.com/edge-released"] == "true" || lease.Spec.RenewTime == nil || lease.Spec.LeaseDurationSeconds == nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" || lease.Spec.RenewTime.After(now.Add(providerClockSkew)) || !now.Before(lease.Spec.RenewTime.Add(time.Duration(*lease.Spec.LeaseDurationSeconds)*time.Second)) {
 			return fmt.Errorf("provider membership is not fresh")
 		}
 		stamp, err := evidence(&instance, lease, now)
@@ -169,7 +184,7 @@ func (d *KubernetesDriver) verifyBackends(ctx context.Context, endpoint *connect
 	if relevant == 0 {
 		return fmt.Errorf("no relevant provider instances")
 	}
-	return d.listenerBackends(ctx, endpoint, listener, fenced, heartbeats)
+	return d.listenerBackends(ctx, endpoint, listener, enabling, fenced, heartbeats)
 }
 
 func (ack InstanceAck) matchesRevision(view, delivered *connect.ConnectEndpoint, enabled bool) bool {

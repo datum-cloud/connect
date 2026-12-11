@@ -253,7 +253,7 @@ func (d *KubernetesDriver) ObserveListener(ctx context.Context, endpoint *connec
 	return ListenerObservation{UID: string(listener.GetUID()), Generation: listener.GetGeneration(), ResourceVersion: listener.GetResourceVersion()}, nil
 }
 
-func (d *KubernetesDriver) listenerBackends(ctx context.Context, endpoint *connect.ConnectEndpoint, listener *unstructured.Unstructured, instances map[string]unstructured.Unstructured, heartbeats map[string]time.Time) error {
+func (d *KubernetesDriver) listenerBackends(ctx context.Context, endpoint *connect.ConnectEndpoint, listener *unstructured.Unstructured, enabling bool, instances map[string]unstructured.Unstructured, heartbeats map[string]time.Time) error {
 	backends, _, err := unstructured.NestedSlice(listener.Object, "status", "backends")
 	if err != nil || len(backends) == 0 {
 		return fmt.Errorf("listener has no backend evidence")
@@ -264,6 +264,13 @@ func (d *KubernetesDriver) listenerBackends(ctx context.Context, endpoint *conne
 		backend, ok := entry.(map[string]any)
 		if !ok {
 			return fmt.Errorf("invalid listener backend")
+		}
+		isServing, _, err := unstructured.NestedBool(backend, "serving")
+		if err != nil {
+			return fmt.Errorf("unknown backend serving state")
+		}
+		if enabling && !isServing {
+			continue
 		}
 		name, _, _ := unstructured.NestedString(backend, "attachment")
 		uid, _, _ := unstructured.NestedString(backend, "uid")
@@ -318,10 +325,6 @@ func (d *KubernetesDriver) listenerBackends(ctx context.Context, endpoint *conne
 		created := attachment.GetCreationTimestamp()
 		if created.IsZero() || !heartbeats[instanceName].After(created.Time) {
 			return fmt.Errorf("backend has not acknowledged attachment incarnation")
-		}
-		isServing, _, err := unstructured.NestedBool(backend, "serving")
-		if err != nil {
-			return fmt.Errorf("unknown backend serving state")
 		}
 		if isServing {
 			if !currentConditions(attachment, "Ready") || !programmedAttachment(attachment) {

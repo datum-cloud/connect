@@ -133,14 +133,19 @@ DNS/TLS/H3/H2 probes. A Karmada delivery acknowledgment alone is insufficient.
 The shared EdgeListener is independently pinned by namespace/name/UID, approved
 EdgeProvider UID, EdgeService namespace/name/UID, explicit TCP/UDP backend ports,
 and canonical public VIPs. It must have current-generation Accepted and Programmed
-conditions and status.observedGeneration, and TCP+UDP public port 443. Every
-reported backend is correlated by attachment UID, service/provider, instance,
-pod, node, private ingress address and host link. Serving attachments additionally
-need current Ready and Programmed conditions; their acknowledgment must be newer
-than attachment creation as well as instance creation and Lease acquireTime.
-Lease provider labels, annotations, owner UID, holder and expiry must be valid.
-All current provider instances still require acknowledgments, including draining
-and nonserving instances. No drain or serving=false exclusion is considered safe.
+conditions and status.observedGeneration, and TCP+UDP public port 443. Galactic
+lists every attachment in `status.backends`, including draining and unallocated
+ones, so enabling and capacity checks consider only backends with
+`serving: true`. A disable checks every reported backend. A checked backend is
+correlated by attachment UID, service/provider, instance, pod, node, private
+ingress address and host link. Serving attachments additionally need current
+Ready and Programmed conditions; their acknowledgment must be newer than
+attachment creation as well as instance creation and Lease acquireTime. Lease
+provider labels, annotations, owner UID, holder and expiry must be valid. Every
+live provider instance still requires an acknowledgment, including draining and
+nonserving instances. An EdgeInstance being deleted is not live when enabling;
+a disable still requires it to stop forwarding. Provider heartbeat and Lease
+timestamps may run up to two seconds ahead of the controller's clock.
 
 Infrastructure agreed: per-endpoint Karmada PropagationPolicy exact resource
 selectors for registration and Secret, `propagateDeps:false`, one clusterNames
