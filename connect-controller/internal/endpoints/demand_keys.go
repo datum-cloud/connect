@@ -444,11 +444,8 @@ func (d *KubernetesDriver) disableAuthorizedKey(ctx context.Context, endpoint *c
 // ResourceBinding names this incarnation, so Karmada never propagated it, or
 // every cell its binding schedules or reports on reflects this incarnation,
 // disabled, at its current generation and not Ready. Galactic authorizes no
-// disabled key. A hub key that is still enabled is never revoked.
+// disabled key. A propagated hub key that is still enabled is never revoked.
 func cellRevokedKey(bindings []bindingapi.ResourceBinding, namespace string, key *unstructured.Unstructured) bool {
-	if enabled, _, _ := unstructured.NestedBool(key.Object, "spec", "enabled"); enabled {
-		return false
-	}
 	uid := key.GetUID()
 	var found *bindingapi.ResourceBinding
 	for index := range bindings {
@@ -468,6 +465,9 @@ func cellRevokedKey(bindings []bindingapi.ResourceBinding, namespace string, key
 	}
 	if found == nil {
 		return true
+	}
+	if enabled, _, _ := unstructured.NestedBool(key.Object, "spec", "enabled"); enabled {
+		return false
 	}
 	reported := map[string]bool{}
 	for _, item := range found.Status.AggregatedStatus {
