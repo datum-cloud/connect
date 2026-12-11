@@ -270,7 +270,7 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		} else {
 			track.notServingSince = time.Time{}
 		}
-		return s.demandNotReady(ctx, endpoint, reason, nil)
+		return s.demandNotReadyMessage(ctx, endpoint, reason, notServingMessage(reason, state), nil)
 	}
 	track.notServingSince = time.Time{}
 	if assigned.Cell == "" {
@@ -400,9 +400,25 @@ func (s *Service) pruneDemandSecrets(ctx context.Context, endpoint *connect.Conn
 }
 
 func (s *Service) demandNotReady(ctx context.Context, endpoint *connect.ConnectEndpoint, reason string, cause error) error {
+	return s.demandNotReadyMessage(ctx, endpoint, reason, reason, cause)
+}
+
+// notServingMessage explains a NotServing endpoint with the cell's reason and
+// the provider's message, so an error on the cell is not read as pending.
+func notServingMessage(reason string, state *reflectedState) string {
+	if reason != "NotServing" || state == nil || state.Reason == "" {
+		return reason
+	}
+	if state.Message == "" {
+		return fmt.Sprintf("the cell reports %s", state.Reason)
+	}
+	return fmt.Sprintf("the cell reports %s: %s", state.Reason, state.Message)
+}
+
+func (s *Service) demandNotReadyMessage(ctx context.Context, endpoint *connect.ConnectEndpoint, reason, message string, cause error) error {
 	condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready")
-	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != reason || condition.ObservedGeneration != endpoint.Generation || endpoint.Status.VerifiedAt != nil {
-		setReady(endpoint, false, reason)
+	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != reason || condition.Message != message || condition.ObservedGeneration != endpoint.Generation || endpoint.Status.VerifiedAt != nil {
+		setReadyMessage(endpoint, false, reason, message)
 		endpoint.Status.VerifiedAt = nil
 		if err := s.Reconciler.Project.Status().Update(ctx, endpoint); err != nil {
 			return err

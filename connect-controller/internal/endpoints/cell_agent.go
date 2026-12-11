@@ -9,8 +9,10 @@ import (
 	"regexp"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
+	galactic "go.datum.net/galactic/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -41,7 +43,11 @@ const (
 	ReasonEndpointPending       = "EndpointPending"
 	ReasonCapacityUnavailable   = "CapacityUnavailable"
 	ReasonProviderPending       = "ProviderPending"
+	ReasonProviderError         = "ProviderError"
 )
+
+// maxDemandMessage bounds the provider message a request's status carries.
+const maxDemandMessage = 1024
 
 var cellRequestName = regexp.MustCompile(`^ce-[a-f0-9]{40}$`)
 var certificateRevisionPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -161,7 +167,7 @@ func serveRequests(ctx context.Context, cell client.Client, config Capacity, val
 		}
 		spec := specs[request.GetUID()]
 		if spec.CertificateRef != nil {
-			reason := serveDemand(ctx, cell, request, spec, config.Assignment, now)
+			reason, message := serveDemand(ctx, cell, request, spec, config.Assignment, now)
 			if reason == "" && observeErr != nil {
 				reason = ReasonCapacityUnavailable
 			}
@@ -170,6 +176,9 @@ func serveRequests(ctx context.Context, cell client.Client, config Capacity, val
 				status["serving"] = map[string]any{"revision": spec.Revision, "certificateRevision": spec.CertificateRef.Revision}
 			} else {
 				status["reason"] = reason
+				if message != "" {
+					status["message"] = truncateMessage(message)
+				}
 			}
 		}
 		if freshUnchanged(request, status, at, now()) {
@@ -203,29 +212,43 @@ func freshUnchanged(request *unstructured.Unstructured, desired map[string]any, 
 	return true
 }
 
+// truncateMessage keeps a provider message within the request status bound.
+func truncateMessage(message string) string {
+	if len(message) <= maxDemandMessage {
+		return message
+	}
+	cut := maxDemandMessage
+	for cut > 0 && !utf8.RuneStart(message[cut]) {
+		cut--
+	}
+	return message[:cut]
+}
+
 // serveDemand verifies the delivered certificate, converges the request's
-// MASQUEEndpoint and returns "" only when every live provider instance has
-// acknowledged the request's revision and certificate.
-func serveDemand(ctx context.Context, cell client.Client, request *unstructured.Unstructured, spec DemandSpec, assignment connect.EndpointAssignment, now func() time.Time) string {
+// MASQUEEndpoint and returns no reason only when every live provider instance
+// has acknowledged the request's revision and certificate. With
+// ProviderPending or ProviderError it also returns the provider's message.
+func serveDemand(ctx context.Context, cell client.Client, request *unstructured.Unstructured, spec DemandSpec, assignment connect.EndpointAssignment, now func() time.Time) (string, string) {
+	reason := func(reason string) (string, string) { return reason, "" }
 	ref := spec.CertificateRef
 	if spec.Revision <= 0 || !certificateRevisionPattern.MatchString(ref.Revision) || ref.Name != DemandSecretName(request.GetName(), ref.Revision) {
-		return ReasonCertificateRefInvalid
+		return reason(ReasonCertificateRefInvalid)
 	}
 	secret := &corev1.Secret{}
 	if err := cell.Get(ctx, client.ObjectKey{Namespace: CellNamespace, Name: ref.Name}, secret); err != nil {
 		if !apierrors.IsNotFound(err) {
 			log.Printf("request %s: read certificate: %v", request.GetName(), err)
 		}
-		return ReasonCertificateMissing
+		return reason(ReasonCertificateMissing)
 	}
 	if secret.Annotations[certificateRevisionAnnotation] != ref.Revision || secret.DeletionTimestamp != nil {
-		return ReasonCertificateInvalid
+		return reason(ReasonCertificateInvalid)
 	}
 	if _, err := ValidateCertificate(secret, spec.Hostname, ref.Revision, now()); err != nil {
 		log.Printf("request %s: %v", request.GetName(), err)
-		return ReasonCertificateInvalid
+		return reason(ReasonCertificateInvalid)
 	}
-	desired := map[string]any{"provider": assignment.Provider, "hostname": spec.Hostname, "enabled": true, "revision": spec.Revision, "certificateRef": map[string]any{"name": ref.Name, "revision": ref.Revision}}
+	desired := masqueEndpointSpec(galactic.MASQUEEndpointSpec{Provider: assignment.Provider, Hostname: spec.Hostname, Enabled: true, Revision: spec.Revision, CertificateRef: galactic.MASQUEEndpointCertificateReference{Name: ref.Name, Revision: ref.Revision}})
 	endpoint := object(registrationGVK, CellNamespace, request.GetName())
 	err := cell.Get(ctx, client.ObjectKeyFromObject(endpoint), endpoint)
 	switch {
@@ -235,22 +258,22 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 		endpoint.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: demandGVK.GroupVersion().String(), Kind: demandGVK.Kind, Name: request.GetName(), UID: request.GetUID(), Controller: new(true)}})
 		if err := cell.Create(ctx, endpoint); err != nil {
 			log.Printf("request %s: create endpoint: %v", request.GetName(), err)
-			return ReasonEndpointPending
+			return reason(ReasonEndpointPending)
 		}
 	case err != nil:
 		log.Printf("request %s: read endpoint: %v", request.GetName(), err)
-		return ReasonEndpointPending
+		return reason(ReasonEndpointPending)
 	default:
 		if owner := metav1.GetControllerOf(endpoint); owner == nil || owner.UID != request.GetUID() || owner.Kind != demandGVK.Kind || owner.APIVersion != demandGVK.GroupVersion().String() {
-			return ReasonEndpointConflict
+			return reason(ReasonEndpointConflict)
 		}
 		if endpoint.GetDeletionTimestamp() != nil {
-			return ReasonEndpointPending
+			return reason(ReasonEndpointPending)
 		}
 		matches := ownedSpecMatches(nestedMap(endpoint.Object, "spec"), desired)
 		if !matches || !slices.Contains(endpoint.GetFinalizers(), cellAgentFinalizer) {
 			if revision, _, _ := unstructured.NestedInt64(endpoint.Object, "spec", "revision"); revision > spec.Revision || (revision == spec.Revision && !matches) {
-				return ReasonEndpointConflict
+				return reason(ReasonEndpointConflict)
 			}
 			current := nestedMap(endpoint.Object, "spec")
 			if current == nil {
@@ -265,16 +288,20 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 			}
 			if err := cell.Update(ctx, endpoint); err != nil {
 				log.Printf("request %s: update endpoint: %v", request.GetName(), err)
-				return ReasonEndpointPending
+				return reason(ReasonEndpointPending)
 			}
 		}
 	}
 	view := endpointView(request.GetName(), spec.Hostname, assignment, spec.Revision, ref.Revision)
 	if err := cellDriver(cell, assignment, now).applied(ctx, view, view, true); err != nil {
 		log.Printf("request %s: not serving: %v", request.GetName(), err)
-		return ReasonProviderPending
+		var failed *ProviderError
+		if errors.As(err, &failed) {
+			return ReasonProviderError, err.Error()
+		}
+		return ReasonProviderPending, err.Error()
 	}
-	return ""
+	return "", ""
 }
 
 // retireDemandEndpoints disables every agent-owned endpoint whose request is

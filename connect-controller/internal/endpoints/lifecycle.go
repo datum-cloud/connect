@@ -287,11 +287,17 @@ func (r *Reconciler) cleanup(ctx context.Context, endpoint *connect.ConnectEndpo
 }
 
 func setReady(endpoint *connect.ConnectEndpoint, ready bool, reason string) {
+	setReadyMessage(endpoint, ready, reason, reason)
+}
+
+// setReadyMessage sets the Ready condition with a message that explains the
+// reason, such as the one the cell's provider reported.
+func setReadyMessage(endpoint *connect.ConnectEndpoint, ready bool, reason, message string) {
 	status := metav1.ConditionFalse
 	if ready {
 		status = metav1.ConditionTrue
 	}
-	meta.SetStatusCondition(&endpoint.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, Reason: reason, Message: reason, ObservedGeneration: endpoint.Generation})
+	meta.SetStatusCondition(&endpoint.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, Reason: reason, Message: message, ObservedGeneration: endpoint.Generation})
 	endpoint.Status.Phase = ""
 	endpoint.Status.Ready = false
 	endpoint.Status.Reason = ""

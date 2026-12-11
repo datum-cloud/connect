@@ -117,6 +117,7 @@ type Service struct {
 	Provision        bool
 	tracker          demandTracker
 	keyRetries       keyRetries
+	keyPending       keyPending
 
 	// AuthorizedKeys returns the Connector keys the customer project
 	// authorizes on a demand endpoint; nil disables key delivery.

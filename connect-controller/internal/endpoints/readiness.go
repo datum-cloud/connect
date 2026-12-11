@@ -3,6 +3,7 @@ package endpoints
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,22 +13,51 @@ import (
 	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
+	galactic "go.datum.net/galactic/api/v1alpha1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-type InstanceAck struct {
-	InstanceName               string      `json:"instanceName"`
-	ObservedRevision           int64       `json:"observedRevision"`
-	AppliedRevision            int64       `json:"appliedRevision"`
-	AppliedCertificateRevision string      `json:"appliedCertificateRevision"`
-	State                      string      `json:"state"`
-	ForwardingStopped          bool        `json:"forwardingStopped"`
-	LastHeartbeatTime          metav1.Time `json:"lastHeartbeatTime"`
+// InstanceAck is one provider instance's report in MASQUEEndpoint
+// status.instances, in Galactic's own type.
+type InstanceAck = galactic.MASQUEEndpointInstanceStatus
+
+// ProviderError is a provider instance that reports the Error state for the
+// endpoint, with the message it gave. It is not pending: the provider tried
+// and failed.
+type ProviderError struct {
+	Instance string
+	Message  string
+}
+
+func (err *ProviderError) Error() string {
+	if err.Message == "" {
+		return fmt.Sprintf("provider instance %s reports an error", err.Instance)
+	}
+	return fmt.Sprintf("provider instance %s reports an error: %s", err.Instance, err.Message)
+}
+
+// providerPending describes an instance that has not acknowledged the
+// current registration, with the provider's message when it gave one.
+func providerPending(ack InstanceAck, summary string) error {
+	if ack.Message == "" {
+		return errors.New(summary)
+	}
+	return fmt.Errorf("%s: %s", summary, ack.Message)
+}
+
+// masqueEndpointSpec is the MASQUEEndpoint spec in Galactic's schema.
+func masqueEndpointSpec(spec galactic.MASQUEEndpointSpec) map[string]any {
+	converted, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&spec)
+	if err != nil {
+		// The spec holds only strings, an integer, a bool and a nested struct.
+		panic(fmt.Sprintf("convert MASQUEEndpoint spec: %v", err))
+	}
+	return converted
 }
 
 func (d *KubernetesDriver) Applied(ctx context.Context, endpoint *connect.ConnectEndpoint, enabled bool) error {
@@ -114,15 +144,20 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 			// has to have applied the disabling revision.
 			applied := ack.State == "Error" || (ack.State == "Disabled" && ack.AppliedRevision == delivered.Status.Revision)
 			if ack.ObservedRevision != delivered.Status.Revision || !ack.ForwardingStopped || !applied {
-				return time.Time{}, fmt.Errorf("provider forwarding has not stopped")
+				return time.Time{}, providerPending(ack, "provider forwarding has not stopped")
 			}
 			return ack.LastHeartbeatTime.Time, nil
 		}
-		if !ack.matchesRevision(endpoint, delivered, enabled) {
-			return time.Time{}, fmt.Errorf("provider has not acknowledged current registration")
+		// Only serving reports a provider Error: a disable acknowledged with
+		// Error and forwardingStopped has completed above.
+		if ack.State == "Error" && ack.ObservedRevision == delivered.Status.Revision {
+			return time.Time{}, &ProviderError{Instance: ack.InstanceName, Message: ack.Message}
+		}
+		if !matchesRevision(ack, endpoint, delivered, enabled) {
+			return time.Time{}, providerPending(ack, "provider has not acknowledged current registration")
 		}
 		if ack.State != "Applied" || ack.ForwardingStopped {
-			return time.Time{}, fmt.Errorf("provider certificate not applied")
+			return time.Time{}, providerPending(ack, "provider certificate not applied")
 		}
 		return ack.LastHeartbeatTime.Time, nil
 	}
@@ -282,7 +317,7 @@ func (d *KubernetesDriver) providerInstances(ctx context.Context, endpoint *conn
 	return fenced, heartbeats, nil
 }
 
-func (ack InstanceAck) matchesRevision(view, delivered *connect.ConnectEndpoint, enabled bool) bool {
+func matchesRevision(ack InstanceAck, view, delivered *connect.ConnectEndpoint, enabled bool) bool {
 	if ack.ObservedRevision != view.Status.Revision && ack.ObservedRevision != delivered.Status.Revision || ack.ObservedRevision < ack.AppliedRevision {
 		return false
 	}
