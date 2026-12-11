@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	coordinationv1 "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -59,7 +61,11 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 	if revision == endpoint.Status.Revision {
 		delivered = endpoint
 	}
-	if revision != delivered.Status.Revision || registration.GetDeletionTimestamp() != nil {
+	// A registration being deleted may still be disabled: retiring it is how
+	// the cell agent's finalizer comes off, and on the hub the disabled
+	// acknowledgments below remain the evidence that forwarding stopped.
+	// Only serving requires a live registration.
+	if revision != delivered.Status.Revision || (enabled && registration.GetDeletionTimestamp() != nil) {
 		return fmt.Errorf("registration identity or revision not delivered")
 	}
 	for field, wanted := range map[string]string{"hostname": endpoint.Spec.Hostname, "provider": endpoint.Spec.Assignment.Provider} {
@@ -95,24 +101,45 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 		}
 		acks[ack.InstanceName] = ack
 	}
+	evidence := func(instance *unstructured.Unstructured, lease *coordinationv1.Lease, now time.Time) (time.Time, error) {
+		ack, exists := acks[instance.GetName()]
+		if !exists || !ack.LastHeartbeatTime.After(instance.GetCreationTimestamp().Time) || !ack.LastHeartbeatTime.After(lease.Spec.AcquireTime.Time) || ack.LastHeartbeatTime.After(now.Add(providerClockSkew)) || now.Sub(ack.LastHeartbeatTime.Time) > 10*time.Second {
+			return time.Time{}, fmt.Errorf("provider has not acknowledged current registration")
+		}
+		if !enabled {
+			// The provider reports Error rather than Disabled when the
+			// endpoint's fence or spec is invalid, and leaves appliedRevision
+			// unset; forwardingStopped at the observed revision is then the
+			// evidence that it no longer serves the endpoint. Disabled still
+			// has to have applied the disabling revision.
+			applied := ack.State == "Error" || (ack.State == "Disabled" && ack.AppliedRevision == delivered.Status.Revision)
+			if ack.ObservedRevision != delivered.Status.Revision || !ack.ForwardingStopped || !applied {
+				return time.Time{}, fmt.Errorf("provider forwarding has not stopped")
+			}
+			return ack.LastHeartbeatTime.Time, nil
+		}
+		if !ack.matchesRevision(endpoint, delivered, enabled) {
+			return time.Time{}, fmt.Errorf("provider has not acknowledged current registration")
+		}
+		if ack.State != "Applied" || ack.ForwardingStopped {
+			return time.Time{}, fmt.Errorf("provider certificate not applied")
+		}
+		return ack.LastHeartbeatTime.Time, nil
+	}
+	if !enabled {
+		// Disabling needs only every live provider instance to stop
+		// forwarding; it must not wait on a Programmed listener or serving
+		// backends, or a listener outage would strand the endpoint.
+		if err := ValidateAssignment(endpoint.Spec.Assignment); err != nil {
+			return err
+		}
+		return d.forwardingStopped(ctx, endpoint, evidence)
+	}
 	listener, err := d.listener(ctx, endpoint)
 	if err != nil {
 		return err
 	}
-	return d.verifyBackends(ctx, endpoint, listener, enabled, func(instance *unstructured.Unstructured, lease *coordinationv1.Lease, now time.Time) (time.Time, error) {
-		ack, exists := acks[instance.GetName()]
-		if !exists || !ack.LastHeartbeatTime.After(instance.GetCreationTimestamp().Time) || !ack.LastHeartbeatTime.After(lease.Spec.AcquireTime.Time) || ack.LastHeartbeatTime.After(now.Add(providerClockSkew)) || now.Sub(ack.LastHeartbeatTime.Time) > 10*time.Second || !ack.matchesRevision(endpoint, delivered, enabled) {
-			return time.Time{}, fmt.Errorf("provider has not acknowledged current registration")
-		}
-		if enabled {
-			if ack.State != "Applied" || ack.ForwardingStopped {
-				return time.Time{}, fmt.Errorf("provider certificate not applied")
-			}
-		} else if ack.State != "Disabled" || !ack.ForwardingStopped {
-			return time.Time{}, fmt.Errorf("provider forwarding has not stopped")
-		}
-		return ack.LastHeartbeatTime.Time, nil
-	})
+	return d.verifyBackends(ctx, endpoint, listener, true, evidence)
 }
 
 // providerClockSkew bounds how far a provider's heartbeat and lease
@@ -121,19 +148,87 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 // provider whose clock is slightly ahead.
 const providerClockSkew = 2 * time.Second
 
+// forwardingStopped verifies a disable: the assigned provider incarnation is
+// still the one registered, every live instance passes evidence, and every
+// backend the listener still reports belongs to one of those instances. Unlike
+// verifyBackends it does not require the listener to be Programmed or any
+// backend to serve.
+func (d *KubernetesDriver) forwardingStopped(ctx context.Context, endpoint *connect.ConnectEndpoint, evidence func(*unstructured.Unstructured, *coordinationv1.Lease, time.Time) (time.Time, error)) error {
+	assignment := endpoint.Spec.Assignment
+	cell := d.Cells[assignment.Cell]
+	provider := galacticObject("EdgeProvider", "", assignment.Provider)
+	if err := cell.Get(ctx, client.ObjectKeyFromObject(provider), provider); err != nil {
+		return err
+	}
+	if string(provider.GetUID()) != assignment.ProviderUID {
+		return fmt.Errorf("provider incarnation differs")
+	}
+	fenced, _, err := d.providerInstances(ctx, endpoint, false, evidence)
+	if err != nil {
+		return err
+	}
+	ref := assignment.ListenerRef
+	listener := galacticObject("EdgeListener", ref.Namespace, ref.Name)
+	if err := cell.Get(ctx, client.ObjectKeyFromObject(listener), listener); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if string(listener.GetUID()) != ref.UID {
+		return fmt.Errorf("listener incarnation differs")
+	}
+	backends, _, err := unstructured.NestedSlice(listener.Object, "status", "backends")
+	if err != nil {
+		return fmt.Errorf("invalid listener backend")
+	}
+	for _, entry := range backends {
+		backend, ok := entry.(map[string]any)
+		if !ok {
+			return fmt.Errorf("invalid listener backend")
+		}
+		name, _, _ := unstructured.NestedString(backend, "attachment")
+		parts := strings.Split(name, "/")
+		if len(parts) != 2 || parts[0] != d.RuntimeNamespace || parts[1] == "" {
+			return fmt.Errorf("invalid backend attachment identity")
+		}
+		attachment := galacticObject("EdgeAttachment", parts[0], parts[1])
+		if err := cell.Get(ctx, client.ObjectKeyFromObject(attachment), attachment); err != nil {
+			return err
+		}
+		instanceName, _, _ := unstructured.NestedString(attachment.Object, "spec", "instanceRef", "name")
+		if _, exists := fenced[instanceName]; !exists {
+			return fmt.Errorf("backend lacks fenced provider instance")
+		}
+	}
+	return nil
+}
+
 // verifyBackends checks every live instance of the endpoint's provider and
-// the listener's backends. When enabling, an instance that is being deleted
-// is no longer live and is skipped, and only serving backends are checked:
+// the listener's backends. When enabling, only serving backends are checked:
 // during a provider rollout Galactic still lists draining and unallocated
-// attachments. A disable still checks every instance and backend, so each
-// one has to show that forwarding stopped.
+// attachments. A disable still checks every backend.
 func (d *KubernetesDriver) verifyBackends(ctx context.Context, endpoint *connect.ConnectEndpoint, listener *unstructured.Unstructured, enabling bool, evidence func(*unstructured.Unstructured, *coordinationv1.Lease, time.Time) (time.Time, error)) error {
+	fenced, heartbeats, err := d.providerInstances(ctx, endpoint, enabling, evidence)
+	if err != nil {
+		return err
+	}
+	return d.listenerBackends(ctx, endpoint, listener, enabling, fenced, heartbeats)
+}
+
+// providerInstances checks every live instance of the endpoint's provider
+// holds a fresh lease and passes evidence, and returns the fenced instances
+// with the heartbeat evidence accepted for each. When enabling, an instance
+// that is being deleted is no longer live and is skipped. A disable still
+// checks every instance, so a terminating one has to show that forwarding
+// stopped.
+func (d *KubernetesDriver) providerInstances(ctx context.Context, endpoint *connect.ConnectEndpoint, enabling bool, evidence func(*unstructured.Unstructured, *coordinationv1.Lease, time.Time) (time.Time, error)) (map[string]unstructured.Unstructured, map[string]time.Time, error) {
 	cell := d.Cells[endpoint.Spec.Assignment.Cell]
 	heartbeats := map[string]time.Time{}
 	instances := &unstructured.UnstructuredList{}
 	instances.SetGroupVersionKind(schema.GroupVersionKind{Group: registrationGVK.Group, Version: registrationGVK.Version, Kind: "EdgeInstanceList"})
 	if err := cell.List(ctx, instances, client.InNamespace(d.RuntimeNamespace)); err != nil {
-		return err
+		return nil, nil, err
 	}
 	relevant := 0
 	fenced := map[string]unstructured.Unstructured{}
@@ -149,11 +244,11 @@ func (d *KubernetesDriver) verifyBackends(ctx context.Context, endpoint *connect
 		podUID, _, _ := unstructured.NestedString(instance.Object, "spec", "podUID")
 		created := instance.GetCreationTimestamp()
 		if podUID == "" || instance.GetUID() == "" || instance.GetName() != "ei-"+podUID || created.IsZero() {
-			return fmt.Errorf("invalid provider incarnation")
+			return nil, nil, fmt.Errorf("invalid provider incarnation")
 		}
 		lease := &coordinationv1.Lease{}
 		if err := cell.Get(ctx, client.ObjectKeyFromObject(&instance), lease); err != nil {
-			return err
+			return nil, nil, err
 		}
 		ownerMatches := false
 		for _, owner := range lease.OwnerReferences {
@@ -163,28 +258,28 @@ func (d *KubernetesDriver) verifyBackends(ctx context.Context, endpoint *connect
 		}
 		now := d.Now()
 		if lease.Spec.AcquireTime == nil || lease.Spec.AcquireTime.IsZero() || lease.Spec.AcquireTime.After(now.Add(providerClockSkew)) || lease.DeletionTimestamp != nil {
-			return fmt.Errorf("provider lease incarnation is not established")
+			return nil, nil, fmt.Errorf("provider lease incarnation is not established")
 		}
 		renewStart, renewErr := strconv.ParseInt(lease.Annotations["galactic.datumapis.com/edge-renew-start"], 10, 64)
 		_, sequenceErr := strconv.ParseUint(lease.Annotations["galactic.datumapis.com/edge-sequence"], 10, 64)
 		released, releasedErr := strconv.ParseBool(lease.Annotations["galactic.datumapis.com/edge-released"])
 		if lease.Labels["galactic.datumapis.com/edge-provider"] != provider || renewErr != nil || renewStart < 0 || sequenceErr != nil || releasedErr != nil || released || lease.Spec.LeaseDurationSeconds == nil || *lease.Spec.LeaseDurationSeconds <= 0 || (lease.Spec.LeaseTransitions != nil && *lease.Spec.LeaseTransitions < 0) || (lease.Spec.RenewTime != nil && lease.Spec.RenewTime.Before(lease.Spec.AcquireTime)) {
-			return fmt.Errorf("provider lease record is invalid")
+			return nil, nil, fmt.Errorf("provider lease record is invalid")
 		}
 		if !ownerMatches || lease.UID == "" || lease.Annotations["galactic.datumapis.com/edge-pod-uid"] != podUID || lease.Annotations["galactic.datumapis.com/edge-released"] == "true" || lease.Spec.RenewTime == nil || lease.Spec.LeaseDurationSeconds == nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" || lease.Spec.RenewTime.After(now.Add(providerClockSkew)) || !now.Before(lease.Spec.RenewTime.Add(time.Duration(*lease.Spec.LeaseDurationSeconds)*time.Second)) {
-			return fmt.Errorf("provider membership is not fresh")
+			return nil, nil, fmt.Errorf("provider membership is not fresh")
 		}
 		stamp, err := evidence(&instance, lease, now)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		heartbeats[instance.GetName()] = stamp
 		fenced[instance.GetName()] = instance
 	}
 	if relevant == 0 {
-		return fmt.Errorf("no relevant provider instances")
+		return nil, nil, fmt.Errorf("no relevant provider instances")
 	}
-	return d.listenerBackends(ctx, endpoint, listener, enabling, fenced, heartbeats)
+	return fenced, heartbeats, nil
 }
 
 func (ack InstanceAck) matchesRevision(view, delivered *connect.ConnectEndpoint, enabled bool) bool {

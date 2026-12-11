@@ -191,7 +191,9 @@ and cleanup conservatively. Galactic's runtime lease gate remains authoritative;
 `forwardingStopped` is not a claim of verified kernel route withdrawal.
 
 Cleanup is persisted in `status.cleanupStep`: disable at a new revision, await
-all fresh Disabled/forwardingStopped acknowledgments, withdraw DNS, drain cached
+a fresh acknowledgment of that revision with `forwardingStopped` (state Disabled,
+or Error when the provider rejects the fence or spec) from every live provider
+instance, without requiring a Programmed listener, withdraw DNS, drain cached
 DNS for two minutes, remove registration and all keys, delete the certificate
 request, await central stored-key removal, remove challenge, retire grants, retain
 the reservation. A customer Project deletion cannot garbage-collect this state.
