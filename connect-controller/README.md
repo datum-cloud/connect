@@ -307,7 +307,7 @@ metadata:
   namespace: connect-system
   name: standard-gateway
 data:
-  image: ghcr.io/datum-cloud/iroh-gateway:<connect-ip-build>
+  image: <gateway-image-with-connect-ip>
   instanceType: datumcloud/d1-standard-2
 ---
 apiVersion: connect.datumapis.com/v1alpha1

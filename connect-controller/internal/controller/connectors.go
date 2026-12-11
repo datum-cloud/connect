@@ -337,7 +337,7 @@ func reconcileConnector(ctx context.Context, c, classClient client.Client, obj *
 	if !obj.DeletionTimestamp.IsZero() {
 		accepted, acceptedReason, acceptedMessage = metav1.ConditionFalse, "Deleting", "Connector is being deleted"
 	} else if _, err := hex.DecodeString(obj.Spec.PublicKey); err != nil || len(obj.Spec.PublicKey) != 64 {
-		accepted, acceptedReason, acceptedMessage = metav1.ConditionFalse, "InvalidPublicKey", "publicKey must be a 32-byte hexadecimal iroh public key"
+		accepted, acceptedReason, acceptedMessage = metav1.ConditionFalse, "InvalidPublicKey", "publicKey must be a 32-byte hexadecimal public key"
 	} else if errs := validation.IsDNS1123Subdomain(obj.Spec.ClassRef); len(errs) > 0 {
 		accepted, acceptedReason, acceptedMessage = metav1.ConditionFalse, "InvalidClassReference", "classRef must be a DNS subdomain resource name"
 	} else {

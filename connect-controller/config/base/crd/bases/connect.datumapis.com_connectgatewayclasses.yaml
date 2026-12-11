@@ -71,8 +71,9 @@ spec:
                 - namespace
                 type: object
               relayURLs:
-                description: RelayURLs pins gateways created from this class to operator-managed
-                  relays.
+                description: |-
+                  RelayURLs pins gateways created from this class to operator-managed relays.
+                  Deprecated: it applies only to the legacy-v1 contract.
                 items:
                   type: string
                 maxItems: 5
