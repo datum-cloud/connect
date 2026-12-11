@@ -21,6 +21,7 @@ import (
 	galactic "go.datum.net/galactic/api/v1alpha1"
 	"go.miloapis.com/milo/pkg/downstreamclient"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -164,9 +165,11 @@ func authorizedKeyChildren(endpoint *connect.ConnectEndpoint, key AuthorizedKey,
 // syncAuthorizedKeys converges the endpoint's hub keys on the set the
 // customer project currently authorizes. A failed read never revokes: a
 // failure for the whole endpoint stops the sweep, and one for a single key
-// holds only that key, so other keys are still revoked. A key that Karmada
-// scheduled away from the request's cluster is deleted with its policy and
-// created again after a capped backoff.
+// holds only that key, so other keys are still revoked. A revoked key is
+// disabled and deleted only once its cell reports it disabled; until then
+// the endpoint reports RevocationPending. A key that Karmada scheduled away
+// from the request's cluster is deleted with its policy and created again
+// after a capped backoff.
 func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
 	customer, err := s.Customer(ctx, endpoint.Spec.CustomerProject)
 	if err != nil {
@@ -195,10 +198,34 @@ func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.Conn
 		}
 		placed = append(placed, name)
 	}
-	_, err = s.Demand.removeAuthorizedKeys(ctx, endpoint, keep)
+	revoking, err := s.Demand.revokeAuthorizedKeys(ctx, endpoint, keep)
 	s.keyRetries.retain(endpoint.Name, keep)
 	s.keyPending.retain(endpoint.Name, keep)
-	return errors.Join(result, err, s.healKeyPlacement(ctx, endpoint, placed, now))
+	return errors.Join(result, err, s.revocationCondition(ctx, endpoint, revoking), s.healKeyPlacement(ctx, endpoint, placed, now))
+}
+
+// ConditionRevocationPending is the endpoint condition that is True while a
+// revoked key waits for its cell to report it disabled. It is absent
+// otherwise.
+const ConditionRevocationPending = "RevocationPending"
+
+// revocationCondition reports the keys still waiting on their cell.
+func (s *Service) revocationCondition(ctx context.Context, endpoint *connect.ConnectEndpoint, revoking []string) error {
+	var changed bool
+	if len(revoking) == 0 {
+		changed = meta.RemoveStatusCondition(&endpoint.Status.Conditions, ConditionRevocationPending)
+	} else {
+		shown := revoking
+		if len(shown) > 5 {
+			shown = shown[:5]
+		}
+		message := fmt.Sprintf("waiting for the gateway's cell to report %d revoked authorized key(s) disabled: %s", len(revoking), strings.Join(shown, ", "))
+		changed = meta.SetStatusCondition(&endpoint.Status.Conditions, metav1.Condition{Type: ConditionRevocationPending, Status: metav1.ConditionTrue, Reason: "AwaitingCell", Message: message, ObservedGeneration: endpoint.Generation})
+	}
+	if !changed {
+		return nil
+	}
+	return s.Reconciler.Project.Status().Update(ctx, endpoint)
 }
 
 // healKeyPlacement checks each delivered key's binding against the request's
@@ -318,9 +345,9 @@ func ownedHubChild(endpoint *connect.ConnectEndpoint, current *unstructured.Unst
 	return nil
 }
 
-// removeAuthorizedKeys deletes every recorded key of the endpoint that keep
-// does not name, then its policy, and reports whether none remains.
-func (d *KubernetesDriver) removeAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint, keep map[string]bool) (bool, error) {
+// unwantedKeys lists the recorded keys of the endpoint that keep does not
+// name, from the receipts of either the key or its policy.
+func (d *KubernetesDriver) unwantedKeys(endpoint *connect.ConnectEndpoint, keep map[string]bool) []string {
 	pattern := regexp.MustCompile(`^` + regexp.QuoteMeta(endpoint.Name) + `-[0-9a-f]{32}$`)
 	var names []string
 	for _, receipt := range endpoint.Status.DeliveryReceipts {
@@ -330,6 +357,145 @@ func (d *KubernetesDriver) removeAuthorizedKeys(ctx context.Context, endpoint *c
 		}
 	}
 	slices.Sort(names)
+	return names
+}
+
+// revokeAuthorizedKeys revokes every recorded key of the endpoint that keep
+// does not name. Deleting a hub key only asks Karmada to remove the cell's
+// copy, and a cell that is unreachable keeps accepting it, so the key is
+// first disabled on the hub. It and its policy are deleted, and its receipt
+// forgotten, only once its cell reports the key disabled, or when Karmada
+// never propagated it. It returns the keys still waiting on their cell.
+func (d *KubernetesDriver) revokeAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint, keep map[string]bool) ([]string, error) {
+	names := d.unwantedKeys(endpoint, keep)
+	if len(names) == 0 {
+		return nil, nil
+	}
+	bindings := new(bindingapi.ResourceBindingList)
+	if err := d.Karmada.List(ctx, bindings, client.InNamespace(d.RuntimeNamespace)); err != nil {
+		return names, err
+	}
+	var revoking []string
+	var result error
+	for _, name := range names {
+		key := object(authorizedKeyGVK, d.RuntimeNamespace, name)
+		err := d.Karmada.Get(ctx, client.ObjectKeyFromObject(key), key)
+		switch {
+		case apierrors.IsNotFound(err):
+			// The key is gone; removeHubChild forgets it and the policy goes.
+		case err != nil:
+			revoking = append(revoking, name)
+			result = errors.Join(result, err)
+			continue
+		case key.GetDeletionTimestamp() == nil && !cellRevokedKey(bindings.Items, d.RuntimeNamespace, key):
+			if err := d.disableAuthorizedKey(ctx, endpoint, key); err != nil {
+				result = errors.Join(result, err)
+			}
+			revoking = append(revoking, name)
+			continue
+		}
+		gone, err := d.removeHubChild(ctx, endpoint, object(authorizedKeyGVK, d.RuntimeNamespace, name))
+		if err == nil && gone {
+			gone, err = d.removeHubChild(ctx, endpoint, object(policyGVK, d.RuntimeNamespace, name))
+		}
+		if err != nil {
+			// A key whose delete is merely in flight waits on no cell.
+			revoking = append(revoking, name)
+		}
+		result = errors.Join(result, err)
+	}
+	return revoking, result
+}
+
+// disableAuthorizedKey sets enabled to false on the recorded incarnation of a
+// hub key, advancing its receipt digest first as ensureHubChild does.
+func (d *KubernetesDriver) disableAuthorizedKey(ctx context.Context, endpoint *connect.ConnectEndpoint, key *unstructured.Unstructured) error {
+	if enabled, _, _ := unstructured.NestedBool(key.Object, "spec", "enabled"); !enabled {
+		return nil
+	}
+	if err := ownedHubChild(endpoint, key); err != nil {
+		return err
+	}
+	if deliveryReceipt(endpoint, key).UID == "" {
+		if err := d.rememberDelivery(ctx, endpoint, key); err != nil {
+			return err
+		}
+	}
+	disabled := key.DeepCopy()
+	if err := unstructured.SetNestedField(disabled.Object, false, "spec", "enabled"); err != nil {
+		return err
+	}
+	digest, err := deliveryDigest(disabled)
+	if err != nil {
+		return err
+	}
+	if receipt := deliveryReceipt(endpoint, key); receipt.ContentDigest != digest {
+		updated := endpoint.DeepCopy()
+		deliveryReceipt(updated, key).ContentDigest = digest
+		if err := d.Project.Status().Update(ctx, updated); err != nil {
+			return err
+		}
+		*endpoint = *updated
+	}
+	return d.Karmada.Update(ctx, disabled)
+}
+
+// cellRevokedKey reports whether no cell can still accept the hub key: no
+// ResourceBinding names this incarnation, so Karmada never propagated it, or
+// every cell its binding schedules or reports on reflects this incarnation,
+// disabled, at its current generation and not Ready. Galactic authorizes no
+// disabled key. A propagated hub key that is still enabled is never revoked.
+func cellRevokedKey(bindings []bindingapi.ResourceBinding, namespace string, key *unstructured.Unstructured) bool {
+	uid := key.GetUID()
+	var found *bindingapi.ResourceBinding
+	for index := range bindings {
+		ref := bindings[index].Spec.Resource
+		if ref.APIVersion != authorizedKeyGVK.GroupVersion().String() || ref.Kind != authorizedKeyGVK.Kind || ref.Namespace != namespace || ref.Name != key.GetName() {
+			continue
+		}
+		if ref.UID != uid && ref.UID != "" {
+			// A binding left by an earlier incarnation says nothing about
+			// this one.
+			continue
+		}
+		if found != nil {
+			return false
+		}
+		found = &bindings[index]
+	}
+	if found == nil {
+		return true
+	}
+	if enabled, _, _ := unstructured.NestedBool(key.Object, "spec", "enabled"); enabled {
+		return false
+	}
+	reported := map[string]bool{}
+	for _, item := range found.Status.AggregatedStatus {
+		if !item.Applied || item.Status == nil {
+			return false
+		}
+		var reflection keyReflection
+		if json.Unmarshal(item.Status.Raw, &reflection) != nil {
+			return false
+		}
+		if reflection.SourceUID != string(uid) || reflection.Enabled || !reflection.Current || reflection.Ready == nil || reflection.Ready.Status == string(metav1.ConditionTrue) {
+			return false
+		}
+		reported[item.ClusterName] = true
+	}
+	for _, cluster := range found.Spec.Clusters {
+		if !reported[cluster.Name] {
+			return false
+		}
+	}
+	return true
+}
+
+// removeAuthorizedKeys deletes every recorded key of the endpoint that keep
+// does not name, then its policy, and reports whether none remains. It does
+// not wait for the cell: endpoint teardown uses it.
+func (d *KubernetesDriver) removeAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint, keep map[string]bool) (bool, error) {
+	names := d.unwantedKeys(endpoint, keep)
 	done := true
 	var result error
 	for _, name := range names {
