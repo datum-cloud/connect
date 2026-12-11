@@ -20,7 +20,11 @@ func (network networkDisplay) dnsSummary() []string {
 		summary[0] = fmt.Sprintf("Private DNS: attachment authorizes %s for %s; guest resolver setup is separate.", lease.Host, lease.Suffix)
 	}
 	if want := network.RequestedResolver; want != nil && want.Host != "" && want.Suffix != "" {
-		summary = append(summary, fmt.Sprintf("Private DNS requested by the binding, not set up on this device: %s for %s.", want.Host, want.Suffix))
+		if lease := network.AttachmentResolver; lease != nil && *lease == *want {
+			summary[0] = fmt.Sprintf("Private DNS: attachment authorizes %s for %s, but it is not set up on this device.", want.Host, want.Suffix)
+		} else {
+			summary = append(summary, fmt.Sprintf("Private DNS requested by the binding, not set up on this device: %s for %s.", want.Host, want.Suffix))
+		}
 		for _, warning := range network.Warnings {
 			summary = append(summary, "Warning: "+warning)
 		}

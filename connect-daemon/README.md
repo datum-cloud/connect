@@ -821,7 +821,9 @@ which domains to point at which resolver by hand.
 
 The helper sets up DNS from the approval a session opened under. When the
 binding changes the network's resolver or DNS suffix, the daemon closes the
-session, which removes the old DNS, and opens a new one. `attachment_resolver`
+session, which removes the old DNS, and opens a new one. It keeps the session
+when the helper's approval would set up the same DNS again, as when no one
+has approved the new suffix. `attachment_resolver`
 in `status` is the DNS the session's approval sets up. When the host does not
 have the binding's DNS, because the approval holds other DNS or none or the
 helper could not apply it, `requested_resolver` shows the binding's and
