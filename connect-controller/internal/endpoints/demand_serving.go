@@ -29,12 +29,6 @@ const (
 	// demandVerifyRefresh keeps VerifiedAt inside Ready's 10s window without
 	// writing status on every sweep.
 	demandVerifyRefresh = 4 * time.Second
-	// demandReachableFor is how long a passed external reachability check
-	// stands before it is repeated; demandUnreachableRetry spaces the checks
-	// of an endpoint that failed one, so a broken public path cannot stall
-	// the sweep on probe timeouts.
-	demandReachableFor     = 30 * time.Second
-	demandUnreachableRetry = 10 * time.Second
 	// demandCarryFor is how long a new process may keep vouching for an
 	// endpoint that was serving when the previous one stopped, while it has
 	// no authenticated report it is allowed to count. It equals the evidence
@@ -50,23 +44,12 @@ type demandTrack struct {
 	epoch           placementEpoch
 	since           time.Time
 	notServingSince time.Time
-	reachability    demandReachability
 
 	// The fields below are read from the sweep and from placement status
 	// reconciles, so they are only touched through the tracker's lock.
 	carryDecided bool
 	carryUntil   time.Time
 	observed     bool
-}
-
-// demandReachability is the last external reachability result for one
-// revision, certificate and address set.
-type demandReachability struct {
-	revision            int64
-	certificateRevision string
-	addresses           connect.EndpointAddresses
-	checkedAt           time.Time
-	err                 error
 }
 
 // demandTracker is the sweep's process-local form of the capacity monitor
@@ -258,10 +241,11 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	// Provider acknowledgments do not show that the public path works: a
 	// filtered UDP or TCP 443, or a certificate the public trust store
 	// rejects, still reports Serving. DNS is published, and Serving reported,
-	// only after an external check over both transports. A failed check
-	// never withdraws records already published; that stays with the
-	// member's not-serving reports.
-	if err := s.demandReachable(ctx, endpoint, track, now); err != nil {
+	// only after an external check over both transports has passed. Once it
+	// has, Ready lapses only after no check passed for two minutes, and a
+	// failed check never withdraws records already published; that stays
+	// with the member's not-serving reports.
+	if err := s.demandReachable(ctx, endpoint, now); err != nil {
 		return s.demandNotReady(ctx, endpoint, "Unreachable", err)
 	}
 	if err := driver.publishRoutes(ctx, endpoint, true); err != nil {
@@ -286,25 +270,6 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		}
 	}
 	return nil
-}
-
-// demandReachable runs the external reachability check for the endpoint's
-// current revision, certificate and addresses, reusing a recent result.
-func (s *Service) demandReachable(ctx context.Context, endpoint *connect.ConnectEndpoint, track *demandTrack, now time.Time) error {
-	if s.CheckReachability == nil {
-		return fmt.Errorf("no external reachability check is configured")
-	}
-	last := track.reachability
-	same := last.revision == endpoint.Status.Revision && last.certificateRevision == endpoint.Status.CertificateRevision && last.addresses == endpoint.Spec.Assignment.Addresses && !last.checkedAt.IsZero() && !last.checkedAt.After(now)
-	if same && last.err == nil && now.Sub(last.checkedAt) < demandReachableFor {
-		return nil
-	}
-	if same && last.err != nil && now.Sub(last.checkedAt) < demandUnreachableRetry {
-		return last.err
-	}
-	err := s.CheckReachability(ctx, endpoint.Spec.Hostname, endpoint.Status.CertificateRevision, endpoint.Spec.Assignment.Addresses)
-	track.reachability = demandReachability{revision: endpoint.Status.Revision, certificateRevision: endpoint.Status.CertificateRevision, addresses: endpoint.Spec.Assignment.Addresses, checkedAt: now, err: err}
-	return err
 }
 
 // carryingReady reports whether the endpoint's persisted Ready state is being

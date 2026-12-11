@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -182,14 +184,33 @@ func CheckPublicEndpoint(ctx context.Context, hostname, frontend string, revisio
 // trust store accepts whose leaf is one of revisions, and expects the MASQUE
 // responses: 405 over HTTP/3 and 400 over HTTP/2. It does not resolve the
 // hostname, so it can run before the hostname's records are published.
+//
+// Only public addresses pass: RFC 1918, shared address space (100.64.0.0/10)
+// and unique local IPv6 addresses (fc00::/7) are refused before any dial.
 func CheckPublicListener(ctx context.Context, hostname string, revisions []string, expectedAddresses connect.EndpointAddresses) error {
+	return checkPublicListener(ctx, hostname, revisions, expectedAddresses, func(address string) string { return net.JoinHostPort(address, "443") }, nil)
+}
+
+// sharedAddressSpace is RFC 6598's carrier-grade NAT range.
+var sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
+
+// checkPublicListener is CheckPublicListener with the dial target of each
+// address and the trusted roots (nil for the system store) as parameters, so
+// tests can point it at local listeners.
+func checkPublicListener(ctx context.Context, hostname string, revisions []string, expectedAddresses connect.EndpointAddresses, target func(string) string, roots *x509.CertPool) error {
 	addresses, err := endpoints.PublicAddresses(expectedAddresses)
 	if err != nil {
 		return err
 	}
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: hostname, VerifyConnection: verifyRevision(revisions...)}
 	for _, address := range addresses {
-		if err := checkProtocolsAt(ctx, hostname, net.JoinHostPort(address, "443"), tlsConfig); err != nil {
+		parsed := netip.MustParseAddr(address)
+		if parsed.IsPrivate() || sharedAddressSpace.Contains(parsed) {
+			return fmt.Errorf("listener address %s is not public", address)
+		}
+	}
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: hostname, RootCAs: roots, VerifyConnection: verifyRevision(revisions...)}
+	for _, address := range addresses {
+		if err := checkProtocolsAt(ctx, hostname, target(address), tlsConfig); err != nil {
 			return err
 		}
 	}

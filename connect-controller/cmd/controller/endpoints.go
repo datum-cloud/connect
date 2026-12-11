@@ -54,7 +54,7 @@ type endpointFlags struct {
 func (options *endpointFlags) register() {
 	flag.BoolVar(&options.PrivateDNS, "demand-private-dns", false, "authorize the configured NetworkContext resolver on demand attachments")
 	flag.BoolVar(&options.Demand, "gateway-demand", false, "deliver project-selected gateway provisioning requests through Karmada (no cell credentials)")
-	flag.BoolVar(&options.DemandReachability, "gateway-demand-reachability-check", true, "check each demand gateway over public HTTP/3 and HTTP/2 before publishing its DNS and reporting it Serving; disabling trusts provider acknowledgments alone")
+	flag.BoolVar(&options.DemandReachability, "gateway-demand-reachability-check", false, "check each demand gateway over public HTTP/3 and HTTP/2 before publishing its DNS and reporting it Serving; needs outbound UDP and TCP 443 from the controller, so enable it per environment once that egress is confirmed (off trusts provider acknowledgments alone)")
 	flag.StringVar(&options.ProbeCA, "endpoint-probe-ca", "", "trusted probe serving CA")
 	flag.StringVar(&options.ProbeCertificate, "endpoint-probe-client-cert", "", "probe mTLS client certificate")
 	flag.StringVar(&options.ProbeKey, "endpoint-probe-client-key", "", "probe mTLS client key")

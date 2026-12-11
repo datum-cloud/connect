@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"strings"
 	"testing"
 
@@ -47,5 +48,16 @@ func TestGatewayDemandReachabilityCheck(t *testing.T) {
 	// dials anything.
 	if err := demandReachabilityCheck(true)(ctx, "gw.connect.example.test", "digest", connect.EndpointAddresses{}); err == nil {
 		t.Fatal("enabled check passed a listener with no address")
+	}
+}
+
+// The reachability check needs outbound UDP and TCP 443 from the controller,
+// so it stays off until an environment enables it.
+func TestGatewayDemandReachabilityCheckDefaultsOff(t *testing.T) {
+	var options endpointFlags
+	options.register()
+	registered := flag.Lookup("gateway-demand-reachability-check")
+	if registered == nil || registered.DefValue != "false" || options.DemandReachability {
+		t.Fatalf("gateway-demand-reachability-check default = %+v, want false", registered)
 	}
 }

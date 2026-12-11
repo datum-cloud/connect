@@ -172,6 +172,9 @@ func newDemandWorld(t *testing.T) *demandWorld {
 		}
 		return world.unreachable
 	}
+	// Checks run inline so each sweep sees its own check's result; the
+	// background path has its own tests.
+	world.service.RunReachabilityCheck = func(check func()) { check() }
 	world.name = endpoints.Name("customer-uid", "gw-uid", "dfw")
 	world.assignment = connectv1alpha1.EndpointAssignment{Cell: "cell-a", Provider: "shared", ProviderUID: "provider-uid", Frontend: "a.example.test", ListenerRef: connectv1alpha1.EndpointListenerReference{Namespace: "masque", Name: "public", UID: "listener-uid", ServiceRef: connectv1alpha1.EndpointVPCReference{Namespace: "ingress", Name: "public", UID: "service-uid"}, TCPBackendPort: 8443, UDPBackendPort: 8443}, Addresses: connectv1alpha1.EndpointAddresses{IPv4: "192.0.2.10", IPv6: "2001:db8::10"}}
 	return world
@@ -882,15 +885,43 @@ func TestDemandGatewayRequiresExternalReachability(t *testing.T) {
 	}
 	world.requireReady(true, "reachable")
 
-	// A path that breaks later clears Ready once the passed check expires,
-	// but never withdraws the records on its own.
-	world.unreachable = errors.New("certificate not publicly trusted")
-	for range 31 {
-		world.clock = world.clock.Add(time.Second)
+	// A short failure of the controller's own path, after the gateway passed,
+	// keeps it Ready: devices are not moved off a gateway they still reach.
+	passed := world.clock
+	world.unreachable = errors.New("UDP 443 filtered on the controller's egress")
+	checks = world.reachability
+	for world.clock.Sub(passed) < 90*time.Second {
 		world.report("Serving", "", nil)
 		world.sweep(1)
+		world.requireReady(true, "short reachability failure after a pass")
+	}
+	if world.reachability-checks < 3 {
+		t.Fatalf("failing check retried %d times in 90s, want it retried every 10s", world.reachability-checks)
+	}
+	world.unreachable = nil
+	for range 12 {
+		world.report("Serving", "", nil)
+		world.sweep(1)
+		world.requireReady(true, "recovered path")
+	}
+
+	// A path that stays broken clears Ready once no check has passed for two
+	// minutes, but never withdraws the records on its own.
+	world.unreachable = errors.New("certificate not publicly trusted")
+	broke := world.clock
+	ready := true
+	for ready && world.clock.Sub(broke) < 3*time.Minute {
+		world.report("Serving", "", nil)
+		world.sweep(1)
+		ready = endpoints.Ready(world.endpoint(), world.clock, 5*time.Minute)
+	}
+	if lapsed := world.clock.Sub(broke); ready || lapsed < 90*time.Second || lapsed > 2*time.Minute+5*time.Second {
+		t.Fatalf("broken path cleared Ready after %s (ready=%v), want between 90s and two minutes after the last pass", lapsed, ready)
 	}
 	world.requireReady(false, "path broke")
+	if condition := meta.FindStatusCondition(world.endpoint().Status.Conditions, "Ready"); condition == nil || condition.Reason != "Unreachable" {
+		t.Fatalf("Ready condition = %+v, want reason Unreachable", condition)
+	}
 	if records := world.records(); records["route-a"] == "" {
 		t.Fatal("records withdrawn on a failed reachability check")
 	}

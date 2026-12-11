@@ -112,6 +112,7 @@ type Service struct {
 	Capacity         []Capacity
 	Provision        bool
 	tracker          demandTracker
+	probes           demandProbes
 	keyRetries       keyRetries
 
 	// AuthorizedKeys returns the Connector keys the customer project
@@ -122,8 +123,13 @@ type Service struct {
 	// endpoint's public addresses answer for its hostname over HTTP/3 and
 	// HTTP/2 with the given certificate revision and a publicly trusted chain.
 	// Demand mode publishes DNS and reports Serving only after it passes; nil
-	// keeps every demand endpoint from Serving.
+	// keeps every demand endpoint from Serving. Checks run off the sweep, at
+	// most one at a time per endpoint, and must bound their own duration.
 	CheckReachability func(ctx context.Context, hostname, certificateRevision string, addresses connect.EndpointAddresses) error
+
+	// RunReachabilityCheck runs one reachability check; nil starts it on its
+	// own goroutine. Tests run checks inline to make results deterministic.
+	RunReachabilityCheck func(check func())
 }
 
 // DesiredKeys is the set of keys a demand endpoint should carry. An error
@@ -385,6 +391,7 @@ func (s *Service) syncDemandEndpoint(ctx context.Context, endpoint *connect.Conn
 		}
 		if endpoint.Spec.Lifecycle == "Retired" {
 			s.tracker.forget(endpoint.UID)
+			s.probes.forget(endpoint.UID)
 		}
 		return nil
 	default:

@@ -16,7 +16,7 @@ import (
 // new controller process: the process-local evidence tracker starts empty.
 func (world *demandWorld) restart() {
 	old := world.service
-	world.service = &endpoints.Service{Demand: old.Demand, Reconciler: old.Reconciler, Root: old.Root, Customer: old.Customer, Namespace: old.Namespace, Domain: old.Domain, Provision: old.Provision, CheckReachability: old.CheckReachability}
+	world.service = &endpoints.Service{Demand: old.Demand, Reconciler: old.Reconciler, Root: old.Root, Customer: old.Customer, Namespace: old.Namespace, Domain: old.Domain, Provision: old.Provision, CheckReachability: old.CheckReachability, RunReachabilityCheck: old.RunReachabilityCheck}
 }
 
 func (world *demandWorld) readyTimes() (placement, gateway metav1.Time) {
