@@ -96,6 +96,17 @@ func TestManagedAdmissionDirectAPI(t *testing.T) {
 	t.Run("cell capacity admission", func(t *testing.T) {
 		testCellCapacityAdmission(t, admin, func(username string) client.Client { return actor(username, "", nil) })
 	})
+	t.Run("policy label admission", func(t *testing.T) {
+		testPolicyLabelAdmission(t, admin, func(username, group string) client.Client {
+			copy := rest.CopyConfig(config)
+			copy.Impersonate = rest.ImpersonationConfig{UserName: username, Groups: []string{group}}
+			result, err := client.New(copy, client.Options{Scheme: scheme})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return result
+		})
+	})
 	denied := func(err error) bool {
 		return err != nil && (apierrors.IsForbidden(err) || apierrors.IsInvalid(err)) && strings.Contains(err.Error(), "ValidatingAdmissionPolicy 'connect-managed-service-scope'")
 	}
@@ -250,6 +261,90 @@ func TestManagedAdmissionDirectAPI(t *testing.T) {
 	await(func() bool {
 		return denied(writer.Create(ctx, endpoint("guard-failed", "service"), client.DryRunAll))
 	})
+}
+
+// testPolicyLabelAdmission checks that update on a ConnectGateway or Connector
+// does not reach its policy.connect.datum.net/* labels: adding, changing or
+// removing one needs updatepolicylabels on the object.
+func testPolicyLabelAdmission(t *testing.T, admin client.Client, actor func(username, group string) client.Client) {
+	ctx := t.Context()
+	encoded, err := os.ReadFile(filepath.Join("components", "policy-labels", "admission.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, manifest := range strings.Split(string(encoded), "\n---\n") {
+		resource := &unstructured.Unstructured{}
+		if err := yaml.Unmarshal([]byte(manifest), &resource.Object); err != nil {
+			t.Fatal(err)
+		}
+		if err := admin.Create(ctx, resource); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for group, extra := range map[string][]string{"policy-label-editor": nil, "policy-label-admin": {"updatepolicylabels"}} {
+		verbs := append([]string{"get", "list", "create", "update", "patch"}, extra...)
+		role := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: group}, Rules: []rbacv1.PolicyRule{{APIGroups: []string{"connect.datumapis.com"}, Resources: []string{"connectgateways", "connectors"}, Verbs: verbs}}}
+		if err := admin.Create(ctx, role); err != nil {
+			t.Fatal(err)
+		}
+		binding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: group}, RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: group}, Subjects: []rbacv1.Subject{{Kind: "Group", APIGroup: rbacv1.GroupName, Name: group}}}
+		if err := admin.Create(ctx, binding); err != nil {
+			t.Fatal(err)
+		}
+	}
+	editor := actor("device", "policy-label-editor")
+	administrator := actor("administrator", "policy-label-admin")
+	denied := func(err error) bool {
+		return (apierrors.IsForbidden(err) || apierrors.IsInvalid(err)) && strings.Contains(err.Error(), "connect-policy-labels")
+	}
+	const policyLabel = "policy.connect.datum.net/default-gateway"
+	objects := map[string]client.Object{
+		"gateway":   &connect.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Name: "labelled", Namespace: "other", Labels: map[string]string{"team": "network"}}, Spec: connect.ConnectGatewaySpec{ContractVersion: "managed-network-v1", NetworkRef: "network", Placement: &connect.ConnectGatewayPlacementPolicy{LocationSelector: metav1.LabelSelector{MatchLabels: map[string]string{"region": "central"}}}}},
+		"connector": &connect.Connector{ObjectMeta: metav1.ObjectMeta{Name: "labelled", Namespace: "other", Labels: map[string]string{"team": "network"}}, Spec: connect.ConnectorSpec{ClassRef: "class", PublicKey: strings.Repeat("a", 64)}},
+	}
+	for kind, object := range objects {
+		t.Run(kind, func(t *testing.T) {
+			labelled := object.DeepCopyObject().(client.Object)
+			labelled.SetLabels(map[string]string{policyLabel: "true"})
+			if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 15*time.Second, true, func(context.Context) (bool, error) {
+				return denied(editor.Create(ctx, labelled.DeepCopyObject().(client.Object), client.DryRunAll)), nil
+			}); err != nil {
+				t.Fatal("editor create with a policy label was not refused", err)
+			}
+			if err := administrator.Create(ctx, labelled.DeepCopyObject().(client.Object), client.DryRunAll); err != nil {
+				t.Fatalf("administrator create with a policy label: %v", err)
+			}
+			if err := editor.Create(ctx, object); err != nil {
+				t.Fatalf("editor create without a policy label: %v", err)
+			}
+			patch := func(requester client.Client, labels string) error {
+				return requester.Patch(ctx, object.DeepCopyObject().(client.Object), client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":`+labels+`}}`)))
+			}
+			steps := []struct {
+				name      string
+				requester client.Client
+				labels    string
+				refused   bool
+			}{
+				{"editor adds a policy label", editor, `{"` + policyLabel + `":"true"}`, true},
+				{"editor changes another label", editor, `{"team":"edge"}`, false},
+				{"administrator adds a policy label", administrator, `{"` + policyLabel + `":"true"}`, false},
+				{"editor changes a policy label", editor, `{"` + policyLabel + `":"false"}`, true},
+				{"editor removes a policy label", editor, `{"` + policyLabel + `":null}`, true},
+				{"editor changes another label beside a policy label", editor, `{"team":"core"}`, false},
+				{"administrator removes a policy label", administrator, `{"` + policyLabel + `":null}`, false},
+			}
+			for _, step := range steps {
+				err := patch(step.requester, step.labels)
+				if step.refused && !denied(err) {
+					t.Fatalf("%s: want refusal from connect-policy-labels, got %v", step.name, err)
+				}
+				if !step.refused && err != nil {
+					t.Fatalf("%s: %v", step.name, err)
+				}
+			}
+		})
+	}
 }
 
 func testCellCapacityAdmission(t *testing.T, admin client.Client, actor func(string) client.Client) {

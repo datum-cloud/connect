@@ -14,6 +14,7 @@ spec:
     - connect.datumapis.com/connectors.update
     - connect.datumapis.com/connectors.patch
     - connect.datumapis.com/connectors.delete
+    - connect.datumapis.com/connectors.updatepolicylabels
     - connect.datumapis.com/connectoradvertisements.create
     - connect.datumapis.com/connectoradvertisements.update
     - connect.datumapis.com/connectoradvertisements.patch
@@ -26,6 +27,7 @@ spec:
     - connect.datumapis.com/connectgateways.update
     - connect.datumapis.com/connectgateways.patch
     - connect.datumapis.com/connectgateways.delete
+    - connect.datumapis.com/connectgateways.updatepolicylabels
     - connect.datumapis.com/connectconnectionpolicies.create
     - connect.datumapis.com/connectconnectionpolicies.update
     - connect.datumapis.com/connectconnectionpolicies.patch
