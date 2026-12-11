@@ -582,3 +582,132 @@ func TestGoDaemonApprovalSaysMacOSHasNoHostDNS(t *testing.T) {
 		}
 	}
 }
+
+// joinAfterSetup runs a join that answers network_setup_required until its
+// okAt-th call, the first after the setup the earlier answers led to. The
+// daemon answers each read of the setup plan with plan(n), n counting from
+// zero. It reports the setups run, the joins made, the setup plan reads and
+// what the plugin printed.
+func joinAfterSetup(t *testing.T, okAt int, plan func(read int) string) (setups, joins, reads int, stderr string, err error) {
+	t.Helper()
+	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
+	previousGuided, previousGo, previousPoll := guidedSetupEnabled, ensureGoNetworking, joinPollInterval
+	t.Cleanup(func() {
+		guidedSetupEnabled, ensureGoNetworking, joinPollInterval = previousGuided, previousGo, previousPoll
+	})
+	guidedSetupEnabled = func(*cobra.Command, *options) bool { return true }
+	joinPollInterval = time.Millisecond
+	ensureGoNetworking = func(*cobra.Command, string, string, uint32, []byte, bool, bool) error {
+		setups++
+		return nil
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/health":
+			io.WriteString(w, `{"status":"ok"}`)
+		case "/v1/status":
+			io.WriteString(w, `{"running":true}`)
+		case "/v1/networks/vpc/setup":
+			io.WriteString(w, plan(reads))
+			reads++
+		case "/v1/networks":
+			joins++
+			if joins < okAt {
+				w.WriteHeader(http.StatusConflict)
+				io.WriteString(w, `{"error":"approval required","code":"network_setup_required"}`)
+				return
+			}
+			io.WriteString(w, `{"network":"vpc","running":true,"connected":true}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	cmd := newJoin(&options{baseURL: server.URL, timeout: time.Second})
+	cmd.Flags().String("project", "demo", "")
+	cmd.Flags().String("output", "json", "")
+	var out bytes.Buffer
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(&out)
+	cmd.SetIn(strings.NewReader("y\ny\ny\ny\n"))
+	cmd.SetArgs([]string{"vpc"})
+	err = cmd.Execute()
+	return setups, joins, reads, out.String(), err
+}
+
+// widenedPolicy is the policy document with n extra route ranges: a
+// different approval for each n.
+func widenedPolicy(uid, n int) string {
+	ranges := `"fd20:db8:1::/48"`
+	for i := 1; i <= n; i++ {
+		ranges += fmt.Sprintf(`,"fd20:db8:%x::/48"`, 0x50+i)
+	}
+	return strings.Replace(goPolicyDocument(uid), `"route_ranges":["fd20:db8:1::/48"]`, `"route_ranges":[`+ranges+`]`, 1)
+}
+
+// TestGoDaemonJoinWidensTheApprovalWhenThePlanChangedAfterSetup: the control
+// plane added private DNS between the setup and the join, so the daemon
+// answers the join with network_setup_required. The same command shows the
+// widened approval, approves it and joins again.
+func TestGoDaemonJoinWidensTheApprovalWhenThePlanChangedAfterSetup(t *testing.T) {
+	uid := goTestUID(t)
+	plans := []string{
+		goPlan(uid, "install", widenedPolicy(uid, 0)),
+		strings.Replace(goPlan(uid, "replace", widenedPolicy(uid, 1)), `"approval_changes":[]`, `"approval_changes":["routes","private DNS"]`, 1),
+	}
+	setups, joins, _, stderr, err := joinAfterSetup(t, 3, func(n int) string { return plans[min(n, len(plans)-1)] })
+	if err != nil || setups != 2 || joins != 3 {
+		t.Fatalf("join: %v, %d setups, %d joins\n%s", err, setups, joins, stderr)
+	}
+	for _, want := range []string{"routes, private DNS changed", "Widen the networking policy to cover this network?"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("display lacks %q:\n%s", want, stderr)
+		}
+	}
+}
+
+// TestGoDaemonJoinWaitsForAHelperThatIsNotReady: the same plan after the
+// setup means the helper is still starting, so nothing is approved twice,
+// and the setup plan is not read on every poll.
+func TestGoDaemonJoinWaitsForAHelperThatIsNotReady(t *testing.T) {
+	uid := goTestUID(t)
+	plan := goPlan(uid, "install", goPolicyDocument(uid))
+	setups, joins, reads, stderr, err := joinAfterSetup(t, 26, func(int) string { return plan })
+	if err != nil || setups != 1 || joins != 26 {
+		t.Fatalf("join: %v, %d setups, %d joins\n%s", err, setups, joins, stderr)
+	}
+	// One read for the first setup, then one per planRereadEvery polls.
+	if reads > 1+(joins-2)/planRereadEvery+1 {
+		t.Errorf("%d setup plan reads for %d joins", reads, joins)
+	}
+}
+
+// TestGoDaemonJoinIgnoresAnInstallProposalWhileTheHelperRestarts: a helper
+// that cannot be inspected makes the daemon propose an install, whose
+// document differs from the one approved. That is not a widened approval.
+func TestGoDaemonJoinIgnoresAnInstallProposalWhileTheHelperRestarts(t *testing.T) {
+	uid := goTestUID(t)
+	setups, joins, _, stderr, err := joinAfterSetup(t, 15, func(n int) string {
+		return goPlan(uid, "install", widenedPolicy(uid, n))
+	})
+	if err != nil || setups != 1 {
+		t.Fatalf("join: %v, %d setups, %d joins\n%s", err, setups, joins, stderr)
+	}
+}
+
+// TestGoDaemonJoinWidensOnlyOnce: a plan that keeps changing is approved
+// once more and no more; the extra prompt is the only one.
+func TestGoDaemonJoinWidensOnlyOnce(t *testing.T) {
+	uid := goTestUID(t)
+	setups, joins, _, stderr, err := joinAfterSetup(t, 45, func(n int) string {
+		if n == 0 {
+			return goPlan(uid, "install", widenedPolicy(uid, 0))
+		}
+		return goPlan(uid, "replace", widenedPolicy(uid, n))
+	})
+	if err != nil || setups != 2 {
+		t.Fatalf("join: %v, %d setups, %d joins\n%s", err, setups, joins, stderr)
+	}
+}

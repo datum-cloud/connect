@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -68,6 +69,29 @@ type fakeResolver struct {
 	site      binding.Site
 	siteErr   error
 	siteReads int
+
+	// later, when it holds a network's plan, is what Resolve answers for
+	// that network from its second call on and becomes the plan the watch
+	// reports: the control plane changed the binding after the join read
+	// it and before the watch noticed.
+	later    map[string]binding.Plan
+	resolves map[string]int
+	// deadlines keeps the deadline of each Resolve's context.
+	deadlines []time.Time
+	remaining []time.Duration
+}
+
+// setLater makes Resolve answer with plan after its first call.
+func (r *fakeResolver) setLater(plan binding.Plan) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.later[plan.Network] = plan
+}
+
+func (r *fakeResolver) resolveCount(network string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.resolves[network]
 }
 
 func (r *fakeResolver) Site(_ context.Context, vpc []netip.Prefix) (*binding.Site, error) {
@@ -99,7 +123,7 @@ func (r *fakeResolver) siteReadCount() int {
 }
 
 func newFakeResolver() *fakeResolver {
-	return &fakeResolver{plans: map[string]binding.Plan{}, errs: map[string]error{}, changed: make(chan struct{})}
+	return &fakeResolver{plans: map[string]binding.Plan{}, errs: map[string]error{}, changed: make(chan struct{}), later: map[string]binding.Plan{}, resolves: map[string]int{}}
 }
 
 // set publishes a plan for its network.
@@ -134,8 +158,25 @@ func (r *fakeResolver) read(network string) (binding.Plan, error, <-chan struct{
 	return plan, nil, r.changed
 }
 
-func (r *fakeResolver) Resolve(_ context.Context, network string) (binding.Plan, error) {
+func (r *fakeResolver) Resolve(ctx context.Context, network string) (binding.Plan, error) {
 	plan, err, _ := r.read(network)
+	r.mu.Lock()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(24 * time.Hour)
+	}
+	r.deadlines = append(r.deadlines, deadline)
+	r.remaining = append(r.remaining, time.Until(deadline))
+	r.resolves[network]++
+	later, swap := r.later[network]
+	swap = swap && r.resolves[network] > 1 && err == nil
+	r.mu.Unlock()
+	if swap {
+		// The watch notices the revised binding too, as a real one does
+		// at its next read.
+		r.set(later)
+		return later, nil
+	}
 	return plan, err
 }
 
@@ -179,6 +220,8 @@ type fakeHelper struct {
 	approvals  []helper.Approval
 	policy     *helper.Policy
 	inspectErr error
+	// inspectHook, when set, runs first in Inspect and may block on ctx.
+	inspectHook func(ctx context.Context) error
 	// openErr, when set, is what Open answers.
 	openErr  error
 	warning  string
@@ -231,7 +274,12 @@ func (h *fakeHelper) session(iface string) *fakeSession {
 	return h.sessions[iface]
 }
 
-func (h *fakeHelper) Inspect(context.Context) (helper.Status, error) {
+func (h *fakeHelper) Inspect(ctx context.Context) (helper.Status, error) {
+	if hook := h.inspectHook; hook != nil {
+		if err := hook(ctx); err != nil {
+			return helper.Status{}, err
+		}
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.inspectErr != nil {
@@ -442,6 +490,13 @@ type fakeTunnels struct {
 	extraRoutes map[string][]netip.Prefix
 	// hold keeps a tunnel from coming up until the channel is closed.
 	hold map[string]chan struct{}
+	// strict makes a tunnel refuse a network with a route outside its
+	// configured routes with tunnel.ErrRouteNotAllowed, as the real
+	// tunnel does before the host sees the network.
+	strict bool
+	// onStart, when set, runs at the start of each run with the
+	// interface and the number of runs so far.
+	onStart func(iface string, starts int)
 }
 
 func newFakeTunnels() *fakeTunnels {
@@ -491,7 +546,11 @@ func (f *fakeTunnels) run(ctx context.Context, cfg tunnel.Config) error {
 	f.fails[cfg.Interface] = fail
 	extra := f.extraRoutes[cfg.Interface]
 	hold := f.hold[cfg.Interface]
+	strict, onStart, starts := f.strict, f.onStart, f.starts[cfg.Interface]
 	f.mu.Unlock()
+	if onStart != nil {
+		onStart(cfg.Interface, starts)
+	}
 	if hold != nil {
 		select {
 		case <-hold:
@@ -506,6 +565,14 @@ func (f *fakeTunnels) run(ctx context.Context, cfg tunnel.Config) error {
 		Address: prefix.Addr().Next(),
 		Routes:  append(slices.Clone(cfg.AllowedRoutes), extra...),
 		MTU:     1280,
+	}
+	if strict {
+		for _, route := range nw.Routes {
+			if !slices.ContainsFunc(cfg.AllowedRoutes, func(p netip.Prefix) bool { return p.Bits() <= route.Bits() && p.Contains(route.Addr()) }) {
+				cfg.Host.Clear(nw)
+				return fmt.Errorf("tunnel: apply network: %w: %s", tunnel.ErrRouteNotAllowed, route)
+			}
+		}
 	}
 	if err := cfg.Host.Apply(nw); err != nil {
 		cfg.Host.Clear(nw)
@@ -667,6 +734,9 @@ type env struct {
 	configs []ResolverConfig
 	// onResolver, when set, runs each time the daemon builds a resolver.
 	onResolver func()
+	// attachments counts the attachments joins started. A join starts one
+	// before it waits, so the count is exact when Join returns.
+	attachments atomic.Int32
 }
 
 func newEnv(t *testing.T) *env {
@@ -736,6 +806,7 @@ func (e *env) start() {
 		e.t.Fatal(err)
 	}
 	e.d = d
+	d.attachmentStarted = func() { e.attachments.Add(1) }
 	d.Start(context.Background())
 	e.t.Cleanup(d.Close)
 }

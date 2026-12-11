@@ -67,6 +67,8 @@ type snapshot struct {
 	// err and stage describe the last failure or the withdrawal.
 	err   string
 	stage string
+	// cause is the error err describes, for the last failed attempt.
+	cause error
 	// warnings came with the last applied network.
 	warnings []string
 	// site is the session's site routing, or nil.
@@ -321,7 +323,7 @@ func (a *attachment) fail(err error) {
 			next = phaseSetupRequired
 		}
 	}
-	a.update(func(s *snapshot) { s.phase, s.err, s.stage = next, err.Error(), stage })
+	a.update(func(s *snapshot) { s.phase, s.err, s.stage, s.cause = next, err.Error(), stage, err })
 	a.outcome()
 }
 

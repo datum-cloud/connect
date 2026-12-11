@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -189,17 +190,20 @@ type Options struct {
 
 // Daemon is the daemon core. It is a localapi.Backend.
 type Daemon struct {
-	log           *slog.Logger
-	store         *store
-	helper        Helper
-	helperSocket  string
-	newResolver   func(ResolverConfig) (Resolver, error)
-	newControl    func(ResolverConfig) (ControlPlane, error)
-	runTunnel     func(context.Context, tunnel.Config) error
-	uid           uint32
-	backoff       Backoff
-	joinWait      time.Duration
-	helperTimeout time.Duration
+	log          *slog.Logger
+	store        *store
+	helper       Helper
+	helperSocket string
+	newResolver  func(ResolverConfig) (Resolver, error)
+	newControl   func(ResolverConfig) (ControlPlane, error)
+	runTunnel    func(context.Context, tunnel.Config) error
+	uid          uint32
+	backoff      Backoff
+	joinWait     time.Duration
+	// attachmentStarted, when set, is called as a join starts an attachment.
+	// Tests count attempts with it.
+	attachmentStarted func()
+	helperTimeout     time.Duration
 	// defaultCredentials is Options.DefaultCredentialsFile.
 	defaultCredentials string
 
@@ -641,6 +645,9 @@ func (d *Daemon) startAttachment(id, network string, p *project, initial *bindin
 		retry:    make(chan struct{}, 1),
 	}
 	a.st.plan = initial
+	if d.attachmentStarted != nil {
+		d.attachmentStarted()
+	}
 	go a.run(ctx, initial)
 	return a
 }
@@ -1103,57 +1110,128 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 	}
 
 	d.mu.Lock()
-	saved := d.saved(id)
-	had := slices.Contains(saved.Networks, network)
-	if !had {
-		saved.Networks = append(saved.Networks, network)
-		slices.Sort(saved.Networks)
-		err = d.commit(id, saved)
-	}
-	var a *attachment
-	if err == nil {
-		p := d.project(id)
-		a = d.startAttachment(id, network, p, &plan)
-		p.attachments[network] = a
-	}
+	had := slices.Contains(d.saved(id).Networks, network)
 	d.mu.Unlock()
+	a, err := d.beginJoin(id, network, plan, had)
 	if err != nil {
 		return localapi.Network{}, err
 	}
 
+	// One timer bounds the first attempt and the one retry together.
 	wait := time.NewTimer(d.joinWait)
 	defer wait.Stop()
-	select {
-	case <-a.first:
+	deadline := time.Now().Add(d.joinWait)
+	retried := false
+	for {
+		select {
+		case <-a.first:
+		case <-wait.C:
+			return a.status(), nil
+		case <-ctx.Done():
+			return a.status(), nil
+		}
 		first := a.firstState
 		if first.phase == phaseAttached {
-			break
+			return a.status(), nil
 		}
 		// The first attempt failed. Take the join back so that a failed
 		// join leaves nothing behind, as the Rust daemon does.
-		d.mu.Lock()
-		p := d.project(id)
-		if p.attachments[network] == a {
-			delete(p.attachments, network)
-		}
-		if !had {
-			saved := d.saved(id)
-			saved.Networks = slices.DeleteFunc(saved.Networks, func(n string) bool { return n == network })
-			if err := d.commit(id, saved); err != nil {
-				d.log.Error("could not clear the intent of a failed join", "network", network, "err", err)
-			}
-		}
-		d.mu.Unlock()
-		a.stop()
+		d.takeBack(id, network, a, had)
 		if first.phase.blocked() {
 			return localapi.Network{}, localapi.SetupRequired()
 		}
-		return localapi.Network{}, localapi.NewError(http.StatusBadGateway, "",
+		failure := localapi.NewError(http.StatusBadGateway, "",
 			fmt.Sprintf("Could not attach to network %s: %s", network, first.err))
-	case <-wait.C:
-	case <-ctx.Done():
+		if retried || !errors.Is(first.cause, tunnel.ErrRouteNotAllowed) && !errors.Is(first.cause, helper.ErrRefused) {
+			return localapi.Network{}, failure
+		}
+
+		// The gateway or the helper refused the plan. The control plane may
+		// have changed the binding since it was read, for example by adding
+		// the private DNS resolver after the approval was made. Read it
+		// once more, fresh: when the plan changed, that is the reason for
+		// the refusal and the join can follow it. When it did not, the
+		// refusal is the gateway's and stays an error.
+		// The read and the helper check spend what is left of the join's
+		// time, so a refused join never takes much longer than the wait.
+		retried = true
+		retryCtx, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		next, err := c.resolver.Resolve(retryCtx, network)
+		if err != nil {
+			d.log.Warn("the binding could not be read again after a refusal", "network", network, "err", err)
+			return localapi.Network{}, failure
+		}
+		if !planChanged(plan, next) {
+			return localapi.Network{}, failure
+		}
+		d.log.Info("the binding's plan changed during the join; trying again", "network", network)
+		want, err := approvalFor(iface, next, d.forwardNetworks, d.siteNetworks)
+		if err != nil {
+			return localapi.Network{}, localapi.NewError(http.StatusBadRequest, "",
+				fmt.Sprintf("Network %s cannot be approved for the network helper: %v", network, err))
+		}
+		status, err := d.helper.Inspect(retryCtx)
+		if err != nil {
+			d.log.Warn("the network helper cannot be inspected after a refused first attempt",
+				"network", network, "err", err, "refusal", first.err)
+			return localapi.Network{}, localapi.SetupRequired()
+		}
+		if !joinApproved(status, want, interactive) {
+			// The approval does not cover the new plan: the caller runs
+			// setup again, shows the widened approval and joins again.
+			return localapi.Network{}, localapi.SetupRequired()
+		}
+		plan = next
+		if a, err = d.beginJoin(id, network, plan, had); err != nil {
+			return localapi.Network{}, err
+		}
 	}
-	return a.status(), nil
+}
+
+// planChanged reports whether the control plane changed what a join needs
+// to be approved: the policy revision, the routes, the address or the
+// private DNS.
+func planChanged(old, next binding.Plan) bool {
+	return !old.SameAttachment(next) || !reflect.DeepEqual(old.DNS, next.DNS)
+}
+
+// beginJoin records the intent to attach to a network, unless it is
+// recorded already, and starts its attachment with plan.
+func (d *Daemon) beginJoin(id, network string, plan binding.Plan, had bool) (*attachment, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !had {
+		saved := d.saved(id)
+		saved.Networks = append(saved.Networks, network)
+		slices.Sort(saved.Networks)
+		if err := d.commit(id, saved); err != nil {
+			return nil, err
+		}
+	}
+	p := d.project(id)
+	a := d.startAttachment(id, network, p, &plan)
+	p.attachments[network] = a
+	return a, nil
+}
+
+// takeBack stops the attachment of a join whose first attempt failed and
+// forgets the intent the join recorded.
+func (d *Daemon) takeBack(id, network string, a *attachment, had bool) {
+	d.mu.Lock()
+	p := d.project(id)
+	if p.attachments[network] == a {
+		delete(p.attachments, network)
+	}
+	if !had {
+		saved := d.saved(id)
+		saved.Networks = slices.DeleteFunc(saved.Networks, func(n string) bool { return n == network })
+		if err := d.commit(id, saved); err != nil {
+			d.log.Error("could not clear the intent of a failed join", "network", network, "err", err)
+		}
+	}
+	d.mu.Unlock()
+	a.stop()
 }
 
 // helperReady is the check a join of a network that is already joined

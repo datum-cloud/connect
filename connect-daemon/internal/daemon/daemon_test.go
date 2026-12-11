@@ -1346,3 +1346,190 @@ func TestOnlyJoinMeasuresTheNearestLocation(t *testing.T) {
 		t.Errorf("Join made the call %q", got)
 	}
 }
+
+// resolverRoute is the private DNS resolver's address in the plans of the
+// tests below.
+var resolverRoute = netip.MustParsePrefix("fd20:db8:53::53/128")
+
+// withResolver is plan as the control plane revises it when it adds the
+// private DNS resolver: a new policy revision, the resolver's route and
+// the DNS.
+func withResolver(plan binding.Plan) binding.Plan {
+	plan.PolicyRevision = "2"
+	plan.AllowedRoutes = append(slices.Clone(plan.AllowedRoutes), resolverRoute)
+	plan.DNS = &binding.DNS{Resolver: resolverRoute.Addr(), Domains: []string{"internal.example.com"}}
+	return plan
+}
+
+// lateResolver sets up the sequence of a first join on a new network: the
+// project's binding was read without the resolver and is revised before
+// the first tunnel attempt. The gateway already advertises the resolver's
+// route, and the tunnel refuses a route the plan lacks. The returned
+// function approves the revised plan.
+func lateResolver(t *testing.T) (e *env, iface string, planA, planB binding.Plan, approveB func()) {
+	t.Helper()
+	e = newEnv(t)
+	e.up()
+	planA = testPlan("net-a", 1)
+	planB = withResolver(planA)
+	iface = e.network(planA)
+	e.resolver.setLater(planB)
+	e.tunnels.strict = true
+	e.tunnels.advertise(iface, resolverRoute)
+	approvalB, err := approvalFor(iface, planB, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e, iface, planA, planB, func() { e.helper.approve(approvalB) }
+}
+
+func TestJoinFollowsAPlanThatChangedAfterTheRead(t *testing.T) {
+	e, iface, _, planB, approveB := lateResolver(t)
+	// The administrator's approval covers the revised plan when the first
+	// tunnel tries to come up.
+	e.tunnels.onStart = func(_ string, starts int) {
+		if starts == 1 {
+			time.Sleep(50 * time.Millisecond)
+			approveB()
+		}
+	}
+	joined, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{Interactive: true})
+	if err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	// The retry's read spends what is left of the join's time: the first
+	// attempt took at least 50ms of it.
+	if r := e.resolver.remaining; len(r) != 2 || r[1] > e.d.joinWait-40*time.Millisecond {
+		t.Errorf("time left at the reads %v, want the second under %s", r, e.d.joinWait-40*time.Millisecond)
+	}
+	if int(e.attachments.Load()) != 2 {
+		t.Errorf("%d attachments started, want the first and one retry", int(e.attachments.Load()))
+	}
+	if joined.State != localapi.StateConnected || !slices.Contains(joined.Routes, resolverRoute.String()) {
+		t.Errorf("join response %+v", joined)
+	}
+	if got := e.tunnels.config(iface).AllowedRoutes; !slices.Equal(got, planB.AllowedRoutes) {
+		t.Errorf("tunnel routes %v, want the revised plan's %v", got, planB.AllowedRoutes)
+	}
+	if e.resolver.resolveCount("net-a") != 2 {
+		t.Errorf("%d reads, want 2", e.resolver.resolveCount("net-a"))
+	}
+	if got := e.status("net-a"); !got.DesiredAttached || !got.Running {
+		t.Errorf("status %+v", got)
+	}
+}
+
+func TestJoinAsksForSetupWhenTheChangedPlanIsNotApproved(t *testing.T) {
+	e, iface, _, _, _ := lateResolver(t)
+	_, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{Interactive: true})
+	var api *localapi.Error
+	if !errors.As(err, &api) || api.Status != http.StatusConflict || api.Code != localapi.CodeNetworkSetupRequired {
+		t.Fatalf("Join: %v, want a 409 %s", err, localapi.CodeNetworkSetupRequired)
+	}
+	if got := e.status("net-a"); got.Network != "" {
+		t.Errorf("the join kept its intent: %+v", got)
+	}
+	if e.helper.session(iface) != nil {
+		t.Error("the join left a helper session open")
+	}
+	if int(e.attachments.Load()) != 1 {
+		t.Errorf("%d attachments started, want only the first", int(e.attachments.Load()))
+	}
+	// The setup the plugin runs next sees the revised plan.
+	if got := e.resolver.resolveCount("net-a"); got != 2 {
+		t.Errorf("%d reads, want 2", got)
+	}
+}
+
+func TestJoinKeepsTheRefusalWhenThePlanDidNotChange(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	iface := e.network(testPlan("net-a", 1))
+	e.tunnels.strict = true
+	e.tunnels.advertise(iface, resolverRoute)
+	_, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{})
+	var api *localapi.Error
+	if !errors.As(err, &api) || api.Status != http.StatusBadGateway || !strings.Contains(api.Message, resolverRoute.String()) {
+		t.Fatalf("Join: %v", err)
+	}
+	if got := e.status("net-a"); got.Network != "" {
+		t.Errorf("the failed join kept its intent: %+v", got)
+	}
+	if e.resolver.resolveCount("net-a") != 2 {
+		t.Errorf("%d reads, want the join's and one more", e.resolver.resolveCount("net-a"))
+	}
+	if int(e.attachments.Load()) != 1 {
+		t.Errorf("%d attachments started, want only the first", int(e.attachments.Load()))
+	}
+}
+
+func TestJoinRetriesOnlyOnce(t *testing.T) {
+	e, iface, _, _, approveB := lateResolver(t)
+	approveB()
+	// The gateway also advertises a route no plan allows, so the retry
+	// is refused as well.
+	e.tunnels.advertise(iface, resolverRoute, netip.MustParsePrefix("2001:db8:ffff::/64"))
+	_, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{})
+	var api *localapi.Error
+	if !errors.As(err, &api) || api.Status != http.StatusBadGateway || !strings.Contains(api.Message, "2001:db8:ffff::/64") {
+		t.Fatalf("Join: %v", err)
+	}
+	// One read for the join and one for the retry; a second refusal reads
+	// nothing more.
+	if e.resolver.resolveCount("net-a") != 2 {
+		t.Errorf("%d reads, want 2", e.resolver.resolveCount("net-a"))
+	}
+	if got := e.status("net-a"); got.Network != "" {
+		t.Errorf("the failed join kept its intent: %+v", got)
+	}
+	if e.helper.session(iface) != nil {
+		t.Error("the failed join left a helper session open")
+	}
+}
+
+// TestJoinFollowsAPlanThatTheHelperRefused: the helper's own refusal of the
+// plan, not only the tunnel's, makes the join read the binding again.
+func TestJoinFollowsAPlanThatTheHelperRefused(t *testing.T) {
+	e, iface, _, _, approveB := lateResolver(t)
+	// The tunnel lets the route through, so the helper session refuses it
+	// under the first plan's approval.
+	e.tunnels.strict = false
+	e.tunnels.onStart = func(_ string, starts int) {
+		if starts == 1 {
+			approveB()
+		}
+	}
+	if _, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{Interactive: true}); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	if !slices.Contains(e.helper.calls(), "refuse "+iface) || int(e.attachments.Load()) != 2 {
+		t.Errorf("helper calls %v, %d attachments", e.helper.calls(), e.attachments.Load())
+	}
+}
+
+// TestJoinRetryHelperCheckKeepsTheJoinsTime: a helper that does not answer
+// the check made after a refusal ends with the join's own wait, not the
+// request's.
+func TestJoinRetryHelperCheckKeepsTheJoinsTime(t *testing.T) {
+	e, _, _, _, _ := lateResolver(t)
+	e.d.joinWait = time.Second
+	e.helper.inspectHook = func(ctx context.Context) error {
+		// Only the check after the retry's read blocks, until its context
+		// ends. The attachment that was taken back checks no more.
+		if e.resolver.resolveCount("net-a") < 2 {
+			return nil
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	began := time.Now()
+	_, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{Interactive: true})
+	if apiCode(err) != localapi.CodeNetworkSetupRequired {
+		t.Fatalf("Join: %v, want %s", err, localapi.CodeNetworkSetupRequired)
+	}
+	if took := time.Since(began); took > 3*time.Second {
+		t.Errorf("the join took %s with a join wait of %s", took, e.d.joinWait)
+	}
+}

@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,6 +40,12 @@ type networkPlan struct {
 		Routes    []string `json:"routes"`
 	} `json:"binding"`
 }
+
+// joinPollInterval is the wait between joins after a setup, and
+// planRereadEvery is how many polls pass between reads of the setup plan.
+var joinPollInterval = 100 * time.Millisecond
+
+const planRereadEvery = 10
 
 const defaultJoinRequestTimeout = 4 * time.Minute
 
@@ -281,51 +288,86 @@ func newJoin(opts *options) *cobra.Command {
 			if !guidedSetupEnabled(cmd, opts) {
 				return scriptedSetupError(cmd, opts, client, project, args[0], gateway, executable, replaceApproval)
 			}
-			data, planErr := client.Request(cmd.Context(), http.MethodPost, setupPath(args[0], gateway), project, nil)
-			if planErr != nil {
-				return friendlyError(cmd, opts, project, planErr)
+			// readPlan asks the daemon what the helper must be approved
+			// for now. The control plane can change a network's plan, such
+			// as by adding private DNS, between two joins.
+			readPlan := func() (networkPlan, daemonservice.GoHelperDocument, error) {
+				var plan networkPlan
+				data, planErr := client.Request(cmd.Context(), http.MethodPost, setupPath(args[0], gateway), project, nil)
+				if planErr != nil {
+					return plan, daemonservice.GoHelperDocument{}, friendlyError(cmd, opts, project, planErr)
+				}
+				if err := json.Unmarshal(data, &plan); err != nil {
+					return plan, daemonservice.GoHelperDocument{}, err
+				}
+				document, planErr := validateGoPlan(plan, args[0])
+				return plan, document, planErr
 			}
-			var plan networkPlan
-			if err := json.Unmarshal(data, &plan); err != nil {
-				return err
+			approve := func(plan networkPlan, document daemonservice.GoHelperDocument, first bool) error {
+				writeGoNetworkApproval(cmd.ErrOrStderr(), plan, document)
+				replaceRequested := (first && replaceApproval) || plan.ApprovalAction == "replace"
+				upgradeRequested := (first && upgrade) || plan.ApprovalAction == "upgrade"
+				question := "Install the privileged helper and approve this network?"
+				if document.Policy != nil {
+					question = "Install the privileged helper and approve managed VPC networking for this user?"
+				}
+				if upgradeRequested {
+					question = "Upgrade the helper? Active IP attachments will disconnect."
+				} else if document.Policy != nil && plan.ApprovalAction == "replace" {
+					question = "Widen the networking policy to cover this network? Networks already joined stay connected."
+				} else if replaceRequested {
+					question = "Approve this updated network access? The current IP attachment will reconnect."
+				} else if plan.ApprovalAction == "add" {
+					question = "Approve this network access?"
+				}
+				if err := confirmSetup(cmd, question); err != nil {
+					return err
+				}
+				if err := ensureGoNetworking(cmd, cmd.Root().Version, executable, plan.HelperConfig.AllowedUID, plan.HelperApproval, upgradeRequested, replaceRequested); err != nil {
+					return pluginReplaceAdvice(err, args[0])
+				}
+				return nil
 			}
-			document, planErr := validateGoPlan(plan, args[0])
+			plan, document, planErr := readPlan()
 			if planErr != nil {
 				return planErr
 			}
-			writeGoNetworkApproval(cmd.ErrOrStderr(), plan, document)
-			replaceRequested := replaceApproval || plan.ApprovalAction == "replace"
-			upgradeRequested := upgrade || plan.ApprovalAction == "upgrade"
-			question := "Install the privileged helper and approve this network?"
-			if document.Policy != nil {
-				question = "Install the privileged helper and approve managed VPC networking for this user?"
-			}
-			if upgradeRequested {
-				question = "Upgrade the helper? Active IP attachments will disconnect."
-			} else if document.Policy != nil && plan.ApprovalAction == "replace" {
-				question = "Widen the networking policy to cover this network? Networks already joined stay connected."
-			} else if replaceRequested {
-				question = "Approve this updated network access? The current IP attachment will reconnect."
-			} else if plan.ApprovalAction == "add" {
-				question = "Approve this network access?"
-			}
-			if err := confirmSetup(cmd, question); err != nil {
+			if err := approve(plan, document, true); err != nil {
 				return err
-			}
-			if err := ensureGoNetworking(cmd, cmd.Root().Version, executable, plan.HelperConfig.AllowedUID, plan.HelperApproval, upgradeRequested, replaceRequested); err != nil {
-				return pluginReplaceAdvice(err, args[0])
 			}
 			// The service manager acknowledging a start is not yet helper
 			// readiness, and systemd starts the helper after sudo returns.
+			// A join that still needs setup is also what the daemon answers
+			// when the plan changed after the approval. That is told apart
+			// by the plan: the same approval means the helper is not ready,
+			// a different one is shown and approved once more. This happens
+			// at most once, so a plan that keeps changing is an error.
+			widened := false
 			for attempt := 0; attempt < 100; attempt++ {
 				result, err = join()
 				if err == nil || !errors.As(err, &apiError) || apiError.Code != "network_setup_required" {
 					break
 				}
+				// The setup endpoint is read after the first 409 and then
+				// every planRereadEvery polls, not on every one. Only a
+				// plan that adds to or replaces what the helper holds is a
+				// widened approval: while the helper cannot be inspected
+				// the daemon proposes an install, which is not.
+				if !widened && attempt%planRereadEvery == 0 {
+					next, nextDocument, nextErr := readPlan()
+					if nextErr == nil && (next.ApprovalAction == "replace" || next.ApprovalAction == "add") && !bytes.Equal(next.HelperApproval, plan.HelperApproval) {
+						widened = true
+						if err := approve(next, nextDocument, false); err != nil {
+							return err
+						}
+						attempt = 0
+						continue
+					}
+				}
 				select {
 				case <-cmd.Context().Done():
 					return cmd.Context().Err()
-				case <-time.After(100 * time.Millisecond):
+				case <-time.After(joinPollInterval):
 				}
 			}
 		}

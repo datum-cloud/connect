@@ -478,6 +478,17 @@ this device's public key.
    (certificate, DNS), nothing is wrong, and the same join again continues
    where it stopped.
 
+6. The control plane can change the binding's plan after the join read it,
+   for example by adding the private DNS resolver. When the first tunnel
+   attempt is refused for a route outside the plan, or the helper refuses
+   the plan, the join reads the binding once more. If the plan is the same,
+   the refusal is the gateway's and the join fails. If it changed and the
+   helper's approval covers the new plan, the join tries once more with it.
+   If the approval does not cover it, the join answers 409
+   `network_setup_required`, and the plugin shows the widened approval and
+   joins again in the same command. A join never retries more than once, and
+   a failed join keeps no intent.
+
 Running `up` or `join` again changes nothing when the objects exist. A
 create that project quota refuses answers 403 with `quota_exceeded`.
 
