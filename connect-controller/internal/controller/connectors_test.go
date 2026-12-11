@@ -839,3 +839,150 @@ func TestGatewayRejectsDefaultRoute(t *testing.T) {
 		t.Fatal("expected default route to be rejected for relay-only gateway")
 	}
 }
+
+// connectorWithDeletion returns a Connector whose status says Accepted and
+// Ready, so that only its deletion timestamp, when deleting is set, can make a
+// reconciler refuse it. The fake client keeps an object with a deletion
+// timestamp only while it holds a finalizer.
+func connectorWithDeletion(name, namespace string, deleting bool) *connectv1alpha1.Connector {
+	connector := &connectv1alpha1.Connector{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Generation: 1},
+		Spec:       connectv1alpha1.ConnectorSpec{ClassRef: "masque", PublicKey: strings.Repeat("a", 64)},
+		Status: connectv1alpha1.ConnectorStatus{Conditions: []metav1.Condition{
+			{Type: "Accepted", Status: metav1.ConditionTrue, Reason: "Accepted", ObservedGeneration: 1},
+			{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Configured", ObservedGeneration: 1},
+		}},
+	}
+	if deleting {
+		now := metav1.Now()
+		connector.DeletionTimestamp = &now
+		connector.Finalizers = []string{"test.connect.datumapis.com/hold"}
+	}
+	return connector
+}
+
+// A Connector being deleted loses its key, binding, advertisements and
+// gateway grant at once, while its status still says Accepted and Ready. Each
+// case also runs the same Connector without a deletion timestamp, so the
+// timestamp alone accounts for every refusal.
+func TestDeletingConnectorLosesKeyBindingAndAdvertisements(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name     string
+		deleting bool
+	}{{"live", false}, {"deleting", true}}
+
+	t.Run("connector", func(t *testing.T) {
+		for _, tc := range cases {
+			connector := connectorWithDeletion("laptop", "default", tc.deleting)
+			projectClient := testClient(t).WithObjects(connector).Build()
+			classClient := testClient(t, &connectv1alpha1.ConnectorClass{ObjectMeta: metav1.ObjectMeta{Name: "masque"}, Spec: connectv1alpha1.ConnectorClassSpec{Transports: []string{"masque-v1"}}}).Build()
+			current := &connectv1alpha1.Connector{}
+			if err := projectClient.Get(ctx, client.ObjectKeyFromObject(connector), current); err != nil {
+				t.Fatal(err)
+			}
+			if err := reconcileConnector(ctx, projectClient, classClient, current); err != nil {
+				t.Fatal(err)
+			}
+			accepted := meta.FindStatusCondition(current.Status.Conditions, "Accepted")
+			ready := meta.IsStatusConditionTrue(current.Status.Conditions, "Ready")
+			if tc.deleting {
+				if accepted == nil || accepted.Status != metav1.ConditionFalse || accepted.Reason != "Deleting" || ready {
+					t.Fatalf("%s: conditions=%+v, want Accepted=False reason Deleting and Ready=False", tc.name, current.Status.Conditions)
+				}
+			} else if accepted == nil || accepted.Status != metav1.ConditionTrue || !ready {
+				t.Fatalf("%s: conditions=%+v, want Accepted=True and Ready=True", tc.name, current.Status.Conditions)
+			}
+		}
+	})
+
+	t.Run("advertisement", func(t *testing.T) {
+		for _, tc := range cases {
+			advertisement, objects := advertisementFixture("192.168.1.0/24")
+			for i, object := range objects {
+				if _, ok := object.(*connectv1alpha1.Connector); ok {
+					objects[i] = connectorWithDeletion("home", "default", tc.deleting)
+				}
+			}
+			c := testClient(t).WithObjects(objects...).Build()
+			if err := reconcileAdvertisement(ctx, c, advertisement); err != nil {
+				t.Fatal(err)
+			}
+			condition := meta.FindStatusCondition(advertisement.Status.Conditions, "Accepted")
+			if tc.deleting {
+				if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "ConnectorNotReady" || len(advertisement.Status.Routes) != 0 {
+					t.Fatalf("%s: status=%+v, want ConnectorNotReady and no routes", tc.name, advertisement.Status)
+				}
+			} else if condition == nil || condition.Status != metav1.ConditionTrue || len(advertisement.Status.Routes) == 0 {
+				t.Fatalf("%s: status=%+v, want an accepted advertisement with routes", tc.name, advertisement.Status)
+			}
+		}
+	})
+
+	t.Run("binding and gateway grant", func(t *testing.T) {
+		for _, tc := range cases {
+			connector := connectorWithDeletion("laptop", "project", tc.deleting)
+			gateway := &connectv1alpha1.ConnectGateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "vpc-gateway", Namespace: "project", UID: types.UID("gateway-uid")},
+				Spec:       connectv1alpha1.ConnectGatewaySpec{GatewayClassRef: "standard", NetworkRef: "private-net", LocationRef: "us-central-1", Routes: []string{"fd20:db8:27::/48"}},
+			}
+			binding := &connectv1alpha1.ConnectNetworkBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "laptop-vpc", Namespace: "project"},
+				Spec:       connectv1alpha1.ConnectNetworkBindingSpec{GatewayRef: gateway.Name, ConnectorRef: connector.Name},
+			}
+			c := testClient(t).WithObjects(connector, gateway, binding).Build()
+
+			if err := reconcileGatewayResources(ctx, c, "project-id", gateway, gatewayClassConfig{image: "gateway:dev", instanceType: "datumcloud/d1-standard-2", mode: "AlwaysOn"}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			configMap := &corev1.ConfigMap{}
+			if err := c.Get(ctx, types.NamespacedName{Name: gatewayChildName(gateway.Name, "config"), Namespace: gateway.Namespace}, configMap); err != nil {
+				t.Fatal(err)
+			}
+			var config struct {
+				Grants []struct {
+					Peer string `json:"peer"`
+				} `json:"grants"`
+			}
+			if err := json.Unmarshal([]byte(configMap.Data["grants.json"]), &config); err != nil {
+				t.Fatal(err)
+			}
+			active, err := activeGatewayConnectors(ctx, c, gateway)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.deleting {
+				if len(config.Grants) != 0 || active != 0 {
+					t.Fatalf("%s: grants=%v active=%d, want no grant and no active Connector", tc.name, config.Grants, active)
+				}
+			} else if len(config.Grants) != 1 || config.Grants[0].Peer != connector.Spec.PublicKey || active != 1 {
+				t.Fatalf("%s: grants=%v active=%d, want one grant for %q and one active Connector", tc.name, config.Grants, active, connector.Spec.PublicKey)
+			}
+
+			if err := reconcileNetworkBinding(ctx, c, "project-id", binding); err != nil {
+				t.Fatal(err)
+			}
+			condition := meta.FindStatusCondition(binding.Status.Conditions, "Accepted")
+			if condition == nil {
+				t.Fatalf("%s: binding has no Accepted condition", tc.name)
+			}
+			if refused := condition.Status == metav1.ConditionFalse && condition.Reason == "ConnectorNotReady"; refused != tc.deleting {
+				t.Fatalf("%s: binding condition=%+v, refused=%t, want refused=%t", tc.name, condition, refused, tc.deleting)
+			}
+		}
+	})
+
+	t.Run("demand key", func(t *testing.T) {
+		for _, tc := range cases {
+			connector := connectorWithDeletion("laptop", "default", tc.deleting)
+			key, reason, _ := connectorKey(connector)
+			if tc.deleting {
+				if key != "" || reason != "ConnectorNotReady" {
+					t.Fatalf("%s: key=%q reason=%q, want no key and ConnectorNotReady", tc.name, key, reason)
+				}
+			} else if key != connector.Spec.PublicKey || reason != "" {
+				t.Fatalf("%s: key=%q reason=%q, want the Connector's key", tc.name, key, reason)
+			}
+		}
+	})
+}
