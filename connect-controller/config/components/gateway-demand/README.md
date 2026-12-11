@@ -74,6 +74,18 @@ A `ConnectNetworkBinding` for a Connector and gateway is where the client reads 
 
 Hub admission lets the demand identity create, update (routes and `enabled` only) and delete such keys in `masque-system`, with no labels, finalizers or owners, a mapped-namespace VPC and immutable key, endpoint and VPC, and lets a key policy select only its same-named key.
 
+### Before enabling binding-scoped access
+
+A later controller keys a Connector on a demand gateway only when a `ConnectNetworkBinding` names both: one in the gateway's namespace, for that gateway and Connector, not being deleted, with an empty `networkRef` or the gateway's own (`matchesDNSBinding` in `internal/controller/demand_keys.go`). The first sweep after that controller starts revokes every other key, and nothing on the device says why. A device that ran `datumctl connect up` but never `join`, or ran `leave --remove-binding`, has no such binding.
+
+Before deploying that controller to an environment, run, for every project it serves:
+
+```sh
+bash scripts/demand-unbound-connectors.sh --project PROJECT
+```
+
+It reads gateways, bindings and Connectors only, and prints one line for each gateway and Connector that would lose its key, with what restores it: `datumctl connect join NETWORK --gateway GATEWAY --project PROJECT` on the device for a gateway in namespace `default`, a hand-made binding for a gateway in another namespace, or nothing for a Connector in another namespace than the gateway's, which no binding can name. It exits 1 when it lists anything. Either rejoin the listed devices before the deploy or tell their owners which will drop and how they rejoin. If the matching rule changes, change the script with it.
+
 ## Serving contract
 
 The request spec may also carry `revision` (monotonic integer, at least 1) and `certificateRef` (`name`, `revision`). `certificateRef.revision` is the lowercase hex SHA-256 of the leaf certificate DER, and `certificateRef.name` must be `<request name>-<certificateRef.revision>`. Location and hostname stay immutable; adding, changing or removing `certificateRef` requires a higher `revision`. Without `certificateRef` the member only reports capacity, as before.

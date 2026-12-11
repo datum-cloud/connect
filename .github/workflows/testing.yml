@@ -11,6 +11,7 @@ on:
       - '.github/workflows/testing.yml'
       - 'scripts/go-daemon-upgrade-e2e.py'
       - 'scripts/verify-release-archive*.sh'
+      - 'scripts/demand-unbound-connectors*.sh'
       - 'connect-plugin/.goreleaser.yaml'
       - '.github/workflows/release.yml'
   pull_request:
@@ -23,6 +24,7 @@ on:
       - '.github/workflows/testing.yml'
       - 'scripts/go-daemon-upgrade-e2e.py'
       - 'scripts/verify-release-archive*.sh'
+      - 'scripts/demand-unbound-connectors*.sh'
       - 'connect-plugin/.goreleaser.yaml'
       - '.github/workflows/release.yml'
 
@@ -121,6 +123,8 @@ jobs:
           go version -m "$daemon" | grep -q 'CGO_ENABLED=0'
       - name: Test the release archive check
         run: bash scripts/verify-release-archive_test.sh
+      - name: Test the unbound Connector check
+        run: bash scripts/demand-unbound-connectors_test.sh
       # The same check the release workflow runs before anyone publishes.
       - name: Check every macOS and Linux archive holds the Go binaries
         run: |
