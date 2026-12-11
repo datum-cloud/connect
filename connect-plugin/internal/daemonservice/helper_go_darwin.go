@@ -171,7 +171,7 @@ func (g *launchdGoHelper) run(ctx context.Context) (err error) {
 	replacing := current != "" && current != g.Digest
 	if replacing && !g.Upgrade {
 		if jobs, _ := filepath.Glob(filepath.Join(g.JobsDir, "net.datum.connect.network-helper.*.plist")); len(jobs) > 0 {
-			return errors.New("a network helper upgrade requires explicit approval: retry the join with --upgrade-helper; active IP attachments will disconnect")
+			return fmt.Errorf("a network helper upgrade requires explicit approval: the installed helper is %s and this one is %s; retry the join with --upgrade-helper; active IP attachments will disconnect", shortDigest(current), shortDigest(g.Digest))
 		}
 	}
 	target := g.Executable
@@ -244,6 +244,14 @@ func (g *launchdGoHelper) run(ctx context.Context) (err error) {
 		_ = os.Remove(previous)
 	}
 	return nil
+}
+
+// shortDigest is the first 12 hex digits of a SHA-256 digest.
+func shortDigest(d string) string {
+	if len(d) > 12 {
+		return d[:12]
+	}
+	return d
 }
 
 // stage copies the verified helper next to the installed path, under its

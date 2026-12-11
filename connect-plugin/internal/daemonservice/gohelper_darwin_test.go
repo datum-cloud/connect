@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRenderGoHelperPlist(t *testing.T) {
@@ -77,6 +78,25 @@ type fakeLaunchctl struct {
 	loaded map[string]bool
 	calls  []launchctlCall
 	fail   string // fails the first call whose arguments contain it
+
+	// lingerPrints is how many print calls still report a job loaded after
+	// its bootout; bootstrap fails with exit status 5 until they are used.
+	lingerPrints int
+	lingering    string
+	t            *testing.T
+	// bootstrapIO makes every bootstrap fail with exit status 5.
+	bootstrapIO bool
+}
+
+// exitStatus5 is the error exec returns for a program that exits with 5.
+func exitStatus5(t *testing.T) error {
+	t.Helper()
+	err := exec.Command("sh", "-c", "exit 5").Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		t.Fatalf("no ExitError from sh: %v", err)
+	}
+	return err
 }
 
 func (f *fakeLaunchctl) run(_ context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
@@ -89,14 +109,28 @@ func (f *fakeLaunchctl) run(_ context.Context, stdin []byte, name string, args .
 	}
 	switch args[0] {
 	case "print":
+		if f.lingering == args[1] {
+			if f.lingerPrints == 0 {
+				delete(f.loaded, args[1])
+				f.lingering = ""
+			}
+			f.lingerPrints--
+		}
 		if !f.loaded[args[1]] {
 			return []byte("Could not find service \"x\" in domain for system"), errors.New("exit status 113")
 		}
 		return []byte("system/x = {\n\tstate = running\n\tpid = 42\n}\n"), nil
 	case "bootstrap":
+		if f.bootstrapIO || f.lingering != "" {
+			return []byte("Bootstrap failed: 5: Input/output error"), exitStatus5(f.t)
+		}
 		f.loaded["system/"+strings.TrimSuffix(filepath.Base(args[2]), ".plist")] = true
 	case "bootout":
-		delete(f.loaded, args[1])
+		if f.lingerPrints > 0 {
+			f.lingering = args[1]
+		} else {
+			delete(f.loaded, args[1])
+		}
 	}
 	return nil, nil
 }
@@ -111,11 +145,12 @@ func (f *fakeLaunchctl) commands() []string {
 
 func newTestGoHelperService(t *testing.T) (*goHelperService, *fakeLaunchctl) {
 	t.Helper()
-	f := &fakeLaunchctl{loaded: map[string]bool{}}
+	f := &fakeLaunchctl{t: t, loaded: map[string]bool{}}
 	s := newGoHelperService(501)
 	s.run = f.run
 	s.plistPath = filepath.Join(t.TempDir(), goHelperLabel(501)+".plist")
 	s.validate = func(string) error { return nil }
+	s.sleep = func(context.Context, time.Duration) error { return nil }
 	return s, f
 }
 
@@ -141,6 +176,7 @@ func TestGoHelperServiceInstall(t *testing.T) {
 	want := []string{
 		"launchctl print system/net.datum.connect.network-helper.501",
 		"launchctl bootout system/net.datum.connect.network-helper.501",
+		"launchctl print system/net.datum.connect.network-helper.501",
 		"launchctl bootstrap system " + s.plistPath,
 	}
 	if got := f.commands(); strings.Join(got, "\n") != strings.Join(want, "\n") {
@@ -181,6 +217,90 @@ func TestGoHelperServiceInstallReportsBootstrapFailure(t *testing.T) {
 	f.fail = "bootstrap"
 	if err := s.Install(context.Background()); err == nil || !strings.Contains(err.Error(), "failed") {
 		t.Errorf("Install = %v", err)
+	}
+}
+
+func TestGoHelperServiceInstallWaitsForBootout(t *testing.T) {
+	s, f := newTestGoHelperService(t)
+	f.loaded[s.target()] = true
+	f.lingerPrints = 4
+	var slept int
+	s.sleep = func(context.Context, time.Duration) error { slept++; return nil }
+	if err := s.Install(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if slept < 4 {
+		t.Errorf("waited %d times for the job to unload, want at least 4", slept)
+	}
+	if loaded, _, _ := s.Status(context.Background()); !loaded {
+		t.Error("job not loaded after Install")
+	}
+}
+
+func TestGoHelperServiceInstallRetriesBootstrapIOError(t *testing.T) {
+	s, f := newTestGoHelperService(t)
+	f.loaded[s.target()] = true
+	attempts := 0
+	s.run = func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "bootstrap" {
+			attempts++
+			if attempts < 3 {
+				return nil, exitStatus5(t)
+			}
+		}
+		return f.run(ctx, stdin, name, args...)
+	}
+	if err := s.Install(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != 3 {
+		t.Errorf("bootstrap ran %d times, want 3", attempts)
+	}
+}
+
+// Without an exit code, the launchctl message still marks the race.
+func TestGoHelperServiceInstallRetriesOnIOErrorText(t *testing.T) {
+	s, f := newTestGoHelperService(t)
+	f.loaded[s.target()] = true
+	attempts := 0
+	s.run = func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "bootstrap" {
+			if attempts++; attempts < 2 {
+				return []byte("Bootstrap failed: 5: Input/output error"), errors.New("failed")
+			}
+		}
+		return f.run(ctx, stdin, name, args...)
+	}
+	if err := s.Install(context.Background()); err != nil || attempts != 2 {
+		t.Fatalf("Install = %v after %d bootstraps", err, attempts)
+	}
+}
+
+func TestGoHelperServiceInstallNamesRecoveryCommand(t *testing.T) {
+	s, f := newTestGoHelperService(t)
+	f.bootstrapIO = true
+	err := s.Install(context.Background())
+	if err == nil {
+		t.Fatal("Install succeeded although bootstrap kept failing")
+	}
+	for _, want := range []string{"launchctl bootstrap system " + s.plistPath, "sudo launchctl bootstrap system " + s.plistPath} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+}
+
+func TestGoHelperServiceInstallSucceedsWhenBootstrapFailedButJobLoaded(t *testing.T) {
+	s, f := newTestGoHelperService(t)
+	s.run = func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "bootstrap" {
+			f.loaded[s.target()] = true
+			return []byte("Bootstrap failed: 5: Input/output error"), errors.New("exit status 5")
+		}
+		return f.run(ctx, stdin, name, args...)
+	}
+	if err := s.Install(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+	"time"
 )
 
 const (
@@ -127,15 +128,38 @@ type goHelperService struct {
 	// plistPath and validate default to the real ones.
 	plistPath string
 	validate  func(string) error
+	// sleep waits between launchd checks; tests replace it.
+	sleep func(context.Context, time.Duration) error
+	// unloadTimeout bounds the wait for launchd to drop the job.
+	unloadTimeout time.Duration
+}
+
+const (
+	goHelperUnloadStep    = 100 * time.Millisecond
+	goHelperUnloadTimeout = 30 * time.Second
+	goHelperBootstrapTry  = 5
+)
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 func newGoHelperService(uid uint32) *goHelperService {
 	return &goHelperService{
-		UID:        uid,
-		Executable: goHelperExecutable,
-		run:        runCommand,
-		plistPath:  goHelperPlistPath(uid),
-		validate:   validatePrivilegedExecutable,
+		UID:           uid,
+		Executable:    goHelperExecutable,
+		run:           runCommand,
+		plistPath:     goHelperPlistPath(uid),
+		validate:      validatePrivilegedExecutable,
+		sleep:         sleepContext,
+		unloadTimeout: goHelperUnloadTimeout,
 	}
 }
 
@@ -159,10 +183,62 @@ func (s *goHelperService) Install(ctx context.Context) error {
 	if err := s.bootout(ctx); err != nil {
 		return err
 	}
-	if out, err := s.run(ctx, nil, launchctlPath, "bootstrap", "system", s.plistPath); err != nil {
-		return fmt.Errorf("launchctl bootstrap %s: %w: %s", s.plistPath, err, bytes.TrimSpace(out))
+	return s.bootstrap(ctx)
+}
+
+// bootstrap loads the job. launchctl bootout returns before launchd has
+// removed the job, and bootstrap fails with an input/output error until it
+// has, so bootout waits for the job to go and bootstrap retries that
+// failure.
+func (s *goHelperService) bootstrap(ctx context.Context) error {
+	var last error
+	for try := 0; try < goHelperBootstrapTry; try++ {
+		if try > 0 {
+			if err := s.sleep(ctx, time.Duration(try)*500*time.Millisecond); err != nil {
+				return err
+			}
+			if loaded, _, err := s.Status(ctx); err == nil && loaded {
+				return nil
+			}
+			if err := s.waitUnloaded(ctx); err != nil {
+				return err
+			}
+		}
+		out, err := s.run(ctx, nil, launchctlPath, "bootstrap", "system", s.plistPath)
+		if err == nil {
+			return nil
+		}
+		last = fmt.Errorf("%w: %s", err, bytes.TrimSpace(out))
+		var exit *exec.ExitError
+		if !(errors.As(err, &exit) && exit.ExitCode() == 5) && !strings.Contains(string(out), "Input/output error") {
+			break
+		}
 	}
-	return nil
+	if loaded, _, err := s.Status(ctx); err == nil && loaded {
+		return nil
+	}
+	return fmt.Errorf("launchctl bootstrap system %s: %w; to load the helper by hand run: sudo launchctl bootstrap system %s", s.plistPath, last, s.plistPath)
+}
+
+// waitUnloaded waits until launchd no longer knows the job.
+func (s *goHelperService) waitUnloaded(ctx context.Context) error {
+	var waited time.Duration
+	for {
+		loaded, _, err := s.Status(ctx)
+		if err != nil {
+			return err
+		}
+		if !loaded {
+			return nil
+		}
+		if waited >= s.unloadTimeout {
+			return fmt.Errorf("launchd still has %s loaded after %s; to load the helper by hand run: sudo launchctl bootout %s; sudo launchctl bootstrap system %s", s.target(), s.unloadTimeout, s.target(), s.plistPath)
+		}
+		if err := s.sleep(ctx, goHelperUnloadStep); err != nil {
+			return err
+		}
+		waited += goHelperUnloadStep
+	}
 }
 
 // Uninstall unloads the job, which stops the helper, and removes it. The
@@ -187,7 +263,7 @@ func (s *goHelperService) bootout(ctx context.Context) error {
 	if out, err := s.run(ctx, nil, launchctlPath, "bootout", s.target()); err != nil {
 		return fmt.Errorf("launchctl bootout %s: %w: %s", s.target(), err, bytes.TrimSpace(out))
 	}
-	return nil
+	return s.waitUnloaded(ctx)
 }
 
 // Status reports whether the job is loaded and whether the helper is
