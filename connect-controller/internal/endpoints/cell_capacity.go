@@ -19,7 +19,7 @@ func ObserveCellCapacity(ctx context.Context, cell client.Client, namespace stri
 	if err != nil {
 		return ListenerObservation{}, err
 	}
-	err = driver.verifyBackends(ctx, endpoint, listener, func(instance *unstructured.Unstructured, lease *coordinationv1.Lease, at time.Time) (time.Time, error) {
+	err = driver.verifyBackends(ctx, endpoint, listener, true, func(instance *unstructured.Unstructured, lease *coordinationv1.Lease, at time.Time) (time.Time, error) {
 		renewed := lease.Spec.RenewTime.Time
 		if !renewed.After(instance.GetCreationTimestamp().Time) || at.Sub(renewed) > time.Minute {
 			return time.Time{}, fmt.Errorf("stale capacity lease")
