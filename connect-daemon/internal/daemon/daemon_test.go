@@ -454,6 +454,42 @@ func TestDNSSuffixChangeReopensTheSession(t *testing.T) {
 	}
 }
 
+// TestDNSSuffixApprovedAfterTheChange: a suffix the helper holds no approval
+// for leaves the session as it is, and an approval that comes later, with no
+// binding event, reopens the session with the new suffix and clears the
+// warning.
+func TestDNSSuffixApprovedAfterTheChange(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	resolver := netip.MustParseAddr("fd20:db8:1::53")
+	plan := testPlan("net-a", 1)
+	plan.DNS = &binding.DNS{Resolver: resolver, Domains: []string{"old.internal"}}
+	a := e.network(plan)
+	e.join("net-a")
+	next := plan
+	next.DNS = &binding.DNS{Resolver: resolver, Domains: []string{"new.internal"}}
+	e.resolver.set(next)
+	eventually(t, "the unapproved suffix to show as requested", func() bool {
+		got := e.status("net-a")
+		return got.RequestedResolver != nil && got.RequestedResolver.Suffix == "new.internal" && len(got.Warnings) == 1
+	})
+	if got := e.status("net-a"); got.Resolver == nil || got.Resolver.Suffix != "old.internal" || e.helper.opened(a) != 1 {
+		t.Fatalf("unapproved status %+v, %d opens", got, e.helper.opened(a))
+	}
+
+	approval, _ := approvalFor(a, next, nil, nil)
+	e.helper.approve(approval)
+	e.join("net-a")
+	eventually(t, "net-a to reopen with the approved suffix", func() bool {
+		got := e.status("net-a")
+		return e.helper.opened(a) == 2 && got.State == localapi.StateConnected &&
+			got.Resolver != nil && got.Resolver.Suffix == "new.internal"
+	})
+	if got := e.status("net-a"); got.RequestedResolver != nil || got.Warnings != nil {
+		t.Errorf("approved status %+v", got)
+	}
+}
+
 // TestDNSStatus covers the private DNS an attached network reports when the
 // helper's approval differs from the binding in ways a session change does
 // not reach.

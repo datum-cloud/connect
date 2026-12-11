@@ -533,6 +533,24 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 	// attachment.
 	var pending *binding.Event
 	var recheck <-chan time.Time
+	startRecheck := func() {
+		if recheck == nil {
+			ticker := time.NewTicker(a.d.backoff.Max)
+			stopTicker, recheck = ticker.Stop, ticker.C
+		}
+	}
+	// dnsWait is a plan whose private DNS the helper's approval does not
+	// set up yet. The session keeps its plan's other fields and its DNS,
+	// and reopens once an approval sets up the new DNS. No binding event
+	// announces that approval, so it is looked for like a pending move.
+	var dnsWait *binding.Event
+	dnsReady := func() bool {
+		if dnsWait == nil {
+			return false
+		}
+		granted, ok := a.grantedDNS(ctx, openRequest(a.iface, dnsWait.Plan, a.d.forwardNetworks, a.d.siteNetworks))
+		return ok && !samePlanDNS(granted, dns)
+	}
 	wait := func(ev binding.Event) {
 		if pending == nil {
 			a.log.Warn("the binding moved, and the helper holds no approval for the new network; staying attached until an administrator approves it",
@@ -541,10 +559,7 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 		pending = &ev
 		next := ev.Plan
 		a.update(func(s *snapshot) { s.pending = &next })
-		if recheck == nil {
-			ticker := time.NewTicker(a.d.backoff.Max)
-			stopTicker, recheck = ticker.Stop, ticker.C
-		}
+		startRecheck()
 	}
 	// moveTo reports whether a plan change ends the session now. A
 	// location move the helper is known to hold no approval for waits.
@@ -597,10 +612,18 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 				halt()
 				return pending, wasUp(), nil
 			}
+			if dnsReady() {
+				halt()
+				return dnsWait, wasUp(), nil
+			}
 		case <-recheck:
 			if ready() {
 				halt()
 				return pending, wasUp(), nil
+			}
+			if dnsReady() {
+				halt()
+				return dnsWait, wasUp(), nil
 			}
 		case err := <-result:
 			switch {
@@ -626,6 +649,11 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 				next := ev.Plan
 				plan = next
 				a.update(func(s *snapshot) { s.plan = &next })
+				dnsWait = nil
+				if dnsKnown && !samePlanDNS(next.DNS, dns) {
+					dnsWait = &ev
+					startRecheck()
+				}
 				continue
 			}
 			// A withdrawal ends the session at once. A move the helper has
@@ -633,6 +661,8 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 			// unattended device stays connected until an administrator
 			// approves the new network.
 			if !ev.Withdrawn() && !moveTo(ev) {
+				// The waiting move opens under the newest DNS too.
+				dnsWait = nil
 				continue
 			}
 			halt()
