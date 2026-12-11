@@ -84,6 +84,19 @@ verification, isolated preview directories, and troubleshooting.
    tag. Check that the trust command identifies the executable inside CONNECT_PREVIEW_DIR.
    The daemon reports its release tag with `datumctl connect version`.
    Keep the binaries from the same archive together.
+
+   The version line does not tell the Go daemon these instructions describe
+   from the earlier Rust daemon: both print "datum-connectd VERSION". The Rust
+   daemon, which shares and dials services, shipped in earlier previews. With
+   Go installed, check which daemon you have:
+
+     go version -m "$CONNECT_PREVIEW_DIR/datum-connectd"
+
+   The Go daemon reports "path go.datum.net/connect-daemon/cmd/connectd". The
+   Rust daemon reports "not a Go executable". To check a whole archive, run
+   "bash scripts/verify-release-archive.sh ARCHIVE VERSION" from a checkout of
+   the repository.
+
    The separate plugin registry keeps this preview's trust record isolated from
    your normal plugins. Repeat both exports when using a new terminal. Without
    this registry override, a managed connect plugin in ~/.datumctl/plugins takes

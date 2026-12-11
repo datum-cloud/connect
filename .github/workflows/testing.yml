@@ -10,6 +10,7 @@ on:
       - 'connect-daemon/**'
       - '.github/workflows/testing.yml'
       - 'scripts/go-daemon-upgrade-e2e.py'
+      - 'scripts/verify-release-archive*.sh'
       - 'connect-plugin/.goreleaser.yaml'
       - '.github/workflows/release.yml'
   pull_request:
@@ -21,6 +22,7 @@ on:
       - 'connect-daemon/**'
       - '.github/workflows/testing.yml'
       - 'scripts/go-daemon-upgrade-e2e.py'
+      - 'scripts/verify-release-archive*.sh'
       - 'connect-plugin/.goreleaser.yaml'
       - '.github/workflows/release.yml'
 
@@ -104,12 +106,12 @@ jobs:
           version: "~> v2"
           args: check
           workdir: connect-plugin
-      - name: Build the Go daemon and helper
+      - name: Build the release archives
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
         with:
           distribution: goreleaser
           version: "~> v2"
-          args: build --snapshot --clean --id datum-connectd --id datum-connect-network-helper
+          args: release --snapshot --clean --skip=sbom
           workdir: connect-plugin
       - name: Check the daemon's version and build
         run: |
@@ -117,6 +119,17 @@ jobs:
           "$daemon" --version | grep -q '^datum-connectd v'
           go version -m "$daemon" | grep -q 'path[[:space:]]*go.datum.net/connect-daemon/cmd/connectd'
           go version -m "$daemon" | grep -q 'CGO_ENABLED=0'
+      - name: Test the release archive check
+        run: bash scripts/verify-release-archive_test.sh
+      # The same check the release workflow runs before anyone publishes.
+      - name: Check every macOS and Linux archive holds the Go binaries
+        run: |
+          tag="v$(jq -r .version connect-plugin/dist/metadata.json)"
+          rc=0
+          for archive in connect-plugin/dist/datumctl-connect_{Darwin,Linux}_*.tar.gz; do
+            bash scripts/verify-release-archive.sh --run "$archive" "$tag" || rc=1
+          done
+          exit "$rc"
 
   # The plugin's tests on the other platforms it is built for. On Windows
   # they check that every daemon command says Connect does not support
