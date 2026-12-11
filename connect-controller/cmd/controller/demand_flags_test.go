@@ -1,8 +1,12 @@
 package main
 
 import (
+	"context"
+	"flag"
 	"strings"
 	"testing"
+
+	connect "go.datum.net/connect-controller/api/v1alpha1"
 )
 
 func TestGatewayDemandFlags(t *testing.T) {
@@ -15,7 +19,6 @@ func TestGatewayDemandFlags(t *testing.T) {
 	}{
 		"managed endpoints":        {func(o *endpointFlags) { o.Enabled = true }, "cannot use legacy managed endpoints"},
 		"endpoint config":          {func(o *endpointFlags) { o.ConfigFile = "config.json" }, "cannot use legacy managed endpoints"},
-		"credential broker":        {func(o *endpointFlags) { o.CredentialAddress = ":8443" }, "credential broker"},
 		"probe":                    {func(o *endpointFlags) { o.ProbeCA = "ca.pem" }, "cannot use probe"},
 		"writer-bound":             {func(o *endpointFlags) { o.CertificateWriterUID = "writer" }, "writer-bound"},
 		"no ordinary DNS01":        {func(o *endpointFlags) { o.OrdinaryDNS01 = false }, "requires endpoint-ordinary-dns01"},
@@ -32,5 +35,28 @@ func TestGatewayDemandFlags(t *testing.T) {
 				t.Fatalf("setup error = %v, want %q", err, test.want)
 			}
 		})
+	}
+}
+
+func TestGatewayDemandReachabilityCheck(t *testing.T) {
+	ctx := context.Background()
+	if err := demandReachabilityCheck(false)(ctx, "gw.connect.example.test", "digest", connect.EndpointAddresses{}); err != nil {
+		t.Fatalf("disabled check failed: %v", err)
+	}
+	// The enabled check refuses a listener with no public address before it
+	// dials anything.
+	if err := demandReachabilityCheck(true)(ctx, "gw.connect.example.test", "digest", connect.EndpointAddresses{}); err == nil {
+		t.Fatal("enabled check passed a listener with no address")
+	}
+}
+
+// The reachability check needs outbound UDP and TCP 443 from the controller,
+// so it stays off until an environment enables it.
+func TestGatewayDemandReachabilityCheckDefaultsOff(t *testing.T) {
+	var options endpointFlags
+	options.register()
+	registered := flag.Lookup("gateway-demand-reachability-check")
+	if registered == nil || registered.DefValue != "false" || options.DemandReachability {
+		t.Fatalf("gateway-demand-reachability-check default = %+v, want false", registered)
 	}
 }

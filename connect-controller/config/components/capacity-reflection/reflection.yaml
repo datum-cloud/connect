@@ -36,6 +36,6 @@ spec:
             memberCreated = meta.creationTimestamp, sourceUID = annotations['resourcetemplate.karmada.io/uid'],
             bindingID = labels['resourcebinding.karmada.io/permanent-id'], workID = labels['work.karmada.io/permanent-id'],
             namespace = meta.namespace, name = meta.name, location = spec.location, hostname = spec.hostname,
-            revision = spec.revision, certificateRef = spec.certificateRef, reason = status.reason,
+            revision = spec.revision, certificateRef = spec.certificateRef, reason = status.reason, message = status.message,
             observedAt = status.observedAt, capacity = status.capacity, serving = serving }
         end

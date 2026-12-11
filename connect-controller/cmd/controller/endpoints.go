@@ -26,39 +26,35 @@ import (
 )
 
 type endpointFlags struct {
-	PrivateDNS            bool
-	Demand                bool
-	observeWithdrawal     func(context.Context, *connect.ConnectEndpoint) (endpoints.WithdrawalObservation, error)
-	CredentialAddress     string
-	CredentialCertificate string
-	CredentialKey         string
-	Enabled               bool
-	Provision             bool
-	ProjectConfig         string
-	Namespace             string
-	Domain                string
-	Zone                  string
-	KarmadaConfig         string
-	CertificateConfig     string
-	CertificateWriterUID  string
-	OrdinaryDNS01         bool
-	CertificateNamespace  string
-	RuntimeNamespace      string
-	ConfigFile            string
-	ProbeCA               string
-	ProbeCertificate      string
-	ProbeKey              string
+	PrivateDNS           bool
+	Demand               bool
+	DemandReachability   bool
+	observeWithdrawal    func(context.Context, *connect.ConnectEndpoint) (endpoints.WithdrawalObservation, error)
+	Enabled              bool
+	Provision            bool
+	ProjectConfig        string
+	Namespace            string
+	Domain               string
+	Zone                 string
+	KarmadaConfig        string
+	CertificateConfig    string
+	CertificateWriterUID string
+	OrdinaryDNS01        bool
+	CertificateNamespace string
+	RuntimeNamespace     string
+	ConfigFile           string
+	ProbeCA              string
+	ProbeCertificate     string
+	ProbeKey             string
 }
 
 func (options *endpointFlags) register() {
 	flag.BoolVar(&options.PrivateDNS, "demand-private-dns", false, "authorize the configured NetworkContext resolver on demand attachments")
 	flag.BoolVar(&options.Demand, "gateway-demand", false, "deliver project-selected gateway provisioning requests through Karmada (no cell credentials)")
+	flag.BoolVar(&options.DemandReachability, "gateway-demand-reachability-check", false, "check each demand gateway over public HTTP/3 and HTTP/2 before publishing its DNS and reporting it Serving; needs outbound UDP and TCP 443 from the controller, so enable it per environment once that egress is confirmed (off trusts provider acknowledgments alone)")
 	flag.StringVar(&options.ProbeCA, "endpoint-probe-ca", "", "trusted probe serving CA")
 	flag.StringVar(&options.ProbeCertificate, "endpoint-probe-client-cert", "", "probe mTLS client certificate")
 	flag.StringVar(&options.ProbeKey, "endpoint-probe-client-key", "", "probe mTLS client key")
-	flag.StringVar(&options.CredentialAddress, "credential-listen-address", "", "optional TLS credential broker address")
-	flag.StringVar(&options.CredentialCertificate, "credential-tls-cert", "", "credential broker TLS certificate file")
-	flag.StringVar(&options.CredentialKey, "credential-tls-key", "", "credential broker TLS key file")
 	flag.BoolVar(&options.Enabled, "managed-endpoints", false, "reconcile durable managed endpoints")
 	flag.BoolVar(&options.Provision, "endpoint-provisioning", true, "allow new reservations; disabling preserves renewal and cleanup")
 	flag.StringVar(&options.ProjectConfig, "endpoint-project-kubeconfig", "", "explicit dedicated service-project kubeconfig")
@@ -76,8 +72,8 @@ func (options *endpointFlags) register() {
 
 func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, projectConfig *rest.Config) (*endpoints.Service, error) {
 	if options.Demand {
-		if options.Enabled || options.ConfigFile != "" || options.CredentialAddress != "" {
-			return nil, fmt.Errorf("gateway-demand cannot use legacy managed endpoints, endpoint-config, or a credential broker")
+		if options.Enabled || options.ConfigFile != "" {
+			return nil, fmt.Errorf("gateway-demand cannot use legacy managed endpoints or endpoint-config")
 		}
 		if options.ProbeCA != "" || options.ProbeCertificate != "" || options.ProbeKey != "" || options.CertificateWriterUID != "" {
 			return nil, fmt.Errorf("gateway-demand cannot use probe or writer-bound certificate flags")
@@ -123,6 +119,8 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		service := &endpoints.Service{Demand: driver, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now, ExpiryMargin: 5 * time.Minute}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
 		service.PresenceNetworks = controller.GatewayPresenceNetworks
 		service.PrivateDNS = options.PrivateDNS
+		service.CheckReachability = demandReachabilityCheck(options.DemandReachability)
+		service.ReachabilityDisabled = !options.DemandReachability
 		service.AuthorizedKeys = func(ctx context.Context, customer client.Client, endpoint *connect.ConnectEndpoint) (endpoints.DesiredKeys, error) {
 			return controller.DemandAuthorizedKeys(ctx, customer, service, endpoint)
 		}
@@ -222,10 +220,22 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 	if err := registerEndpointService(mgr, service); err != nil {
 		return nil, err
 	}
-	if err := setupCredentials(mgr, service, config, options, projectConfig); err != nil {
-		return nil, err
-	}
 	return service, nil
+}
+
+// demandReachabilityCheck returns the external check demand mode runs before
+// it publishes a gateway's DNS and reports it Serving. When disabled, provider
+// acknowledgments alone establish Serving, as the gateway-demand README
+// records.
+func demandReachabilityCheck(enabled bool) func(context.Context, string, string, connect.EndpointAddresses) error {
+	if !enabled {
+		return func(context.Context, string, string, connect.EndpointAddresses) error { return nil }
+	}
+	return func(ctx context.Context, hostname, certificateRevision string, addresses connect.EndpointAddresses) error {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return endpointprobe.CheckPublicListener(ctx, hostname, []string{certificateRevision}, addresses)
+	}
 }
 
 // demandHubScheme adds the Karmada types the demand sweep reads (policies and

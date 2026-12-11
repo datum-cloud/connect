@@ -116,11 +116,30 @@ type Service struct {
 	Capacity         []Capacity
 	Provision        bool
 	tracker          demandTracker
+	probes           demandProbes
 	keyRetries       keyRetries
+	keyPending       keyPending
 
 	// AuthorizedKeys returns the Connector keys the customer project
 	// authorizes on a demand endpoint; nil disables key delivery.
 	AuthorizedKeys func(context.Context, client.Client, *connect.ConnectEndpoint) (DesiredKeys, error)
+
+	// CheckReachability verifies, from outside the cell, that a demand
+	// endpoint's public addresses answer for its hostname over HTTP/3 and
+	// HTTP/2 with the given certificate revision and a publicly trusted chain.
+	// Demand mode publishes DNS and reports Serving only after it passes; nil
+	// keeps every demand endpoint from Serving. Checks run off the sweep, at
+	// most one at a time per endpoint, and must bound their own duration.
+	CheckReachability func(ctx context.Context, hostname, certificateRevision string, addresses connect.EndpointAddresses) error
+
+	// RunReachabilityCheck runs one reachability check; nil starts it on its
+	// own goroutine. Tests run checks inline to make results deterministic.
+	RunReachabilityCheck func(check func())
+
+	// ReachabilityDisabled skips the external reachability gate, so provider
+	// acknowledgments alone establish Serving and a programmed endpoint stays
+	// Ready across a controller restart.
+	ReachabilityDisabled bool
 }
 
 // DesiredKeys is the set of keys a demand endpoint should carry. An error
@@ -276,11 +295,10 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 		}
 		if endpoint != nil {
 			placement.Status.Hostname = endpoint.Spec.Hostname
-			// In demand mode the endpoint is Ready only on fresh reflected
-			// Serving evidence for its current revision and certificate.
-			// A restarted process keeps an endpoint its predecessor verified
-			// Ready until the sweep has had a chance to see a fresh report.
-			if Ready(endpoint, s.Reconciler.Now(), s.Reconciler.ExpiryMargin) || s.carryingReady(endpoint) {
+			// In demand mode the endpoint is Ready once the sweep programmed
+			// it (Serving evidence for its current revision and
+			// certificate); see ServingReady.
+			if ServingReady(endpoint, s.Reconciler.Now(), s.Reconciler.ExpiryMargin) {
 				condition.Status = metav1.ConditionTrue
 				condition.Reason = "EndpointReady"
 				condition.Message = "managed endpoint verified"
@@ -397,6 +415,7 @@ func (s *Service) syncDemandEndpoint(ctx context.Context, endpoint *connect.Conn
 		}
 		if endpoint.Spec.Lifecycle == "Retired" {
 			s.tracker.forget(endpoint.UID)
+			s.probes.forget(endpoint.UID)
 		}
 		return nil
 	default:

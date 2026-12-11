@@ -262,13 +262,16 @@ func verifyServingContract(ctx context.Context, t *testing.T, project client.Cli
 		status map[string]any
 		valid  bool
 	}{
-		"serving":               {merge(base("Serving"), map[string]any{"capacity": capacity, "serving": serving}), true},
-		"blocked with reason":   {merge(base("CapacityVerified"), map[string]any{"capacity": capacity, "reason": "ProviderPending"}), true},
-		"serving without proof": {merge(base("Serving"), map[string]any{"capacity": capacity}), false},
-		"serving with reason":   {merge(base("Serving"), map[string]any{"capacity": capacity, "serving": serving, "reason": "ProviderPending"}), false},
-		"serving no capacity":   {merge(base("Serving"), map[string]any{"serving": serving}), false},
-		"proof while verifying": {merge(base("CapacityVerified"), map[string]any{"capacity": capacity, "serving": serving}), false},
-		"unknown reason":        {merge(base("Pending"), map[string]any{"reason": "Other"}), false},
+		"serving":                {merge(base("Serving"), map[string]any{"capacity": capacity, "serving": serving}), true},
+		"blocked with reason":    {merge(base("CapacityVerified"), map[string]any{"capacity": capacity, "reason": "ProviderPending"}), true},
+		"provider error message": {merge(base("CapacityVerified"), map[string]any{"capacity": capacity, "reason": "ProviderError", "message": "certificate rejected"}), true},
+		"message without reason": {merge(base("Serving"), map[string]any{"capacity": capacity, "serving": serving, "message": "stale"}), false},
+		"message too long":       {merge(base("CapacityVerified"), map[string]any{"capacity": capacity, "reason": "ProviderPending", "message": strings.Repeat("x", 1025)}), false},
+		"serving without proof":  {merge(base("Serving"), map[string]any{"capacity": capacity}), false},
+		"serving with reason":    {merge(base("Serving"), map[string]any{"capacity": capacity, "serving": serving, "reason": "ProviderPending"}), false},
+		"serving no capacity":    {merge(base("Serving"), map[string]any{"serving": serving}), false},
+		"proof while verifying":  {merge(base("CapacityVerified"), map[string]any{"capacity": capacity, "serving": serving}), false},
+		"unknown reason":         {merge(base("Pending"), map[string]any{"reason": "Other"}), false},
 	} {
 		candidate := request.DeepCopy()
 		candidate.Object["status"] = tc.status

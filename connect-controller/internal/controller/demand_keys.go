@@ -22,7 +22,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
-	"go.datum.net/connect-controller/internal/credentials"
 	"go.datum.net/connect-controller/internal/endpoints"
 	"go.datum.net/connect-controller/internal/networkdns"
 )
@@ -465,6 +464,11 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 	return desired, nil
 }
 
+// DemandTransportType names the transport a binding's status describes: a
+// CONNECT-IP tunnel to a Galactic MASQUE endpoint, authenticated with tokens
+// the client signs with its Connector key.
+const DemandTransportType = "masque.connect.datum.net/v1"
+
 // demandPreferredGrace is how long a new binding waits for its preferred
 // placement before it is served from another Location.
 const demandPreferredGrace = 60 * time.Second
@@ -599,6 +603,6 @@ func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding
 	if resolver := grant.resolver; resolver != nil {
 		binding.Status.NetworkPlan.ResolverIntent = &connectv1alpha1.ConnectResolverIntent{Project: grant.endpoint.Spec.CustomerProject, Network: gateway.Spec.NetworkRef, Binding: binding.Name, PolicyRevision: grant.revision, VPCSelector: grant.key.VPC.Selector(), Authority: grant.endpoint.Spec.Hostname, Host: resolver.Resolver.String(), Suffix: resolver.Suffix}
 	}
-	binding.Status.Transport = &connectv1alpha1.ConnectTransportSummary{Type: credentials.TransportType, Authority: grant.endpoint.Spec.Hostname, VPCSelector: grant.key.VPC.Selector(), Transports: []string{"h3", "h2"}}
+	binding.Status.Transport = &connectv1alpha1.ConnectTransportSummary{Type: DemandTransportType, Authority: grant.endpoint.Spec.Hostname, VPCSelector: grant.key.VPC.Selector(), Transports: endpoints.AdvertisedTransports(grant.endpoint.Spec.Assignment.ListenerRef)}
 	return setCondition(metav1.ConditionTrue, "Authorized", "the gateway accepts this Connector's key for the network")
 }

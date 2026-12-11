@@ -139,6 +139,10 @@ func TestReflectedCapacityLifecycle(t *testing.T) {
 		if verify(blocked, now) == nil || verifyReflectedServing(endpoint, source, placement, blocked, now) != nil {
 			t.Fatalf("blocked evidence: %s", blocked)
 		}
+		failed := reflect(served + "; obj.status.phase='CapacityVerified'; obj.status.serving=nil; obj.status.reason='ProviderError'; obj.status.message='provider instance ei-a reports an error: bad key'")
+		if state := verifyReflectedState(endpoint, source, placement, failed, now); state == nil || state.Reason != ReasonProviderError || state.Message != "provider instance ei-a reports an error: bad key" {
+			t.Fatalf("provider message not reflected: %s", failed)
+		}
 		for reason, change := range map[string]string{"no proof": "obj.status.serving=nil", "older revision served": "obj.status.serving.revision=1", "other certificate served": fmt.Sprintf("obj.status.serving.certificateRevision='%s'", other), "no certificate": "obj.spec.certificateRef=nil"} {
 			if raw := reflect(served + "; " + change); string(raw) != `{"phase":"Pending"}` {
 				t.Fatalf("%s not withdrawn: %s", reason, raw)

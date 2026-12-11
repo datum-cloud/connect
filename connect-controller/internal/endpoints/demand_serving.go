@@ -26,30 +26,16 @@ const (
 	// report the disabled revision before removing the hostname's records
 	// anyway, so a vanished member cannot pin cleanup forever.
 	demandDisableTimeout = 10 * time.Minute
-	// demandVerifyRefresh keeps VerifiedAt inside Ready's 10s window without
-	// writing status on every sweep.
+	// demandVerifyRefresh limits how often the sweep rewrites VerifiedAt for
+	// an endpoint that keeps serving. VerifiedAt is informational in demand
+	// mode: readiness never depends on its age (see ServingReady).
 	demandVerifyRefresh = 4 * time.Second
-	// demandCarryFor is how long a new process may keep vouching for an
-	// endpoint that was serving when the previous one stopped, while it has
-	// no authenticated report it is allowed to count. It equals the evidence
-	// window: the member rewrites its report at least every 30s, so a member
-	// that is still serving reports again well inside it.
-	demandCarryFor = time.Minute
-	// demandCarriedReason marks Ready=True kept without a counted report. The
-	// carry gate accepts only the reason Serving, which a real report writes.
-	demandCarriedReason = "ServingCarried"
 )
 
 type demandTrack struct {
 	epoch           placementEpoch
 	since           time.Time
 	notServingSince time.Time
-
-	// The fields below are read from the sweep and from placement status
-	// reconciles, so they are only touched through the tracker's lock.
-	carryDecided bool
-	carryUntil   time.Time
-	observed     bool
 }
 
 // demandTracker is the sweep's process-local form of the capacity monitor
@@ -70,45 +56,6 @@ func (tracker *demandTracker) get(uid types.UID) *demandTrack {
 		tracker.entries[uid] = &demandTrack{}
 	}
 	return tracker.entries[uid]
-}
-
-// carrying reports whether this process still vouches for an endpoint that
-// the previous process had verified. The decision is taken once, the first
-// time the process looks at the endpoint: the persisted Ready condition must
-// then be Ready=True/Serving for the current generation and verified within
-// demandCarryFor. It lasts until demandCarryFor after that verification, and ends for good at the
-// first authenticated report this process counts (observed), so evidence
-// that the endpoint is not serving takes effect at once. No such state is
-// ever restored later in the process's life.
-func (tracker *demandTracker) carrying(uid types.UID, endpoint *connect.ConnectEndpoint, now time.Time, margin time.Duration) bool {
-	tracker.mu.Lock()
-	defer tracker.mu.Unlock()
-	if tracker.entries == nil {
-		tracker.entries = map[types.UID]*demandTrack{}
-	}
-	track := tracker.entries[uid]
-	if track == nil {
-		track = &demandTrack{}
-		tracker.entries[uid] = track
-	}
-	if !track.carryDecided {
-		track.carryDecided = true
-		condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready")
-		verified := endpoint.Status.VerifiedAt
-		if endpoint.Spec.Lifecycle == "Active" && condition != nil && condition.Status == metav1.ConditionTrue && condition.Reason == "Serving" && condition.ObservedGeneration == endpoint.Generation && endpoint.Status.Revision > 0 && endpoint.Status.CertificateRevision != "" && endpoint.Status.NotAfter != nil && endpoint.Status.NotAfter.After(now.Add(margin)) && verified != nil && !verified.After(now) && now.Sub(verified.Time) < demandCarryFor {
-			track.carryUntil = verified.Add(demandCarryFor)
-		}
-	}
-	return !track.observed && now.Before(track.carryUntil)
-}
-
-// observedEvidence ends the carry; a report for another revision ends it early on purpose (conservative).
-func (tracker *demandTracker) observedEvidence(uid types.UID) {
-	tracker.mu.Lock()
-	defer tracker.mu.Unlock()
-	if track := tracker.entries[uid]; track != nil {
-		track.observed = true
-	}
 }
 
 func (tracker *demandTracker) forget(uid types.UID) {
@@ -228,21 +175,21 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	}
 	state, cell := s.observeDemand(ctx, endpoint)
 	track := s.tracker.get(endpoint.UID)
-	if state != nil {
-		s.tracker.observedEvidence(endpoint.UID)
-	}
 	assigned := endpoint.Spec.Assignment
 	if reason := staleAssignment(assigned, cell, state); reason != "" {
 		return s.reassignDemand(ctx, endpoint, reason)
 	}
 	serving := state != nil && state.Serving != nil && state.Serving.Revision == endpoint.Status.Revision && state.Serving.CertificateRevision == endpoint.Status.CertificateRevision && (assigned.Cell == "" || assigned == state.Capacity.Assignment)
-	if !serving && state == nil && s.carryingReady(endpoint) {
-		// A new process has no report it may count yet, and nothing says the
-		// member stopped serving. Keep what the previous process verified
-		// instead of reporting a restart as an outage. This never touches
-		// DNS: records are withdrawn only below, on an authenticated report
-		// that the current revision is not serving.
-		return s.refreshCarried(ctx, endpoint, now)
+	if !serving && (state == nil || state.Revision != endpoint.Status.Revision) && programmed(endpoint) {
+		// Once the endpoint has been programmed (a report showed it Serving
+		// this generation and revision) a missing or stale report is not
+		// evidence that it stopped: Ready is kept, across gaps and across a
+		// controller restart alike. Only an authenticated report that the
+		// current revision is not serving (below), a new revision or
+		// generation, withdrawal or certificate expiry end it. DNS is never
+		// touched here.
+		track.notServingSince = time.Time{}
+		return nil
 	}
 	if !serving {
 		reason := "ServingEvidencePending"
@@ -270,7 +217,7 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		} else {
 			track.notServingSince = time.Time{}
 		}
-		return s.demandNotReady(ctx, endpoint, reason, nil)
+		return s.demandNotReadyMessage(ctx, endpoint, reason, notServingMessage(reason, state), nil)
 	}
 	track.notServingSince = time.Time{}
 	if assigned.Cell == "" {
@@ -279,6 +226,16 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		// placement epoch: Ready waits for the next report observed after that.
 		endpoint.Spec.Assignment = state.Capacity.Assignment
 		return s.Reconciler.Project.Update(ctx, endpoint)
+	}
+	// Provider acknowledgments do not show that the public path works: a
+	// filtered UDP or TCP 443, or a certificate the public trust store
+	// rejects, still reports Serving. DNS is published, and Serving reported,
+	// only after an external check over both transports has passed. Once it
+	// has, Ready lapses only after no check passed for two minutes, and a
+	// failed check never withdraws records already published; that stays
+	// with the member's not-serving reports.
+	if err := s.demandReachable(ctx, endpoint, now); err != nil {
+		return s.demandNotReady(ctx, endpoint, "Unreachable", err)
 	}
 	if err := driver.publishRoutes(ctx, endpoint, true); err != nil {
 		return s.demandNotReady(ctx, endpoint, "DNSPending", err)
@@ -304,25 +261,12 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	return nil
 }
 
-// carryingReady reports whether the endpoint's persisted Ready state is being
-// carried across a controller restart (see demandTracker.carrying).
-func (s *Service) carryingReady(endpoint *connect.ConnectEndpoint) bool {
-	return s.Demand != nil && s.tracker.carrying(endpoint.UID, endpoint, s.now(), s.Reconciler.ExpiryMargin)
-}
-
-// refreshCarried keeps a carried endpoint inside Ready's verification window.
-// Ready stays True, so its transition time is unchanged, but its reason
-// becomes ServingCarried: only a real report writes Serving, and only Serving
-// can be carried by a later process, so restarts never extend the bound.
-func (s *Service) refreshCarried(ctx context.Context, endpoint *connect.ConnectEndpoint, now time.Time) error {
+// programmed reports whether the endpoint's persisted Ready=True/Serving
+// was written for its current generation: the controller saw Serving evidence
+// for the current revision and certificate.
+func programmed(endpoint *connect.ConnectEndpoint) bool {
 	condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready")
-	if condition != nil && condition.Reason == demandCarriedReason && endpoint.Status.VerifiedAt != nil && now.Sub(endpoint.Status.VerifiedAt.Time) < demandVerifyRefresh {
-		return nil
-	}
-	setReady(endpoint, true, demandCarriedReason)
-	verified := metav1.NewTime(now)
-	endpoint.Status.VerifiedAt = &verified
-	return s.Reconciler.Project.Status().Update(ctx, endpoint)
+	return condition != nil && condition.Status == metav1.ConditionTrue && condition.Reason == "Serving" && condition.ObservedGeneration == endpoint.Generation
 }
 
 // currentSecretPlaced checks, after the member reported the current Secret
@@ -400,9 +344,25 @@ func (s *Service) pruneDemandSecrets(ctx context.Context, endpoint *connect.Conn
 }
 
 func (s *Service) demandNotReady(ctx context.Context, endpoint *connect.ConnectEndpoint, reason string, cause error) error {
+	return s.demandNotReadyMessage(ctx, endpoint, reason, reason, cause)
+}
+
+// notServingMessage explains a NotServing endpoint with the cell's reason and
+// the provider's message, so an error on the cell is not read as pending.
+func notServingMessage(reason string, state *reflectedState) string {
+	if reason != "NotServing" || state == nil || state.Reason == "" {
+		return reason
+	}
+	if state.Message == "" {
+		return fmt.Sprintf("the cell reports %s", state.Reason)
+	}
+	return fmt.Sprintf("the cell reports %s: %s", state.Reason, state.Message)
+}
+
+func (s *Service) demandNotReadyMessage(ctx context.Context, endpoint *connect.ConnectEndpoint, reason, message string, cause error) error {
 	condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready")
-	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != reason || condition.ObservedGeneration != endpoint.Generation || endpoint.Status.VerifiedAt != nil {
-		setReady(endpoint, false, reason)
+	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != reason || condition.Message != message || condition.ObservedGeneration != endpoint.Generation || endpoint.Status.VerifiedAt != nil {
+		setReadyMessage(endpoint, false, reason, message)
 		endpoint.Status.VerifiedAt = nil
 		if err := s.Reconciler.Project.Status().Update(ctx, endpoint); err != nil {
 			return err
