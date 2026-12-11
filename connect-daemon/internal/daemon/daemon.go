@@ -1147,12 +1147,17 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 // helperReady is the check a join of a network that is already joined
 // makes. An attachment that waits for the helper, because the helper is
 // not installed, not running, too old or holds no approval that covers the
-// plan, answers localapi.SetupRequired as a first join does, so the plugin
+// plan, or whose binding moved to a network the helper holds no approval
+// for, answers localapi.SetupRequired as a first join does, so the plugin
 // walks the administrator through the setup. Once the helper is ready the
 // attachment is told to try again at once.
 func (d *Daemon) helperReady(ctx context.Context, a *attachment, interactive bool) error {
 	s := a.snapshot()
-	if !s.phase.blocked() {
+	if s.pending != nil && !s.phase.blocked() {
+		// The binding moved and the running session waits for an approval
+		// of the new network: the setup is for that one.
+		s.plan = s.pending
+	} else if !s.phase.blocked() {
 		return nil
 	}
 	status, err := d.helper.Inspect(ctx)
