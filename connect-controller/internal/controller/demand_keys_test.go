@@ -47,7 +47,8 @@ func (world *demandWorld) checkKey(key *unstructured.Unstructured) {
 	endpoint, _, _ := unstructured.NestedString(key.Object, "spec", "endpointRef", "name")
 	vpcNamespace, _, _ := unstructured.NestedString(key.Object, "spec", "vpcRef", "namespace")
 	publicKey, _ := spec["publicKey"].(string)
-	if !demandKeyName.MatchString(key.GetName()) || !strings.HasPrefix(key.GetName(), endpoint+"-") || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(publicKey) || vpcNamespace != "ns-"+mappedNamespaceUID || len(key.GetLabels()) != 0 || len(key.GetFinalizers()) != 0 || len(key.GetOwnerReferences()) != 0 || spec["enabled"] != true {
+	_, isBool := spec["enabled"].(bool)
+	if !demandKeyName.MatchString(key.GetName()) || !strings.HasPrefix(key.GetName(), endpoint+"-") || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(publicKey) || vpcNamespace != "ns-"+mappedNamespaceUID || len(key.GetLabels()) != 0 || len(key.GetFinalizers()) != 0 || len(key.GetOwnerReferences()) != 0 || !isBool {
 		world.t.Errorf("authorized key outside the admitted shape: %v %v", key.GetName(), key.Object)
 	}
 }
@@ -632,9 +633,16 @@ func TestDemandResolverProjection(t *testing.T) {
 	if err := world.customer.Delete(world.ctx, binding); err != nil {
 		t.Fatal(err)
 	}
+	// The key reached cell-a, so it is disabled and kept until that cell
+	// reports it disabled.
 	world.sweep(1)
+	if world.keyEnabled(laptopKey) {
+		t.Fatal("a deleting binding's key is still enabled")
+	}
+	world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(false, "Disabled", 4))
+	world.sweep(3)
 	if world.keyNamed(laptopKey) != nil {
-		t.Fatal("a deleting binding kept its key")
+		t.Fatal("a deleting binding kept its key after the cell disabled it")
 	}
 	if next := world.reconcile(binding.Name); next.Status.NetworkPlan != nil {
 		t.Fatalf("deleting binding retained plan: %+v", next.Status)
