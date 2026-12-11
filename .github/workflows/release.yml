@@ -51,11 +51,21 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # The daemon's --version line is the same for the Go daemon and the
-      # earlier Rust daemon. Read build information instead, so a draft whose
-      # archives lack the Go daemon or helper fails before anyone publishes it.
+      # earlier Rust daemon. Read build information instead. GoReleaser has
+      # already uploaded the draft, so a failure deletes it (the tag stays)
+      # and nobody can publish archives without the Go daemon and helper.
       - name: Check every macOS and Linux archive holds the Go binaries
+        id: verify-archives
         working-directory: .
         run: |
+          rc=0
           for archive in connect-plugin/dist/datumctl-connect_{Darwin,Linux}_*.tar.gz; do
-            bash scripts/verify-release-archive.sh "$archive" "$GITHUB_REF_NAME"
+            bash scripts/verify-release-archive.sh --run "$archive" "$GITHUB_REF_NAME" || rc=1
           done
+          exit "$rc"
+      - name: Delete the draft release when its archives fail the check
+        if: failure() && steps.verify-archives.outcome == 'failure'
+        working-directory: .
+        run: gh release delete "$GITHUB_REF_NAME" --yes --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

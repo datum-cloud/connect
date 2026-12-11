@@ -2,20 +2,27 @@
 # Check that a macOS or Linux release archive ships the Go plugin, the Go
 # daemon and the Go network helper built for TAG.
 #
-#   bash scripts/verify-release-archive.sh ARCHIVE TAG
+#   bash scripts/verify-release-archive.sh [--run] ARCHIVE TAG
 #
 # The daemon's --version output cannot tell the Go daemon from the earlier
 # Rust daemon: both print "datum-connectd TAG". This script reads Go build
 # information instead, so it identifies the binaries without running them and
-# checks archives for every platform from one machine. When the archive matches
-# the host, it also runs the plugin and daemon and compares their version
-# output with TAG exactly.
+# checks archives for every platform from one machine.
 #
-# It needs go on PATH. It never installs, trusts or starts anything.
+# With --run, when the archive matches the host, it also runs the plugin and
+# daemon with --version and compares their output with TAG exactly. Use --run
+# only on archives you built or already trust: it executes their binaries.
+#
+# It needs go on PATH. It never installs, trusts or starts a service.
 set -euo pipefail
 
+run=no
+if [[ "${1:-}" == --run ]]; then
+  run=yes
+  shift
+fi
 if [[ $# != 2 ]]; then
-  echo "Usage: bash scripts/verify-release-archive.sh ARCHIVE TAG" >&2
+  echo "Usage: bash scripts/verify-release-archive.sh [--run] ARCHIVE TAG" >&2
   exit 2
 fi
 archive=$1
@@ -28,6 +35,8 @@ if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
   echo "$tag: not a release tag such as v1.0.0-preview.1" >&2
   exit 2
 fi
+# The tag as an extended regular expression, for an exact match below.
+tag_re=${tag//./\\.}
 command -v go >/dev/null || { echo "go is required to read build information" >&2; exit 2; }
 
 work=$(mktemp -d)
@@ -56,7 +65,9 @@ check() {
     fail "$name was built from ${path:-an unknown package}, want $package"
     return
   fi
-  if [[ "$embeds_tag" == yes ]] && ! grep -aqF -- "$tag" "$bin"; then
+  # A tag followed by a digit belongs to a longer tag: v1.0.0-preview.3
+  # inside v1.0.0-preview.34.
+  if [[ "$embeds_tag" == yes ]] && ! grep -aqE -- "${tag_re}([^0-9]|\$)" "$bin"; then
     fail "$name does not embed version $tag"
     return
   fi
@@ -68,9 +79,8 @@ check datum-connectd go.datum.net/connect-daemon/cmd/connectd yes
 # The helper reports a protocol version, not the release tag.
 check datum-connect-network-helper go.datum.net/connect-daemon/cmd/connect-network-helper no
 
-# The tag check above matches a substring, so v1.0.0-preview.3 would also
-# pass inside v1.0.0-preview.34. Run the binaries when they suit this host to
-# compare the exact version line.
+# Build information cannot show the version line itself. With --run, run the
+# binaries when they suit this host and compare it exactly.
 case "$(uname -s)/$(uname -m)" in
   Linux/x86_64 | Linux/amd64) host=Linux_x86_64 ;;
   Linux/aarch64 | Linux/arm64) host=Linux_arm64 ;;
@@ -78,11 +88,15 @@ case "$(uname -s)/$(uname -m)" in
   Darwin/arm64) host=Darwin_arm64 ;;
   *) host= ;;
 esac
-if [[ -n "$host" && "$(basename "$archive")" == *"_${host}.tar.gz" && $failures == 0 ]]; then
+if [[ $run == yes && -n "$host" && "$(basename "$archive")" == *"_${host}.tar.gz" && $failures == 0 ]]; then
   for pair in "datumctl-connect:connect version $tag" "datum-connectd:datum-connectd $tag"; do
     name=${pair%%:*}
     want=${pair#*:}
-    got=$("$work/$name" --version 2>&1 || true)
+    if command -v timeout >/dev/null; then
+      got=$(timeout 10 "$work/$name" --version 2>&1 || true)
+    else
+      got=$("$work/$name" --version 2>&1 || true)
+    fi
     if [[ "$got" != "$want" ]]; then
       fail "$name --version printed \"$got\", want \"$want\""
     else

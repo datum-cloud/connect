@@ -29,9 +29,9 @@ pack() { # dir archive-name
 }
 
 failures=0
-expect() { # want-exit description archive
+expect() { # want-exit description archive [--run]
   local want=$1 desc=$2 archive=$3 got=0
-  bash "$verify" "$archive" "$tag" >"$work/out" 2>&1 || got=$?
+  bash "$verify" ${4:+"$4"} "$archive" "$tag" >"$work/out" 2>&1 || got=$?
   if [[ "$got" != "$want" ]]; then
     echo "FAIL $desc: exit $got, want $want" >&2
     cat "$work/out" >&2
@@ -65,6 +65,9 @@ expect 1 "rejects a daemon built from another package" "$(pack "$work/swapped" s
 build "$work/oldtag" v1.2.3-preview.1 "$foreign_os" "$foreign_arch"
 expect 1 "rejects binaries built for another tag" "$(pack "$work/oldtag" oldtag.tar.gz)"
 
+build "$work/longtag" "${tag}0" "$foreign_os" "$foreign_arch"
+expect 1 "rejects binaries built for a longer tag" "$(pack "$work/longtag" longtag.tar.gz)"
+
 case "$(uname -s)/$(uname -m)" in
   Linux/x86_64) host_name=Linux_x86_64 ;;
   Linux/aarch64 | Linux/arm64) host_name=Linux_arm64 ;;
@@ -73,14 +76,16 @@ case "$(uname -s)/$(uname -m)" in
   *) host_name= ;;
 esac
 if [[ -n "$host_name" ]]; then
-  # A binary built for v1.2.3-preview.40 embeds v1.2.3-preview.4, so only
-  # running it catches the wrong tag.
-  build "$work/prefix" "${tag}0" "$(go env GOHOSTOS)" "$(go env GOHOSTARCH)"
-  expect 1 "rejects a longer tag that contains the wanted one" \
-    "$(pack "$work/prefix" "datumctl-connect_${host_name}.tar.gz")"
   build "$work/native" "$tag" "$(go env GOHOSTOS)" "$(go env GOHOSTARCH)"
-  expect 0 "accepts host binaries whose --version matches" \
-    "$(pack "$work/native" "datumctl-connect_${host_name}.tar.gz")"
+  native=$(pack "$work/native" "datumctl-connect_${host_name}.tar.gz")
+  expect 0 "accepts host binaries whose --version matches" "$native" --run
+  # A daemon whose --version line is wrong passes the build checks, so only
+  # running it catches the difference.
+  cp -R "$work/native" "$work/wrongline"
+  (cd "$repo/connect-daemon" && CGO_ENABLED=0 go build -trimpath \
+    -ldflags "-s -w -X main.version=${tag}-other" -o "$work/wrongline/datum-connectd" ./cmd/connectd)
+  wrongline=$(pack "$work/wrongline" "datumctl-connect_${host_name}.tar.gz")
+  expect 1 "with --run, rejects a daemon whose --version line differs" "$wrongline" --run
 fi
 
 if [[ $failures != 0 ]]; then

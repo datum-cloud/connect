@@ -27,34 +27,36 @@ installed Rust daemon to the Go daemon, as the
 
 ## Published releases
 
-This README describes the Go daemon on `main`. No published release ships it
-yet. Every published preview through `v1.0.0-preview.34` ships the Rust
-daemon, whose commands and behavior differ: for example, it shares and dials
-services. To follow this quickstart today, build from source with
-`task install`, then run
+This README describes the Go daemon on `main`. `v1.0.0-preview.34`, the latest
+published preview, ships the earlier Rust daemon, whose commands and behavior
+differ: for example, it shares and dials services. To follow this quickstart
+before a release ships the Go daemon, build from source with `task install`,
+then run
 `datumctl connect install --executable "$HOME/.datumctl/plugins/datum-connectd"`
 before `up`. A published release's notes and its `INSTALL.txt` describe that
 release.
 
 The daemon's `--version` line, which `datumctl connect version` repeats, is
-the same for both daemons. Check the build instead:
+the same for both daemons. Check the build of the daemon you installed
+instead, for example:
 
 ```sh
-go version -m "$(command -v datum-connectd)"
+go version -m "$HOME/.datumctl/plugins/datum-connectd"
 ```
 
 The Go daemon reports `path go.datum.net/connect-daemon/cmd/connectd`; the Rust
 daemon reports `not a Go executable`.
 
 Before pointing this quickstart at a release, check that each macOS and Linux
-archive holds the Go plugin, daemon and helper built for its tag:
+archive holds the Go plugin, daemon and helper built for its tag. The check
+reads build information and runs nothing from the archive:
 
 ```sh
 bash scripts/verify-release-archive.sh datumctl-connect_Linux_x86_64.tar.gz v1.0.0-preview.N
 ```
 
-The release workflow runs the same check on every macOS and Linux archive
-before anyone publishes the draft.
+The release workflow runs the same check on every macOS and Linux archive and
+deletes the draft release when one fails.
 
 ## Quickstart
 

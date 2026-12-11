@@ -125,9 +125,11 @@ jobs:
       - name: Check every macOS and Linux archive holds the Go binaries
         run: |
           tag="v$(jq -r .version connect-plugin/dist/metadata.json)"
+          rc=0
           for archive in connect-plugin/dist/datumctl-connect_{Darwin,Linux}_*.tar.gz; do
-            bash scripts/verify-release-archive.sh "$archive" "$tag"
+            bash scripts/verify-release-archive.sh --run "$archive" "$tag" || rc=1
           done
+          exit "$rc"
 
   # The plugin's tests on the other platforms it is built for. On Windows
   # they check that every daemon command says Connect does not support

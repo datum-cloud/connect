@@ -86,9 +86,9 @@ verification, isolated preview directories, and troubleshooting.
    Keep the binaries from the same archive together.
 
    The version line does not tell the Go daemon these instructions describe
-   from the earlier Rust daemon: both print "datum-connectd VERSION". Releases
-   through v1.0.0-preview.34 ship the Rust daemon, which shares and dials
-   services. With Go installed, check which daemon you have:
+   from the earlier Rust daemon: both print "datum-connectd VERSION". The Rust
+   daemon, which shares and dials services, shipped in earlier previews. With
+   Go installed, check which daemon you have:
 
      go version -m "$CONNECT_PREVIEW_DIR/datum-connectd"
 
