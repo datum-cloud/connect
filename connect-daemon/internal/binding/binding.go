@@ -513,8 +513,7 @@ func (r *Resolver) notFound(ctx context.Context, network, name string) error {
 	}
 	var managed []string
 	for _, gateway := range gateways.Items {
-		if gateway.Spec.ContractVersion == managedContract &&
-			(gateway.Spec.NetworkRef == "" || gateway.Spec.NetworkRef == network) {
+		if servesNetwork(gateway, network) {
 			managed = append(managed, gateway.Metadata.Name)
 		}
 	}

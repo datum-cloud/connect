@@ -431,11 +431,26 @@ func TestResolveErrors(t *testing.T) {
 			}},
 		},
 		{
+			// A gateway that names no network cannot serve one, so it does
+			// not make the only gateway for the network ambiguous.
+			name: "binding not found beside a gateway with no network",
+			setup: func(api *fakeAPI) {
+				api.set("connectgateways", object{"items": []any{managed("gw-1", testNetwork), managed("gw-no-network", "")}})
+			},
+			checks: []check{is(ErrBindingNotFound), func(t *testing.T, err error) {
+				var ambiguous *AmbiguousGatewayError
+				if errors.As(err, &ambiguous) {
+					t.Errorf("a gateway with no network made the choice ambiguous: %v", err)
+				}
+			}},
+		},
+		{
 			name: "ambiguous gateway",
 			setup: func(api *fakeAPI) {
 				api.set("connectgateways", object{"items": []any{
 					managed("gw-b", testNetwork),
-					managed("gw-a", ""),
+					managed("gw-a", testNetwork),
+					managed("gw-no-network", ""),
 					managed("gw-other-network", "other-vpc"),
 					object{"metadata": object{"name": "gw-legacy"}, "spec": object{"contractVersion": "legacy-v1", "networkRef": testNetwork}},
 				}})

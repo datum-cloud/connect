@@ -132,7 +132,8 @@ When the project has no managed gateway for the network, `join` can create
 one, with your consent. In a terminal it explains what that means and asks a
 yes or no question. A script passes `--create-gateway`, which creates one
 `ConnectGateway` for the network, named after it, and has no effect when a
-gateway exists. The gateway runs in every available location. A gateway
+gateway for the network exists. A gateway serves a network only when its
+`networkRef` names it. The gateway runs in every available location. A gateway
 counts against the project's gateway quota, and every device connected to the
 project can use it. `leave` does not delete it;
 delete it with `datumctl delete connectgateway NAME`. A new gateway can take a

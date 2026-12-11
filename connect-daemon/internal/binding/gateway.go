@@ -183,9 +183,12 @@ func (w *Writer) createGateway(ctx context.Context, network string) (gatewayItem
 }
 
 // servesNetwork reports whether the gateway is a managed gateway that can
-// serve network.
+// serve network: its networkRef must name it. The controller serves a
+// device's keys only on a gateway that names its Network, and refuses a
+// binding to one that names none with NetworkNotReady, so such a gateway
+// serves no network.
 func servesNetwork(g gatewayItem, network string) bool {
-	return g.Spec.ContractVersion == managedContract && (g.Spec.NetworkRef == "" || g.Spec.NetworkRef == network)
+	return g.Spec.ContractVersion == managedContract && network != "" && g.Spec.NetworkRef == network
 }
 
 // freshCondition returns the gateway's condition of the type when the

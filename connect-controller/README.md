@@ -111,9 +111,12 @@ username and ServiceAccount UID, an intended namespaced operation, and denial
 of the equivalent operation in a customer Project. Repeat after renewal on the
 same running Pod; a matching certificate subject alone is not sufficient.
 
-A managed gateway has no fixed Network. Each binding names its gateway,
-Connector and Network; matching policies must explicitly list that Network in
-`spec.networkRefs`. An existing policy without this list denies managed access.
+With `--managed-endpoints`, a managed gateway has no fixed Network. Each
+binding names its gateway, Connector and Network; matching policies must
+explicitly list that Network in `spec.networkRefs`. An existing policy without
+this list denies managed access. In demand mode a gateway serves only the
+Network its `spec.networkRef` names, and a binding to a gateway that names
+none is not Ready (`NetworkNotReady`).
 Endpoint readiness is independent of per-binding VPC reachability. Internal
 grant receipts pin resolved Network and VPC UIDs against name reuse.
 

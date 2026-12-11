@@ -118,13 +118,26 @@ func TestEnsureBindingGatewaySetup(t *testing.T) {
 	t.Run("an existing managed gateway is used and none is created", func(t *testing.T) {
 		f, server := newFakeCluster(t)
 		noGatewayProject(f)
-		f.put(gatewaysPath+"/gw-managed", managedGateway("gw-managed", ""))
+		f.put(gatewaysPath+"/gw-managed", managedGateway("gw-managed", writerNetwork))
 		joined, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork, GatewayChoice{Create: true})
 		if err != nil || joined.Gateway != "gw-managed" {
 			t.Fatalf("EnsureBinding: %+v, %v", joined, err)
 		}
 		if got := f.writes(); !slices.Equal(got, []string{"POST " + connectorsPath, "POST " + bindingsPath}) {
 			t.Errorf("writes %q", got)
+		}
+	})
+
+	t.Run("a managed gateway that names no network does not stop the creation", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		noGatewayProject(f)
+		f.put(gatewaysPath+"/gw-shared", managedGateway("gw-shared", ""))
+		joined, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork, GatewayChoice{Create: true})
+		if err != nil || joined.Gateway != wantName {
+			t.Fatalf("EnsureBinding: %+v, %v", joined, err)
+		}
+		if got := f.get(gatewaysPath + "/" + wantName)["spec"].(object)["networkRef"]; got != writerNetwork {
+			t.Errorf("created gateway networkRef %v", got)
 		}
 	})
 

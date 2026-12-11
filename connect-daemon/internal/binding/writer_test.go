@@ -309,7 +309,7 @@ func readyController(path string, obj object) {
 func project(f *fakeCluster) {
 	f.put(classesPath+"/masque", readyClass("masque", "masque-v1"))
 	f.put(networksPath+"/"+writerNetwork, object{"metadata": object{"name": writerNetwork}})
-	f.put(gatewaysPath+"/gw-managed", managedGateway("gw-managed", ""))
+	f.put(gatewaysPath+"/gw-managed", managedGateway("gw-managed", writerNetwork))
 	f.controller = readyController
 }
 
@@ -620,6 +620,23 @@ func TestEnsureBinding(t *testing.T) {
 				var need *GatewaySetupRequiredError
 				return errors.As(err, &need) && strings.Contains(err.Error(), "no managed ConnectGateway")
 			}},
+			{"only a managed gateway that names no network", func(f *fakeCluster) {
+				// The demand controller refuses a binding to it with
+				// NetworkNotReady, so join offers to create one instead.
+				f.put(gatewaysPath+"/gw-managed", managedGateway("gw-managed", ""))
+			}, func(err error) bool {
+				var need *GatewaySetupRequiredError
+				return errors.As(err, &need) && need.Network == writerNetwork && need.Gateway == GatewayName(writerNetwork)
+			}},
+			{"binding pinned to a managed gateway that names no network", func(f *fakeCluster) {
+				f.put(gatewaysPath+"/gw-shared", managedGateway("gw-shared", ""))
+				f.put(bindingsPath+"/"+bindingName(), object{"metadata": object{"name": bindingName()},
+					"spec": object{"gatewayRef": "gw-shared", "connectorRef": writerConnector, "networkRef": writerNetwork}})
+			}, func(err error) bool {
+				var unavailable *UnavailableError
+				return errors.As(err, &unavailable) && strings.Contains(err.Error(), "names no network") &&
+					strings.Contains(err.Error(), "leave "+writerNetwork+" --remove-binding")
+			}},
 			{"two managed gateways", func(f *fakeCluster) {
 				f.put(gatewaysPath+"/gw-second", managedGateway("gw-second", writerNetwork))
 			}, func(err error) bool {
@@ -693,13 +710,27 @@ func TestEnsureBinding(t *testing.T) {
 		}
 	})
 
+	t.Run("a gateway that names no network beside one for the network", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		project(f)
+		f.put(gatewaysPath+"/gw-shared", managedGateway("gw-shared", ""))
+		joined, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork, GatewayChoice{})
+		if err != nil || joined.Gateway != "gw-managed" {
+			t.Fatalf("EnsureBinding: %+v, %v", joined, err)
+		}
+		if got := f.get(bindingsPath + "/" + bindingName())["spec"].(object)["gatewayRef"]; got != "gw-managed" {
+			t.Errorf("gatewayRef %v", got)
+		}
+	})
+
 	t.Run("a chosen gateway that cannot serve the network", func(t *testing.T) {
 		f, server := newFakeCluster(t)
 		project(f)
 		f.put(gatewaysPath+"/gw-second", managedGateway("gw-second", writerNetwork))
 		f.put(gatewaysPath+"/gw-legacy", legacyGateway("gw-legacy", writerNetwork))
 		f.put(gatewaysPath+"/gw-other", managedGateway("gw-other", "other-net"))
-		for _, name := range []string{"gw-legacy", "gw-other", "gw-missing", "Not_A_Name"} {
+		f.put(gatewaysPath+"/gw-shared", managedGateway("gw-shared", ""))
+		for _, name := range []string{"gw-legacy", "gw-other", "gw-shared", "gw-missing", "Not_A_Name"} {
 			_, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork, GatewayChoice{Name: name, Explicit: true})
 			var missing *GatewayNotFoundError
 			if !errors.As(err, &missing) || (name != "Not_A_Name" && !slices.Equal(missing.Candidates, []string{"gw-managed", "gw-second"})) {

@@ -343,7 +343,7 @@ func (w *Writer) connectorClass(ctx context.Context) (string, error) {
 //     that exists keeps the gateway it names; a choice marked Explicit of
 //     another gateway is a *GatewayConflictError.
 //  3. Otherwise the gateway is the chosen one, which must be a ConnectGateway
-//     of contract managed-network-v1 that serves the network (else a
+//     of contract managed-network-v1 whose networkRef names the network (else a
 //     *GatewayNotFoundError when Explicit), or the project's only such
 //     gateway. With several and no usable choice the error is an
 //     *AmbiguousGatewayError naming them; with none, see below.
@@ -395,8 +395,7 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 	var managed []gatewayItem
 	var candidates []string
 	for _, gateway := range gateways.Items {
-		if gateway.Spec.ContractVersion == managedContract &&
-			(gateway.Spec.NetworkRef == "" || gateway.Spec.NetworkRef == network) {
+		if servesNetwork(gateway, network) {
 			managed = append(managed, gateway)
 			candidates = append(candidates, gateway.Metadata.Name)
 		}
@@ -436,6 +435,11 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 				if g.Metadata.Name == ref && g.Spec.ContractVersion != managedContract && g.Spec.NetworkRef == network {
 					return Joined{}, &UnavailableError{Message: fmt.Sprintf(
 						"ConnectNetworkBinding %s attaches through ConnectGateway %s, which is not a managed-network-v1 gateway; this daemon joins only through managed gateways. Run `datumctl connect leave %s`, then join again",
+						name, g.Metadata.Name, network)}
+				}
+				if g.Metadata.Name == ref && g.Spec.ContractVersion == managedContract && g.Spec.NetworkRef == "" {
+					return Joined{}, &UnavailableError{Message: fmt.Sprintf(
+						"ConnectNetworkBinding %s attaches through ConnectGateway %s, which names no network, so the control plane cannot serve it. Run `datumctl connect leave %s --remove-binding`, then join again to use or create a gateway for the network",
 						name, g.Metadata.Name, network)}
 				}
 			}
