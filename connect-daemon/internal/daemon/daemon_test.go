@@ -1402,8 +1402,8 @@ func TestJoinFollowsAPlanThatChangedAfterTheRead(t *testing.T) {
 	if r := e.resolver.remaining; len(r) != 2 || r[1] > e.d.joinWait-40*time.Millisecond {
 		t.Errorf("time left at the reads %v, want the second under %s", r, e.d.joinWait-40*time.Millisecond)
 	}
-	if e.resolver.watchCount() != 2 {
-		t.Errorf("%d attachments started, want the first and one retry", e.resolver.watchCount())
+	if int(e.attachments.Load()) != 2 {
+		t.Errorf("%d attachments started, want the first and one retry", int(e.attachments.Load()))
 	}
 	if joined.State != localapi.StateConnected || !slices.Contains(joined.Routes, resolverRoute.String()) {
 		t.Errorf("join response %+v", joined)
@@ -1432,8 +1432,8 @@ func TestJoinAsksForSetupWhenTheChangedPlanIsNotApproved(t *testing.T) {
 	if e.helper.session(iface) != nil {
 		t.Error("the join left a helper session open")
 	}
-	if e.resolver.watchCount() != 1 {
-		t.Errorf("%d attachments started, want only the first", e.resolver.watchCount())
+	if int(e.attachments.Load()) != 1 {
+		t.Errorf("%d attachments started, want only the first", int(e.attachments.Load()))
 	}
 	// The setup the plugin runs next sees the revised plan.
 	if got := e.resolver.resolveCount("net-a"); got != 2 {
@@ -1458,8 +1458,8 @@ func TestJoinKeepsTheRefusalWhenThePlanDidNotChange(t *testing.T) {
 	if e.resolver.resolveCount("net-a") != 2 {
 		t.Errorf("%d reads, want the join's and one more", e.resolver.resolveCount("net-a"))
 	}
-	if e.resolver.watchCount() != 1 {
-		t.Errorf("%d attachments started, want only the first", e.resolver.watchCount())
+	if int(e.attachments.Load()) != 1 {
+		t.Errorf("%d attachments started, want only the first", int(e.attachments.Load()))
 	}
 }
 
@@ -1502,7 +1502,34 @@ func TestJoinFollowsAPlanThatTheHelperRefused(t *testing.T) {
 	if _, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{Interactive: true}); err != nil {
 		t.Fatalf("Join: %v", err)
 	}
-	if !slices.Contains(e.helper.calls(), "refuse "+iface) || e.resolver.watchCount() != 2 {
-		t.Errorf("helper calls %v, %d attachments", e.helper.calls(), e.resolver.watchCount())
+	if !slices.Contains(e.helper.calls(), "refuse "+iface) || int(e.attachments.Load()) != 2 {
+		t.Errorf("helper calls %v, %d attachments", e.helper.calls(), e.attachments.Load())
+	}
+}
+
+// TestJoinRetryHelperCheckKeepsTheJoinsTime: a helper that does not answer
+// the check made after a refusal ends with the join's own wait, not the
+// request's.
+func TestJoinRetryHelperCheckKeepsTheJoinsTime(t *testing.T) {
+	e, _, _, _, _ := lateResolver(t)
+	e.d.joinWait = time.Second
+	e.helper.inspectHook = func(ctx context.Context) error {
+		// Only the check after the retry's read blocks, until its context
+		// ends. The attachment that was taken back checks no more.
+		if e.resolver.resolveCount("net-a") < 2 {
+			return nil
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	began := time.Now()
+	_, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{Interactive: true})
+	if apiCode(err) != localapi.CodeNetworkSetupRequired {
+		t.Fatalf("Join: %v, want %s", err, localapi.CodeNetworkSetupRequired)
+	}
+	if took := time.Since(began); took > 3*time.Second {
+		t.Errorf("the join took %s with a join wait of %s", took, e.d.joinWait)
 	}
 }

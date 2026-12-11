@@ -190,17 +190,20 @@ type Options struct {
 
 // Daemon is the daemon core. It is a localapi.Backend.
 type Daemon struct {
-	log           *slog.Logger
-	store         *store
-	helper        Helper
-	helperSocket  string
-	newResolver   func(ResolverConfig) (Resolver, error)
-	newControl    func(ResolverConfig) (ControlPlane, error)
-	runTunnel     func(context.Context, tunnel.Config) error
-	uid           uint32
-	backoff       Backoff
-	joinWait      time.Duration
-	helperTimeout time.Duration
+	log          *slog.Logger
+	store        *store
+	helper       Helper
+	helperSocket string
+	newResolver  func(ResolverConfig) (Resolver, error)
+	newControl   func(ResolverConfig) (ControlPlane, error)
+	runTunnel    func(context.Context, tunnel.Config) error
+	uid          uint32
+	backoff      Backoff
+	joinWait     time.Duration
+	// attachmentStarted, when set, is called as a join starts an attachment.
+	// Tests count attempts with it.
+	attachmentStarted func()
+	helperTimeout     time.Duration
 	// defaultCredentials is Options.DefaultCredentialsFile.
 	defaultCredentials string
 
@@ -642,6 +645,9 @@ func (d *Daemon) startAttachment(id, network string, p *project, initial *bindin
 		retry:    make(chan struct{}, 1),
 	}
 	a.st.plan = initial
+	if d.attachmentStarted != nil {
+		d.attachmentStarted()
+	}
 	go a.run(ctx, initial)
 	return a
 }

@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -75,9 +76,7 @@ type fakeResolver struct {
 	// it and before the watch noticed.
 	later    map[string]binding.Plan
 	resolves map[string]int
-	// watches counts the attachments that started watching, and deadlines
-	// keeps the deadline of each Resolve's context.
-	watches   int
+	// deadlines keeps the deadline of each Resolve's context.
 	deadlines []time.Time
 	remaining []time.Duration
 }
@@ -183,9 +182,6 @@ func (r *fakeResolver) Resolve(ctx context.Context, network string) (binding.Pla
 
 // Watch reports the first state and then each change, as binding's does.
 func (r *fakeResolver) Watch(ctx context.Context, network string, handle func(binding.Event)) error {
-	r.mu.Lock()
-	r.watches++
-	r.mu.Unlock()
 	last, reported := "", false
 	for {
 		plan, err, changed := r.read(network)
@@ -224,6 +220,8 @@ type fakeHelper struct {
 	approvals  []helper.Approval
 	policy     *helper.Policy
 	inspectErr error
+	// inspectHook, when set, runs first in Inspect and may block on ctx.
+	inspectHook func(ctx context.Context) error
 	// openErr, when set, is what Open answers.
 	openErr  error
 	warning  string
@@ -276,7 +274,12 @@ func (h *fakeHelper) session(iface string) *fakeSession {
 	return h.sessions[iface]
 }
 
-func (h *fakeHelper) Inspect(context.Context) (helper.Status, error) {
+func (h *fakeHelper) Inspect(ctx context.Context) (helper.Status, error) {
+	if hook := h.inspectHook; hook != nil {
+		if err := hook(ctx); err != nil {
+			return helper.Status{}, err
+		}
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.inspectErr != nil {
@@ -731,6 +734,9 @@ type env struct {
 	configs []ResolverConfig
 	// onResolver, when set, runs each time the daemon builds a resolver.
 	onResolver func()
+	// attachments counts the attachments joins started. A join starts one
+	// before it waits, so the count is exact when Join returns.
+	attachments atomic.Int32
 }
 
 func newEnv(t *testing.T) *env {
@@ -800,6 +806,7 @@ func (e *env) start() {
 		e.t.Fatal(err)
 	}
 	e.d = d
+	d.attachmentStarted = func() { e.attachments.Add(1) }
 	d.Start(context.Background())
 	e.t.Cleanup(d.Close)
 }
@@ -887,10 +894,4 @@ func apiCode(err error) string {
 		return api.Code
 	}
 	return ""
-}
-
-func (r *fakeResolver) watchCount() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.watches
 }
