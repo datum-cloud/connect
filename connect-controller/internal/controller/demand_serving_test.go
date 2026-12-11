@@ -609,8 +609,8 @@ func (world *demandWorld) requireReady(want bool, context string) {
 	world.t.Helper()
 	endpoint := world.endpoint()
 	placement, gateway := world.gatewayReady()
-	if endpoints.Ready(endpoint, world.clock, 5*time.Minute) != want || placement != want || gateway != want {
-		world.t.Fatalf("%s: endpoint/placement/gateway ready = %v/%v/%v, want %v (%+v)", context, endpoints.Ready(endpoint, world.clock, 5*time.Minute), placement, gateway, want, endpoint.Status.Conditions)
+	if endpoints.ServingReady(endpoint, world.clock, 5*time.Minute) != want || placement != want || gateway != want {
+		world.t.Fatalf("%s: endpoint/placement/gateway ready = %v/%v/%v, want %v (%+v)", context, endpoints.ServingReady(endpoint, world.clock, 5*time.Minute), placement, gateway, want, endpoint.Status.Conditions)
 	}
 }
 
@@ -705,11 +705,12 @@ func TestDemandGatewayServesOnlyOnReflectedEvidence(t *testing.T) {
 	}
 	world.requireReady(true, "serving")
 
-	// Evidence that goes stale clears Ready but keeps DNS: a reflection gap
-	// is not a not-serving report.
+	// Evidence that goes stale neither clears Ready nor touches DNS: once
+	// programmed, an endpoint stays Ready, and a reflection gap is not a
+	// not-serving report.
 	world.clock = world.clock.Add(time.Minute)
 	world.sweep(1)
-	world.requireReady(false, "stale evidence")
+	world.requireReady(true, "stale evidence")
 	if records := world.records(); records["route-a"] == "" {
 		t.Fatal("records withdrawn on a reflection gap")
 	}

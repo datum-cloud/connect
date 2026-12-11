@@ -298,6 +298,29 @@ func setReady(endpoint *connect.ConnectEndpoint, ready bool, reason string) {
 }
 
 func Ready(endpoint *connect.ConnectEndpoint, now time.Time, margin time.Duration) bool {
+	return ready(endpoint, now, margin, true)
+}
+
+// ServingReady is Ready for consumers that act on an endpoint (placement
+// status, credential minting, binding resolve). A demand-mode endpoint is
+// ready once it has been programmed: the sweep wrote Ready=True for its
+// current generation, it is assigned to a cell and holds a delivered
+// certificate beyond the expiry margin. Nothing ages it out, so a slow sweep
+// or a restart cannot make a programmed endpoint look not ready. A new
+// generation or revision, withdrawal, or the expiry margin ends it. Other
+// endpoints keep Ready's 10s verification window.
+func ServingReady(endpoint *connect.ConnectEndpoint, now time.Time, margin time.Duration) bool {
+	return ready(endpoint, now, margin, endpoint.Annotations[allocationScopeAnnotation] != demandScope)
+}
+
+func ready(endpoint *connect.ConnectEndpoint, now time.Time, margin time.Duration, verified bool) bool {
+	if !verified {
+		return endpoint.Spec.Assignment.Cell != "" && readyCondition(endpoint, now, margin)
+	}
+	return endpoint.Status.VerifiedAt != nil && !endpoint.Status.VerifiedAt.After(now) && now.Sub(endpoint.Status.VerifiedAt.Time) <= 10*time.Second && readyCondition(endpoint, now, margin)
+}
+
+func readyCondition(endpoint *connect.ConnectEndpoint, now time.Time, margin time.Duration) bool {
 	condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready")
-	return endpoint.Spec.Lifecycle == "Active" && endpoint.DeletionTimestamp.IsZero() && condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == endpoint.Generation && endpoint.Status.Revision > 0 && endpoint.Status.CertificateRevision != "" && endpoint.Status.NotAfter != nil && endpoint.Status.NotAfter.After(now.Add(margin)) && endpoint.Status.VerifiedAt != nil && !endpoint.Status.VerifiedAt.After(now) && now.Sub(endpoint.Status.VerifiedAt.Time) <= 10*time.Second
+	return endpoint.Spec.Lifecycle == "Active" && endpoint.DeletionTimestamp.IsZero() && condition != nil && condition.Status == metav1.ConditionTrue && condition.ObservedGeneration == endpoint.Generation && endpoint.Status.Revision > 0 && endpoint.Status.CertificateRevision != "" && endpoint.Status.NotAfter != nil && endpoint.Status.NotAfter.After(now.Add(margin))
 }

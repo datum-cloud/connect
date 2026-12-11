@@ -39,8 +39,8 @@ func (world *demandWorld) requireRoutes(context string) {
 	}
 }
 
-// A restart alone changes nothing that was serving: through the whole window
-// before the member's first report postdates the new process, the endpoint,
+// A restart alone changes nothing that was serving: however long it takes the
+// member's first report to postdate the new process, the endpoint,
 // its placement and its gateway stay Ready without rewriting their conditions,
 // and the address records stay.
 func TestDemandRestartKeepsServingPlacementReady(t *testing.T) {
@@ -72,21 +72,6 @@ func TestDemandRestartKeepsServingPlacementReady(t *testing.T) {
 	if reason := meta.FindStatusCondition(world.endpoint().Status.Conditions, "Ready").Reason; reason != "Serving" {
 		t.Fatalf("endpoint reason %s", reason)
 	}
-}
-
-// Past one evidence window after a restart with no report at all, the
-// controller no longer vouches for the placement: it goes not Ready, and a
-// reflection gap still never withdraws the address records.
-func TestDemandRestartWithoutEvidenceLapsesButKeepsRoutes(t *testing.T) {
-	world, _ := servedWorld(t)
-	world.restart()
-	world.sweep(30)
-	world.requireReady(true, "inside the evidence window")
-	world.sweep(60)
-	world.requireReady(false, "no evidence past the window")
-	world.clock = world.clock.Add(10 * time.Minute)
-	world.sweep(3)
-	world.requireRoutes("reflection gap after restart")
 }
 
 // A placement whose edge really stopped serving is not kept Ready by a
@@ -127,38 +112,7 @@ func TestDemandRestartPlacementStaysSelectable(t *testing.T) {
 	}
 }
 
-// Restarts do not extend the bound: with no report at all, Ready ends 60s
-// after the last real verification however often the process restarts.
-func TestDemandCrashLoopDoesNotCarryForever(t *testing.T) {
-	world, _ := servedWorld(t)
-	last := world.clock
-	var ready bool
-	for cycle := range 10 {
-		world.restart()
-		world.sweep(25)
-		_, ready = world.gatewayReady()
-		if elapsed := world.clock.Sub(last); elapsed >= 62*time.Second && ready {
-			t.Fatalf("cycle %d: still Ready %v after the last real verification", cycle, elapsed)
-		}
-	}
-	if ready {
-		t.Fatal("ready after a crash loop with no report")
-	}
-	world.requireRoutes("crash loop")
-}
-
-// A restart after a long outage finds a verification older than 60s and
-// carries nothing.
-func TestDemandRestartAfterLongOutageNotReady(t *testing.T) {
-	world, _ := servedWorld(t)
-	world.clock = world.clock.Add(90 * time.Second)
-	world.restart()
-	world.sweep(1)
-	world.requireReady(false, "verification older than the window")
-	world.requireRoutes("long outage")
-}
-
-// Ready for another generation, revision or certificate is not carried.
+// Ready for another generation, revision or certificate is not kept.
 func TestDemandRestartDoesNotCarryStaleState(t *testing.T) {
 	for name, stale := range map[string]func(*connectv1alpha1.ConnectEndpoint){
 		"generation":  func(e *connectv1alpha1.ConnectEndpoint) { e.Status.Conditions[0].ObservedGeneration = e.Generation - 1 },
@@ -174,25 +128,60 @@ func TestDemandRestartDoesNotCarryStaleState(t *testing.T) {
 			}
 			world.restart()
 			world.sweep(1)
-			if ready := endpoints.Ready(world.endpoint(), world.clock, 5*time.Minute); ready {
+			if ready := endpoints.ServingReady(world.endpoint(), world.clock, 5*time.Minute); ready {
 				t.Fatal("stale Ready carried")
 			}
 		})
 	}
 }
 
-// The carry is bounded by the last real verification, not by the restart: a
-// restart 40s after it, with no report, is not Ready 61s after it.
-func TestDemandRestartCarryEndsSixtySecondsAfterVerification(t *testing.T) {
+// Once programmed, a placement stays Ready with no report and no sweep for
+// as long as nothing changes, and a restart after a long outage keeps it.
+func TestDemandProgrammedPlacementStaysReadyWithoutSweeps(t *testing.T) {
 	world, _ := servedWorld(t)
-	verified := *world.endpoint().Status.VerifiedAt
-	world.clock = verified.Add(40 * time.Second)
+	for range 4 {
+		world.clock = world.clock.Add(5 * time.Minute)
+		world.requireReady(true, "five minutes with no sweep")
+	}
 	world.restart()
 	world.sweep(1)
-	world.requireReady(true, "inside the bound")
-	for world.clock.Before(verified.Add(61 * time.Second)) {
-		world.sweep(1)
+	world.requireReady(true, "restart after a long outage")
+	world.clock = world.clock.Add(10 * time.Minute)
+	world.sweep(3)
+	world.requireReady(true, "no report after the restart")
+	world.requireRoutes("reflection gap")
+}
+
+// A new generation is not programmed yet, so it is not Ready.
+func TestDemandNewGenerationNotReady(t *testing.T) {
+	world, _ := servedWorld(t)
+	endpoint := world.endpoint()
+	endpoint.Generation++
+	if endpoints.ServingReady(endpoint, world.clock, 5*time.Minute) {
+		t.Fatal("new generation still Ready")
 	}
-	world.requireReady(false, "61s after the last real verification")
-	world.requireRoutes("carry ended")
+}
+
+// The expiry margin and a withdrawn or deleted endpoint end Ready.
+func TestDemandReadyEndsAtExpiryWithdrawalAndDeletion(t *testing.T) {
+	world, _ := servedWorld(t)
+	endpoint := world.endpoint()
+	if !endpoints.ServingReady(endpoint, world.clock, 5*time.Minute) {
+		t.Fatal("not Ready")
+	}
+	if endpoints.ServingReady(endpoint, endpoint.Status.NotAfter.Add(-4*time.Minute), 5*time.Minute) {
+		t.Fatal("Ready inside the expiry margin")
+	}
+	for name, change := range map[string]func(*connectv1alpha1.ConnectEndpoint){
+		"deleting":   func(e *connectv1alpha1.ConnectEndpoint) { e.Spec.Lifecycle = "Deleting" },
+		"withdrawn":  func(e *connectv1alpha1.ConnectEndpoint) { e.Status.CertificateRevision = "" },
+		"timestamp":  func(e *connectv1alpha1.ConnectEndpoint) { now := metav1.Now(); e.DeletionTimestamp = &now },
+		"unassigned": func(e *connectv1alpha1.ConnectEndpoint) { e.Spec.Assignment.Cell = "" },
+	} {
+		copy := endpoint.DeepCopy()
+		change(copy)
+		if endpoints.ServingReady(copy, world.clock, 5*time.Minute) {
+			t.Fatalf("%s: still Ready", name)
+		}
+	}
 }

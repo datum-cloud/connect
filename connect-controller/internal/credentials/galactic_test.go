@@ -24,81 +24,93 @@ import (
 )
 
 func TestRealGalacticGrantLifecycle(t *testing.T) {
-	ctx := context.Background()
-	now := time.Now()
-	verified, expires := metav1.NewTime(now), metav1.NewTime(now.Add(time.Hour))
-	scheme := runtime.NewScheme()
-	for _, install := range []func(*runtime.Scheme) error{connect.AddToScheme, cloud.AddToScheme, galactic.AddToScheme, corev1.AddToScheme} {
-		if err := install(scheme); err != nil {
-			t.Fatal(err)
-		}
-	}
-	vpc := &cloud.VPC{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "vpc", UID: "11111111-1111-1111-1111-111111111111"}, Spec: cloud.VPCSpec{Networks: []cloud.Network{"fd20:a1b:2c3d::/48"}}}
-	ref := masquegrant.VPCRef{Namespace: vpc.Namespace, Name: vpc.Name}
-	registration := &galactic.MASQUEEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "endpoint", Namespace: "masque-system", UID: "registration-incarnation"}, Spec: galactic.MASQUEEndpointSpec{Hostname: "gateway.example.test", Provider: "shared", Revision: 1, Enabled: true, CertificateRef: galactic.MASQUEEndpointCertificateReference{Name: "tls", Revision: strings.Repeat("a", 64)}}}
-	cell := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vpc, registration).Build()
-	endpoint := &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "endpoint", Namespace: "service", UID: "endpoint-uid"}, Spec: connect.ConnectEndpointSpec{Lifecycle: "Active", Hostname: registration.Spec.Hostname, CustomerProjectUID: "project-uid", GatewayUID: "gateway-uid", Assignment: connect.EndpointAssignment{Cell: "cell-a"}}, Status: connect.ConnectEndpointStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Ready"}}, Revision: 1, CertificateRevision: registration.Spec.CertificateRef.Revision, NotAfter: &expires, VerifiedAt: &verified}}
-	project := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&connect.ConnectEndpoint{}, &connect.ConnectGrant{}).WithObjects(endpoint).Build()
-	issuer := &ManagedIssuer{Project: project, Namespace: "service", RuntimeNamespace: "masque-system", Cells: map[string]client.Reader{"cell-a": cell}, Authorities: map[string]GrantAPI{"cell-a": masquegrant.New(cell, "masque-system", "cell-a")}, Now: func() time.Time { return now }}
-	binding := Binding{NetworkName: "network", NetworkUID: "network-uid", VPC: connect.EndpointVPCReference{Namespace: ref.Namespace, Name: ref.Name, UID: string(vpc.UID)}, Name: "binding", UID: "binding-uid", PolicyRevision: "policy-1", Endpoint: endpoint, NetworkPlan: NetworkPlan{DestinationPrefixes: []string{"fd20:a1b:2c3d::/48"}, MTU: 1280}}
-	if _, err := issuer.Mint(ctx, binding); err == nil {
-		t.Fatal("missing operator ledger/fence accepted")
-	}
-	ledgers := masquegrant.NewLedgers(cell, "masque-system")
-	if err := ledgers.Init(ctx, ref, "cell-a", netip.MustParsePrefix("fd20:a1b:2c3d:10:1::/80"), netip.MustParsePrefix("fd20:a1b:2c3d:10:2::/80")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := issuer.Mint(ctx, binding); err == nil {
-		t.Fatal("unaccepted registration issued credential")
-	}
-	encoded, err := json.Marshal(map[string]interface{}{"name": registration.Name, "objectUID": string(registration.UID), "spec": registration.Spec, "removed": false, "revokedRevision": 0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fence := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("masque-endpoint-%x", sha256.Sum256([]byte(endpoint.Spec.Hostname))), Namespace: "masque-system"}, Data: map[string]string{"fence.json": string(encoded)}}
-	if err := cell.Create(ctx, fence); err != nil {
-		t.Fatal(err)
-	}
-	first, err := issuer.Mint(ctx, binding)
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := issuer.Mint(ctx, binding)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if first.ExpectedPrefix != second.ExpectedPrefix || first.Credential == second.Credential {
-		t.Fatal("retry failed to rotate while retaining /96")
-	}
-	var receipts connect.ConnectGrantList
-	if err := project.List(ctx, &receipts); err != nil || len(receipts.Items) != 1 {
-		t.Fatal("durable receipt missing", err)
-	}
-	if err := issuer.Retire(ctx, &receipts.Items[0]); err != nil {
-		t.Fatal(err)
-	}
-	ledgerConfig := &corev1.ConfigMap{}
-	if err := cell.Get(ctx, client.ObjectKey{Namespace: "masque-system", Name: "masque-ledger-" + string(vpc.UID) + "-cell-a"}, ledgerConfig); err != nil {
-		t.Fatal(err)
-	}
-	var ledger struct {
-		Entries []struct {
-			Retired bool   `json:"retired"`
-			Prefix  string `json:"prefix"`
-		} `json:"entries"`
-	}
-	if err := json.Unmarshal([]byte(ledgerConfig.Data["ledger.json"]), &ledger); err != nil {
-		t.Fatal(err)
-	}
-	if len(ledger.Entries) != 1 || !ledger.Entries[0].Retired || ledger.Entries[0].Prefix != first.ExpectedPrefix {
-		t.Fatal("allocation tombstone lost")
-	}
-	if _, err := issuer.Mint(ctx, binding); err == nil {
-		t.Fatal("retired receipt resurrected")
-	}
-	var secrets corev1.SecretList
-	if err := project.List(ctx, &secrets); err != nil || len(secrets.Items) != 0 {
-		t.Fatal("credentials leaked into service Project", err)
+	// A demand-mode endpoint is ready once programmed, however long ago the
+	// sweep last touched it; other endpoints keep the 10s window.
+	for name, variant := range map[string]struct {
+		age         time.Duration
+		annotations map[string]string
+	}{
+		"fresh":                    {},
+		"demand verified long ago": {15 * time.Second, map[string]string{"connect.datum.net/allocation-scope": "location-demand-v1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			now := time.Now()
+			verified, expires := metav1.NewTime(now.Add(-variant.age)), metav1.NewTime(now.Add(time.Hour))
+			scheme := runtime.NewScheme()
+			for _, install := range []func(*runtime.Scheme) error{connect.AddToScheme, cloud.AddToScheme, galactic.AddToScheme, corev1.AddToScheme} {
+				if err := install(scheme); err != nil {
+					t.Fatal(err)
+				}
+			}
+			vpc := &cloud.VPC{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "vpc", UID: "11111111-1111-1111-1111-111111111111"}, Spec: cloud.VPCSpec{Networks: []cloud.Network{"fd20:a1b:2c3d::/48"}}}
+			ref := masquegrant.VPCRef{Namespace: vpc.Namespace, Name: vpc.Name}
+			registration := &galactic.MASQUEEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "endpoint", Namespace: "masque-system", UID: "registration-incarnation"}, Spec: galactic.MASQUEEndpointSpec{Hostname: "gateway.example.test", Provider: "shared", Revision: 1, Enabled: true, CertificateRef: galactic.MASQUEEndpointCertificateReference{Name: "tls", Revision: strings.Repeat("a", 64)}}}
+			cell := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vpc, registration).Build()
+			endpoint := &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "endpoint", Namespace: "service", UID: "endpoint-uid", Annotations: variant.annotations}, Spec: connect.ConnectEndpointSpec{Lifecycle: "Active", Hostname: registration.Spec.Hostname, CustomerProjectUID: "project-uid", GatewayUID: "gateway-uid", Assignment: connect.EndpointAssignment{Cell: "cell-a"}}, Status: connect.ConnectEndpointStatus{Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Ready"}}, Revision: 1, CertificateRevision: registration.Spec.CertificateRef.Revision, NotAfter: &expires, VerifiedAt: &verified}}
+			project := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&connect.ConnectEndpoint{}, &connect.ConnectGrant{}).WithObjects(endpoint).Build()
+			issuer := &ManagedIssuer{Project: project, Namespace: "service", RuntimeNamespace: "masque-system", Cells: map[string]client.Reader{"cell-a": cell}, Authorities: map[string]GrantAPI{"cell-a": masquegrant.New(cell, "masque-system", "cell-a")}, Now: func() time.Time { return now }}
+			binding := Binding{NetworkName: "network", NetworkUID: "network-uid", VPC: connect.EndpointVPCReference{Namespace: ref.Namespace, Name: ref.Name, UID: string(vpc.UID)}, Name: "binding", UID: "binding-uid", PolicyRevision: "policy-1", Endpoint: endpoint, NetworkPlan: NetworkPlan{DestinationPrefixes: []string{"fd20:a1b:2c3d::/48"}, MTU: 1280}}
+			if _, err := issuer.Mint(ctx, binding); err == nil {
+				t.Fatal("missing operator ledger/fence accepted")
+			}
+			ledgers := masquegrant.NewLedgers(cell, "masque-system")
+			if err := ledgers.Init(ctx, ref, "cell-a", netip.MustParsePrefix("fd20:a1b:2c3d:10:1::/80"), netip.MustParsePrefix("fd20:a1b:2c3d:10:2::/80")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := issuer.Mint(ctx, binding); err == nil {
+				t.Fatal("unaccepted registration issued credential")
+			}
+			encoded, err := json.Marshal(map[string]interface{}{"name": registration.Name, "objectUID": string(registration.UID), "spec": registration.Spec, "removed": false, "revokedRevision": 0})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fence := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("masque-endpoint-%x", sha256.Sum256([]byte(endpoint.Spec.Hostname))), Namespace: "masque-system"}, Data: map[string]string{"fence.json": string(encoded)}}
+			if err := cell.Create(ctx, fence); err != nil {
+				t.Fatal(err)
+			}
+			first, err := issuer.Mint(ctx, binding)
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := issuer.Mint(ctx, binding)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if first.ExpectedPrefix != second.ExpectedPrefix || first.Credential == second.Credential {
+				t.Fatal("retry failed to rotate while retaining /96")
+			}
+			var receipts connect.ConnectGrantList
+			if err := project.List(ctx, &receipts); err != nil || len(receipts.Items) != 1 {
+				t.Fatal("durable receipt missing", err)
+			}
+			if err := issuer.Retire(ctx, &receipts.Items[0]); err != nil {
+				t.Fatal(err)
+			}
+			ledgerConfig := &corev1.ConfigMap{}
+			if err := cell.Get(ctx, client.ObjectKey{Namespace: "masque-system", Name: "masque-ledger-" + string(vpc.UID) + "-cell-a"}, ledgerConfig); err != nil {
+				t.Fatal(err)
+			}
+			var ledger struct {
+				Entries []struct {
+					Retired bool   `json:"retired"`
+					Prefix  string `json:"prefix"`
+				} `json:"entries"`
+			}
+			if err := json.Unmarshal([]byte(ledgerConfig.Data["ledger.json"]), &ledger); err != nil {
+				t.Fatal(err)
+			}
+			if len(ledger.Entries) != 1 || !ledger.Entries[0].Retired || ledger.Entries[0].Prefix != first.ExpectedPrefix {
+				t.Fatal("allocation tombstone lost")
+			}
+			if _, err := issuer.Mint(ctx, binding); err == nil {
+				t.Fatal("retired receipt resurrected")
+			}
+			var secrets corev1.SecretList
+			if err := project.List(ctx, &secrets); err != nil || len(secrets.Items) != 0 {
+				t.Fatal("credentials leaked into service Project", err)
+			}
+		})
 	}
 }
 
