@@ -25,8 +25,9 @@ placement is Ready the binding moves there from wherever it is, but only once
 the key at the new placement is Ready; until then it stays Ready on the
 placement it is on, and the controller tries again on the next reconcile. A new
 binding that is not served yet waits up to 60 seconds for its preferred
-placement; after that it is served from the first Ready placement if its key
-there is Ready, and moves to the preferred one later by the same rule.
+placement; after that it is served from the first other Ready placement, by
+Location name, whose key is Ready, and moves to the preferred one later by the
+same rule.
 `status.location` names the Location the Ready binding is served from.
 
 Legacy managed bindings without `spec.networkRef` inherit only their gateway's

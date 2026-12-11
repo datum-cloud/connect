@@ -117,7 +117,7 @@ func (world *keyWorld) at(location string, fn func()) {
 }
 
 // addLocation gives the gateway a placement at location and serves its
-// endpoint, as a second Location of the same gateway.
+// endpoint, as another Location of the same gateway.
 func (world *keyWorld) addLocation(location string) *connectv1alpha1.ConnectGatewayPlacement {
 	world.t.Helper()
 	gateway := &connectv1alpha1.ConnectGateway{}
@@ -138,7 +138,8 @@ func (world *keyWorld) addLocation(location string) *connectv1alpha1.ConnectGate
 	if err := world.customer.Create(world.ctx, place); err != nil {
 		world.t.Fatal(err)
 	}
-	gateway.Spec.Placement.LocationSelector = metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "region", Operator: metav1.LabelSelectorOpIn, Values: []string{"dfw", location}}}}
+	world.locations = append(world.locations, location)
+	gateway.Spec.Placement.LocationSelector = metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "region", Operator: metav1.LabelSelectorOpIn, Values: append([]string{"dfw"}, world.locations...)}}}
 	if err := world.customer.Update(world.ctx, gateway); err != nil {
 		world.t.Fatal(err)
 	}
@@ -165,6 +166,9 @@ func (world *keyWorld) addLocation(location string) *connectv1alpha1.ConnectGate
 func (world *keyWorld) syncPlacements(gateway *connectv1alpha1.ConnectGateway) {
 	world.t.Helper()
 	selected := map[string]string{"dfw": "dfw", "iad": "iad"}
+	for _, location := range world.locations {
+		selected[location] = location
+	}
 	if err := world.service.Sync(world.ctx, world.customer, "customer", gateway, selected); err != nil {
 		world.t.Fatal(err)
 	}
@@ -313,6 +317,66 @@ func TestDemandNewBindingFallsBackAfterTheGracePeriod(t *testing.T) {
 	binding = at(95 * time.Second)
 	if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionTrue || binding.Status.Location != "iad" || binding.Status.SelectedPlacementRef != "gw-iad" {
 		t.Fatalf("after the preferred key is Ready: want Ready at iad, got %+v", binding.Status)
+	}
+}
+
+// After the grace period a new binding is served from any other Ready
+// placement whose key is usable, whichever way the Locations sort, and
+// returns to its preferred Location once the key there is Ready.
+func TestDemandNewBindingFallsBackToAnyUsablePlacement(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		locations []string // added after dfw
+		preferred string
+		keyed     string // the only Location whose key is Ready before the preferred one
+	}{
+		{name: "preferred sorts last", locations: []string{"iad"}, preferred: "iad", keyed: "dfw"},
+		{name: "preferred sorts first", locations: []string{"atl"}, preferred: "atl", keyed: "dfw"},
+		{name: "three placements, preferred first, only the last keyed", locations: []string{"atl", "iad"}, preferred: "atl", keyed: "iad"},
+		{name: "three placements, preferred in the middle, only the last keyed", locations: []string{"atl", "iad"}, preferred: "dfw", keyed: "iad"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			world := newKeyWorld(t)
+			world.sweep(1)
+			for _, location := range test.locations {
+				world.addLocation(location)
+			}
+			world.bind("laptop-default", "laptop")
+			world.setPreferred("laptop-default", test.preferred)
+			placeKey := func(location string) {
+				if location == "dfw" {
+					world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(true, "Authorized", 4))
+					return
+				}
+				world.at(location, func() {
+					world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(true, "Authorized", 4))
+				})
+			}
+			placeKey(test.keyed)
+			binding := world.reconcile("laptop-default")
+			created := binding.CreationTimestamp.Time
+			at := func(age time.Duration) *connectv1alpha1.ConnectNetworkBinding {
+				world.clock = created.Add(age)
+				return world.reconcile("laptop-default")
+			}
+			for _, age := range []time.Duration{10 * time.Second, 59 * time.Second} {
+				binding = at(age)
+				if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionFalse || binding.Status.Transport != nil || binding.Status.Location == test.keyed {
+					t.Fatalf("at %s: want not Ready and not served from %s, got %+v", age, test.keyed, binding.Status)
+				}
+			}
+			for _, age := range []time.Duration{61 * time.Second, 90 * time.Second} {
+				binding = at(age)
+				if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionTrue || binding.Status.Transport == nil || binding.Status.Location != test.keyed || binding.Status.SelectedPlacementRef != "gw-"+test.keyed {
+					t.Fatalf("at %s: want Ready at %s, got %+v", age, test.keyed, binding.Status)
+				}
+			}
+			placeKey(test.preferred)
+			binding = at(95 * time.Second)
+			if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionTrue || binding.Status.Location != test.preferred || binding.Status.SelectedPlacementRef != "gw-"+test.preferred {
+				t.Fatalf("after the preferred key is Ready: want Ready at %s, got %+v", test.preferred, binding.Status)
+			}
+		})
 	}
 }
 

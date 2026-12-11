@@ -215,15 +215,15 @@ func selectDemandPlacement(ctx context.Context, c client.Client, binding *connec
 }
 
 // selectDemandPlacements returns the target placement, the one the binding
-// would keep without a preference (current) and the first Ready placement by
-// Location name (first). Without a preference current
+// would keep without a preference (current) and every Ready placement by
+// Location name (ready). Without a preference current
 // keeps the previously selected placement while it is Ready, moves to the
 // first Ready one by Location name otherwise, and keeps the previous one when
 // none is Ready, so a brief gateway outage does not revoke and re-push every
 // key. A preferred Location that is Ready overrides that, even when the
 // binding is served elsewhere; one that is not Ready, or that the gateway
 // does not have, is ignored.
-func selectDemandPlacements(ctx context.Context, c client.Client, binding *connectv1alpha1.ConnectNetworkBinding, gateway *connectv1alpha1.ConnectGateway) (target, current, first *connectv1alpha1.ConnectGatewayPlacement, err error) {
+func selectDemandPlacements(ctx context.Context, c client.Client, binding *connectv1alpha1.ConnectNetworkBinding, gateway *connectv1alpha1.ConnectGateway) (target, current *connectv1alpha1.ConnectGatewayPlacement, ready []*connectv1alpha1.ConnectGatewayPlacement, err error) {
 	var placements connectv1alpha1.ConnectGatewayPlacementList
 	if err := c.List(ctx, &placements, client.InNamespace(binding.Namespace), client.MatchingLabels{"connect.datum.net/gateway": gateway.Name}); err != nil {
 		return nil, nil, nil, err
@@ -232,7 +232,7 @@ func selectDemandPlacements(ctx context.Context, c client.Client, binding *conne
 		return placements.Items[i].Spec.LocationRef < placements.Items[j].Spec.LocationRef
 	})
 	preferredLocation := binding.Spec.PreferredLocation
-	var previous, ready, preferred *connectv1alpha1.ConnectGatewayPlacement
+	var previous, preferred *connectv1alpha1.ConnectGatewayPlacement
 	known := false
 	for index := range placements.Items {
 		placement := &placements.Items[index]
@@ -247,8 +247,8 @@ func selectDemandPlacements(ctx context.Context, c client.Client, binding *conne
 		if placement.Name == binding.Status.SelectedPlacementRef {
 			previous = placement
 		}
-		if ready == nil && isReady {
-			ready = placement
+		if isReady {
+			ready = append(ready, placement)
 		}
 		if preferred == nil && isReady && preferredLocation != "" && placement.Spec.LocationRef == preferredLocation {
 			preferred = placement
@@ -257,8 +257,8 @@ func selectDemandPlacements(ctx context.Context, c client.Client, binding *conne
 	switch {
 	case previous != nil && meta.IsStatusConditionTrue(previous.Status.Conditions, "Ready"):
 		current = previous
-	case ready != nil:
-		current = ready
+	case len(ready) > 0:
+		current = ready[0]
 	default:
 		current = previous
 	}
@@ -470,7 +470,7 @@ func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding
 	}
 	binding.Status.NetworkPlan = nil
 	binding.Status.Transport = nil
-	target, current, first, err := selectDemandPlacements(ctx, c, binding, gateway)
+	target, current, ready, err := selectDemandPlacements(ctx, c, binding, gateway)
 	if err != nil {
 		return err
 	}
@@ -482,28 +482,35 @@ func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding
 	// ready, so a move never leaves it without a working key: until then the
 	// binding keeps being served from the placement it is on, and the next
 	// reconcile tries again. A binding that is not served yet waits for its
-	// preferred placement for demandPreferredGrace, then takes the first Ready
-	// placement instead and moves later by the same rule.
+	// preferred placement for demandPreferredGrace, then takes the first other
+	// Ready placement, by Location name, whose key is Ready, and moves later by
+	// the same rule.
 	if !outcome.ready() && target != nil {
-		var fallback *connectv1alpha1.ConnectGatewayPlacement
+		var fallbacks []*connectv1alpha1.ConnectGatewayPlacement
 		switch {
 		case current != nil && current.Name != target.Name && current.Name == binding.Status.SelectedPlacementRef:
-			fallback = current
+			fallbacks = []*connectv1alpha1.ConnectGatewayPlacement{current}
 		case binding.Spec.PreferredLocation != "" && target.Spec.LocationRef == binding.Spec.PreferredLocation &&
-			first != nil && first.Name != target.Name && demandNow(service).Sub(binding.CreationTimestamp.Time) >= demandPreferredGrace:
+			demandNow(service).Sub(binding.CreationTimestamp.Time) >= demandPreferredGrace:
 			// Only a binding waiting for the Location it prefers falls back.
 			// One with no preference, or whose preference names no Ready
 			// placement, stays on its placement while the key there is not
-			// Ready, as it did before preferences existed.
-			fallback = first
+			// Ready, as it did before preferences existed. The preferred
+			// placement may sort anywhere, so every other one is a candidate.
+			for _, placement := range ready {
+				if placement.Name != target.Name {
+					fallbacks = append(fallbacks, placement)
+				}
+			}
 		}
-		if fallback != nil {
+		for _, fallback := range fallbacks {
 			kept, err := evaluateDemandPlacement(ctx, c, service, binding, gateway, fallback)
 			if err != nil {
 				return err
 			}
 			if kept.ready() {
 				outcome = kept
+				break
 			}
 		}
 	}
