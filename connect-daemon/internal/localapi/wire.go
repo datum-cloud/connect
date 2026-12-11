@@ -72,6 +72,7 @@ type wireNetwork struct {
 	PacketsSent        uint64    `json:"packets_sent"`
 	Persistent         bool      `json:"persistent"`
 	Project            string    `json:"project"`
+	RequestedResolver  *Resolver `json:"requested_resolver,omitempty"`
 	Routes             []string  `json:"routes"`
 	Running            bool      `json:"running"`
 	State              string    `json:"state"`
@@ -208,6 +209,7 @@ func networkBody(network Network) wireNetwork {
 		PacketsSent:        network.PacketsSent,
 		Persistent:         true,
 		Project:            network.Project,
+		RequestedResolver:  network.RequestedResolver,
 		Routes:             routes,
 		Running:            network.Running,
 		State:              network.State,

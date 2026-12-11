@@ -321,7 +321,8 @@ func TestPlanChangeRestartsOnlyThatNetwork(t *testing.T) {
 	e.join("net-a")
 	e.join("net-b")
 
-	// A change that leaves the session alone, such as DNS, restarts nothing.
+	// A change that leaves the session alone, such as the placement,
+	// restarts nothing.
 	withDNS := planA
 	withDNS.Placement = "placement-2"
 	e.resolver.set(withDNS)
@@ -355,6 +356,101 @@ func TestPlanChangeRestartsOnlyThatNetwork(t *testing.T) {
 	calls := e.helper.calls()
 	if clear, reopen := slices.Index(calls, "close "+a), lastIndex(calls, "open "+a); clear < 0 || reopen < clear {
 		t.Errorf("helper calls %q", calls)
+	}
+}
+
+// TestDNSSuffixChangeReopensTheSession: the helper sets up private DNS from
+// the approval a session opened under, so a plan that changes only the DNS
+// suffix closes the session, which withdraws the old DNS, and opens one
+// under the new approval. Status reports the DNS the approval sets up, and
+// the binding's own when the host does not have it.
+func TestDNSSuffixChangeReopensTheSession(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	resolver := netip.MustParseAddr("fd20:db8:1::53")
+	plan := testPlan("net-a", 1)
+	plan.DNS = &binding.DNS{Resolver: resolver, Domains: []string{"old.internal"}}
+	a := e.network(plan)
+	b := e.network(testPlan("net-b", 2))
+	e.join("net-a")
+	e.join("net-b")
+	first := e.status("net-a")
+	if first.Resolver == nil || first.Resolver.Suffix != "old.internal" || first.RequestedResolver != nil {
+		t.Fatalf("first status %+v", first)
+	}
+	withSuffix := func(suffix string) binding.Plan {
+		next := plan
+		next.DNS = &binding.DNS{Resolver: resolver, Domains: []string{suffix}}
+		return next
+	}
+	sessionDNS := func() []string {
+		if s := e.helper.session(a); s != nil && s.approval.DNS != nil {
+			return s.approval.DNS.Domains
+		}
+		return nil
+	}
+
+	// Approved: the old session is cleared and closed, and a new one opens
+	// with the new suffix.
+	approved := withSuffix("new.internal")
+	approval, _ := approvalFor(a, approved, nil, nil)
+	e.helper.approve(approval)
+	e.resolver.set(approved)
+	eventually(t, "net-a to reopen with the new suffix", func() bool {
+		got := e.status("net-a")
+		return e.helper.opened(a) == 2 && got.State == localapi.StateConnected &&
+			got.Resolver != nil && got.Resolver.Suffix == "new.internal"
+	})
+	if got := sessionDNS(); !slices.Equal(got, []string{"new.internal"}) {
+		t.Errorf("the new session sets up DNS for %v", got)
+	}
+	calls := e.helper.calls()
+	if clear, closed, reopen := slices.Index(calls, "clear "+a), slices.Index(calls, "close "+a), lastIndex(calls, "open "+a); clear < 0 || closed < clear || reopen < closed {
+		t.Errorf("helper calls %q", calls)
+	}
+	if got := e.status("net-a"); got.RequestedResolver != nil || got.Warnings != nil {
+		t.Errorf("approved status %+v", got)
+	}
+	if e.helper.opened(b) != 1 || e.tunnels.started(b) != 1 {
+		t.Error("a DNS change of net-a disturbed net-b")
+	}
+
+	// Not approved: the exact approval still covers the network, with the
+	// suffix it was approved with. Status tells the two apart.
+	unapproved := withSuffix("third.internal")
+	e.resolver.set(unapproved)
+	eventually(t, "net-a to reopen for the unapproved suffix", func() bool {
+		return e.helper.opened(a) == 3 && e.status("net-a").State == localapi.StateConnected
+	})
+	got := e.status("net-a")
+	if got.Resolver == nil || got.Resolver.Suffix != "new.internal" ||
+		got.RequestedResolver == nil || *got.RequestedResolver != (localapi.Resolver{Host: "fd20:db8:1::53/128", Suffix: "third.internal"}) ||
+		len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0], "third.internal") || !strings.Contains(got.Warnings[0], "new.internal") {
+		t.Errorf("unapproved status %+v", got)
+	}
+	if got := sessionDNS(); !slices.Equal(got, []string{"new.internal"}) {
+		t.Errorf("the session sets up DNS for %v", got)
+	}
+
+	// Approved, but the helper cannot set it up: the active approval is the
+	// requested one and the helper's warning says it is not on the host.
+	e.helper.mu.Lock()
+	e.helper.warning = "private DNS is not set up: resolvectl failed"
+	e.helper.mu.Unlock()
+	approval, _ = approvalFor(a, unapproved, nil, nil)
+	e.helper.approve(approval)
+	e.resolver.set(withSuffix("other.internal"))
+	eventually(t, "net-a to reopen", func() bool { return e.helper.opened(a) == 4 })
+	e.resolver.set(unapproved)
+	eventually(t, "net-a to reopen with the approved suffix and the warning", func() bool {
+		got := e.status("net-a")
+		return e.helper.opened(a) == 5 && got.State == localapi.StateConnected && len(got.Warnings) == 1 &&
+			got.Resolver != nil && got.Resolver.Suffix == "third.internal"
+	})
+	failed := e.status("net-a")
+	if failed.RequestedResolver == nil || failed.RequestedResolver.Suffix != "third.internal" ||
+		!strings.Contains(failed.Warnings[0], "resolvectl failed") {
+		t.Errorf("failed apply status %+v", failed)
 	}
 }
 

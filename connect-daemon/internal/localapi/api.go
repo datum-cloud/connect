@@ -281,9 +281,14 @@ type Network struct {
 	InterfaceName string
 	// MTU is the interface MTU.
 	MTU uint16
-	// Resolver is the private DNS resolver the attachment may use. Nil is
-	// sent as null.
+	// Resolver is the private DNS resolver the helper's approval sets up
+	// for the attachment's session. Nil is sent as null.
 	Resolver *Resolver
+	// RequestedResolver is the private DNS resolver the binding asks for,
+	// set only while the host does not have it: the helper's approval sets
+	// up another resolver or none, or the helper could not apply it. Nil
+	// leaves the field out. The Rust daemon has no such field.
+	RequestedResolver *Resolver
 	// DesiredAttached is whether the daemon reattaches after a restart.
 	DesiredAttached bool
 	// Running is whether an attachment exists locally.
