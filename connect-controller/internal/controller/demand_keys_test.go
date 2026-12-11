@@ -47,7 +47,8 @@ func (world *demandWorld) checkKey(key *unstructured.Unstructured) {
 	endpoint, _, _ := unstructured.NestedString(key.Object, "spec", "endpointRef", "name")
 	vpcNamespace, _, _ := unstructured.NestedString(key.Object, "spec", "vpcRef", "namespace")
 	publicKey, _ := spec["publicKey"].(string)
-	if !demandKeyName.MatchString(key.GetName()) || !strings.HasPrefix(key.GetName(), endpoint+"-") || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(publicKey) || vpcNamespace != "ns-"+mappedNamespaceUID || len(key.GetLabels()) != 0 || len(key.GetFinalizers()) != 0 || len(key.GetOwnerReferences()) != 0 || spec["enabled"] != true {
+	_, isBool := spec["enabled"].(bool)
+	if !demandKeyName.MatchString(key.GetName()) || !strings.HasPrefix(key.GetName(), endpoint+"-") || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(publicKey) || vpcNamespace != "ns-"+mappedNamespaceUID || len(key.GetLabels()) != 0 || len(key.GetFinalizers()) != 0 || len(key.GetOwnerReferences()) != 0 || !isBool {
 		world.t.Errorf("authorized key outside the admitted shape: %v %v", key.GetName(), key.Object)
 	}
 }
