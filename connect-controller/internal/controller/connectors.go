@@ -395,8 +395,12 @@ func duplicateKeyRefusal(ctx context.Context, c client.Client, obj *connectv1alp
 	}
 	key := normalizedPublicKey(obj)
 	self := client.ObjectKeyFromObject(obj)
+	// Only an acceptance granted for the Connector's current generation counts.
+	// An older one may have been granted for another key, so a Connector that
+	// edits its spec cannot carry it onto a key it did not hold.
 	holds := func(connector *connectv1alpha1.Connector) bool {
-		return meta.IsStatusConditionTrue(connector.Status.Conditions, "Accepted")
+		accepted := meta.FindStatusCondition(connector.Status.Conditions, "Accepted")
+		return accepted != nil && accepted.Status == metav1.ConditionTrue && accepted.ObservedGeneration == connector.Generation
 	}
 	var tie *connectv1alpha1.Connector
 	for index := range connectors.Items {

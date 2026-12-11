@@ -158,6 +158,62 @@ func TestReconcileConnectorRefusesDuplicatePublicKey(t *testing.T) {
 	}
 }
 
+func TestReconcileConnectorKeyEditCannotTakeHeldKey(t *testing.T) {
+	ctx := context.Background()
+	laptopKey, otherKey := strings.Repeat("ab", 32), strings.Repeat("cd", 32)
+	created := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	laptop := &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Name: "laptop", Namespace: "default", Generation: 1, CreationTimestamp: metav1.NewTime(created.Add(time.Hour))}, Spec: connectv1alpha1.ConnectorSpec{ClassRef: "masque", PublicKey: laptopKey}}
+	// The older Connector holds another key, then edits its spec to the laptop's.
+	editor := &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Name: "editor", Namespace: "default", Generation: 1, CreationTimestamp: created}, Spec: connectv1alpha1.ConnectorSpec{ClassRef: "masque", PublicKey: otherKey}}
+	projectClient := testClient(t, laptop, editor).Build()
+	classClient := testClient(t, &connectv1alpha1.ConnectorClass{ObjectMeta: metav1.ObjectMeta{Name: "masque"}, Spec: connectv1alpha1.ConnectorClassSpec{Transports: []string{"masque-v1"}}}).Build()
+	reconcile := func(name string) *connectv1alpha1.Connector {
+		t.Helper()
+		current := &connectv1alpha1.Connector{}
+		if err := projectClient.Get(ctx, client.ObjectKey{Namespace: "default", Name: name}, current); err != nil {
+			t.Fatal(err)
+		}
+		if err := reconcileConnector(ctx, projectClient, classClient, current); err != nil {
+			t.Fatal(err)
+		}
+		return current
+	}
+	for _, name := range []string{"laptop", "editor"} {
+		if got := reconcile(name); !meta.IsStatusConditionTrue(got.Status.Conditions, "Ready") {
+			t.Fatalf("%s refused: %v", name, got.Status.Conditions)
+		}
+	}
+
+	current := &connectv1alpha1.Connector{}
+	if err := projectClient.Get(ctx, client.ObjectKeyFromObject(editor), current); err != nil {
+		t.Fatal(err)
+	}
+	current.Spec.PublicKey = laptopKey
+	current.Generation++
+	if err := projectClient.Update(ctx, current); err != nil {
+		t.Fatal(err)
+	}
+
+	// The laptop reconciles first and keeps its key.
+	if got := reconcile("laptop"); !meta.IsStatusConditionTrue(got.Status.Conditions, "Ready") {
+		t.Fatalf("laptop lost its key to the edit: %v", got.Status.Conditions)
+	}
+	got := reconcile("editor")
+	if accepted := meta.FindStatusCondition(got.Status.Conditions, "Accepted"); accepted == nil || accepted.Status != metav1.ConditionFalse || accepted.Reason != "DuplicatePublicKey" || !strings.Contains(accepted.Message, "default/laptop") {
+		t.Fatalf("editor accepted: %+v", accepted)
+	}
+	if got := reconcile("laptop"); !meta.IsStatusConditionTrue(got.Status.Conditions, "Ready") {
+		t.Fatalf("laptop refused after the editor was: %v", got.Status.Conditions)
+	}
+	var connectors connectv1alpha1.ConnectorList
+	if err := projectClient.List(ctx, &connectors); err != nil {
+		t.Fatal(err)
+	}
+	if owner := uniqueDNSOwners(connectors.Items)[laptopKey]; owner != client.ObjectKeyFromObject(laptop) {
+		t.Fatalf("DNS owner %v, want the laptop", owner)
+	}
+}
+
 func TestReconcileConnectorDuplicatePublicKeyTie(t *testing.T) {
 	ctx := context.Background()
 	key := strings.Repeat("cd", 32)
