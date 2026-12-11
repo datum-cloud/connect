@@ -100,7 +100,31 @@ type Joined struct {
 	// when the join ends: the nearest one this call measured, or the one the
 	// binding already had. It is empty when there is no preference.
 	PreferredLocation string
+	// GatewaySource says why the join attached through Gateway.
+	GatewaySource GatewaySource
 }
+
+// GatewaySource says why a join attached through its gateway. The local API
+// sends it as gateway_selected_by.
+type GatewaySource string
+
+const (
+	// GatewayFromBinding: the Connector's binding for the network already
+	// named the gateway.
+	GatewayFromBinding GatewaySource = "binding"
+	// GatewayFromFlag: the user named the gateway for this join.
+	GatewayFromFlag GatewaySource = "flag"
+	// GatewayFromSaved: the daemon saved the gateway from an earlier join.
+	GatewayFromSaved GatewaySource = "saved"
+	// GatewayFromOnly: it is the project's only managed gateway for the
+	// network.
+	GatewayFromOnly GatewaySource = "only"
+	// GatewayFromDefault: an administrator labelled it the project's
+	// default among several (DefaultGatewayLabel).
+	GatewayFromDefault GatewaySource = "default"
+	// GatewayFromCreated: this join created it.
+	GatewayFromCreated GatewaySource = "created"
+)
 
 // WriterConfig configures a Writer. APIURL, Project, Connector, PublicKey and
 // Tokens are required.
@@ -344,9 +368,10 @@ func (w *Writer) connectorClass(ctx context.Context) (string, error) {
 //     another gateway is a *GatewayConflictError.
 //  3. Otherwise the gateway is the chosen one, which must be a ConnectGateway
 //     of contract managed-network-v1 whose networkRef names the network (else a
-//     *GatewayNotFoundError when Explicit), or the project's only such
-//     gateway. With several and no usable choice the error is an
-//     *AmbiguousGatewayError naming them; with none, see below.
+//     *GatewayNotFoundError when Explicit), else the project's only such
+//     gateway, else the one of several labelled DefaultGatewayLabel=true.
+//     With several, no usable choice and not exactly one default, the error
+//     is an *AmbiguousGatewayError naming them; with none, see below.
 //  4. The Connector is created if it does not exist, as EnsureConnector does:
 //     a gateway that starts on demand waits for a Ready Connector.
 //  5. The binding is created under the name Name gives, unless it exists.
@@ -421,9 +446,11 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 	}
 	name := Name(network, w.connector)
 	var gateway gatewayItem
+	var source GatewaySource
 	gatewayCreated := false
 	if exists {
 		// A binding that exists already chose its gateway.
+		source = GatewayFromBinding
 		name = existing.name
 		ref := existing.object.Spec.GatewayRef
 		if choice.Explicit && choice.Name != ref {
@@ -455,7 +482,12 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 				w.log.Info("the gateway saved for the network no longer serves it; choosing again", "network", network, "gateway", choice.Name)
 			}
 		}
-		if !chosen {
+		switch {
+		case chosen && choice.Explicit:
+			source = GatewayFromFlag
+		case chosen:
+			source = GatewayFromSaved
+		default:
 			switch len(managed) {
 			case 0:
 				// Only here, with no managed gateway and no binding, does a
@@ -463,14 +495,25 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 				if gateway, gatewayCreated, err = w.setUpGateway(ctx, network, choice.Create); err != nil {
 					return Joined{}, err
 				}
+				// A create that found the gateway another device just made
+				// used the only one there is.
+				source = GatewayFromOnly
+				if gatewayCreated {
+					source = GatewayFromCreated
+				}
 			case 1:
-				gateway = managed[0]
+				gateway, source = managed[0], GatewayFromOnly
 			default:
-				return Joined{}, &AmbiguousGatewayError{Network: network, Gateways: candidates}
+				defaults := defaultGateways(managed)
+				if len(defaults) != 1 {
+					return Joined{}, ambiguous(network, managed, defaults)
+				}
+				gateway, source = defaults[0], GatewayFromDefault
 			}
 		}
 	}
-	w.log.Info("selected project ConnectGateway", "network", network, "gateway", gateway.Metadata.Name, "location", "controller-selected", "stage", "gateway_selected")
+	w.log.Info("selected project ConnectGateway", "network", network, "gateway", gateway.Metadata.Name, "selected_by", string(source),
+		"location", "controller-selected", "stage", "gateway_selected")
 
 	// Register the Connector before its binding: a gateway that starts on
 	// demand stays dormant until a Ready Connector's binding exists.
@@ -551,7 +594,8 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 	for {
 		conditions := b.Status.Conditions
 		if current(b.Metadata, conditions, "Ready") {
-			return Joined{Binding: name, Gateway: gateway.Metadata.Name, Created: created, PreferredLocation: b.Spec.PreferredLocation}, nil
+			return Joined{Binding: name, Gateway: gateway.Metadata.Name, Created: created, PreferredLocation: b.Spec.PreferredLocation,
+				GatewaySource: source}, nil
 		}
 		if accepted := find(conditions, "Accepted"); accepted != nil && accepted.Status == "False" {
 			if accepted.Reason != "ConnectorNotReady" {

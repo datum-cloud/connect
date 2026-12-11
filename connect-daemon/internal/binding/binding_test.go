@@ -388,6 +388,11 @@ func TestResolveErrors(t *testing.T) {
 	managed := func(name, network string) object {
 		return object{"metadata": object{"name": name}, "spec": object{"contractVersion": "managed-network-v1", "networkRef": network}}
 	}
+	defaultGateway := func(name, value string) object {
+		g := managed(name, testNetwork)
+		g["metadata"].(object)["labels"] = object{DefaultGatewayLabel: value}
+		return g
+	}
 	type check func(t *testing.T, err error)
 	is := func(target error) check {
 		return func(t *testing.T, err error) {
@@ -461,6 +466,37 @@ func TestResolveErrors(t *testing.T) {
 					t.Fatalf("error %q is not an AmbiguousGatewayError", err)
 				}
 				if got := strings.Join(ambiguous.Gateways, ","); got != "gw-a,gw-b" || ambiguous.Network != testNetwork {
+					t.Errorf("AmbiguousGatewayError = %+v", *ambiguous)
+				}
+			}},
+		},
+		{
+			// A join picks the one default, so its absence is a plain
+			// missing binding.
+			name: "binding not found with one default among several",
+			setup: func(api *fakeAPI) {
+				api.set("connectgateways", object{"items": []any{managed("gw-a", testNetwork), defaultGateway("gw-b", "true")}})
+			},
+			checks: []check{is(ErrBindingNotFound), func(t *testing.T, err error) {
+				var ambiguous *AmbiguousGatewayError
+				if errors.As(err, &ambiguous) {
+					t.Errorf("one default is not ambiguous: %v", err)
+				}
+			}},
+		},
+		{
+			name: "several defaults",
+			setup: func(api *fakeAPI) {
+				api.set("connectgateways", object{"items": []any{
+					defaultGateway("gw-c", "true"), defaultGateway("gw-b", "true"), defaultGateway("gw-a", "yes"),
+				}})
+			},
+			checks: []check{is(ErrBindingNotFound), func(t *testing.T, err error) {
+				var ambiguous *AmbiguousGatewayError
+				if !errors.As(err, &ambiguous) {
+					t.Fatalf("error %q is not an AmbiguousGatewayError", err)
+				}
+				if got := strings.Join(ambiguous.Defaults, ","); got != "gw-b,gw-c" || strings.Join(ambiguous.Gateways, ",") != "gw-a,gw-b,gw-c" {
 					t.Errorf("AmbiguousGatewayError = %+v", *ambiguous)
 				}
 			}},

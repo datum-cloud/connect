@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -189,6 +190,42 @@ func (w *Writer) createGateway(ctx context.Context, network string) (gatewayItem
 // serves no network.
 func servesNetwork(g gatewayItem, network string) bool {
 	return g.Spec.ContractVersion == managedContract && network != "" && g.Spec.NetworkRef == network
+}
+
+// DefaultGatewayLabel is the label an administrator sets to "true" on one
+// managed ConnectGateway to make it the one a join picks when several serve
+// the network and the user named none. It is under the policy prefix the
+// control plane keeps for administrator-owned labels.
+const DefaultGatewayLabel = "policy.connect.datum.net/default-gateway"
+
+// defaultGateways returns the gateways labelled DefaultGatewayLabel=true. Any
+// other value of the label does not mark a default.
+func defaultGateways(gateways []gatewayItem) []gatewayItem {
+	var defaults []gatewayItem
+	for _, g := range gateways {
+		if g.Metadata.Labels[DefaultGatewayLabel] == "true" {
+			defaults = append(defaults, g)
+		}
+	}
+	return defaults
+}
+
+// ambiguous returns the error for several managed gateways and no way to
+// pick one. defaults are named only when more than one is marked.
+func ambiguous(network string, managed, defaults []gatewayItem) *AmbiguousGatewayError {
+	names := func(gateways []gatewayItem) []string {
+		out := make([]string, 0, len(gateways))
+		for _, g := range gateways {
+			out = append(out, g.Metadata.Name)
+		}
+		slices.Sort(out)
+		return out
+	}
+	e := &AmbiguousGatewayError{Network: network, Gateways: names(managed)}
+	if len(defaults) > 1 {
+		e.Defaults = names(defaults)
+	}
+	return e
 }
 
 // freshCondition returns the gateway's condition of the type when the

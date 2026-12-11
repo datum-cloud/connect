@@ -565,7 +565,7 @@ func TestEnsureBinding(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if joined != (Joined{Binding: bindingName(), Gateway: "gw-managed", Created: true}) {
+		if joined != (Joined{Binding: bindingName(), Gateway: "gw-managed", Created: true, GatewaySource: GatewayFromOnly}) {
 			t.Errorf("joined %+v", joined)
 		}
 		if got := f.writes(); !slices.Equal(got, []string{"POST " + connectorsPath, "POST " + bindingsPath}) {
@@ -692,7 +692,7 @@ func TestEnsureBinding(t *testing.T) {
 		f.controller = readyController
 		w := newWriter(t, server, nil)
 		joined, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{Name: "gw-second", Explicit: true})
-		if err != nil || joined != (Joined{Binding: bindingName(), Gateway: "gw-second", Created: true}) {
+		if err != nil || joined != (Joined{Binding: bindingName(), Gateway: "gw-second", Created: true, GatewaySource: GatewayFromFlag}) {
 			t.Fatalf("EnsureBinding: %+v, %v", joined, err)
 		}
 		if got := f.get(bindingsPath + "/" + bindingName())["spec"].(object)["gatewayRef"]; got != "gw-second" {
@@ -707,6 +707,64 @@ func TestEnsureBinding(t *testing.T) {
 		// A saved choice is not explicit: the binding's gateway wins.
 		if joined, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{Name: "gw-managed"}); err != nil || joined.Gateway != "gw-second" {
 			t.Errorf("saved choice over an existing binding: %+v, %v", joined, err)
+		}
+	})
+
+	t.Run("the project's default gateway among several", func(t *testing.T) {
+		labelled := func(name, value string) object {
+			g := managedGateway(name, writerNetwork)
+			g["metadata"].(object)["labels"] = object{DefaultGatewayLabel: value}
+			return g
+		}
+		join := func(setup func(f *fakeCluster), choice GatewayChoice) (Joined, *fakeCluster, error) {
+			f, server := newFakeCluster(t)
+			project(f)
+			f.put(gatewaysPath+"/gw-third", managedGateway("gw-third", writerNetwork))
+			setup(f)
+			joined, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork, choice)
+			return joined, f, err
+		}
+
+		// Three gateways serve the network, which is a 409 without a
+		// default ("two managed gateways" above).
+		joined, f, err := join(func(f *fakeCluster) { f.put(gatewaysPath+"/gw-second", labelled("gw-second", "true")) }, GatewayChoice{})
+		if err != nil || joined != (Joined{Binding: bindingName(), Gateway: "gw-second", Created: true, GatewaySource: GatewayFromDefault}) {
+			t.Fatalf("one default: %+v, %v", joined, err)
+		}
+		if got := f.get(bindingsPath + "/" + bindingName())["spec"].(object)["gatewayRef"]; got != "gw-second" {
+			t.Errorf("one default: gatewayRef %v", got)
+		}
+
+		// A saved or a named gateway wins over the default.
+		for _, choice := range []GatewayChoice{{Name: "gw-third"}, {Name: "gw-third", Explicit: true}} {
+			want := GatewayFromSaved
+			if choice.Explicit {
+				want = GatewayFromFlag
+			}
+			joined, _, err := join(func(f *fakeCluster) { f.put(gatewaysPath+"/gw-second", labelled("gw-second", "true")) }, choice)
+			if err != nil || joined.Gateway != "gw-third" || joined.GatewaySource != want {
+				t.Errorf("choice %+v over the default: %+v, %v", choice, joined, err)
+			}
+		}
+
+		// Two defaults pick none, and the error names them.
+		_, f, err = join(func(f *fakeCluster) {
+			f.put(gatewaysPath+"/gw-second", labelled("gw-second", "true"))
+			f.put(gatewaysPath+"/gw-managed", labelled("gw-managed", "true"))
+		}, GatewayChoice{})
+		var ambiguous *AmbiguousGatewayError
+		if !errors.As(err, &ambiguous) || !slices.Equal(ambiguous.Defaults, []string{"gw-managed", "gw-second"}) ||
+			!strings.Contains(err.Error(), "gw-managed, gw-second are all marked "+DefaultGatewayLabel+"=true") {
+			t.Errorf("two defaults: %v", err)
+		}
+		if len(f.writes()) != 0 {
+			t.Errorf("two defaults: writes %q", f.writes())
+		}
+
+		// Only the value "true" marks a default.
+		_, _, err = join(func(f *fakeCluster) { f.put(gatewaysPath+"/gw-second", labelled("gw-second", "false")) }, GatewayChoice{})
+		if !errors.As(err, &ambiguous) || ambiguous.Defaults != nil || !strings.Contains(err.Error(), "have an administrator label one") {
+			t.Errorf("label false: %v", err)
 		}
 	})
 
@@ -761,7 +819,7 @@ func TestEnsureBinding(t *testing.T) {
 			"spec": object{"gatewayRef": "gw-second", "connectorRef": writerConnector, "networkRef": writerNetwork}})
 		w := newWriter(t, server, nil)
 		joined, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
-		if err != nil || joined != (Joined{Binding: "by-hand", Gateway: "gw-second"}) || len(f.writes()) != 0 {
+		if err != nil || joined != (Joined{Binding: "by-hand", Gateway: "gw-second", GatewaySource: GatewayFromBinding}) || len(f.writes()) != 0 {
 			t.Fatalf("EnsureBinding: %+v, %v, writes %q", joined, err, f.writes())
 		}
 		f.put(bindingsPath+"/by-hand-too", object{"metadata": object{"name": "by-hand-too"},
