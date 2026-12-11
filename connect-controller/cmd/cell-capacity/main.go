@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -15,7 +17,42 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// The agent supports up to 50 serving requests per cell. A round then makes
+// about 4 calls per request (status, certificate, endpoint and registration)
+// plus the shared reads, about 220 calls in all: 11 seconds at 20 QPS, inside
+// the 45-second round and the 30-second status refresh.
+const (
+	defaultQPS   = 20
+	defaultBurst = 40
+)
+
+type options struct {
+	qps   float64
+	burst int
+}
+
+func parseOptions(args []string) (options, error) {
+	var parsed options
+	flags := flag.NewFlagSet("cell-capacity", flag.ContinueOnError)
+	flags.Float64Var(&parsed.qps, "kube-api-qps", defaultQPS, "sustained requests per second to the cell API server")
+	flags.IntVar(&parsed.burst, "kube-api-burst", defaultBurst, "request burst allowed above --kube-api-qps")
+	if err := flags.Parse(args); err != nil {
+		return options{}, err
+	}
+	if flags.NArg() != 0 {
+		return options{}, fmt.Errorf("unexpected arguments: %v", flags.Args())
+	}
+	if parsed.qps <= 0 || parsed.burst <= 0 {
+		return options{}, fmt.Errorf("--kube-api-qps and --kube-api-burst must be positive")
+	}
+	return parsed, nil
+}
+
 func main() {
+	opts, err := parseOptions(os.Args[1:])
+	if err != nil {
+		log.Fatal(err)
+	}
 	var config endpoints.Capacity
 	raw, err := os.ReadFile("/etc/connect/capacity.json")
 	if err != nil {
@@ -34,6 +71,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	kube.QPS, kube.Burst = float32(opts.qps), opts.burst
 	cell, err := client.New(kube, client.Options{})
 	if err != nil {
 		log.Fatal(err)

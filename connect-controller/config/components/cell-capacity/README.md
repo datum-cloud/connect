@@ -55,6 +55,14 @@ never acknowledges, the endpoint stays until an operator intervenes.
 at the request revision and certificate revision, heartbeat at most 10 seconds
 old, and programmed listener backends.
 
+## Rounds and API rate limit
+
+A round starts 15 seconds after the previous one ends and has 45 seconds to finish. In a round, the agent reads the pinned provider, service, listener, provider instances, their leases and the listener's backend attachments once. Every request then reuses those reads for up to 5 seconds. Each request still reads its own Secret, `MASQUEEndpoint` and registration live, and writes its status.
+
+Serving gets two thirds of the round. Retirement always runs in the last third, so withdrawn endpoints are disabled and removed even when serving runs out of time. Requests that serving did not reach keep their endpoints and are served in the next round.
+
+The agent supports up to **50 serving requests per cell**. Such a round makes about 220 API calls. The default client rate limit, `--kube-api-qps=20` and `--kube-api-burst=40`, finishes those calls in about 11 seconds. To serve more requests, raise both flags in the Deployment's `args` and confirm the cell API server can take the load.
+
 ## Status contract
 
 The observer rechecks local evidence every round. Changed evidence replaces

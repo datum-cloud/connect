@@ -89,7 +89,13 @@ func ReconcileCell(ctx context.Context, cell client.Client, config Capacity) err
 	return reconcileCell(ctx, cell, config, time.Now)
 }
 
+// retirementShare is the part of a round reserved for retirement: serving
+// stops early enough that withdrawn endpoints are still disabled and removed
+// when there are more requests than one round can serve.
+const retirementShare = 3
+
 func reconcileCell(ctx context.Context, cell client.Client, config Capacity, now func() time.Time) error {
+	cell = newRoundReader(cell, now)
 	requests := &unstructured.UnstructuredList{}
 	requests.SetGroupVersionKind(demandGVK.GroupVersion().WithKind(demandGVK.Kind + "List"))
 	if err := cell.List(ctx, requests, client.InNamespace(CellNamespace)); err != nil {
@@ -97,58 +103,84 @@ func reconcileCell(ctx context.Context, cell client.Client, config Capacity, now
 	}
 	at := now().UTC()
 	var valid []*unstructured.Unstructured
-	for index := range requests.Items {
-		if localDemand(&requests.Items[index], config.Metro, at) {
-			valid = append(valid, &requests.Items[index])
-		}
-	}
+	specs := map[types.UID]DemandSpec{}
 	wanted := map[types.UID]bool{}
 	revisions := map[types.UID]int64{}
-	var observeErr, writeErr error
-	if len(valid) > 0 {
-		var observation ListenerObservation
-		observation, observeErr = ObserveCellCapacity(ctx, cell, CellNamespace, config.Assignment, now)
-		assignment, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&config.Assignment)
-		if err != nil {
-			return err
+	for index := range requests.Items {
+		request := &requests.Items[index]
+		if !localDemand(request, config.Metro, at) {
+			continue
 		}
-		for _, request := range valid {
-			if now().Sub(at) >= time.Minute {
-				return errors.Join(writeErr, fmt.Errorf("capacity snapshot expired"))
+		valid = append(valid, request)
+		spec := DemandSpec{}
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(nestedMap(request.Object, "spec"), &spec); err != nil {
+			spec.CertificateRef = &DemandCertificateRef{}
+		}
+		specs[request.GetUID()] = spec
+		revisions[request.GetUID()] = spec.Revision
+		wanted[request.GetUID()] = spec.CertificateRef != nil
+	}
+	serving, stop := servingBudget(ctx)
+	defer stop()
+	serveErr := serveRequests(serving, cell, config, valid, specs, at, now)
+	return errors.Join(serveErr, retireDemandEndpoints(ctx, cell, wanted, revisions, config.Assignment, now))
+}
+
+// servingBudget derives the context for serving requests, leaving
+// 1/retirementShare of the round's remaining time to retirement.
+func servingBudget(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return context.WithCancel(ctx)
+	}
+	remaining := time.Until(deadline)
+	return context.WithTimeout(ctx, remaining-remaining/retirementShare)
+}
+
+func serveRequests(ctx context.Context, cell client.Client, config Capacity, valid []*unstructured.Unstructured, specs map[types.UID]DemandSpec, at time.Time, now func() time.Time) error {
+	if len(valid) == 0 {
+		return nil
+	}
+	observation, observeErr := ObserveCellCapacity(ctx, cell, CellNamespace, config.Assignment, now)
+	assignment, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&config.Assignment)
+	if err != nil {
+		return err
+	}
+	var writeErr error
+	for served, request := range valid {
+		if now().Sub(at) >= time.Minute {
+			return errors.Join(observeErr, writeErr, fmt.Errorf("capacity snapshot expired with %d of %d requests not served", len(valid)-served, len(valid)))
+		}
+		if ctx.Err() != nil {
+			return errors.Join(observeErr, writeErr, fmt.Errorf("serving budget exhausted with %d of %d requests not served: %w", len(valid)-served, len(valid), ctx.Err()))
+		}
+		status := map[string]any{"observedRequestUID": string(request.GetUID()), "observedGeneration": request.GetGeneration(), "observedAt": at.Format(time.RFC3339Nano), "phase": "Pending"}
+		if observeErr == nil {
+			status["phase"] = "CapacityVerified"
+			status["capacity"] = map[string]any{"assignment": assignment, "listenerGeneration": observation.Generation, "listenerResourceVersion": observation.ResourceVersion}
+		}
+		spec := specs[request.GetUID()]
+		if spec.CertificateRef != nil {
+			reason := serveDemand(ctx, cell, request, spec, config.Assignment, now)
+			if reason == "" && observeErr != nil {
+				reason = ReasonCapacityUnavailable
 			}
-			status := map[string]any{"observedRequestUID": string(request.GetUID()), "observedGeneration": request.GetGeneration(), "observedAt": at.Format(time.RFC3339Nano), "phase": "Pending"}
-			if observeErr == nil {
-				status["phase"] = "CapacityVerified"
-				status["capacity"] = map[string]any{"assignment": assignment, "listenerGeneration": observation.Generation, "listenerResourceVersion": observation.ResourceVersion}
+			if reason == "" {
+				status["phase"] = "Serving"
+				status["serving"] = map[string]any{"revision": spec.Revision, "certificateRevision": spec.CertificateRef.Revision}
+			} else {
+				status["reason"] = reason
 			}
-			spec := DemandSpec{}
-			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(nestedMap(request.Object, "spec"), &spec); err != nil {
-				spec.CertificateRef = &DemandCertificateRef{}
-			}
-			revisions[request.GetUID()] = spec.Revision
-			if spec.CertificateRef != nil {
-				wanted[request.GetUID()] = true
-				reason := serveDemand(ctx, cell, request, spec, config.Assignment, now)
-				if reason == "" && observeErr != nil {
-					reason = ReasonCapacityUnavailable
-				}
-				if reason == "" {
-					status["phase"] = "Serving"
-					status["serving"] = map[string]any{"revision": spec.Revision, "certificateRevision": spec.CertificateRef.Revision}
-				} else {
-					status["reason"] = reason
-				}
-			}
-			if freshUnchanged(request, status, at, now()) {
-				continue
-			}
-			request.Object["status"] = status
-			if err := cell.Status().Update(ctx, request); err != nil {
-				writeErr = errors.Join(writeErr, err)
-			}
+		}
+		if freshUnchanged(request, status, at, now()) {
+			continue
+		}
+		request.Object["status"] = status
+		if err := cell.Status().Update(ctx, request); err != nil {
+			writeErr = errors.Join(writeErr, err)
 		}
 	}
-	return errors.Join(observeErr, writeErr, retireDemandEndpoints(ctx, cell, wanted, revisions, config.Assignment, now))
+	return errors.Join(observeErr, writeErr)
 }
 
 func nestedMap(object map[string]any, field string) map[string]any {
