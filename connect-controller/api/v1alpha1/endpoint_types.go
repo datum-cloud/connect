@@ -44,7 +44,10 @@ type ConnectEndpointSpec struct {
 	// +kubebuilder:validation:Enum=Active;Deleting;Retired
 	// +kubebuilder:validation:XValidation:rule="oldSelf != 'Deleting' || self != 'Active'",message="draining endpoint cannot reactivate"
 	Lifecycle string `json:"lifecycle"`
-	// +kubebuilder:validation:XValidation:rule="oldSelf.cell == '' || self == oldSelf",message="selected cell assignment is immutable"
+	// Assignment changes only by clearing it first. Demand mode clears it,
+	// after withdrawing DNS, when the request moves to another cell or the
+	// cell's listener changes, and sets the new one from Serving evidence.
+	// +kubebuilder:validation:XValidation:rule="oldSelf.cell == '' || self.cell == '' || self == oldSelf",message="a selected cell assignment changes only by clearing it first"
 	Assignment EndpointAssignment `json:"assignment"`
 }
 

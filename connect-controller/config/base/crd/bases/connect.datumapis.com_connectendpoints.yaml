@@ -39,6 +39,10 @@ spec:
           spec:
             properties:
               assignment:
+                description: |-
+                  Assignment changes only by clearing it first. Demand mode clears it,
+                  after withdrawing DNS, when the request moves to another cell or the
+                  cell's listener changes, and sets the new one from Serving evidence.
                 properties:
                   addresses:
                     properties:
@@ -105,8 +109,9 @@ spec:
                 - providerUID
                 type: object
                 x-kubernetes-validations:
-                - message: selected cell assignment is immutable
-                  rule: oldSelf.cell == '' || self == oldSelf
+                - message: a selected cell assignment changes only by clearing it
+                    first
+                  rule: oldSelf.cell == '' || self.cell == '' || self == oldSelf
               customerProject:
                 maxLength: 253
                 minLength: 1
@@ -264,9 +269,9 @@ spec:
                   properties:
                     apiVersion:
                       type: string
-                    contentDigest:
-                      type: string
                     attemptNonce:
+                      type: string
+                    contentDigest:
                       type: string
                     kind:
                       type: string

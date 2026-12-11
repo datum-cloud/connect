@@ -118,13 +118,16 @@ func (tracker *demandTracker) forget(uid types.UID) {
 }
 
 // observeDemand resolves the request's single hub placement and returns the
-// member's authenticated, fresh report, or nil during any gap.
-func (s *Service) observeDemand(ctx context.Context, endpoint *connect.ConnectEndpoint) *reflectedState {
+// member's authenticated, fresh report, or nil during any gap. It also
+// returns the cell Karmada placed the request on once that placement held
+// since the previous sweep, and "" otherwise; the report is nil when that
+// cell is not the assigned one.
+func (s *Service) observeDemand(ctx context.Context, endpoint *connect.ConnectEndpoint) (*reflectedState, string) {
 	track := s.tracker.get(endpoint.UID)
-	reset := func(err error) *reflectedState {
+	reset := func(err error) (*reflectedState, string) {
 		log.FromContext(ctx).V(1).Info("gateway demand evidence unavailable", "endpoint", endpoint.Name, "reason", err.Error())
 		track.epoch = placementEpoch{}
-		return nil
+		return nil, ""
 	}
 	customer, err := s.Customer(ctx, endpoint.Spec.CustomerProject)
 	if err != nil {
@@ -141,10 +144,46 @@ func (s *Service) observeDemand(ctx context.Context, endpoint *connect.ConnectEn
 	now := s.now()
 	if !track.epoch.continues(snapshot.epoch) {
 		track.epoch, track.since = snapshot.epoch, now
-		return nil
+		return nil, ""
 	}
 	snapshot.selected.CurrentSince = track.since.Add(time.Nanosecond)
-	return verifyReflectedState(snapshot.endpoint, snapshot.source, snapshot.selected, snapshot.reflection, now)
+	return verifyReflectedState(snapshot.endpoint, snapshot.source, snapshot.selected, snapshot.reflection, now), snapshot.selected.Cell
+}
+
+// staleAssignment names why the persisted assignment no longer describes
+// where the request is served, or returns "". Either Karmada placed the
+// request on another cell, or the assigned cell authentically reports a
+// different listener or addresses. An unassigned endpoint is never stale.
+func staleAssignment(assigned connect.EndpointAssignment, cell string, state *reflectedState) string {
+	switch {
+	case assigned.Cell == "":
+		return ""
+	case cell != "" && cell != assigned.Cell:
+		return "CellChanged"
+	case state != nil && state.Capacity != nil && state.Capacity.Assignment != assigned:
+		return "ListenerChanged"
+	}
+	return ""
+}
+
+// reassignDemand releases a stale assignment. It withdraws the hostname's
+// A/AAAA records first, since they name the old addresses, then moves the
+// request to a higher revision and clears the assignment. The next Serving
+// report for that revision sets the new assignment and republishes DNS.
+func (s *Service) reassignDemand(ctx context.Context, endpoint *connect.ConnectEndpoint, reason string) error {
+	if err := s.Demand.publishRoutes(ctx, endpoint, false); err != nil {
+		return s.demandNotReady(ctx, endpoint, "DNSWithdrawalPending", err)
+	}
+	log.FromContext(ctx).Info("gateway demand assignment is stale; reassigning", "endpoint", endpoint.Name, "cell", endpoint.Spec.Assignment.Cell, "reason", reason)
+	s.tracker.get(endpoint.UID).notServingSince = time.Time{}
+	endpoint.Status.Revision++
+	endpoint.Status.VerifiedAt = nil
+	setReady(endpoint, false, "Reassigning")
+	if err := s.Reconciler.Project.Status().Update(ctx, endpoint); err != nil {
+		return err
+	}
+	endpoint.Spec.Assignment = connect.EndpointAssignment{}
+	return s.Reconciler.Project.Update(ctx, endpoint)
 }
 
 // serveDemand advances an active reservation: hub request and policy, the
@@ -187,12 +226,15 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		// still lapses at its expiry margin.
 		log.FromContext(ctx).V(1).Info("gateway demand certificate renewal pending", "endpoint", endpoint.Name, "reason", certificateErr.Error())
 	}
-	state := s.observeDemand(ctx, endpoint)
+	state, cell := s.observeDemand(ctx, endpoint)
 	track := s.tracker.get(endpoint.UID)
 	if state != nil {
 		s.tracker.observedEvidence(endpoint.UID)
 	}
 	assigned := endpoint.Spec.Assignment
+	if reason := staleAssignment(assigned, cell, state); reason != "" {
+		return s.reassignDemand(ctx, endpoint, reason)
+	}
 	serving := state != nil && state.Serving != nil && state.Serving.Revision == endpoint.Status.Revision && state.Serving.CertificateRevision == endpoint.Status.CertificateRevision && (assigned.Cell == "" || assigned == state.Capacity.Assignment)
 	if !serving && state == nil && s.carryingReady(endpoint) {
 		// A new process has no report it may count yet, and nothing says the
@@ -232,9 +274,9 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	}
 	track.notServingSince = time.Time{}
 	if assigned.Cell == "" {
-		// The assignment is immutable once set. Persisting it changes the
-		// reservation generation and so the placement epoch: Ready waits for
-		// the next report observed after that.
+		// The assignment changes only through reassignDemand, which clears
+		// it. Persisting it changes the reservation generation and so the
+		// placement epoch: Ready waits for the next report observed after that.
 		endpoint.Spec.Assignment = state.Capacity.Assignment
 		return s.Reconciler.Project.Update(ctx, endpoint)
 	}
@@ -425,7 +467,7 @@ func (s *Service) drainDemand(ctx context.Context, endpoint *connect.ConnectEndp
 			return false, err
 		}
 	}
-	state := s.observeDemand(ctx, endpoint)
+	state, _ := s.observeDemand(ctx, endpoint)
 	disabled := state != nil && state.Revision == endpoint.Status.Revision && state.CertificateRef == nil && state.Serving == nil
 	if !disabled && now.Sub(endpoint.Status.WithdrawnAt.Time) < demandDisableTimeout {
 		return false, fmt.Errorf("waiting for the member to report revision %d disabled", endpoint.Status.Revision)

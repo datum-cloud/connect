@@ -13,6 +13,78 @@ import (
 	"time"
 )
 
+// A Location that stops matching keeps its endpoint Active through the hold,
+// in both Sync and Sweep, and a Location that matches again ends the hold.
+func TestDemandLocationHold(t *testing.T) {
+	ctx := context.Background()
+	project := object(schema.GroupVersionKind{Group: "resourcemanager.miloapis.com", Version: "v1alpha1", Kind: "Project"}, "", "customer")
+	project.SetUID("customer-uid")
+	gateway := &connect.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gw", UID: "gw-uid"}, Spec: connect.ConnectGatewaySpec{ContractVersion: "managed-network-v1", Placement: &connect.ConnectGatewayPlacementPolicy{LocationSelector: metav1.LabelSelector{MatchLabels: map[string]string{"region": "a"}}}}}
+	location := object(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", "a")
+	location.Object["spec"] = map[string]interface{}{"topology": map[string]interface{}{"region": "a"}}
+	customer := resourceClient(t, gateway, location)
+	store := resourceClient(t)
+	now := time.Now()
+	driver := &KubernetesDriver{Project: store, Karmada: resourceClient(t), Certificates: resourceClient(t), CertificateNamespace: "certificates", RuntimeNamespace: "runtime"}
+	svc := &Service{Demand: driver, Reconciler: &Reconciler{Project: store, Now: func() time.Time { return now }}, Root: resourceClient(t, project), Customer: func(context.Context, string) (client.Client, error) { return customer, nil }, Namespace: "service", Domain: "example.test", Provision: true}
+	key := client.ObjectKey{Namespace: "service", Name: Name("customer-uid", "gw-uid", "a")}
+	lifecycle := func() (*connect.ConnectEndpoint, string) {
+		t.Helper()
+		endpoint := &connect.ConnectEndpoint{}
+		if err := store.Get(ctx, key, endpoint); err != nil {
+			t.Fatal(err)
+		}
+		return endpoint, endpoint.Spec.Lifecycle
+	}
+	sync := func(locations map[string]string) {
+		t.Helper()
+		if err := svc.Sync(ctx, customer, "customer", gateway, locations); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sync(map[string]string{"a": "a"})
+
+	// Sync: a brief mismatch is held and then cleared.
+	sync(map[string]string{})
+	if endpoint, state := lifecycle(); state != "Active" || endpoint.Annotations[locationUnmatchedAnnotation] == "" {
+		t.Fatalf("Sync drained or did not hold an unmatched Location: %s %v", state, endpoint.Annotations)
+	}
+	now = now.Add(LocationHold - time.Second)
+	sync(map[string]string{})
+	if _, state := lifecycle(); state != "Active" {
+		t.Fatal("Sync drained inside the hold")
+	}
+	sync(map[string]string{"a": "a"})
+	if endpoint, state := lifecycle(); state != "Active" || endpoint.Annotations[locationUnmatchedAnnotation] != "" {
+		t.Fatalf("matching Location did not end the hold: %s %v", state, endpoint.Annotations)
+	}
+
+	// Sweep: a deleted Location is held, then drains after the hold.
+	if err := customer.Delete(ctx, location); err != nil {
+		t.Fatal(err)
+	}
+	endpoint, _ := lifecycle()
+	if gone, err := svc.ownerGone(ctx, endpoint); gone || err != nil {
+		t.Fatal("missing Location released before the hold", gone, err)
+	}
+	now = now.Add(LocationHold - time.Second)
+	endpoint, _ = lifecycle()
+	if gone, err := svc.ownerGone(ctx, endpoint); gone || err != nil {
+		t.Fatal("missing Location released inside the hold", gone, err)
+	}
+	now = now.Add(time.Second)
+	endpoint, _ = lifecycle()
+	if gone, err := svc.ownerGone(ctx, endpoint); !gone || err != nil {
+		t.Fatal("missing Location not released after the hold", gone, err)
+	}
+
+	// Sync: a mismatch that outlasts the hold drains the endpoint.
+	sync(map[string]string{})
+	if _, state := lifecycle(); state != "Deleting" {
+		t.Fatalf("Location unmatched past the hold not drained: %s", state)
+	}
+}
+
 func TestProjectGatewayDemandLifecycle(t *testing.T) {
 	ctx := context.Background()
 	project := object(schema.GroupVersionKind{Group: "resourcemanager.miloapis.com", Version: "v1alpha1", Kind: "Project"}, "", "customer")
@@ -26,7 +98,8 @@ func TestProjectGatewayDemandLifecycle(t *testing.T) {
 	customer := resourceClient(t, gateway, location("a"), location("b"))
 	store, hub := resourceClient(t), resourceClient(t)
 	driver := &KubernetesDriver{Project: store, Karmada: hub, Certificates: resourceClient(t), CertificateNamespace: "certificates", RuntimeNamespace: "runtime"}
-	svc := &Service{Demand: driver, Reconciler: &Reconciler{Project: store, Now: time.Now}, Root: resourceClient(t, project), Customer: func(context.Context, string) (client.Client, error) { return customer, nil }, Namespace: "service", Domain: "example.test", Provision: true}
+	now := time.Now()
+	svc := &Service{Demand: driver, Reconciler: &Reconciler{Project: store, Now: func() time.Time { return now }}, Root: resourceClient(t, project), Customer: func(context.Context, string) (client.Client, error) { return customer, nil }, Namespace: "service", Domain: "example.test", Provision: true}
 	syncLocation := func(loc string) {
 		t.Helper()
 		if err := svc.Sync(ctx, customer, "customer", gateway, map[string]string{loc: loc}); err != nil {
@@ -66,6 +139,12 @@ func TestProjectGatewayDemandLifecycle(t *testing.T) {
 	if err := customer.Update(ctx, gateway); err != nil {
 		t.Fatal(err)
 	}
+	syncLocation("b")
+	held := &connect.ConnectEndpoint{}
+	if err := store.Get(ctx, client.ObjectKey{Namespace: "service", Name: a.GetName()}, held); err != nil || held.Spec.Lifecycle != "Active" {
+		t.Fatal("unmatched Location drained before the hold", err, held.Spec.Lifecycle)
+	}
+	now = now.Add(LocationHold)
 	syncLocation("b")
 	if err := hub.Get(ctx, client.ObjectKeyFromObject(a), a); !apierrors.IsNotFound(err) {
 		t.Fatal("removed Location not drained", err)
