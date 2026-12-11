@@ -119,6 +119,9 @@ type Service struct {
 	probes           demandProbes
 	keyRetries       keyRetries
 	keyPending       keyPending
+	// sweepBindings is set only while Sweep runs; Sweep is the only caller
+	// of serveDemand and runs on one goroutine.
+	sweepBindings *sweepBindings
 
 	// AuthorizedKeys returns the Connector keys the customer project
 	// authorizes on a demand endpoint; nil disables key delivery.
@@ -319,7 +322,7 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 				}
 				if s.Demand.requestUnscheduled(endpoint, bindings) {
 					condition.Reason = ReasonLocationNotServed
-					condition.Message = "no eligible gateway cluster is available for this Location yet"
+					condition.Message = locationNotServedMessage
 				}
 			}
 		}
@@ -332,7 +335,46 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 	return nil
 }
 
+// sweepBindings holds the runtime namespace's ResourceBindings for one
+// Sweep, listed at most once, and counts the requests found unscheduled.
+type sweepBindings struct {
+	items       []bindingapi.ResourceBinding
+	read        bool
+	failed      bool
+	unscheduled int
+}
+
+// requestBindings lists the runtime namespace's ResourceBindings once per
+// Sweep, or on every call outside one. False means the list failed and
+// scheduling is not known.
+func (s *Service) requestBindings(ctx context.Context) ([]bindingapi.ResourceBinding, bool) {
+	cache := s.sweepBindings
+	if cache == nil {
+		cache = &sweepBindings{}
+	}
+	if !cache.read {
+		cache.read = true
+		list := new(bindingapi.ResourceBindingList)
+		if err := s.Demand.Karmada.List(ctx, list, client.InNamespace(s.Demand.RuntimeNamespace)); err != nil {
+			log.FromContext(ctx).V(1).Info("gateway request scheduling unavailable", "reason", err.Error())
+			cache.failed = true
+		} else {
+			cache.items = list.Items
+		}
+	}
+	return cache.items, !cache.failed
+}
+
 func (s *Service) Sweep(ctx context.Context) error {
+	if s.Demand != nil {
+		s.sweepBindings = &sweepBindings{}
+		defer func() {
+			if !s.sweepBindings.failed {
+				requestsUnscheduled.Set(float64(s.sweepBindings.unscheduled))
+			}
+			s.sweepBindings = nil
+		}()
+	}
 	var endpoints connect.ConnectEndpointList
 	if err := s.Reconciler.Project.List(ctx, &endpoints, client.InNamespace(s.Namespace)); err != nil {
 		return err

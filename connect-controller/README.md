@@ -40,8 +40,18 @@ cluster, at the binding's current generation), and only for a placement that
 has never served. That includes a Location whose only gateway cluster is
 briefly NotReady or tainted during first scheduling. Any other state,
 including a missing or stale scheduling result or a failed read, leaves the
-placement `EndpointPending`. When an eligible cluster appears the placement
-moves to `EndpointPending` and then `EndpointReady` without any action.
+placement `EndpointPending`. The placement's endpoint reports the same reason
+instead of a pending certificate.
+
+Karmada records `NoClusterFit` once and does not schedule the request again
+when a cluster starts to fit, for example a cell that installs the request
+type after the request was created. While the result holds, the controller
+raises the endpoint's revision, which changes the request so Karmada schedules
+it again. Attempts back off from 5 seconds to 5 minutes per request, so the
+placement moves to `EndpointPending` and then `EndpointReady` within about 5
+minutes of an eligible cluster appearing, without any action. The controller
+exports `connect_gateway_requests_unscheduled`, the number of requests in this
+state at the last sweep, and `connect_gateway_request_schedule_retries_total`.
 
 On the gateway, `status.matched`, `ready` and `unavailable` are unchanged:
 `unavailable` is `matched - ready` and includes `LocationNotServed`
