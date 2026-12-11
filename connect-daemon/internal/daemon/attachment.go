@@ -71,6 +71,10 @@ type snapshot struct {
 	warnings []string
 	// site is the session's site routing, or nil.
 	site *siteRouting
+	// pending is the plan the control plane moved the binding to while the
+	// helper holds no approval for it. The session keeps running under plan
+	// until an administrator approves pending.
+	pending *binding.Plan
 }
 
 // stageError is a failed attempt and the step that failed.
@@ -106,6 +110,12 @@ type attachment struct {
 	// retry cuts a wait between attempts short, after an administrator
 	// set up the helper.
 	retry chan struct{}
+
+	// carried is a move that waited for an approval when its session
+	// failed. run makes the move once the approval is there, and the next
+	// session under the old plan keeps waiting for it meanwhile. Only
+	// run's goroutine uses it.
+	carried *binding.Event
 
 	mu sync.Mutex
 	st snapshot
@@ -183,6 +193,17 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 			}
 			continue
 		}
+		// A move that waited when the last session failed happens as soon
+		// as the helper is known to hold its approval, even when the old
+		// plan can no longer be opened.
+		if a.carried != nil {
+			if approved, err := a.approvalOf(ctx, a.carried.Plan); err == nil && approved {
+				a.log.Info("the helper holds the approval for the moved binding; moving")
+				plan = a.accept(*a.carried)
+				delay = a.d.backoff.Initial
+				continue
+			}
+		}
 		a.update(func(s *snapshot) { s.plan = plan })
 		// A binding the daemon did not create, such as one an upgrade from
 		// the Rust daemon brought along, chose a gateway too: keep it for
@@ -192,6 +213,11 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 		changed, attached, err := a.session(ctx, *plan, events)
 		a.update(func(s *snapshot) {
 			s.network, s.transport, s.warnings, s.site = connect.Network{}, "", nil, nil
+			// A move that still waits stays in the status, so a join
+			// still walks the administrator through its approval.
+			if a.carried == nil {
+				s.pending = nil
+			}
 		})
 		switch {
 		case changed != nil:
@@ -224,25 +250,52 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 			continue
 		case ev := <-events:
 			timer.Stop()
-			plan = a.accept(ev)
+			plan = a.next(*plan, ev)
 		}
 		delay = min(2*delay, a.d.backoff.Max)
 	}
+}
+
+// next takes a watch event that arrived between attempts under plan and
+// returns the plan to attach with, or nil when the event withdraws it. While
+// a move waits for an approval, a further location move replaces the
+// waiting one and the attachment keeps reconnecting to plan; run makes the
+// move once the helper holds the approval.
+func (a *attachment) next(plan binding.Plan, ev binding.Event) *binding.Plan {
+	if a.carried == nil || ev.Withdrawn() {
+		return a.accept(ev)
+	}
+	if ev.Plan.SameAttachment(plan) {
+		// The binding moved back.
+		a.carried = nil
+		next := ev.Plan
+		a.update(func(s *snapshot) { s.plan, s.pending = &next, nil })
+		return &next
+	}
+	if locationMove(plan, ev.Plan) && a.approvable(ev.Plan) {
+		a.carried = &ev
+		waiting := ev.Plan
+		a.update(func(s *snapshot) { s.pending = &waiting })
+		return &plan
+	}
+	return a.accept(ev)
 }
 
 // accept takes a watch event and returns the plan to attach with, or nil
 // when the event withdraws it.
 func (a *attachment) accept(ev binding.Event) *binding.Plan {
 	if ev.Withdrawn() {
+		a.carried = nil
 		a.log.Warn("the binding was withdrawn; waiting for it to return", "err", ev.Err)
 		a.update(func(s *snapshot) {
-			s.phase, s.err, s.stage = phaseWithdrawn, ev.Err.Error(), stageBinding
+			s.phase, s.err, s.stage, s.pending = phaseWithdrawn, ev.Err.Error(), stageBinding, nil
 		})
 		a.outcome()
 		return nil
 	}
+	a.carried = nil
 	plan := ev.Plan
-	a.update(func(s *snapshot) { s.phase, s.plan, s.err, s.stage = phaseAttaching, &plan, "", "" })
+	a.update(func(s *snapshot) { s.phase, s.plan, s.err, s.stage, s.pending = phaseAttaching, &plan, "", "", nil })
 	return &plan
 }
 
@@ -290,6 +343,55 @@ func (a *attachment) approvalCovers() bool {
 		return true
 	}
 	return joinApproved(status, want, false)
+}
+
+// errUnapprovable reports a plan the helper could never be asked to
+// approve, so waiting for its approval is pointless.
+var errUnapprovable = errors.New("the plan cannot be approved")
+
+// approvable reports whether the helper could be asked to approve plan.
+func (a *attachment) approvable(plan binding.Plan) bool {
+	_, err := approvalFor(a.iface, plan, a.d.forwardNetworks, a.d.siteNetworks)
+	return err == nil
+}
+
+// approvalOf reports whether the helper holds an approval that would open
+// plan. The error is errUnapprovable when the plan cannot be approved at
+// all, or why the helper could not be inspected.
+func (a *attachment) approvalOf(ctx context.Context, plan binding.Plan) (bool, error) {
+	want, err := approvalFor(a.iface, plan, a.d.forwardNetworks, a.d.siteNetworks)
+	if err != nil {
+		return false, errUnapprovable
+	}
+	ctx, cancel := context.WithTimeout(ctx, approvalCheckTimeout)
+	defer cancel()
+	status, err := a.d.helper.Inspect(ctx)
+	if err != nil {
+		return false, err
+	}
+	return joinApproved(status, want, false), nil
+}
+
+// approvalCheckTimeout bounds a look at the helper's approvals from a
+// running session, whose events wait meanwhile.
+const approvalCheckTimeout = 2 * time.Second
+
+// locationMove reports whether next only moves cur to another location of
+// the same binding: the same VPC, connection policy and routes, at another
+// gateway address or with another address claim. Only such a move waits
+// for an approval. Any other change, such as another VPC, restarts the
+// attachment at once, so the device never keeps access the control plane
+// took away.
+func locationMove(cur, next binding.Plan) bool {
+	return cur.Binding == next.Binding && cur.VPC == next.VPC && cur.PolicyRevision == next.PolicyRevision &&
+		slices.Equal(cur.AllowedRoutes, next.AllowedRoutes)
+}
+
+// pendingWarning is the status's warning for a move that waits for an
+// administrator.
+func pendingWarning(current, pending binding.Plan) string {
+	return fmt.Sprintf("the binding moved to gateway %s with address %s; the device stays on %s until an administrator approves the new network for the helper (run join again)",
+		pending.Authority, pending.AllowedAddress, current.Authority)
 }
 
 // errHelperLost reports that the helper's connection ended under a running
@@ -362,6 +464,7 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 		}
 	}
 
+	stopTicker := func() {}
 	var mu sync.Mutex
 	up := false
 	tunnelCtx, stop := context.WithCancel(ctx)
@@ -412,8 +515,81 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 		stop()
 		<-result
 	}
+	// pending is a new plan the helper holds no approval for. The session
+	// keeps running under plan meanwhile, and the move happens once the
+	// approval is there. recheck looks for it in case nothing wakes the
+	// attachment.
+	var pending *binding.Event
+	var recheck <-chan time.Time
+	wait := func(ev binding.Event) {
+		if pending == nil {
+			a.log.Warn("the binding moved, and the helper holds no approval for the new network; staying attached until an administrator approves it",
+				"authority", ev.Plan.Authority, "address", ev.Plan.AllowedAddress)
+		}
+		pending = &ev
+		next := ev.Plan
+		a.update(func(s *snapshot) { s.pending = &next })
+		if recheck == nil {
+			ticker := time.NewTicker(a.d.backoff.Max)
+			stopTicker, recheck = ticker.Stop, ticker.C
+		}
+	}
+	// moveTo reports whether a plan change ends the session now. A
+	// location move the helper is known to hold no approval for waits.
+	moveTo := func(ev binding.Event) bool {
+		if !locationMove(plan, ev.Plan) {
+			return true
+		}
+		if pending != nil && ev.Plan.Equal(pending.Plan) {
+			return false
+		}
+		approved, err := a.approvalOf(ctx, ev.Plan)
+		if approved || errors.Is(err, errUnapprovable) {
+			return true
+		}
+		// No approval, or a helper that cannot be reached: the working
+		// session stays until the approval is known to be there.
+		wait(ev)
+		return false
+	}
+	// ready reports whether the waiting move may happen: only when the
+	// helper is known to hold its approval, never on a failed look.
+	ready := func() bool {
+		if pending == nil {
+			return false
+		}
+		approved, err := a.approvalOf(ctx, pending.Plan)
+		return err == nil && approved
+	}
+	defer func() { stopTicker() }()
+	// A move that was waiting when the last session failed waits on.
+	if carried := a.carried; carried != nil {
+		a.carried = nil
+		wait(*carried)
+	}
+	// A failure keeps the waiting move for the next session.
+	defer func() {
+		if err != nil && pending != nil {
+			a.carried = pending
+		}
+	}()
+	clearPending := func() {
+		pending, recheck = nil, nil
+		stopTicker()
+		a.update(func(s *snapshot) { s.pending = nil })
+	}
 	for {
 		select {
+		case <-a.retry:
+			if ready() {
+				halt()
+				return pending, wasUp(), nil
+			}
+		case <-recheck:
+			if ready() {
+				halt()
+				return pending, wasUp(), nil
+			}
 		case err := <-result:
 			switch {
 			case ctx.Err() != nil:
@@ -430,11 +606,20 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 			return nil, wasUp(), &stageError{stageHelper, errHelperLost}
 		case ev := <-events:
 			if !ev.Withdrawn() && ev.Plan.SameAttachment(plan) {
-				// Only DNS, site or informational fields changed. The
+				// Only DNS, site or informational fields changed, or the
+				// binding came back from a move that was still waiting. The
 				// session, its address and its routes stay as they are.
+				clearPending()
 				next := ev.Plan
 				plan = next
 				a.update(func(s *snapshot) { s.plan = &next })
+				continue
+			}
+			// A withdrawal ends the session at once. A move the helper has
+			// no approval for leaves the working session in place, so an
+			// unattended device stays connected until an administrator
+			// approves the new network.
+			if !ev.Withdrawn() && !moveTo(ev) {
 				continue
 			}
 			halt()
@@ -533,6 +718,9 @@ func (a *attachment) status() localapi.Network {
 	}
 	if s.site != nil {
 		n.Site = s.site.status()
+	}
+	if s.pending != nil && s.plan != nil {
+		n.Warnings = append(slices.Clone(n.Warnings), pendingWarning(*s.plan, *s.pending))
 	}
 	return n
 }

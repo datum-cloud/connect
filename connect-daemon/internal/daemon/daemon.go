@@ -1066,8 +1066,12 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 				return localapi.Network{}, err
 			}
 		}
-		if err := d.helperReady(ctx, running, interactive); err != nil {
+		moving, err := d.helperReady(ctx, running, interactive)
+		if err != nil {
 			return localapi.Network{}, err
+		}
+		if moving {
+			d.awaitMove(ctx, running)
 		}
 		return running.status(), nil
 	}
@@ -1155,27 +1159,61 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 // helperReady is the check a join of a network that is already joined
 // makes. An attachment that waits for the helper, because the helper is
 // not installed, not running, too old or holds no approval that covers the
-// plan, answers localapi.SetupRequired as a first join does, so the plugin
+// plan, or whose binding moved to a network the helper holds no approval
+// for, answers localapi.SetupRequired as a first join does, so the plugin
 // walks the administrator through the setup. Once the helper is ready the
-// attachment is told to try again at once.
-func (d *Daemon) helperReady(ctx context.Context, a *attachment, interactive bool) error {
+// attachment is told to try again at once. moving reports that the
+// attachment will now make a move that waited for the approval.
+func (d *Daemon) helperReady(ctx context.Context, a *attachment, interactive bool) (moving bool, err error) {
 	s := a.snapshot()
-	if !s.phase.blocked() {
-		return nil
+	if s.pending != nil {
+		// The binding moved and the attachment waits for an approval of
+		// the new network: the setup is for that one.
+		s.plan = s.pending
+	} else if !s.phase.blocked() {
+		return false, nil
 	}
 	status, err := d.helper.Inspect(ctx)
 	if err != nil {
 		d.log.Warn("the network helper cannot be inspected", "err", err)
-		return localapi.SetupRequired()
+		return false, localapi.SetupRequired()
 	}
+	approved := false
 	if s.plan != nil {
 		want, err := approvalFor(a.iface, *s.plan, d.forwardNetworks, d.siteNetworks)
 		if err == nil && !joinApproved(status, want, interactive) {
-			return localapi.SetupRequired()
+			return false, localapi.SetupRequired()
 		}
+		approved = err == nil
 	}
 	a.wake()
-	return nil
+	// Only an approval the attachment can see makes a waiting move happen.
+	return s.pending != nil && approved, nil
+}
+
+// awaitMove waits, up to Options.JoinWait, for an attachment whose move
+// waited for an approval to make it, so a join after the approval reports
+// the new location rather than the old one.
+func (d *Daemon) awaitMove(ctx context.Context, a *attachment) {
+	if a.snapshot().pending == nil {
+		return
+	}
+	wait := time.NewTimer(d.joinWait)
+	defer wait.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-wait.C:
+			return
+		case <-tick.C:
+			if s := a.snapshot(); s.pending == nil && s.phase != phaseAttaching {
+				return
+			}
+		}
+	}
 }
 
 // Leave detaches the device from a network: the intent is forgotten first,

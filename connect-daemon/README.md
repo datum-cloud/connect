@@ -193,6 +193,19 @@ Retries back off from 1 second to 1 minute. A change to the binding's
 gateway, VPC, address or routes restarts that one attachment. A change to
 anything else in the plan restarts nothing.
 
+When the control plane moves a binding to another location, with another
+gateway or address but the same VPC, policy and routes, and the helper
+holds no approval for the new plan, the attachment stays on the old plan.
+It stays `connected`, and `warnings` names the gateway and address it waits
+to move to. `datumctl connect join NETWORK` then answers
+`network_setup_required` and walks an administrator through the approval.
+The attachment moves as soon as the helper is known to hold the approval:
+at once after that join, or at the next check, which runs at the longest
+retry interval (1 minute by default). A helper it cannot reach never makes
+it move. A withdrawal of the binding, or any other change such as another
+VPC, still takes effect at once. A failed tunnel reconnects to the old plan
+and keeps waiting, and a binding that moves back clears the pending move.
+
 The gateway must advertise only routes the binding lists. If it advertises
 any other route, the whole network is refused and nothing is applied. The
 daemon does not install the routes that pass, because that would hide a
