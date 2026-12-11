@@ -162,7 +162,9 @@ owns a Project, shared zone, VPC or provider deployment.
 `status.revision` fences registration changes. `status.certificateRevision`
 tracks the desired leaf, `status.deliveryReceipts` records every versioned
 Secret before delivery, and `status.verifiedAt` expires readiness after ten
-seconds. Secret names are `<endpoint-name>-<leaf-DER-sha256>`. Each carries only
+seconds for endpoints that are not demand endpoints. A demand endpoint stays
+ready while it is programmed at its current revision on its assigned cell, so a
+slow sweep or a missing cell report does not withdraw it. Secret names are `<endpoint-name>-<leaf-DER-sha256>`. Each carries only
 the `masque.galactic.datumapis.com/certificate-revision` annotation. Distributed
 Secret, registration and policy objects have no endpoint UID label. Private
 `status.deliveryReceipts[]` stores `{apiVersion,kind,namespace,name,uid,contentDigest,state}`
