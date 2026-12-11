@@ -174,6 +174,15 @@ func CheckPublicEndpoint(ctx context.Context, hostname, frontend string, revisio
 	if err := verifyDNS(ctx, net.DefaultResolver, hostname, frontend, expectedAddresses); err != nil {
 		return err
 	}
+	return CheckPublicListener(ctx, hostname, revisions, expectedAddresses)
+}
+
+// CheckPublicListener connects to each public address on port 443 with the
+// hostname as SNI and authority, requires a certificate chain the system
+// trust store accepts whose leaf is one of revisions, and expects the MASQUE
+// responses: 405 over HTTP/3 and 400 over HTTP/2. It does not resolve the
+// hostname, so it can run before the hostname's records are published.
+func CheckPublicListener(ctx context.Context, hostname string, revisions []string, expectedAddresses connect.EndpointAddresses) error {
 	addresses, err := endpoints.PublicAddresses(expectedAddresses)
 	if err != nil {
 		return err

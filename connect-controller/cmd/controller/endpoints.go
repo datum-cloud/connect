@@ -28,6 +28,7 @@ import (
 type endpointFlags struct {
 	PrivateDNS            bool
 	Demand                bool
+	DemandReachability    bool
 	observeWithdrawal     func(context.Context, *connect.ConnectEndpoint) (endpoints.WithdrawalObservation, error)
 	CredentialAddress     string
 	CredentialCertificate string
@@ -53,6 +54,7 @@ type endpointFlags struct {
 func (options *endpointFlags) register() {
 	flag.BoolVar(&options.PrivateDNS, "demand-private-dns", false, "authorize the configured NetworkContext resolver on demand attachments")
 	flag.BoolVar(&options.Demand, "gateway-demand", false, "deliver project-selected gateway provisioning requests through Karmada (no cell credentials)")
+	flag.BoolVar(&options.DemandReachability, "gateway-demand-reachability-check", true, "check each demand gateway over public HTTP/3 and HTTP/2 before publishing its DNS and reporting it Serving; disabling trusts provider acknowledgments alone")
 	flag.StringVar(&options.ProbeCA, "endpoint-probe-ca", "", "trusted probe serving CA")
 	flag.StringVar(&options.ProbeCertificate, "endpoint-probe-client-cert", "", "probe mTLS client certificate")
 	flag.StringVar(&options.ProbeKey, "endpoint-probe-client-key", "", "probe mTLS client key")
@@ -123,6 +125,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		service := &endpoints.Service{Demand: driver, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now, ExpiryMargin: 5 * time.Minute}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
 		service.PresenceNetworks = controller.GatewayPresenceNetworks
 		service.PrivateDNS = options.PrivateDNS
+		service.CheckReachability = demandReachabilityCheck(options.DemandReachability)
 		service.AuthorizedKeys = func(ctx context.Context, customer client.Client, endpoint *connect.ConnectEndpoint) (endpoints.DesiredKeys, error) {
 			return controller.DemandAuthorizedKeys(ctx, customer, service, endpoint)
 		}
@@ -226,6 +229,21 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		return nil, err
 	}
 	return service, nil
+}
+
+// demandReachabilityCheck returns the external check demand mode runs before
+// it publishes a gateway's DNS and reports it Serving. When disabled, provider
+// acknowledgments alone establish Serving, as the gateway-demand README
+// records.
+func demandReachabilityCheck(enabled bool) func(context.Context, string, string, connect.EndpointAddresses) error {
+	if !enabled {
+		return func(context.Context, string, string, connect.EndpointAddresses) error { return nil }
+	}
+	return func(ctx context.Context, hostname, certificateRevision string, addresses connect.EndpointAddresses) error {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return endpointprobe.CheckPublicListener(ctx, hostname, []string{certificateRevision}, addresses)
+	}
 }
 
 // demandHubScheme adds the Karmada types the demand sweep reads (policies and

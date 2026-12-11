@@ -117,6 +117,13 @@ type Service struct {
 	// AuthorizedKeys returns the Connector keys the customer project
 	// authorizes on a demand endpoint; nil disables key delivery.
 	AuthorizedKeys func(context.Context, client.Client, *connect.ConnectEndpoint) (DesiredKeys, error)
+
+	// CheckReachability verifies, from outside the cell, that a demand
+	// endpoint's public addresses answer for its hostname over HTTP/3 and
+	// HTTP/2 with the given certificate revision and a publicly trusted chain.
+	// Demand mode publishes DNS and reports Serving only after it passes; nil
+	// keeps every demand endpoint from Serving.
+	CheckReachability func(ctx context.Context, hostname, certificateRevision string, addresses connect.EndpointAddresses) error
 }
 
 // DesiredKeys is the set of keys a demand endpoint should carry. An error

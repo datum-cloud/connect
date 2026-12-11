@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	connect "go.datum.net/connect-controller/api/v1alpha1"
 )
 
 func TestGatewayDemandFlags(t *testing.T) {
@@ -32,5 +35,17 @@ func TestGatewayDemandFlags(t *testing.T) {
 				t.Fatalf("setup error = %v, want %q", err, test.want)
 			}
 		})
+	}
+}
+
+func TestGatewayDemandReachabilityCheck(t *testing.T) {
+	ctx := context.Background()
+	if err := demandReachabilityCheck(false)(ctx, "gw.connect.example.test", "digest", connect.EndpointAddresses{}); err != nil {
+		t.Fatalf("disabled check failed: %v", err)
+	}
+	// The enabled check refuses a listener with no public address before it
+	// dials anything.
+	if err := demandReachabilityCheck(true)(ctx, "gw.connect.example.test", "digest", connect.EndpointAddresses{}); err == nil {
+		t.Fatal("enabled check passed a listener with no address")
 	}
 }

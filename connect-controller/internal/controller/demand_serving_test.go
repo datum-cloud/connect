@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"reflect"
@@ -83,6 +84,10 @@ type demandWorld struct {
 	// projects other than "customer".
 	keyUpdates int
 	projects   map[string]client.Client
+	// unreachable makes the external reachability check fail; reachability
+	// counts the checks run.
+	unreachable  error
+	reachability int
 	// noCell simulates a Location with no gateway-enabled member cluster:
 	// the scheduler finds no cluster fit for the request.
 	noCell bool
@@ -159,6 +164,14 @@ func newDemandWorld(t *testing.T) *demandWorld {
 		}
 		return world.customer, nil
 	}, Namespace: "service", Domain: "connect.example.test", Provision: true}
+	world.service.CheckReachability = func(_ context.Context, hostname, certificateRevision string, addresses connectv1alpha1.EndpointAddresses) error {
+		world.reachability++
+		endpoint := world.endpoint()
+		if hostname != endpoint.Spec.Hostname || certificateRevision != endpoint.Status.CertificateRevision || addresses != world.assignment.Addresses {
+			t.Errorf("reachability checked %s/%s/%+v, want the endpoint's hostname, certificate and assigned addresses", hostname, certificateRevision, addresses)
+		}
+		return world.unreachable
+	}
 	world.name = endpoints.Name("customer-uid", "gw-uid", "dfw")
 	world.assignment = connectv1alpha1.EndpointAssignment{Cell: "cell-a", Provider: "shared", ProviderUID: "provider-uid", Frontend: "a.example.test", ListenerRef: connectv1alpha1.EndpointListenerReference{Namespace: "masque", Name: "public", UID: "listener-uid", ServiceRef: connectv1alpha1.EndpointVPCReference{Namespace: "ingress", Name: "public", UID: "service-uid"}, TCPBackendPort: 8443, UDPBackendPort: 8443}, Addresses: connectv1alpha1.EndpointAddresses{IPv4: "192.0.2.10", IPv6: "2001:db8::10"}}
 	return world
@@ -836,6 +849,60 @@ func TestDemandGatewayRotationAndCleanup(t *testing.T) {
 
 // servedWorld is a gateway whose first certificate the member reports
 // Serving, with DNS published.
+// TestDemandGatewayRequiresExternalReachability shows that member Serving
+// reports alone never publish DNS or report Serving: the public path must
+// also answer over both transports with the delivered certificate.
+func TestDemandGatewayRequiresExternalReachability(t *testing.T) {
+	world := newDemandWorld(t)
+	world.serve()
+	world.sweep(2)
+	world.unreachable = errors.New("UDP 443 filtered")
+	world.observe("Serving", "", nil)
+	world.sweep(1)
+	if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
+		t.Fatalf("addresses published for an unreachable gateway: %v", records)
+	}
+	world.requireReady(false, "unreachable")
+	if condition := meta.FindStatusCondition(world.endpoint().Status.Conditions, "Ready"); condition == nil || condition.Reason != "Unreachable" {
+		t.Fatalf("Ready condition = %+v, want reason Unreachable", condition)
+	}
+	// A failed check is retried after a pause, not on every sweep.
+	checks := world.reachability
+	world.report("Serving", "", nil)
+	world.sweep(1)
+	if world.reachability != checks {
+		t.Fatalf("failed check repeated within the retry interval: %d checks, want %d", world.reachability, checks)
+	}
+
+	world.unreachable = nil
+	world.clock = world.clock.Add(10 * time.Second)
+	world.observe("Serving", "", nil)
+	if records := world.records(); records["route-a"] != "A 192.0.2.10" || records["route-aaaa"] != "AAAA 2001:db8::10" {
+		t.Fatalf("address records after a passed check: %v", records)
+	}
+	world.requireReady(true, "reachable")
+
+	// A path that breaks later clears Ready once the passed check expires,
+	// but never withdraws the records on its own.
+	world.unreachable = errors.New("certificate not publicly trusted")
+	for range 31 {
+		world.clock = world.clock.Add(time.Second)
+		world.report("Serving", "", nil)
+		world.sweep(1)
+	}
+	world.requireReady(false, "path broke")
+	if records := world.records(); records["route-a"] == "" {
+		t.Fatal("records withdrawn on a failed reachability check")
+	}
+
+	// Without a configured check, demand mode never reports Serving.
+	world.unreachable = nil
+	world.service.CheckReachability = nil
+	world.clock = world.clock.Add(time.Minute)
+	world.observe("Serving", "", nil)
+	world.requireReady(false, "no reachability check")
+}
+
 func servedWorld(t *testing.T) (*demandWorld, string) {
 	t.Helper()
 	world := newDemandWorld(t)
