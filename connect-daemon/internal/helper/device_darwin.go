@@ -21,8 +21,8 @@ import (
 // privileges.
 //
 // The device also drops any packet bound for the host that is not IPv6
-// with TCP, UDP or ICMPv6 directly after the header. See
-// directTransportOnly.
+// with TCP, UDP or ICMPv6 directly after the header, or a fragment of TCP
+// or UDP. See directTransportOnly.
 func wrapDevice(fd, mtu int) (connect.Device, error) {
 	// As tun.FromFD does: a non-blocking descriptor is polled by Go's
 	// runtime, so the device supports read deadlines.
@@ -38,9 +38,9 @@ func wrapDevice(fd, mtu int) (connect.Device, error) {
 }
 
 // directTransportOnly drops, before they reach the host, packets with an
-// IPv6 extension header, of any version or protocol other than IPv6 with
-// TCP, UDP or ICMPv6, and ICMPv6 messages of a type the filter does not
-// admit.
+// IPv6 extension header other than a fragment header naming TCP or UDP, of
+// any version or protocol other than IPv6 with TCP, UDP or ICMPv6, and
+// ICMPv6 messages of a type the filter does not admit.
 //
 // On Linux the helper's nftables filter drops these in the kernel. pf,
 // which filters the utun interface on macOS, walks past hop-by-hop,
@@ -55,7 +55,8 @@ type directTransportOnly struct {
 }
 
 // directTransport reports whether pkt is an IPv6 packet whose next header
-// is TCP (6), UDP (17), or ICMPv6 (58) of an admitted type.
+// is TCP (6), UDP (17), ICMPv6 (58) of an admitted type, or a fragment
+// header (44) whose next header is TCP or UDP.
 func directTransport(pkt []byte) bool {
 	if len(pkt) < 40 || pkt[0]>>4 != 6 {
 		return false
@@ -63,6 +64,8 @@ func directTransport(pkt []byte) bool {
 	switch pkt[6] {
 	case unix.IPPROTO_TCP, unix.IPPROTO_UDP:
 		return true
+	case unix.IPPROTO_FRAGMENT:
+		return len(pkt) >= 48 && (pkt[40] == unix.IPPROTO_TCP || pkt[40] == unix.IPPROTO_UDP)
 	case unix.IPPROTO_ICMPV6:
 		return len(pkt) > 40 && slices.Contains(admittedICMPv6Types, int(pkt[40]))
 	}

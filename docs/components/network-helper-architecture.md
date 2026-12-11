@@ -81,9 +81,9 @@ authority but cannot escape it.
 The daemon holds each interface's descriptor, so the helper puts a packet
 filter on every interface it creates: an nftables table on Linux and a pf
 anchor on macOS. Until a network is applied the filter drops everything that
-arrives on the interface. Once applied, it admits only IPv6 from the applied
-routes to the assigned address, as TCP, UDP or the ICMPv6 messages the path
-needs. Nothing is forwarded from the interface to another one. See
+arrives on the interface. Once applied, it admits only IPv6 to the assigned
+address: TCP, UDP, their fragments and ICMPv6 echo from the applied routes,
+and ICMPv6 errors from any source. Nothing is forwarded from the interface to another one. See
 [The packet filter on each interface](../../connect-daemon/README.md#the-packet-filter-on-each-interface).
 
 ## Interface Lifecycle

@@ -48,10 +48,11 @@ func TestPfAdmitRules(t *testing.T) {
 	types := complement([]int{1, 2, 3, 4, 128, 129, 255}, false)
 	want := []string{
 		"block drop in quick on utun1234 inet all",
-		"block drop in quick on utun1234 inet6 all fragment",
+		"block drop in quick on utun1234 inet6 proto icmp6 all fragment",
 		"block drop in quick on utun1234 inet6 from any to ! fd20:db8:4c::6:0:1",
 		"block drop in quick on utun1234 inet6 from fd20:db8:4c::6:0:0/96 to any",
-		"block drop in quick on utun1234 inet6 from ! <routes> to any",
+		"block drop in quick on utun1234 inet6 proto { 6 17 } from ! <routes> to any",
+		"block drop in quick on utun1234 inet6 proto icmp6 from ! <routes> to any icmp6-type { 128 129 }",
 		"block drop in quick on utun1234 inet6 proto { " + strings.Join(protocols, " ") + " }",
 		"block drop in quick on utun1234 proto 1 all",
 		"block drop in quick on utun1234 inet6 proto icmp6 icmp6-type { " + strings.Join(types, " ") + " }",
@@ -107,6 +108,9 @@ func pfBlocks(t *testing.T, rules string, p pfPacket) bool {
 		}
 		return out
 	}
+	routed := func(a netip.Addr) bool {
+		return slices.ContainsFunc(table, func(r netip.Prefix) bool { return r.Contains(a) })
+	}
 	blocked := false
 	for _, line := range strings.Split(strings.TrimSuffix(rules, "\n"), "\n") {
 		if m := tableRE.FindStringSubmatch(line); m != nil {
@@ -129,12 +133,20 @@ func pfBlocks(t *testing.T, rules string, p pfPacket) bool {
 			match = true
 		case body == "inet all":
 			match = !p.ipv6
-		case body == "inet6 all fragment":
-			match = p.ipv6 && p.fragment
+		case body == "inet6 proto icmp6 all fragment":
+			match = p.ipv6 && p.fragment && p.proto == 58
 		case strings.HasPrefix(body, "inet6 from any to ! "):
 			match = p.ipv6 && p.dst != netip.MustParseAddr(strings.TrimPrefix(body, "inet6 from any to ! "))
-		case body == "inet6 from ! <routes> to any":
-			match = p.ipv6 && !slices.ContainsFunc(table, func(r netip.Prefix) bool { return r.Contains(p.src) })
+		case strings.HasPrefix(body, "inet6 proto { ") && strings.HasSuffix(body, " } from ! <routes> to any"):
+			list := strings.TrimSuffix(strings.TrimPrefix(body, "inet6 proto { "), " } from ! <routes> to any")
+			match = p.ipv6 && !routed(p.src) && slices.Contains(set(list), p.proto)
+		case strings.HasPrefix(body, "inet6 proto icmp6 from ! <routes> to any icmp6-type { "):
+			list := strings.TrimSuffix(strings.TrimPrefix(body, "inet6 proto icmp6 from ! <routes> to any icmp6-type { "), " }")
+			if slices.Contains(set(list), pfICMPv6TypeAny) {
+				t.Fatalf("rule %q: pf reads icmp6-type %d as every ICMPv6 type", line, pfICMPv6TypeAny)
+			}
+			// pf skips rules with an ICMP type for fragments.
+			match = p.ipv6 && !p.fragment && !routed(p.src) && p.proto == 58 && slices.Contains(set(list), p.icmpType)
 		case strings.HasPrefix(body, "inet6 from ") && strings.HasSuffix(body, " to any"):
 			own := netip.MustParsePrefix(strings.TrimSuffix(strings.TrimPrefix(body, "inet6 from "), " to any"))
 			match = p.ipv6 && own.Contains(p.src)
@@ -164,10 +176,14 @@ func pfBlocks(t *testing.T, rules string, p pfPacket) bool {
 }
 
 // admitted is the Linux filter's policy, from filter.go, for a packet
-// without extension headers.
+// without extension headers other than a fragment header. The proto of a
+// fragment is the one its fragment header names.
 func admitted(a admission, p pfPacket) bool {
-	if !p.ipv6 || p.fragment || p.dst != a.address || a.own.Contains(p.src) {
+	if !p.ipv6 || p.dst != a.address || a.own.Contains(p.src) {
 		return false
+	}
+	if p.proto == 58 && !p.fragment && slices.Contains(admittedICMPv6ErrorTypes, p.icmpType) {
+		return true
 	}
 	if !slices.ContainsFunc(a.routes, func(r netip.Prefix) bool { return r.Contains(p.src) }) {
 		return false
@@ -176,18 +192,18 @@ func admitted(a admission, p pfPacket) bool {
 	case 6, 17:
 		return true
 	case 58:
-		return slices.Contains(admittedICMPv6Types, p.icmpType)
+		return !p.fragment && slices.Contains(admittedICMPv6EchoTypes, p.icmpType)
 	}
 	return false
 }
 
 // pfAdmitted is what the anchor should admit: what the Linux filter
-// admits, and also ICMPv6 type 255 where it admits an echo request, since
-// pf cannot match that type. The daemon's device drops it instead (see
-// TestDirectTransportOnly).
+// admits, and also ICMPv6 type 255 where it admits an error message, from
+// any source, since pf cannot match that type. The daemon's device drops
+// it instead (see TestDirectTransportOnly).
 func pfAdmitted(a admission, p pfPacket) bool {
 	if p.proto == 58 && p.icmpType == pfICMPv6TypeAny {
-		p.icmpType = 128
+		p.icmpType = 1
 	}
 	return admitted(a, p)
 }
@@ -510,15 +526,31 @@ func TestPfctlReadsEveryICMPv6Type(t *testing.T) {
 		"groupqry": "130", "grouprep": "131", "groupterm": "132", "routersol": "133",
 		"routeradv": "134", "neighbrsol": "135", "neighbradv": "136", "redir": "137",
 		"routrrenum": "138", "wrureq": "139", "wrurep": "140", "mtraceresp": "200", "mtrace": "201",
+		"echoreq": "128", "echorep": "129",
 	}
-	typeRE := regexp.MustCompile(`^block drop in quick on ` + utun + ` inet6 proto ipv6-icmp all icmp6-type ([0-9a-z]+)$`)
-	var got []string
+	prefix := `^block drop in quick on ` + utun + ` inet6 proto ipv6-icmp `
+	typeRE := regexp.MustCompile(prefix + `all icmp6-type ([0-9a-z]+)$`)
+	unroutedRE := regexp.MustCompile(prefix + `from ! <routes> to any icmp6-type ([0-9a-z]+)$`)
+	fragmentRE := regexp.MustCompile(prefix + `all fragment$`)
+	var got, unrouted []string
+	fragments := 0
 	for _, line := range strings.Split(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if !strings.Contains(line, "ipv6-icmp") {
 			continue
 		}
+		if fragmentRE.MatchString(line) {
+			// pf matches fragments only on this rule; it skips rules with
+			// a type for them.
+			fragments++
+			continue
+		}
+		list := &got
 		m := typeRE.FindStringSubmatch(line)
+		if m == nil {
+			m = unroutedRE.FindStringSubmatch(line)
+			list = &unrouted
+		}
 		if m == nil {
 			t.Errorf("pfctl read an ICMPv6 rule without a type, which drops every ICMPv6 message: %q", line)
 			continue
@@ -526,10 +558,16 @@ func TestPfctlReadsEveryICMPv6Type(t *testing.T) {
 		if name, ok := names[m[1]]; ok {
 			m[1] = name
 		}
-		got = append(got, m[1])
+		*list = append(*list, m[1])
+	}
+	if fragments != 1 {
+		t.Errorf("pfctl read %d rules for ICMPv6 fragments, want 1", fragments)
 	}
 	if want := pfBlockedICMPv6Types(); !slices.Equal(got, want) {
 		t.Errorf("pfctl read the blocked ICMPv6 types as %v, want %v", got, want)
+	}
+	if want := itoa(admittedICMPv6EchoTypes); !slices.Equal(unrouted, want) {
+		t.Errorf("pfctl read the ICMPv6 types blocked from outside the routes as %v, want %v", unrouted, want)
 	}
 }
 

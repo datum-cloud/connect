@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -136,6 +137,53 @@ func udp6(src, dst netip.Addr, port uint16, payload string, hopByHop bool) []byt
 	return append(append(packet, ext...), udp...)
 }
 
+// udp6Fragments is an IPv6 UDP datagram split into two fragments, as a
+// host in the VPC sends one larger than the path.
+func udp6Fragments(src, dst netip.Addr, port uint16, payload string, id uint32) [][]byte {
+	whole := udp6(src, dst, port, payload, false)
+	udp := whole[40:]
+	split := 8 * (len(udp) / 16) // a multiple of 8, as every fragment but the last must be
+	var out [][]byte
+	for _, part := range []struct {
+		data []byte
+		off  int
+		more bool
+	}{{udp[:split], 0, true}, {udp[split:], split, false}} {
+		packet := make([]byte, 48, 48+len(part.data))
+		copy(packet, whole[:40])
+		binary.BigEndian.PutUint16(packet[4:], uint16(8+len(part.data)))
+		packet[6] = 44
+		packet[40] = 17
+		field := uint16(part.off)
+		if part.more {
+			field |= 1
+		}
+		binary.BigEndian.PutUint16(packet[42:], field)
+		binary.BigEndian.PutUint32(packet[44:], id)
+		out = append(out, append(packet, part.data...))
+	}
+	return out
+}
+
+// unreachable6 is an ICMPv6 port unreachable message from src to dst that
+// quotes the start of quoted.
+func unreachable6(src, dst netip.Addr, quoted []byte) []byte {
+	icmp := append([]byte{1, 4, 0, 0, 0, 0, 0, 0}, quoted...)
+	pseudo := make([]byte, 40)
+	copy(pseudo[0:], src.AsSlice())
+	copy(pseudo[16:], dst.AsSlice())
+	binary.BigEndian.PutUint32(pseudo[32:], uint32(len(icmp)))
+	pseudo[39] = 58
+	binary.BigEndian.PutUint16(icmp[2:], fold(sum16(icmp, sum16(pseudo, 0))))
+	packet := make([]byte, 40, 40+len(icmp))
+	packet[0] = 0x60
+	binary.BigEndian.PutUint16(packet[4:], uint16(len(icmp)))
+	packet[6], packet[7] = 58, 64
+	copy(packet[8:], src.AsSlice())
+	copy(packet[24:], dst.AsSlice())
+	return append(packet, icmp...)
+}
+
 // udp4 is a whole IPv4 UDP packet without a UDP checksum.
 func udp4(src, dst netip.Addr, port uint16, payload string) []byte {
 	packet := make([]byte, 28+len(payload))
@@ -230,6 +278,34 @@ func TestKernelPacketFilter(t *testing.T) {
 	)
 	if got := received(t, conn); len(got) != 1 || got[0] != "allowed" {
 		t.Errorf("the host received %q, want only %q", got, "allowed")
+	}
+
+	// A datagram a routed host fragmented reaches the socket. The same
+	// fragments from outside the routes do not.
+	large := strings.Repeat("fragmented ", 40)
+	write(t, s.Device(), udp6Fragments(netip.MustParseAddr("fd99::5"), me, port, "spoofed "+large, 1)...)
+	write(t, s.Device(), udp6Fragments(routed, me, port, large, 2)...)
+	if got := received(t, conn); len(got) != 1 || got[0] != large {
+		t.Errorf("the host received %q, want only the routed fragmented datagram", got)
+	}
+
+	// A router outside the routes reports a destination as unreachable,
+	// and the socket that sent to it learns at once.
+	dialed, err := net.DialUDP("udp", &net.UDPAddr{IP: me.AsSlice()}, &net.UDPAddr{IP: routed.AsSlice(), Port: 9})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dialed.Close()
+	if _, err := dialed.Write([]byte("probe")); err != nil {
+		t.Fatal(err)
+	}
+	local := dialed.LocalAddr().(*net.UDPAddr)
+	sent := udp6(me, routed, 9, "probe", false)
+	binary.BigEndian.PutUint16(sent[40:], uint16(local.Port))
+	write(t, s.Device(), unreachable6(netip.MustParseAddr("fd99::1"), me, sent))
+	dialed.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := dialed.Read(make([]byte, 16)); !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Errorf("read after a port unreachable from outside the routes: %v, want connection refused", err)
 	}
 
 	// After Clear the filter drops everything again.

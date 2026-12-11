@@ -807,10 +807,19 @@ nf_tables in the kernel, no session opens.
 
 From the moment a session opens until a network is applied, the table drops
 everything that arrives on the interface. Once a network is applied it
-admits IPv6 whose source lies in the applied routes, and outside the
-assigned prefix, and whose destination is the assigned address, as TCP, UDP
-or ICMPv6 destination unreachable, packet too big, time exceeded, parameter
-problem, echo request and echo reply. Nothing is forwarded from the
+admits IPv6 whose destination is the assigned address and whose source lies
+outside the assigned prefix:
+
+- TCP, UDP, fragments of TCP or UDP, and ICMPv6 echo request and echo reply,
+  from a source in the applied routes. A host in the network fragments a
+  UDP datagram larger than the path, such as a DNS response over 1232
+  bytes, and the gateway forwards the fragments.
+- ICMPv6 destination unreachable, packet too big, time exceeded and
+  parameter problem, from any source. A router on the way to a destination
+  sends these from its own address, and traceroute and fast failure on an
+  unreachable destination need them.
+
+Fragmented ICMPv6 and every other extension header are dropped. Nothing is forwarded from the
 interface to another one. Every change replaces the table in one nft
 transaction, clearing the network sets it back to dropping everything, and
 the table is deleted only after the interface is gone. Look at it with:

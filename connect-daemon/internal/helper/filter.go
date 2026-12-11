@@ -21,9 +21,10 @@ import (
 //
 // From the moment a session opens until a network is applied, the table
 // drops everything that arrives on the interface. Once a network is
-// applied, it admits only IPv6 from a source inside the applied routes to
-// exactly the assigned address, as TCP, UDP or the ICMPv6 messages that
-// path MTU discovery, ping and error reporting need, and drops the rest.
+// applied, it admits only IPv6 to exactly the assigned address: TCP, UDP,
+// fragments of TCP and UDP, and ICMPv6 echo from a source inside the
+// applied routes, and ICMPv6 error messages from any source but the
+// assigned prefix. It drops the rest.
 // Every change is one nftables transaction that deletes the old table and
 // creates the new one, so the interface is never without a filter and never
 // admits more than the newer policy.
@@ -107,21 +108,31 @@ func admissionFor(nw connect.Network) admission {
 	return admission{address: nw.Address, own: own, routes: slices.Clone(nw.Routes)}
 }
 
-// admittedICMPv6 are the ICMPv6 messages the filter admits from a routed
-// source to the assigned address. Echo request and reply carry ping both
-// ways. Destination unreachable, packet too big, time exceeded and
-// parameter problem report on packets this host sent, and packet too big is
-// what path MTU discovery runs on: dropping it would black-hole any
-// connection whose packets do not fit the path. Everything else is
-// dropped, in particular router solicitations and advertisements, neighbor
-// solicitations and advertisements, redirects and multicast listener
-// messages. The interface is point to point and has no neighbors to
-// discover, and the host must not take a route or an address on the word
-// of a packet the daemon wrote.
-var admittedICMPv6 = []string{
+// admittedICMPv6Errors are the ICMPv6 error messages the filter admits to
+// the assigned address from any source outside the assigned prefix.
+// Destination unreachable, packet too big, time exceeded and parameter
+// problem report on packets this host sent, and packet too big is what
+// path MTU discovery runs on: dropping it would black-hole any connection
+// whose packets do not fit the path. A router on the way to a destination
+// sends them from its own address, which is rarely inside the routes, and
+// the gateway forwards them when they quote a packet of this Connector, so
+// the source check would break traceroute and fast failure on unreachable
+// destinations. The host acts on an error only for a socket of its own
+// that the quoted packet matches.
+var admittedICMPv6Errors = []string{
 	"destination-unreachable", "packet-too-big", "time-exceeded", "parameter-problem",
-	"echo-request", "echo-reply",
 }
+
+// admittedICMPv6Echo are the ICMPv6 messages the filter admits only from a
+// routed source: echo request and reply, which carry ping both ways.
+//
+// Every other ICMPv6 message is dropped, in particular router
+// solicitations and advertisements, neighbor solicitations and
+// advertisements, redirects and multicast listener messages. The
+// interface is point to point and has no neighbors to discover, and the
+// host must not take a route or an address on the word of a packet the
+// daemon wrote.
+var admittedICMPv6Echo = []string{"echo-request", "echo-reply"}
 
 // attachmentRuleset returns the nftables text that replaces the filter of
 // the interface named name. A nil admit drops everything that arrives on
@@ -130,11 +141,20 @@ var admittedICMPv6 = []string{
 // daemon as text.
 //
 // The next header must be TCP (6), UDP (17) or ICMPv6 (58) directly after
-// the IPv6 header, as the Rust helper required. A packet with any extension
-// header, a fragment header included, is dropped: hop-by-hop options and
-// routing headers are a known attack surface, a fragment hides the
-// transport header the filter checks, and the gateway's 1280 byte MTU
-// leaves a sender no reason to fragment toward a Connector.
+// the IPv6 header, as the Rust helper required, or a fragment header (44)
+// whose next header is TCP or UDP. A packet with any other extension
+// header is dropped: hop-by-hop options and routing headers are a known
+// attack surface.
+//
+// Fragments are admitted because a host in the VPC that sends a UDP
+// datagram larger than the path allows, such as a DNS response over 1232
+// bytes, must fragment it at the source, and the gateway forwards the
+// fragments. The prerouting chain runs before the kernel reassembles, so
+// every fragment passes the address checks on its own, and the fragment
+// header must name TCP or UDP, so the reassembled packet is one of them.
+// With connection tracking loaded, the input chain sees the reassembled
+// packet without its fragment header and checks it again. Fragmented
+// ICMPv6 is dropped: a later fragment does not carry the message type.
 func attachmentRuleset(name string, admit *admission) string {
 	table := filterTable(name)
 	var b strings.Builder
@@ -151,9 +171,11 @@ func attachmentRuleset(name string, admit *admission) string {
 			for i, route := range routes {
 				text[i] = route.String()
 			}
+			fmt.Fprintf(&b, "\t\tip6 nexthdr 58 icmpv6 type { %s } accept\n", strings.Join(admittedICMPv6Errors, ", "))
 			fmt.Fprintf(&b, "\t\tip6 saddr != { %s } drop\n", strings.Join(text, ", "))
 			b.WriteString("\t\tip6 nexthdr { 6, 17 } accept\n")
-			fmt.Fprintf(&b, "\t\tip6 nexthdr 58 icmpv6 type { %s } accept\n", strings.Join(admittedICMPv6, ", "))
+			b.WriteString("\t\tip6 nexthdr 44 frag nexthdr { 6, 17 } accept\n")
+			fmt.Fprintf(&b, "\t\tip6 nexthdr 58 icmpv6 type { %s } accept\n", strings.Join(admittedICMPv6Echo, ", "))
 		}
 		b.WriteString("\t\tdrop\n\t}\n")
 	}
