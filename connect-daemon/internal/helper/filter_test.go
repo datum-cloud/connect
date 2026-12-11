@@ -41,9 +41,11 @@ table inet datum_connect_dc0123456789 {
 		meta nfproto != ipv6 drop
 		ip6 daddr != fd20:db8:4c::6:0:1 drop
 		ip6 saddr fd20:db8:4c::6:0:0/96 drop
+		ip6 nexthdr 58 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept
 		ip6 saddr != { fd20:db8:4c::/48, fd53::53/128 } drop
 		ip6 nexthdr { 6, 17 } accept
-		ip6 nexthdr 58 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, echo-reply } accept
+		ip6 nexthdr 44 frag nexthdr { 6, 17 } accept
+		ip6 nexthdr 58 icmpv6 type { echo-request, echo-reply } accept
 		drop
 	}
 	chain prerouting {
@@ -63,6 +65,64 @@ table inet datum_connect_dc0123456789 {
 	if got := attachmentRuleset("dc0123456789", &admit); got != want {
 		t.Errorf("applied ruleset:\n%s\nwant:\n%s", got, want)
 	}
+}
+
+// The gateway forwards fragments, which a host in the VPC sends for a UDP
+// datagram larger than the path, such as a large DNS response. The filter
+// admits fragments of TCP and UDP from a routed source, and checks them
+// before the kernel reassembles them.
+func TestAttachmentRulesetAdmitsFragmentsOfRoutedTransport(t *testing.T) {
+	admit := admissionFor(testNetwork())
+	rules := admitRules(t, attachmentRuleset("dc0123456789", &admit))
+	fragments := slices.Index(rules, "ip6 nexthdr 44 frag nexthdr { 6, 17 } accept")
+	if fragments < 0 {
+		t.Fatalf("no rule admits fragments of TCP and UDP:\n%s", strings.Join(rules, "\n"))
+	}
+	for _, check := range []string{"ip6 daddr != ", "ip6 saddr fd20:db8:4c::6:0:0/96 drop", "ip6 saddr != { "} {
+		i := slices.IndexFunc(rules, func(r string) bool { return strings.HasPrefix(r, check) })
+		if i < 0 || i > fragments {
+			t.Errorf("fragments are admitted before the check %q:\n%s", check, strings.Join(rules, "\n"))
+		}
+	}
+	for _, rule := range rules {
+		if strings.Contains(rule, "nexthdr 44") && rule != rules[fragments] {
+			t.Errorf("another rule admits fragments: %q", rule)
+		}
+	}
+}
+
+// Routers outside the routes send ICMPv6 errors about packets of this
+// Connector, and the gateway forwards them. The filter admits the four
+// error types from any source outside the assigned prefix, and echo only
+// from a routed source.
+func TestAttachmentRulesetAdmitsICMPv6ErrorsFromAnySource(t *testing.T) {
+	admit := admissionFor(testNetwork())
+	rules := admitRules(t, attachmentRuleset("dc0123456789", &admit))
+	errorsRule := slices.Index(rules, "ip6 nexthdr 58 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept")
+	routed := slices.IndexFunc(rules, func(r string) bool { return strings.HasPrefix(r, "ip6 saddr != { ") })
+	own := slices.Index(rules, "ip6 saddr fd20:db8:4c::6:0:0/96 drop")
+	echo := slices.Index(rules, "ip6 nexthdr 58 icmpv6 type { echo-request, echo-reply } accept")
+	if errorsRule < 0 || routed < 0 || own < 0 || echo < 0 {
+		t.Fatalf("missing rules:\n%s", strings.Join(rules, "\n"))
+	}
+	if !(own < errorsRule && errorsRule < routed && routed < echo) {
+		t.Errorf("want the own prefix dropped, then errors admitted, then the routed-source check, then echo:\n%s", strings.Join(rules, "\n"))
+	}
+}
+
+// admitRules returns the rules of the admit chain of ruleset.
+func admitRules(t *testing.T, ruleset string) []string {
+	t.Helper()
+	_, chain, ok := strings.Cut(ruleset, "\tchain admit {\n")
+	if !ok {
+		t.Fatalf("no admit chain:\n%s", ruleset)
+	}
+	chain, _, _ = strings.Cut(chain, "\t}\n")
+	var rules []string
+	for _, line := range strings.Split(strings.TrimSuffix(chain, "\n"), "\n") {
+		rules = append(rules, strings.TrimSpace(line))
+	}
+	return rules
 }
 
 func TestAttachmentRulesetWithoutRoutesAdmitsNothing(t *testing.T) {

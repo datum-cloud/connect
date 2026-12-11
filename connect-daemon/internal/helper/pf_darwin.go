@@ -22,11 +22,12 @@ import (
 //   - From before the descriptor is handed out until a network is applied,
 //     the anchor drops everything that arrives on the interface.
 //   - Once a network is applied, it drops everything that arrives on the
-//     interface except IPv6 from a source inside the applied routes and
-//     outside the assigned prefix, to exactly the assigned address, as TCP,
-//     UDP, or ICMPv6 destination unreachable, packet too big, time
-//     exceeded, parameter problem, echo request or echo reply, and not a
-//     fragment.
+//     interface except IPv6 from a source outside the assigned prefix to
+//     exactly the assigned address, as TCP, UDP, fragments of TCP and UDP,
+//     or ICMPv6 echo request or echo reply, from a source inside the
+//     applied routes, or as ICMPv6 destination unreachable, packet too
+//     big, time exceeded or parameter problem from any source. Fragmented
+//     ICMPv6 is dropped.
 //   - Nothing that arrives on the interface is forwarded: a forwarded
 //     packet's destination is not the assigned address, so it is dropped
 //     on the way in.
@@ -66,6 +67,10 @@ import (
 //
 // What pf cannot do that nftables does:
 //
+//   - pf does not reassemble fragments unless a scrub rule asks it to. It
+//     evaluates each fragment with the protocol its fragment header names
+//     and skips the rules that name an ICMP type, so the anchor drops
+//     fragmented ICMPv6 with a rule of its own.
 //   - pf reads past hop-by-hop, destination options and authentication
 //     headers to the protocol after them, so a rule cannot drop a packet
 //     for having one. pf itself drops packets with a routing header. The
@@ -126,10 +131,23 @@ func pfDropRules(utun string) string {
 	return fmt.Sprintf("block drop in quick on %s all\n", utun)
 }
 
-// admittedICMPv6Types are the ICMPv6 types the filter admits, the same
-// messages as admittedICMPv6 on Linux: destination unreachable, packet too
-// big, time exceeded, parameter problem, echo request and echo reply.
-var admittedICMPv6Types = []int{1, 2, 3, 4, 128, 129}
+// admittedICMPv6ErrorTypes and admittedICMPv6EchoTypes are the messages of
+// admittedICMPv6Errors and admittedICMPv6Echo on Linux, as ICMPv6 types:
+// destination unreachable, packet too big, time exceeded and parameter
+// problem from any source, and echo request and echo reply from a routed
+// source.
+var (
+	admittedICMPv6ErrorTypes = []int{1, 2, 3, 4}
+	admittedICMPv6EchoTypes  = []int{128, 129}
+)
+
+// admittedICMPv6Types are the ICMPv6 types the filter admits from some
+// source.
+var admittedICMPv6Types = slices.Concat(admittedICMPv6ErrorTypes, admittedICMPv6EchoTypes)
+
+// admittedTransports are the protocols the filter admits from a routed
+// source whole or in fragments: TCP and UDP.
+var admittedTransports = []int{6, 17}
 
 // admittedProtocols are the IPv6 next headers the filter admits: TCP, UDP
 // and ICMPv6.
@@ -144,6 +162,15 @@ func complement(keep []int, skipZero bool) []string {
 			continue
 		}
 		out = append(out, strconv.Itoa(v))
+	}
+	return out
+}
+
+// itoa formats each value in decimal.
+func itoa(values []int) []string {
+	out := make([]string, len(values))
+	for i, v := range values {
+		out[i] = strconv.Itoa(v)
 	}
 	return out
 }
@@ -172,10 +199,13 @@ func pfRules(utun string, admit *admission) string {
 		b.WriteByte('\n')
 	}
 	rule("inet all")
-	rule("inet6 all fragment")
+	rule("inet6 proto icmp6 all fragment")
 	rule("inet6 from any to ! %s", admit.address)
 	rule("inet6 from %s to any", admit.own.Masked())
-	rule("inet6 from ! <routes> to any")
+	// ICMPv6 errors are admitted from any source. Every other protocol
+	// but TCP, UDP and ICMPv6 is blocked below whatever its source.
+	rule("inet6 proto { %s } from ! <routes> to any", strings.Join(itoa(admittedTransports), " "))
+	rule("inet6 proto icmp6 from ! <routes> to any icmp6-type { %s }", strings.Join(itoa(admittedICMPv6EchoTypes), " "))
 	// Protocol 0 would mean any protocol to pfctl. pf never reports it for
 	// a packet: it is the hop-by-hop header, which pf reads past.
 	//

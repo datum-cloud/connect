@@ -33,6 +33,14 @@ func ipv6Packet(next byte) []byte {
 	return p
 }
 
+// fragmentPacket is an IPv6 packet with a fragment header whose next
+// header is next.
+func fragmentPacket(next byte) []byte {
+	p := ipv6Packet(44)
+	p[40] = next
+	return p
+}
+
 func icmpv6Packet(typ byte) []byte {
 	p := ipv6Packet(58)
 	p[40] = typ
@@ -65,6 +73,11 @@ func TestDirectTransportOnly(t *testing.T) {
 		"hop-by-hop":      {ipv6Packet(0), false},
 		"routing header":  {ipv6Packet(43), false},
 		"fragment":        {ipv6Packet(44), false},
+		"udp fragment":    {fragmentPacket(17), true},
+		"tcp fragment":    {fragmentPacket(6), true},
+		"icmpv6 fragment": {fragmentPacket(58), false},
+		"hbh fragment":    {fragmentPacket(0), false},
+		"short fragment":  {fragmentPacket(17)[:47], false},
 		"esp":             {ipv6Packet(50), false},
 		"ah":              {ipv6Packet(51), false},
 		"dest options":    {ipv6Packet(60), false},
