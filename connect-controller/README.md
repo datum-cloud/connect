@@ -89,7 +89,7 @@ another control plane for readiness, credentials or cleanup.
 
 With `--demand-private-dns`, configure the NetworkContext resolver outside the
 Network's allocated IPv6 prefix. Every demand key normally grants that whole
-prefix, including keys for Connectors without a binding. If the resolver a
+prefix to its bound Connector. If the resolver a
 binding would be granted falls inside it, the endpoint sweep withdraws all keys
 for that endpoint and bindings report `ResolverRouteConflict` rather than
 granting the overlapping route. A NetworkContext that yields no resolver, for

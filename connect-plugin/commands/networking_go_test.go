@@ -472,10 +472,10 @@ func TestLeaveSaysTheBindingWasKept(t *testing.T) {
 }
 
 // A leave that removed the binding separates the three levels: the local
-// detachment, the binding deletion, and the Connector's baseline gateway
-// authorization, which only deleting the Connector revokes. Structured
-// output carries the daemon's fields unchanged.
-func TestLeaveRemoveBindingSaysTheDeviceIsNotRevoked(t *testing.T) {
+// detachment, the binding deletion, which revokes the device's gateway access
+// for that network, and the Connector deletion, which revokes it everywhere.
+// Structured output carries the daemon's fields unchanged.
+func TestLeaveRemoveBindingSaysWhatWasRevoked(t *testing.T) {
 	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -501,7 +501,7 @@ func TestLeaveRemoveBindingSaysTheDeviceIsNotRevoked(t *testing.T) {
 		return stdout.String(), err
 	}
 
-	const revoke = `To revoke this device on every gateway and network in the project, an administrator deletes its Connector: datumctl delete connectors.connect.datumapis.com NAME --project "demo" (datumctl connect status shows NAME).` + "\n"
+	const revoke = `To revoke this device on every gateway and network in the project at once, an administrator deletes its Connector: datumctl delete connectors.connect.datumapis.com NAME --project "demo" (datumctl connect status shows NAME).` + "\n"
 	stdout, err := run("table", "vpc", "--remove-binding")
 	if err != nil {
 		t.Fatal(err)
@@ -509,7 +509,7 @@ func TestLeaveRemoveBindingSaysTheDeviceIsNotRevoked(t *testing.T) {
 	for _, want := range []string{
 		"Left vpc; local attachment removed.\n",
 		"ConnectNetworkBinding removed: this Connector no longer gets connection details or private DNS for vpc from it.\n",
-		"This may not revoke the device: a gateway in demand mode authorizes every Ready Connector in the project for its network, binding or not.\n",
+		"This device's access through the gateway for vpc is revoked on the controller's next sweep. Its access to other networks is not affected.\n",
 		revoke,
 	} {
 		if !strings.Contains(stdout, want) {

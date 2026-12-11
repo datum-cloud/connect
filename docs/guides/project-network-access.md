@@ -271,22 +271,21 @@ Confirm with `datumctl connect status`. If the interface or route remains after
 a failed operation, run `datumctl connect doctor` and follow the diagnostics in
 the [daemon guide](../../connect-daemon/README.md).
 
-Leaving works at three levels, and only the last one revokes the device:
+Leaving works at three levels:
 
 1. `leave` detaches this device. The daemon closes the tunnel, removes the
    interface, its routes and its private DNS, and stops reconnecting. Nothing
    changes in the project.
-2. `leave --remove-binding` also deletes this device's binding. The Connector
-   no longer gets connection details, or private DNS where the gateway offers
-   it, for the network from it. On a gateway in demand mode it is not
-   revoked: such a gateway authorizes every Ready Connector in the project
-   for its network, with or without a binding.
-3. Deleting the device's Connector revokes it. See
+2. `leave --remove-binding` also deletes this device's binding. A gateway
+   authorizes a Connector only while it has a binding for the gateway's
+   network, so this revokes the device's access to that network on the next
+   sweep. Its access to other networks is not affected.
+3. Deleting the device's Connector revokes it on every network at once. See
    [Revoke a device](#revoke-a-device).
 
 ## Revoke a device
 
-To stop a device from reaching the project's networks, an administrator
+To stop a device from reaching any of the project's networks, an administrator
 deletes its Connector. `datumctl connect status` on the device shows the
 Connector name:
 
@@ -295,13 +294,14 @@ datumctl delete connectors.connect.datumapis.com NAME --project PROJECT
 ```
 
 This revokes the device's key on every gateway, Location and network in the
-project, not only one network. Other Connectors keep their access. Its
+project at once. Other Connectors keep their access. Its
 bindings stay in the project and report `ConnectorNotFound`; delete them with
 `datumctl delete connectnetworkbinding NAME --project PROJECT` if you no longer want them.
 `datumctl connect up` on the device does not recreate a deleted Connector.
 
-On a gateway in demand mode, deleting a binding is not a revocation, as the
-previous section explains.
+To revoke access to one network only, delete the device's binding for it, or
+run `datumctl connect leave NETWORK --remove-binding` on the device. The
+Connector keeps its addresses, so binding again restores them.
 
 ## Current constraints
 

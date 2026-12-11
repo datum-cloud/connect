@@ -379,30 +379,38 @@ func readyCondition(binding *connectv1alpha1.ConnectNetworkBinding) *metav1.Cond
 	return meta.FindStatusCondition(binding.Status.Conditions, "Ready")
 }
 
-// Every Ready Connector with a valid key in the gateway's project gets a key
-// on the gateway, with no binding and no connection policy present.
-func TestDemandKeysAuthorizeEveryProjectConnector(t *testing.T) {
+// A Ready Connector with a valid key gets a key on the gateway only while it
+// has a binding to the gateway's Network. Connection policies are not
+// consulted in demand mode.
+func TestDemandKeysFollowBindings(t *testing.T) {
 	world := newKeyWorld(t)
 	world.addConnector("tablet", strings.Repeat("12", 32), false)
 	world.addConnector("broken", "not-a-key", true)
+	world.addConnector("unbound", strings.Repeat("34", 32), true)
+	world.addConnector("elsewhere", strings.Repeat("56", 32), true)
 	stranger := &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "stranger"}, Spec: connectv1alpha1.ConnectorSpec{ClassRef: "masque", PublicKey: strings.Repeat("99", 32)}}
 	meta.SetStatusCondition(&stranger.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Test"})
 	world.projects = map[string]client.Client{"other": fake.NewClientBuilder().WithScheme(world.hubRaw.Scheme()).WithObjects(stranger).WithStatusSubresource(stranger).Build()}
 
+	// With no binding at all, no Connector gets a key.
+	world.sweep(1)
+	if got := world.publicKeys(); len(got) != 0 {
+		t.Fatalf("hub keys without bindings: %v", got)
+	}
+	for _, name := range []string{"laptop", "phone", "tablet", "broken"} {
+		world.bind(name+"-default", name)
+	}
+	// A binding to another gateway or another Network does not count.
+	for _, ref := range []struct{ gateway, network string }{{"gw", "other"}, {"other", "default"}} {
+		binding := &connectv1alpha1.ConnectNetworkBinding{ObjectMeta: metav1.ObjectMeta{Name: "elsewhere-" + ref.gateway, Namespace: "default"}, Spec: connectv1alpha1.ConnectNetworkBindingSpec{GatewayRef: ref.gateway, NetworkRef: ref.network, ConnectorRef: "elsewhere"}}
+		if err := world.customer.Create(world.ctx, binding); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	world.sweep(1)
 	if got := world.publicKeys(); !slices.Equal(got, []string{laptopKey, phoneKey}) {
 		t.Fatalf("hub keys: %v", got)
-	}
-	var bindings connectv1alpha1.ConnectNetworkBindingList
-	var policies connectv1alpha1.ConnectConnectionPolicyList
-	if err := world.customer.List(world.ctx, &bindings); err != nil {
-		t.Fatal(err)
-	}
-	if err := world.customer.List(world.ctx, &policies); err != nil {
-		t.Fatal(err)
-	}
-	if len(bindings.Items) != 0 || len(policies.Items) != 0 {
-		t.Fatalf("keys depend on %d bindings and %d policies", len(bindings.Items), len(policies.Items))
 	}
 	laptop := world.keyNamed(laptopKey)
 	wantSpec := map[string]any{"endpointRef": map[string]any{"name": world.name}, "publicKey": laptopKey, "vpcRef": map[string]any{"namespace": world.vpc.Namespace, "name": world.vpc.Name}, "routes": []any{networkPrefixValue}, "enabled": true}
@@ -442,13 +450,32 @@ func TestDemandKeysAuthorizeEveryProjectConnector(t *testing.T) {
 		t.Fatalf("steady sweeps rewrote keys: %d updates", world.keyUpdates)
 	}
 
-	// A new Connector appears on the existing gateway.
+	// A new Connector gets a key once it binds to the existing gateway.
 	desktopKey := strings.Repeat("cd", 32)
 	world.addConnector("desktop", desktopKey, true)
 	world.sweep(1)
-	if got := world.publicKeys(); !slices.Equal(got, []string{laptopKey, desktopKey, phoneKey}) {
-		t.Fatalf("hub keys after a new Connector: %v", got)
+	if got := world.publicKeys(); !slices.Equal(got, []string{laptopKey, phoneKey}) {
+		t.Fatalf("hub keys after an unbound Connector: %v", got)
 	}
+	world.bind("desktop-default", "desktop")
+	world.sweep(1)
+	if got := world.publicKeys(); !slices.Equal(got, []string{laptopKey, desktopKey, phoneKey}) {
+		t.Fatalf("hub keys after a new binding: %v", got)
+	}
+
+	// Removing a binding revokes its Connector's key, and only that key.
+	desktop := world.keyNamed(desktopKey)
+	if err := world.customer.Delete(world.ctx, &connectv1alpha1.ConnectNetworkBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "desktop-default"}}); err != nil {
+		t.Fatal(err)
+	}
+	world.deletions = nil
+	world.sweep(3)
+	world.requireRevoked(desktop, "binding removed")
+	if key := world.keyNamed(laptopKey); key == nil || key.GetUID() != laptop.GetUID() {
+		t.Fatal("another Connector's key was touched")
+	}
+	world.bind("desktop-default", "desktop")
+	world.sweep(1)
 
 	// A Connector that stops being Ready, or is deleted, loses only its key.
 	phone := world.keyNamed(phoneKey)
@@ -456,7 +483,7 @@ func TestDemandKeysAuthorizeEveryProjectConnector(t *testing.T) {
 	world.deletions = nil
 	world.sweep(3)
 	world.requireRevoked(phone, "connector not Ready")
-	desktop := world.keyNamed(desktopKey)
+	desktop = world.keyNamed(desktopKey)
 	if err := world.customer.Delete(world.ctx, &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "desktop"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -520,7 +547,9 @@ func TestDemandResolverProjection(t *testing.T) {
 		}
 	}
 	world.sweep(1)
-	assertRoutes(laptopKey, networkPrefixValue)
+	if got := world.publicKeys(); len(got) != 0 {
+		t.Fatalf("keys without a binding: %v", got)
+	}
 	world.bind("laptop-default", "laptop")
 	for _, ref := range []struct{ gateway, network string }{{"gw", "other"}, {"other", "default"}} {
 		invalid := &connectv1alpha1.ConnectNetworkBinding{ObjectMeta: metav1.ObjectMeta{Name: "phone-" + ref.gateway, Namespace: "default"}, Spec: connectv1alpha1.ConnectNetworkBindingSpec{GatewayRef: ref.gateway, NetworkRef: ref.network, ConnectorRef: "phone"}}
@@ -529,7 +558,9 @@ func TestDemandResolverProjection(t *testing.T) {
 		}
 	}
 	world.sweep(1)
-	assertRoutes(phoneKey, networkPrefixValue)
+	if world.keyNamed(phoneKey) != nil {
+		t.Fatal("a binding to another gateway or Network granted a key")
+	}
 	key := world.keyNamed(laptopKey)
 	routes, _, _ := unstructured.NestedStringSlice(key.Object, "spec", "routes")
 	if !slices.Equal(routes, []string{networkPrefixValue, "fd53::53/128"}) {
@@ -557,7 +588,6 @@ func TestDemandResolverProjection(t *testing.T) {
 		}
 		world.sweep(1)
 		assertRoutes(laptopKey, networkPrefixValue, "fd53::53/128")
-		assertRoutes(phoneKey, networkPrefixValue)
 		if next := world.reconcile(binding.Name); !equalJSON(next.Status.NetworkPlan, plan) || next.Status.EffectivePolicyRevision != binding.Status.EffectivePolicyRevision {
 			t.Fatalf("%s changed plan: %+v", status, next.Status)
 		}
@@ -603,7 +633,9 @@ func TestDemandResolverProjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	world.sweep(1)
-	assertRoutes(laptopKey, networkPrefixValue)
+	if world.keyNamed(laptopKey) != nil {
+		t.Fatal("a deleting binding kept its key")
+	}
 	if next := world.reconcile(binding.Name); next.Status.NetworkPlan != nil {
 		t.Fatalf("deleting binding retained plan: %+v", next.Status)
 	}
@@ -714,66 +746,6 @@ func TestDemandResolverHoldDown(t *testing.T) {
 	}
 }
 
-// The revocation boundary in demand mode: deleting a Connector's binding
-// takes away only its private DNS route, and the Connector keeps its baseline
-// key on the gateway. Deleting the Connector revokes that key and leaves
-// every other Connector's untouched.
-func TestDemandBindingDeletionKeepsBaselineKey(t *testing.T) {
-	world := newKeyWorld(t)
-	world.service.PrivateDNS = true
-	obj := unstructuredObject(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "NetworkContext"}, "default", world.vpc.Name)
-	obj.SetGeneration(1)
-	obj.SetLabels(map[string]string{"networking.datumapis.com/network-uid": "network-uid"})
-	dns := map[string]any{"nameservers": []any{"fd53::53"}, "contextRef": map[string]any{"name": "dns"}, "accessBindingRef": map[string]any{"name": "access"}, "searches": []any{"example.internal"}}
-	obj.Object["spec"] = map[string]any{"network": map[string]any{"name": "default"}, "location": map[string]any{"name": "dfw"}, "dns": dns}
-	obj.Object["status"] = map[string]any{"conditions": []any{map[string]any{"type": "DNSReady", "status": "True", "observedGeneration": int64(1)}}}
-	if err := world.customer.Create(world.ctx, obj); err != nil {
-		t.Fatal(err)
-	}
-	routes := func(publicKey string) []string {
-		t.Helper()
-		key := world.keyNamed(publicKey)
-		if key == nil {
-			t.Fatalf("no key for %s", publicKey)
-		}
-		got, _, _ := unstructured.NestedStringSlice(key.Object, "spec", "routes")
-		return got
-	}
-
-	world.bind("laptop-default", "laptop")
-	world.sweep(1)
-	if got := routes(laptopKey); !slices.Equal(got, []string{networkPrefixValue, "fd53::53/128"}) {
-		t.Fatalf("bound key routes: %v", got)
-	}
-	laptop := world.keyNamed(laptopKey)
-	phone := world.keyNamed(phoneKey)
-
-	if err := world.customer.Delete(world.ctx, &connectv1alpha1.ConnectNetworkBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "laptop-default"}}); err != nil {
-		t.Fatal(err)
-	}
-	world.deletions = nil
-	world.sweep(3)
-	if key := world.keyNamed(laptopKey); key == nil || key.GetUID() != laptop.GetUID() {
-		t.Fatalf("deleting the binding revoked the Connector's key: %v", key)
-	}
-	if got := routes(laptopKey); !slices.Equal(got, []string{networkPrefixValue}) {
-		t.Fatalf("key routes after the binding was deleted: %v, want the baseline route only", got)
-	}
-	if len(world.deletions) != 0 {
-		t.Fatalf("deleting the binding deleted hub objects: %v", world.deletions)
-	}
-
-	if err := world.customer.Delete(world.ctx, &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "laptop"}}); err != nil {
-		t.Fatal(err)
-	}
-	world.deletions = nil
-	world.sweep(3)
-	world.requireRevoked(laptop, "connector deleted")
-	if key := world.keyNamed(phoneKey); key == nil || key.GetUID() != phone.GetUID() {
-		t.Fatal("deleting one Connector touched another Connector's key")
-	}
-}
-
 func TestDemandResolverRouteConflict(t *testing.T) {
 	const host = "fd20:1::53"
 	for _, test := range []struct {
@@ -797,6 +769,7 @@ func TestDemandResolverRouteConflict(t *testing.T) {
 				t.Fatal(err)
 			}
 			world.bind("laptop-default", "laptop")
+			world.bind("phone-default", "phone")
 			world.sweep(1)
 			coversHost := func(key string) bool {
 				t.Helper()
@@ -836,7 +809,10 @@ func TestDemandResolverRouteConflict(t *testing.T) {
 				t.Fatal(err)
 			}
 			world.sweep(1)
-			if coversHost(laptopKey) || coversHost(phoneKey) {
+			if world.keyNamed(laptopKey) != nil {
+				t.Fatal("binding deletion kept its Connector's key")
+			}
+			if coversHost(phoneKey) {
 				t.Fatal("binding deletion restored resolver coverage")
 			}
 			if err := unstructured.SetNestedStringSlice(obj.Object, []string{"fd53::53"}, "spec", "dns", "nameservers"); err != nil {
@@ -845,6 +821,7 @@ func TestDemandResolverRouteConflict(t *testing.T) {
 			if err := world.customer.Update(world.ctx, obj); err != nil {
 				t.Fatal(err)
 			}
+			world.bind("laptop-default", "laptop")
 			world.sweep(1)
 			if !coversHost(laptopKey) || !coversHost(phoneKey) {
 				t.Fatal("baseline coverage did not recover after resolver moved")
@@ -873,6 +850,7 @@ func TestDemandResolverConflictNeedsAGrantedResolver(t *testing.T) {
 			world := newKeyWorld(t)
 			world.service.PrivateDNS = true
 			world.bind("laptop-default", "laptop")
+			world.bind("phone-default", "phone")
 			obj := unstructuredObject(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "NetworkContext"}, "default", world.vpc.Name)
 			obj.SetGeneration(1)
 			obj.SetLabels(map[string]string{"networking.datumapis.com/network-uid": "network-uid"})
@@ -921,8 +899,8 @@ func TestDemandBindingPublishesWithoutPolicy(t *testing.T) {
 	if err := reconcileConnector(world.ctx, world.customer, testClient(t, class).Build(), laptop); err != nil {
 		t.Fatal(err)
 	}
-	world.sweep(1)
 	world.bind("laptop-default", "laptop")
+	world.sweep(1)
 	key := world.keyNamed(laptopKey)
 	binding := world.reconcile("laptop-default")
 	if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != endpoints.ReasonAuthorizationPending || binding.Status.Transport != nil || binding.Status.NetworkPlan != nil {
@@ -975,8 +953,8 @@ func TestDemandBindingPublishesWithoutPolicy(t *testing.T) {
 // and created again after a capped backoff, rather than staying stuck.
 func TestDemandKeyPlacementSelfHeals(t *testing.T) {
 	world := newKeyWorld(t)
-	world.sweep(1)
 	world.bind("laptop-default", "laptop")
+	world.sweep(1)
 	for attempt, backoff := range []int{5, 10} {
 		key := world.keyNamed(laptopKey)
 		world.placeKey(key, "cell-b", galacticStatus(true, "Authorized", 4))
@@ -1007,13 +985,15 @@ func TestDemandKeyPlacementSelfHeals(t *testing.T) {
 	}
 }
 
-// Two gateways of a project on the same Network and cell each get every
-// Connector's key: Galactic keeps one grant per key and endpoint, so a second
-// gateway neither revokes the first one's keys nor is refused.
+// Two gateways of a project on the same Network and cell each get the key of
+// every Connector bound to them: Galactic keeps one grant per key and
+// endpoint, so a second gateway neither revokes the first one's keys nor is
+// refused.
 func TestDemandKeysOnEveryGateway(t *testing.T) {
 	world := newKeyWorld(t)
-	world.sweep(1)
 	world.bind("laptop-default", "laptop")
+	world.bind("phone-default", "phone")
+	world.sweep(1)
 	laptop := world.keyNamed(laptopKey)
 	first := &connectv1alpha1.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gw0", UID: "gw0-uid"}, Spec: connectv1alpha1.ConnectGatewaySpec{ContractVersion: "managed-network-v1", NetworkRef: "default", Placement: world.gateway.Spec.Placement}}
 	if err := world.customer.Create(world.ctx, first); err != nil {
@@ -1024,6 +1004,12 @@ func TestDemandKeysOnEveryGateway(t *testing.T) {
 	earlier.Spec.GatewayUID, earlier.Spec.GatewayName, earlier.Spec.Hostname = "gw0-uid", "gw0", "gw0.connect.example.test"
 	if err := world.store.Create(world.ctx, earlier); err != nil {
 		t.Fatal(err)
+	}
+	for _, connector := range []string{"laptop", "phone"} {
+		binding := &connectv1alpha1.ConnectNetworkBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: connector + "-gw0"}, Spec: connectv1alpha1.ConnectNetworkBindingSpec{GatewayRef: "gw0", ConnectorRef: connector, NetworkRef: "default"}}
+		if err := world.customer.Create(world.ctx, binding); err != nil {
+			t.Fatal(err)
+		}
 	}
 	world.deletions = nil
 	world.sweep(3)
@@ -1098,8 +1084,8 @@ func equalJSON(left, right any) bool {
 // not Ready.
 func TestDemandKeyRejectsStaleCellReports(t *testing.T) {
 	world := newKeyWorld(t)
-	world.sweep(1)
 	world.bind("laptop-default", "laptop")
+	world.sweep(1)
 	key := world.keyNamed(laptopKey)
 	spec := func(member *unstructured.Unstructured) map[string]any { return member.Object["spec"].(map[string]any) }
 	withPrefix := func(prefix string) func(*unstructured.Unstructured) {
@@ -1154,11 +1140,12 @@ func TestDemandKeyRejectsStaleCellReports(t *testing.T) {
 func TestDemandAddressesComeFromIPAM(t *testing.T) {
 	world := newKeyWorld(t)
 	world.ipamStalled = true
+	world.bind("laptop-default", "laptop")
+	world.bind("phone-default", "phone")
 	world.sweep(2)
 	if got := world.hubKeys(); len(got) != 0 {
 		t.Fatalf("keys delivered before their addresses were bound: %d", len(got))
 	}
-	world.bind("laptop-default", "laptop")
 	if condition := readyCondition(world.reconcile("laptop-default")); condition == nil || condition.Reason != "AddressPending" {
 		t.Fatalf("binding before its addresses were bound: %+v", condition)
 	}
@@ -1249,6 +1236,8 @@ func TestDemandAddressesComeFromIPAM(t *testing.T) {
 // something unusable, or that belongs to something else, is reported.
 func TestDemandAddressesReleasedAndRefused(t *testing.T) {
 	world := newKeyWorld(t)
+	world.bind("laptop-default", "laptop")
+	world.bind("phone-default", "phone")
 	world.sweep(2)
 	stray := func(name, key, network, location string) *unstructured.Unstructured {
 		claim := unstructuredObject(ipClaimGVK, "default", name)
@@ -1292,7 +1281,6 @@ func TestDemandAddressesReleasedAndRefused(t *testing.T) {
 		}
 	}
 
-	world.bind("laptop-default", "laptop")
 	rebind := func(role string, status map[string]any, labels map[string]string) {
 		t.Helper()
 		claim := unstructuredObject(ipClaimGVK, "default", demandAddressClaimName(world.gateway, laptopKey, "default", "dfw", role))

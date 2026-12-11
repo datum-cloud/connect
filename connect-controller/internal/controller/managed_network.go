@@ -380,7 +380,26 @@ func schemeForManagedNetwork() *runtime.Scheme {
 	return scheme
 }
 
-func reconcileConnectionPolicy(ctx context.Context, c client.Client, policy *connectv1alpha1.ConnectConnectionPolicy) error {
+// Reasons for a connection policy's Enforced condition.
+const (
+	policyEnforcedReason    = "Enforced"
+	policyNotEnforcedReason = "NotEnforcedInDemandMode"
+)
+
+// setPolicyEnforced reports whether the controller enforces the policy. In
+// gateway-demand mode a Connector's key follows its binding alone, so the
+// policy grants and denies nothing there.
+func setPolicyEnforced(policy *connectv1alpha1.ConnectConnectionPolicy, demand bool) {
+	condition := metav1.Condition{Type: "Enforced", Status: metav1.ConditionTrue, Reason: policyEnforcedReason, Message: "managed bindings require a matching connection policy", ObservedGeneration: policy.Generation}
+	if demand {
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, policyNotEnforcedReason, "gateway-demand keys do not consult connection policies: every Connector with a binding to a gateway can reach the gateway's Network"
+	}
+	meta.SetStatusCondition(&policy.Status.Conditions, condition)
+}
+
+// reconcileConnectionPolicy resolves the policy's gateways. demand is true
+// when the controller runs in gateway-demand mode, which ignores policies.
+func reconcileConnectionPolicy(ctx context.Context, c client.Client, policy *connectv1alpha1.ConnectConnectionPolicy, demand bool) error {
 	previousRevision := policy.Status.Revision
 	policy.Status.ObservedGeneration = policy.Generation
 	var gateways connectv1alpha1.ConnectGatewayList
@@ -392,8 +411,12 @@ func reconcileConnectionPolicy(ctx context.Context, c client.Client, policy *con
 		policy.Status.ResolvedGatewayCount = 0
 		policy.Status.Revision = ""
 		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{Type: "Accepted", Status: metav1.ConditionFalse, Reason: "InvalidPolicy", Message: err.Error(), ObservedGeneration: policy.Generation})
+		// An invalid policy grants nothing anywhere, so it reports no
+		// enforcement.
+		meta.RemoveStatusCondition(&policy.Status.Conditions, "Enforced")
 		return c.Status().Update(ctx, policy)
 	}
+	setPolicyEnforced(policy, demand)
 	sum := sha256.Sum256([]byte(fmt.Sprintf("generation=%d\n%s", policy.Generation, strings.Join(resolved, "\n"))))
 	policy.Status.ResolvedGatewayCount = int32(len(resolved))
 	policy.Status.Revision = hex.EncodeToString(sum[:])

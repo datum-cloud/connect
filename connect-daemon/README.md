@@ -497,12 +497,14 @@ binding in the control plane, unlike the Rust daemon, which deletes it on
 every leave, so a later `join` finds and reuses it and creates nothing.
 Deleting it could disconnect other Connectors, so removal is explicit.
 While the binding stays, the control plane still grants the Connector its
-address and gateway access for the network. On a gateway in demand mode,
-deleting the binding does not revoke the device: such a gateway authorizes
-every Ready Connector in the project for its network, binding or not, so a
-removal takes away only the published connection details and any private
-DNS route. After a removal, `datumctl connect leave` says so and names the
-Connector deletion that revokes the device. A leave that kept a binding
+address and gateway access for the network. A gateway in demand mode
+authorizes a Connector only while it has a binding to the gateway's
+network, so deleting the binding revokes the device's key on that gateway
+on the controller's next sweep, along with its private DNS route and
+published connection details. Other networks are not affected, and the
+Connector keeps its addresses, so binding again restores them. After a
+removal, `datumctl connect leave` says so and names the Connector deletion
+that revokes the device everywhere. A leave that kept a binding
 the control plane had not withdrawn answers
 `control_plane_binding_kept: true`, and `datumctl connect leave` then says
 the binding was kept, what it still grants, and the command that removes
@@ -611,8 +613,8 @@ gateway name. The join's log line carries the preference as
 
 When the project has no managed gateway for the network and the device has no
 binding, `join` does not create one on its own. A gateway counts against the
-project's gateway quota, and in the supported mode every Ready Connector in
-the project may use every gateway in it, so the user decides. The join
+project's gateway quota, and in the supported mode every Connector in the
+project may bind to every gateway in it, so the user decides. The join
 answers 409 `gateway_setup_required` and makes no write. The body names the
 network and the gateway that would be created, as `details`:
 

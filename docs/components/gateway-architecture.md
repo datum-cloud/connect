@@ -128,10 +128,10 @@ that configuration applied before reporting the binding Ready.
 
 Connector readiness does not prove the gateway has an active session. A device
 disconnect does not itself withdraw the binding or restart gateway capacity.
-On the managed path, deleting a binding removes its grant during
-reconciliation. In demand mode every Ready Connector in the project holds a
-baseline key without a binding, so deleting the binding removes only any
-private DNS route it added; deleting the Connector revokes the key. A client whose
+Deleting a binding removes its grant during reconciliation. In demand mode a
+Connector holds a key on the gateway only while it has a binding, so deleting
+the binding revokes that key; deleting the Connector revokes its keys on every
+gateway. A client whose
 local helper approval no longer matches new binding status must receive explicit
 administrator approval before reconnecting.
 

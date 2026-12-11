@@ -273,12 +273,12 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 		fmt.Fprintf(&out, "Left %s; local attachment removed.\n", value.Network)
 		switch {
 		case value.BindingRemoved:
-			// Deleting the binding does not revoke the device on a demand
-			// gateway, which authorizes every Ready Connector in the project
-			// without one. The daemon cannot tell which mode the gateway runs.
+			// A gateway authorizes a Connector only while it has a binding
+			// for the network, so removing it revokes the device's access
+			// through that gateway. Other networks keep theirs.
 			fmt.Fprintf(&out, "ConnectNetworkBinding removed: this Connector no longer gets connection details or private DNS for %s from it.\n", value.Network)
-			out.WriteString("This may not revoke the device: a gateway in demand mode authorizes every Ready Connector in the project for its network, binding or not.\n")
-			fmt.Fprintf(&out, "To revoke this device on every gateway and network in the project, an administrator deletes its Connector: datumctl delete connectors.connect.datumapis.com NAME%s (datumctl connect status shows NAME).\n", displayProjectFlag(cmd))
+			fmt.Fprintf(&out, "This device's access through the gateway for %s is revoked on the controller's next sweep. Its access to other networks is not affected.\n", value.Network)
+			fmt.Fprintf(&out, "To revoke this device on every gateway and network in the project at once, an administrator deletes its Connector: datumctl delete connectors.connect.datumapis.com NAME%s (datumctl connect status shows NAME).\n", displayProjectFlag(cmd))
 		case value.BindingNotRemoved != "":
 			out.WriteString("ConnectNetworkBinding NOT removed.\n")
 		case value.BindingKept:

@@ -37,6 +37,14 @@ func (failing claimFailure) Create(ctx context.Context, obj client.Object, opts 
 	return failing.Client.Create(ctx, obj, opts...)
 }
 
+// bindAll binds the world's laptop and phone to the gateway: in demand mode
+// only a bound Connector gets a key.
+func (world *keyWorld) bindAll() {
+	world.t.Helper()
+	world.bind("laptop-default", "laptop")
+	world.bind("phone-default", "phone")
+}
+
 func (world *keyWorld) claimNames(publicKey string) []string {
 	return []string{
 		demandAddressClaimName(world.gateway, publicKey, "default", "dfw", demandAddressClient),
@@ -49,6 +57,7 @@ func (world *keyWorld) claimNames(publicKey string) []string {
 // delivered key whose claim cannot be read keeps its spec.
 func TestDemandKeyClaimFailureRevokesOthers(t *testing.T) {
 	world := newKeyWorld(t)
+	world.bindAll()
 	world.sweep(1)
 	laptop, phone := world.keyNamed(laptopKey), world.keyNamed(phoneKey)
 	if laptop == nil || phone == nil {
@@ -67,6 +76,7 @@ func TestDemandKeyClaimFailureRevokesOthers(t *testing.T) {
 	}
 	world.projects = map[string]client.Client{"customer": failing}
 	world.addConnector("tablet", tabletKey, true)
+	world.bind("tablet-default", "tablet")
 
 	desired, err := DemandAuthorizedKeys(world.ctx, failing, world.service, world.endpoint())
 	if err != nil {
@@ -110,6 +120,7 @@ func TestDemandKeyClaimFailureRevokesOthers(t *testing.T) {
 // delivered with, and a claim being released revokes it.
 func TestDemandKeyHeldWhileClaimUnbound(t *testing.T) {
 	world := newKeyWorld(t)
+	world.bindAll()
 	world.sweep(1)
 	laptop := world.keyNamed(laptopKey)
 	if laptop == nil {
@@ -160,6 +171,7 @@ func TestDemandKeyHeldWhileClaimUnbound(t *testing.T) {
 // new spec converges instead of failing every sweep.
 func TestDemandKeyInterruptedCreateConverges(t *testing.T) {
 	world := newKeyWorld(t)
+	world.bindAll()
 	world.sweep(1)
 	laptop := world.keyNamed(laptopKey)
 	if laptop == nil {

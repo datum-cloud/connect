@@ -120,9 +120,9 @@ func resolveDemandGrant(ctx context.Context, c client.Client, service *endpoints
 	if reason != "" {
 		return nil, reason, message, nil
 	}
-	// Demand mode authorizes every Ready Connector in the project on all of
-	// its gateways. Selective access through ConnectConnectionPolicy returns
-	// in a follow-up; the managed path still enforces it.
+	// Demand mode authorizes a Connector through its binding alone.
+	// ConnectConnectionPolicy is not consulted yet; the managed path still
+	// enforces it.
 	if placement == nil {
 		return nil, "NoReadyPlacement", "logical gateway has no ready placement", nil
 	}
@@ -354,12 +354,12 @@ func uniqueDNSOwners(connectors []connectv1alpha1.Connector) map[string]client.O
 }
 
 // DemandAuthorizedKeys lists the keys pushed for a demand endpoint: one for
-// each Ready Connector with a valid public key anywhere in the gateway's
-// project, on the gateway's own Network at the endpoint's Location. No
-// binding is needed for baseline routes; private DNS requires a binding.
-// A Connector whose address claim cannot be read or written, or is not bound
-// right now, has its key held: whatever was delivered for it stays as it is,
-// and every other key is still delivered or revoked.
+// each Ready Connector with a valid public key and a binding to the gateway's
+// own Network, at the endpoint's Location. Deleting the binding revokes the
+// key. Connection policies are not consulted yet. A bound Connector whose
+// address claim cannot be read or written, or is not bound right now, has
+// its key held: whatever was delivered for it stays as it is, and every
+// other key is still delivered or revoked.
 func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint) (endpoints.DesiredKeys, error) {
 	gateway := &connectv1alpha1.ConnectGateway{}
 	if err := customer.Get(ctx, client.ObjectKey{Namespace: endpoint.Spec.GatewayNamespace, Name: endpoint.Spec.GatewayName}, gateway); apierrors.IsNotFound(err) {
@@ -393,24 +393,29 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 	if err != nil || conflict != "" {
 		return endpoints.DesiredKeys{}, err
 	}
+	// Only a Connector bound to this gateway's Network gets a key.
+	var bindings connectv1alpha1.ConnectNetworkBindingList
+	if err := customer.List(ctx, &bindings, client.InNamespace(gateway.Namespace)); err != nil {
+		return endpoints.DesiredKeys{}, err
+	}
 	var desired endpoints.DesiredKeys
-	var dnsOwners map[string]client.ObjectKey
 	bound := map[client.ObjectKey]bool{}
+	for index := range bindings.Items {
+		binding := &bindings.Items[index]
+		if matchesDNSBinding(binding, gateway, networkName) {
+			bound[client.ObjectKey{Namespace: binding.Namespace, Name: binding.Spec.ConnectorRef}] = true
+		}
+	}
+	var dnsOwners map[string]client.ObjectKey
 	if resolver != nil {
-		var bindings connectv1alpha1.ConnectNetworkBindingList
-		if err := customer.List(ctx, &bindings, client.InNamespace(gateway.Namespace)); err != nil {
-			return endpoints.DesiredKeys{}, err
-		}
-		for index := range bindings.Items {
-			binding := &bindings.Items[index]
-			if matchesDNSBinding(binding, gateway, networkName) {
-				bound[client.ObjectKey{Namespace: binding.Namespace, Name: binding.Spec.ConnectorRef}] = true
-			}
-		}
 		dnsOwners = uniqueDNSOwners(connectors.Items)
 	}
 	for index := range connectors.Items {
-		publicKey, reason, _ := connectorKey(&connectors.Items[index])
+		connector := &connectors.Items[index]
+		if !bound[client.ObjectKeyFromObject(connector)] {
+			continue
+		}
+		publicKey, reason, _ := connectorKey(connector)
 		if reason != "" {
 			continue
 		}
