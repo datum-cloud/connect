@@ -100,9 +100,9 @@ func (s *Service) DemandVPC(ctx context.Context, endpoint *connect.ConnectEndpoi
 
 // demandKeyTrafficPolicy is the traffic policy every authorized key carries:
 // the Connector and the Network's private addresses may reach each other, in
-// both directions. Every Connector of a project is authorized on each of its
-// gateways, so this is the access every Connector has to the gateway's
-// Network. Without rules Galactic denies the key's sessions all traffic.
+// both directions. A Connector bound to a gateway's Network gets this access
+// to the whole Network. Without rules Galactic denies the key's sessions all
+// traffic.
 func demandKeyTrafficPolicy() map[string]interface{} {
 	direction := func() map[string]interface{} {
 		return map[string]interface{}{"rules": []interface{}{map[string]interface{}{

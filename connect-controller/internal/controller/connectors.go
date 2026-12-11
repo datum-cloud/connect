@@ -214,7 +214,8 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			}
 			return ctrl.Result{}, err
 		}
-		if err := reconcileConnectionPolicy(ctx, c, &obj); err != nil {
+		demand := r.Endpoints != nil && r.Endpoints.Demand != nil
+		if err := reconcileConnectionPolicy(ctx, c, &obj, demand); err != nil {
 			return ctrl.Result{}, err
 		}
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
