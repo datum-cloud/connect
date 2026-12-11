@@ -56,7 +56,9 @@ func verifyReflection(endpoint *connect.ConnectEndpoint, source *unstructured.Un
 // source: the member revision and certificate it saw, its phase and reason,
 // and capacity or serving proof when the phase carries them.
 type reflectedState struct {
-	Phase, Reason  string
+	Phase, Reason string
+	// Message is the provider's explanation of Reason, when it gave one.
+	Message        string
 	Revision       int64
 	CertificateRef *DemandCertificateRef
 	ExpiresAt      time.Time
@@ -71,12 +73,12 @@ type reflectedState struct {
 // The bare Pending reflection carries no identity and is never authentic.
 func verifyReflectedState(endpoint *connect.ConnectEndpoint, source *unstructured.Unstructured, selected capacityPlacement, reflection json.RawMessage, now time.Time) *reflectedState {
 	var evidence struct {
-		Phase, Reason, MemberUID, SourceUID, BindingID, WorkID, Namespace, Name, Location, Hostname string
-		MemberGeneration, Revision                                                                  int64
-		MemberCreated, ObservedAt                                                                   time.Time
-		CertificateRef                                                                              *DemandCertificateRef
-		Capacity                                                                                    *reflectedCapacity
-		Serving                                                                                     *reflectedServing
+		Phase, Reason, Message, MemberUID, SourceUID, BindingID, WorkID, Namespace, Name, Location, Hostname string
+		MemberGeneration, Revision                                                                           int64
+		MemberCreated, ObservedAt                                                                            time.Time
+		CertificateRef                                                                                       *DemandCertificateRef
+		Capacity                                                                                             *reflectedCapacity
+		Serving                                                                                              *reflectedServing
 	}
 	if endpoint == nil || source == nil || source.GroupVersionKind() != demandGVK || source.GetDeletionTimestamp() != nil || endpoint.DeletionTimestamp != nil || (endpoint.Spec.Lifecycle != "Active" && endpoint.Spec.Lifecycle != "Deleting") || endpoint.UID == "" || endpoint.Annotations[allocationScopeAnnotation] != demandScope || (endpoint.Spec.Assignment.Cell != "" && endpoint.Spec.Assignment.Cell != selected.Cell) || endpoint.Name != Name(endpoint.Spec.CustomerProjectUID, endpoint.Spec.GatewayUID, endpoint.Spec.Metro) || source.GetName() != endpoint.Name || source.GetNamespace() != CellNamespace {
 		return nil
@@ -104,7 +106,7 @@ func verifyReflectedState(endpoint *connect.ConnectEndpoint, source *unstructure
 		return nil
 	}
 	evidence.Capacity.ExpiresAt = evidence.ObservedAt.Add(time.Minute)
-	state := &reflectedState{Phase: evidence.Phase, Reason: evidence.Reason, Revision: evidence.Revision, CertificateRef: evidence.CertificateRef, ExpiresAt: evidence.Capacity.ExpiresAt, Capacity: evidence.Capacity}
+	state := &reflectedState{Phase: evidence.Phase, Reason: evidence.Reason, Message: evidence.Message, Revision: evidence.Revision, CertificateRef: evidence.CertificateRef, ExpiresAt: evidence.Capacity.ExpiresAt, Capacity: evidence.Capacity}
 	spec := DemandSpec{}
 	if evidence.Phase != "Serving" || evidence.Serving == nil || runtime.DefaultUnstructuredConverter.FromUnstructured(nestedMap(source.Object, "spec"), &spec) != nil || spec.CertificateRef == nil || evidence.CertificateRef == nil {
 		return state

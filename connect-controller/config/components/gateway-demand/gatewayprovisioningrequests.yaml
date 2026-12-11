@@ -54,6 +54,8 @@ spec:
                   message: Only Serving carries served revisions.
                 - rule: "self.phase != 'Serving' || !has(self.reason)"
                   message: Serving has no blocking reason.
+                - rule: "!has(self.message) || has(self.reason)"
+                  message: Only a blocking reason carries a message.
               properties:
                 observedRequestUID: {type: string, minLength: 1, maxLength: 253}
                 observedGeneration: {type: integer, format: int64, minimum: 1}
@@ -61,7 +63,8 @@ spec:
                 phase: {type: string, enum: [Pending, CapacityVerified, Serving]}
                 reason:
                   type: string
-                  enum: [CertificateRefInvalid, CertificateMissing, CertificateInvalid, EndpointConflict, EndpointPending, CapacityUnavailable, ProviderPending]
+                  enum: [CertificateRefInvalid, CertificateMissing, CertificateInvalid, EndpointConflict, EndpointPending, CapacityUnavailable, ProviderPending, ProviderError]
+                message: {type: string, maxLength: 1024}
                 serving:
                   type: object
                   required: [revision, certificateRevision]

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
+	galactic "go.datum.net/galactic/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,7 +24,7 @@ import (
 
 var certificateGVK = schema.GroupVersionKind{Group: "certificates.miloapis.com", Version: "v1alpha1", Kind: "TLSCertificate"}
 var recordGVK = schema.GroupVersionKind{Group: "dns.networking.miloapis.com", Version: "v1alpha1", Kind: "DNSRecordSet"}
-var registrationGVK = schema.GroupVersionKind{Group: "galactic.datumapis.com", Version: "v1alpha1", Kind: "MASQUEEndpoint"}
+var registrationGVK = galactic.GroupVersion.WithKind("MASQUEEndpoint")
 var policyGVK = schema.GroupVersionKind{Group: "policy.karmada.io", Version: "v1alpha1", Kind: "PropagationPolicy"}
 
 type KubernetesDriver struct {
@@ -294,7 +295,7 @@ func (d *KubernetesDriver) Apply(ctx context.Context, endpoint *connect.ConnectE
 	if !enabled && certificateRevision == "" {
 		certificateRevision = strings.Repeat("0", 64)
 	}
-	registration.Object["spec"] = map[string]interface{}{"provider": assignment.Provider, "hostname": endpoint.Spec.Hostname, "revision": endpoint.Status.Revision, "certificateRef": map[string]interface{}{"name": secretName, "revision": certificateRevision}, "enabled": enabled}
+	registration.Object["spec"] = masqueEndpointSpec(galactic.MASQUEEndpointSpec{Provider: assignment.Provider, Hostname: endpoint.Spec.Hostname, Revision: endpoint.Status.Revision, CertificateRef: galactic.MASQUEEndpointCertificateReference{Name: secretName, Revision: certificateRevision}, Enabled: enabled})
 	if err := d.ensureDelivery(ctx, endpoint, registration); err != nil {
 		return err
 	}

@@ -23,7 +23,8 @@ Galactic, a pod, a workload image, a credential, a VPC selector, or an endpoint.
 - `access.permission: Network` is the prototype service-level permission. Its
   concrete IPv6 destination is read from the referenced Network's authoritative
   `status.ipam.ipv6Prefix`; users never enter a CIDR in a gateway or policy.
-- The sensitive broker exposes only
+- The controller no longer ships this broker; it was removed with its grant
+  issuer. As prototyped, the sensitive broker exposed only
   `POST /connectnetworkbindings/{name}/connection-credentials`. It authenticates
   the daemon, re-resolves binding policy, and calls a provider-specific issuer
   behind an interface. Responses are `no-store`; credentials have redacted

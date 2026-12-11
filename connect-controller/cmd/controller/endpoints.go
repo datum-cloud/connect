@@ -26,29 +26,26 @@ import (
 )
 
 type endpointFlags struct {
-	PrivateDNS            bool
-	Demand                bool
-	DemandReachability    bool
-	observeWithdrawal     func(context.Context, *connect.ConnectEndpoint) (endpoints.WithdrawalObservation, error)
-	CredentialAddress     string
-	CredentialCertificate string
-	CredentialKey         string
-	Enabled               bool
-	Provision             bool
-	ProjectConfig         string
-	Namespace             string
-	Domain                string
-	Zone                  string
-	KarmadaConfig         string
-	CertificateConfig     string
-	CertificateWriterUID  string
-	OrdinaryDNS01         bool
-	CertificateNamespace  string
-	RuntimeNamespace      string
-	ConfigFile            string
-	ProbeCA               string
-	ProbeCertificate      string
-	ProbeKey              string
+	PrivateDNS           bool
+	Demand               bool
+	DemandReachability   bool
+	observeWithdrawal    func(context.Context, *connect.ConnectEndpoint) (endpoints.WithdrawalObservation, error)
+	Enabled              bool
+	Provision            bool
+	ProjectConfig        string
+	Namespace            string
+	Domain               string
+	Zone                 string
+	KarmadaConfig        string
+	CertificateConfig    string
+	CertificateWriterUID string
+	OrdinaryDNS01        bool
+	CertificateNamespace string
+	RuntimeNamespace     string
+	ConfigFile           string
+	ProbeCA              string
+	ProbeCertificate     string
+	ProbeKey             string
 }
 
 func (options *endpointFlags) register() {
@@ -58,9 +55,6 @@ func (options *endpointFlags) register() {
 	flag.StringVar(&options.ProbeCA, "endpoint-probe-ca", "", "trusted probe serving CA")
 	flag.StringVar(&options.ProbeCertificate, "endpoint-probe-client-cert", "", "probe mTLS client certificate")
 	flag.StringVar(&options.ProbeKey, "endpoint-probe-client-key", "", "probe mTLS client key")
-	flag.StringVar(&options.CredentialAddress, "credential-listen-address", "", "optional TLS credential broker address")
-	flag.StringVar(&options.CredentialCertificate, "credential-tls-cert", "", "credential broker TLS certificate file")
-	flag.StringVar(&options.CredentialKey, "credential-tls-key", "", "credential broker TLS key file")
 	flag.BoolVar(&options.Enabled, "managed-endpoints", false, "reconcile durable managed endpoints")
 	flag.BoolVar(&options.Provision, "endpoint-provisioning", true, "allow new reservations; disabling preserves renewal and cleanup")
 	flag.StringVar(&options.ProjectConfig, "endpoint-project-kubeconfig", "", "explicit dedicated service-project kubeconfig")
@@ -78,8 +72,8 @@ func (options *endpointFlags) register() {
 
 func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, projectConfig *rest.Config) (*endpoints.Service, error) {
 	if options.Demand {
-		if options.Enabled || options.ConfigFile != "" || options.CredentialAddress != "" {
-			return nil, fmt.Errorf("gateway-demand cannot use legacy managed endpoints, endpoint-config, or a credential broker")
+		if options.Enabled || options.ConfigFile != "" {
+			return nil, fmt.Errorf("gateway-demand cannot use legacy managed endpoints or endpoint-config")
 		}
 		if options.ProbeCA != "" || options.ProbeCertificate != "" || options.ProbeKey != "" || options.CertificateWriterUID != "" {
 			return nil, fmt.Errorf("gateway-demand cannot use probe or writer-bound certificate flags")
@@ -224,9 +218,6 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 	}
 	service := &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: project, Driver: driver, Now: time.Now, ExpiryMargin: 5 * time.Minute, DNSDrain: 2 * time.Minute, ObserveWithdrawal: options.observeWithdrawal}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Capacity: config.Capacity, Reachability: config.Reachability, Provision: options.Provision}
 	if err := registerEndpointService(mgr, service); err != nil {
-		return nil, err
-	}
-	if err := setupCredentials(mgr, service, config, options, projectConfig); err != nil {
 		return nil, err
 	}
 	return service, nil
