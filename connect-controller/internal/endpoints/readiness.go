@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	coordinationv1 "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -60,7 +62,9 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 		delivered = endpoint
 	}
 	// A registration being deleted may still be disabled: retiring it is how
-	// its finalizer comes off. Only serving requires a live registration.
+	// the cell agent's finalizer comes off, and on the hub the disabled
+	// acknowledgments below remain the evidence that forwarding stopped.
+	// Only serving requires a live registration.
 	if revision != delivered.Status.Revision || (enabled && registration.GetDeletionTimestamp() != nil) {
 		return fmt.Errorf("registration identity or revision not delivered")
 	}
@@ -105,9 +109,11 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 		if !enabled {
 			// The provider reports Error rather than Disabled when the
 			// endpoint's fence or spec is invalid, and leaves appliedRevision
-			// unset; forwardingStopped at the observed revision is the
-			// evidence that it no longer serves the endpoint.
-			if ack.ObservedRevision != delivered.Status.Revision || !ack.ForwardingStopped || (ack.State != "Disabled" && ack.State != "Error") {
+			// unset; forwardingStopped at the observed revision is then the
+			// evidence that it no longer serves the endpoint. Disabled still
+			// has to have applied the disabling revision.
+			applied := ack.State == "Error" || (ack.State == "Disabled" && ack.AppliedRevision == delivered.Status.Revision)
+			if ack.ObservedRevision != delivered.Status.Revision || !ack.ForwardingStopped || !applied {
 				return time.Time{}, fmt.Errorf("provider forwarding has not stopped")
 			}
 			return ack.LastHeartbeatTime.Time, nil
@@ -127,8 +133,7 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 		if err := ValidateAssignment(endpoint.Spec.Assignment); err != nil {
 			return err
 		}
-		_, _, err := d.providerInstances(ctx, endpoint, false, evidence)
-		return err
+		return d.forwardingStopped(ctx, endpoint, evidence)
 	}
 	listener, err := d.listener(ctx, endpoint)
 	if err != nil {
@@ -142,6 +147,62 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 // with their own clocks, so a strict comparison rejects fresh evidence from a
 // provider whose clock is slightly ahead.
 const providerClockSkew = 2 * time.Second
+
+// forwardingStopped verifies a disable: the assigned provider incarnation is
+// still the one registered, every live instance passes evidence, and every
+// backend the listener still reports belongs to one of those instances. Unlike
+// verifyBackends it does not require the listener to be Programmed or any
+// backend to serve.
+func (d *KubernetesDriver) forwardingStopped(ctx context.Context, endpoint *connect.ConnectEndpoint, evidence func(*unstructured.Unstructured, *coordinationv1.Lease, time.Time) (time.Time, error)) error {
+	assignment := endpoint.Spec.Assignment
+	cell := d.Cells[assignment.Cell]
+	provider := galacticObject("EdgeProvider", "", assignment.Provider)
+	if err := cell.Get(ctx, client.ObjectKeyFromObject(provider), provider); err != nil {
+		return err
+	}
+	if string(provider.GetUID()) != assignment.ProviderUID {
+		return fmt.Errorf("provider incarnation differs")
+	}
+	fenced, _, err := d.providerInstances(ctx, endpoint, false, evidence)
+	if err != nil {
+		return err
+	}
+	ref := assignment.ListenerRef
+	listener := galacticObject("EdgeListener", ref.Namespace, ref.Name)
+	if err := cell.Get(ctx, client.ObjectKeyFromObject(listener), listener); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if string(listener.GetUID()) != ref.UID {
+		return fmt.Errorf("listener incarnation differs")
+	}
+	backends, _, err := unstructured.NestedSlice(listener.Object, "status", "backends")
+	if err != nil {
+		return fmt.Errorf("invalid listener backend")
+	}
+	for _, entry := range backends {
+		backend, ok := entry.(map[string]any)
+		if !ok {
+			return fmt.Errorf("invalid listener backend")
+		}
+		name, _, _ := unstructured.NestedString(backend, "attachment")
+		parts := strings.Split(name, "/")
+		if len(parts) != 2 || parts[0] != d.RuntimeNamespace || parts[1] == "" {
+			return fmt.Errorf("invalid backend attachment identity")
+		}
+		attachment := galacticObject("EdgeAttachment", parts[0], parts[1])
+		if err := cell.Get(ctx, client.ObjectKeyFromObject(attachment), attachment); err != nil {
+			return err
+		}
+		instanceName, _, _ := unstructured.NestedString(attachment.Object, "spec", "instanceRef", "name")
+		if _, exists := fenced[instanceName]; !exists {
+			return fmt.Errorf("backend lacks fenced provider instance")
+		}
+	}
+	return nil
+}
 
 // verifyBackends checks every live instance of the endpoint's provider and
 // the listener's backends. When enabling, only serving backends are checked:

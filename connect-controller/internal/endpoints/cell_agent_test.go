@@ -364,7 +364,7 @@ func (f *agentFixture) report(observed, applied int64, state string, stopped boo
 }
 
 func TestCellAgentReleasesDeletingEndpoint(t *testing.T) {
-	for _, scenario := range []string{"disabled", "provider error", "listener not programmed"} {
+	for _, scenario := range []string{"disabled", "provider error", "listener not programmed", "stray backend"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newAgentFixture(t, false)
 			digest := f.deliver(1, "endpoint.connect.example.test")
@@ -399,7 +399,28 @@ func TestCellAgentReleasesDeletingEndpoint(t *testing.T) {
 
 			switch scenario {
 			case "disabled":
+				f.report(2, 1, "Disabled", true)
+				if err := f.round(); err == nil || f.endpoint() == nil {
+					t.Fatal("endpoint released before the provider applied the disabled revision")
+				}
 				f.report(2, 2, "Disabled", true)
+			case "stray backend":
+				// The listener still routes to an attachment whose instance is
+				// not a fenced instance of the provider.
+				attachment := galacticObject("EdgeAttachment", CellNamespace, "ingress-pod-a")
+				f.get(attachment)
+				_ = unstructured.SetNestedField(attachment.Object, "ei-pod-b", "spec", "instanceRef", "name")
+				if err := f.cell.Update(t.Context(), attachment); err != nil {
+					t.Fatal(err)
+				}
+				f.report(2, 2, "Disabled", true)
+				if err := f.round(); err == nil || f.endpoint() == nil {
+					t.Fatal("endpoint released while an unfenced backend may still forward")
+				}
+				_ = unstructured.SetNestedField(attachment.Object, "ei-pod-a", "spec", "instanceRef", "name")
+				if err := f.cell.Update(t.Context(), attachment); err != nil {
+					t.Fatal(err)
+				}
 			case "provider error":
 				// An invalid fence or spec: the provider reports Error, stops
 				// forwarding and leaves appliedRevision unset.
