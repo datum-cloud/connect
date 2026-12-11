@@ -55,11 +55,12 @@ func demandAddressClaimName(gateway *connectv1alpha1.ConnectGateway, publicKey, 
 // service out of the Network's subnet at the Location. It creates the claims
 // when they are absent. When the ranges are not usable it returns the reason
 // and a message in their place: AddressPending while a claim is not bound,
-// AddressReleasing while a claim is being deleted, AddressInvalid when the IPAM service bound something other than two
-// distinct /96s, and AddressConflict when a claim of that name belongs to
-// something else. AddressPending is reported only when it is the sole
-// problem, since its key is held rather than revoked. The gateway owns the claims, so they go when it does;
-// pruneDemandAddresses removes the others that are no longer needed.
+// AddressReleasing while a claim is being deleted, AddressInvalid when the
+// IPAM service bound something other than two distinct /96s, and
+// AddressConflict when a claim of that name belongs to something else.
+// AddressPending is reported only when it is the sole problem, since its key
+// is held rather than revoked. The gateway owns the claims, so they go when
+// it does; pruneDemandAddresses removes the others that are no longer needed.
 func demandAddresses(ctx context.Context, customer client.Client, gateway *connectv1alpha1.ConnectGateway, publicKey, network, location string) (prefix, pool, reason, message string, err error) {
 	ranges := make([]string, 0, 2)
 	// Both claims are made before either is judged, so they bind together.

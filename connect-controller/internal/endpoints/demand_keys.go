@@ -144,8 +144,9 @@ func authorizedKeyChildren(endpoint *connect.ConnectEndpoint, key AuthorizedKey,
 // syncAuthorizedKeys converges the endpoint's hub keys on the set the
 // customer project currently authorizes. A failed read never revokes: a
 // failure for the whole endpoint stops the sweep, and one for a single key
-// holds only that key, so other keys are still revoked. A key that Karmada scheduled away from the request's cluster is deleted with its
-// policy and created again after a capped backoff.
+// holds only that key, so other keys are still revoked. A key that Karmada
+// scheduled away from the request's cluster is deleted with its policy and
+// created again after a capped backoff.
 func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
 	customer, err := s.Customer(ctx, endpoint.Spec.CustomerProject)
 	if err != nil {
