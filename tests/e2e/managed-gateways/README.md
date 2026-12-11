@@ -32,12 +32,28 @@ production project, shared guest, existing binding, or foreground daemon.
    `NETWORK`. `PUBLIC_LOG` must be append-only, unrotated query logs of the
    public sink, not logs of the local forwarding dnsmasq. The unique public
    canary must reach that sink. Requires bash, GNU timeout/stat/tail, jq,
-   getent, iproute2 and Python 3.
+   getent, iproute2 and Python 3. The guest's `datumctl` login must be able
+   to list `connectnetworkbindings` in the project's `default` namespace.
+   The script fails before joining if this Connector already has a binding
+   for `NETWORK`.
 4. Require successful join, live verified managed session, exact OS AAAA and
    TCP by hostname before and after daemon restart, withdrawal while stopped
    and after leave, and a witnessed public query with no private suffix on
-   that upstream. The fixture owner independently verifies binding deletion
-   by its recorded UID. A 403 is a failed run: correlate the daemon's
+   that upstream. The script records the binding's name and UID after the
+   join and prints them. It then requires:
+   1. the same UID after the daemon restart;
+   2. plain `leave` to report the binding kept, with the same UID still in
+      the project;
+   3. a second `join` to reuse that binding name and UID;
+   4. `leave --remove-binding` to report the binding removed, and no binding
+      with that UID afterward.
+
+   If the run stops early, the exit trap leaves the network. It removes the
+   binding only when it is the fixture's: the recorded UID or, before
+   recording, this Connector's binding for `NETWORK`, which the pre-check
+   showed did not exist. Otherwise it keeps the binding and prints its UID
+   for the fixture owner. Keep the printed UID with the results. A 403 is a
+   failed run: correlate the daemon's
    `control_plane_request_rejected` or `managed_credential_mint` stage with
    upstream audit records; do not retry using stronger credentials.
 
