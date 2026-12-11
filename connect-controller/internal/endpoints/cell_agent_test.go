@@ -348,3 +348,85 @@ func TestCellAgentDisablesBeforeRemoval(t *testing.T) {
 		})
 	}
 }
+
+// report simulates the provider's acknowledgment from one live instance with
+// an explicit state, forwarding flag and applied revision.
+func (f *agentFixture) report(observed, applied int64, state string, stopped bool) {
+	f.t.Helper()
+	endpoint := f.endpoint()
+	instance := map[string]any{"instanceName": "ei-pod-a", "observedRevision": observed, "appliedRevision": applied, "appliedCertificateRevision": "", "state": state, "forwardingStopped": stopped, "lastHeartbeatTime": f.now.Format(time.RFC3339)}
+	if err := unstructured.SetNestedSlice(endpoint.Object, []any{instance}, "status", "instances"); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.cell.Update(f.t.Context(), endpoint); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func TestCellAgentReleasesDeletingEndpoint(t *testing.T) {
+	for _, scenario := range []string{"disabled", "provider error", "listener not programmed"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newAgentFixture(t, false)
+			digest := f.deliver(1, "endpoint.connect.example.test")
+			_ = f.round()
+			f.acknowledge(1, digest, "Applied", f.now)
+			if err := f.round(); err != nil {
+				t.Fatal(err)
+			}
+			f.expectPhase("Serving", "")
+
+			// The hub deletes the request and garbage collection marks the
+			// owned endpoint for deletion; the finalizer holds it.
+			if err := f.cell.Delete(t.Context(), f.request); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.cell.Delete(t.Context(), f.endpoint()); err != nil {
+				t.Fatal(err)
+			}
+			if endpoint := f.endpoint(); endpoint == nil || endpoint.GetDeletionTimestamp() == nil {
+				t.Fatalf("endpoint not held for disable: %v", endpoint)
+			}
+			if err := f.round(); err != nil {
+				t.Fatal(err)
+			}
+			spec := f.endpoint().Object["spec"].(map[string]any)
+			if spec["enabled"] != false || spec["revision"] != int64(2) {
+				t.Fatalf("deleting endpoint not disabled first: %v", spec)
+			}
+			if err := f.round(); err == nil || f.endpoint() == nil {
+				t.Fatal("endpoint released before the provider stopped forwarding")
+			}
+
+			switch scenario {
+			case "disabled":
+				f.report(2, 2, "Disabled", true)
+			case "provider error":
+				// An invalid fence or spec: the provider reports Error, stops
+				// forwarding and leaves appliedRevision unset.
+				f.report(2, 0, "Error", false)
+				if err := f.round(); err == nil || f.endpoint() == nil {
+					t.Fatal("endpoint released while the provider still forwards")
+				}
+				f.report(1, 0, "Error", true)
+				if err := f.round(); err == nil || f.endpoint() == nil {
+					t.Fatal("endpoint released on a stale revision")
+				}
+				f.report(2, 0, "Error", true)
+			case "listener not programmed":
+				listener := galacticObject("EdgeListener", f.config.Assignment.ListenerRef.Namespace, f.config.Assignment.ListenerRef.Name)
+				f.get(listener)
+				listener.Object["status"] = map[string]any{"observedGeneration": int64(1), "conditions": listenerConditions("Accepted")}
+				if err := f.cell.Update(t.Context(), listener); err != nil {
+					t.Fatal(err)
+				}
+				f.report(2, 2, "Disabled", true)
+			}
+			if err := f.round(); err != nil {
+				t.Fatal(err)
+			}
+			if endpoint := f.endpoint(); endpoint != nil {
+				t.Fatalf("deleting endpoint not released: %v", endpoint.GetFinalizers())
+			}
+		})
+	}
+}
