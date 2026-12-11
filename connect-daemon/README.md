@@ -547,8 +547,10 @@ serves the network then uses it. Only the value `true` marks a default. Two
 or more defaults for the same network mark none, and the join answers 409
 `gateway_required` naming them. The label changes nothing for a device that
 already has a binding or a saved gateway: run `datumctl connect leave
-NETWORK --remove-binding`, then join again, to move it. Labelling a gateway
-needs `connectgateways.update`.
+NETWORK --remove-binding`, then join again, to move it. Adding, changing or
+removing any `policy.connect.datum.net/` label on a gateway needs
+`connectgateways.updatepolicylabels`, which the Connect Admin role grants;
+`connectgateways.update` alone is refused at admission.
 
 The join says why it picked the gateway as `gateway_selected_by`, in its
 response and in the network's status:
