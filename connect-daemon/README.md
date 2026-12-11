@@ -1213,7 +1213,7 @@ version.
   earlier release installed is not upgraded; the plugin's message on
   Windows says how to remove it.
 - Site routing and host split DNS on macOS.
-- Direct peer tunnels over iroh.
+- Direct peer tunnels, which the Rust daemon offered with its serve, dial and peer commands.
 - Reacting to the host changing networks. A tunnel on a dead path is found
   by its own timeouts.
 - Re-reading the Connector when the daemon restarts, as the Rust daemon
