@@ -70,9 +70,10 @@ func demandAddressSpec(gateway *connectv1alpha1.ConnectGateway, network, locatio
 }
 
 // isDemandAddressClaim reports whether an existing claim is the one Connect
-// would have made for the key: the gateway is its controller, and its labels
-// and every spec field Connect sets have the expected values. A matching name or
-// label alone is not enough, since anyone who can write claims can set them.
+// would have made for the key: the gateway is its controller, its labels have
+// the expected values, and its spec is exactly the one Connect sets. A
+// matching name or label alone is not enough, since anyone who can write
+// claims can set them.
 func isDemandAddressClaim(claim *unstructured.Unstructured, gateway *connectv1alpha1.ConnectGateway, publicKey, network, location string) bool {
 	owner := metav1.GetControllerOfNoCopy(claim)
 	if owner == nil || owner.UID != gateway.UID || owner.Kind != "ConnectGateway" || !strings.HasPrefix(owner.APIVersion, connectv1alpha1.GroupVersion.Group+"/") {
@@ -85,19 +86,38 @@ func isDemandAddressClaim(claim *unstructured.Unstructured, gateway *connectv1al
 		}
 	}
 	spec, _, _ := unstructured.NestedMap(claim.Object, "spec")
-	return containsFields(spec, demandAddressSpec(gateway, network, location))
+	return isDemandAddressSpec(spec, demandAddressSpec(gateway, network, location))
 }
 
-// containsFields reports whether got holds every field of want with the same
-// value. Fields the server defaults into got are ignored.
-func containsFields(got, want map[string]interface{}) bool {
-	for name, value := range want {
-		if nested, ok := value.(map[string]interface{}); ok {
-			actual, ok := got[name].(map[string]interface{})
-			if !ok || !containsFields(actual, nested) {
+// isDemandAddressSpec reports whether a claim's spec is exactly the one
+// Connect writes. Any field Connect does not set refuses the claim, so a
+// planted claim cannot choose its block with spec.address, spec.prefixLength
+// or spec.target, and a field added to IPClaim later fails closed.
+//
+// Two fields are exempt because the IPAM service rewrites them on create,
+// whoever made the claim: spec.addressScope is copied from the class, and
+// spec.ownerRef is replaced by the project the request came from. Neither
+// tells Connect's claim apart from another project writer's.
+func isDemandAddressSpec(got, want map[string]interface{}) bool {
+	for name, value := range got {
+		switch name {
+		case "addressScope", "ownerRef":
+			continue
+		case "target":
+			if value != "" && value != "Block" {
 				return false
 			}
-		} else if !reflect.DeepEqual(got[name], value) {
+			continue
+		}
+		if _, ok := want[name]; !ok {
+			return false
+		}
+	}
+	for name, value := range want {
+		if name == "ownerRef" {
+			continue
+		}
+		if !reflect.DeepEqual(got[name], value) {
 			return false
 		}
 	}

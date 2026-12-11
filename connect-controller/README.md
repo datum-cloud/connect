@@ -108,12 +108,17 @@ enables `--demand-private-dns` must apply that policy to every project API.
 
 Two other inputs to a demand key are checked against the project. A Connector
 whose public key another Connector in the project already holds reports
-`Accepted=False` with reason `DuplicatePublicKey` and gets no key. The oldest
-Connector keeps the key, and a refused copy stays refused until its spec
-changes, so deleting the original does not hand its key to the copy. An
-existing IPClaim with a Connector range's name is used only when the gateway is
-its controller and its labels and the spec fields Connect sets match; any
-other claim reports `AddressConflict`.
+`Accepted=False` with reason `DuplicatePublicKey` and gets no key. A Connector
+already accepted with the key keeps it, otherwise the oldest one does, and a
+refused copy stays refused until its spec changes, so deleting the original
+does not hand its key to the copy. Creation times have one-second resolution;
+when two Connectors with the key share one and neither holds it, both report
+`DuplicatePublicKeyTie` until one of them is deleted. An existing IPClaim with
+a Connector range's name is used only when the gateway is its controller, its
+labels match, and its spec is exactly the one Connect writes, apart from
+`addressScope` and `ownerRef`, which the IPAM service sets on every claim. A
+claim that sets `address`, `prefixLength`, another `target`, another scope or
+any field Connect does not write reports `AddressConflict`.
 
 For the service Project writer, `--endpoint-project-kubeconfig` must contain one
 context for `--endpoint-namespace`, the HTTPS Project control-plane URL, and

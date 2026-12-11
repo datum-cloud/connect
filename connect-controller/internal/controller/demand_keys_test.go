@@ -1369,12 +1369,45 @@ func TestDemandAddressesReleasedAndRefused(t *testing.T) {
 		labels[demandAddressKeyLabel] = demandAddressKey(phoneKey)
 		claim.SetLabels(labels)
 	})
-	// Fields the IPAM service defaults into the spec do not make a conflict.
+	// A planted claim that matches everything Connect checks but adds a
+	// field of its own cannot steer the block or widen the claim.
+	tamper("a claim pinning an address", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "fd00:dead::/96", "spec", "address")
+	})
+	tamper("a claim choosing its prefix length", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, int64(64), "spec", "prefixLength")
+	})
+	tamper("a claim of another target", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "ScopeRange", "spec", "target")
+	})
+	tamper("a claim of an unknown field", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "x", "spec", "futureField")
+	})
+	tamper("a claim for another location", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "other", "spec", "scope", "location", "name")
+	})
+	tamper("a claim with an extra scope role", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedMap(claim.Object, map[string]interface{}{"apiGroup": "networking.datumapis.com", "kind": "Subnet", "name": "other"}, "spec", "scope", "subnet")
+	})
+	tamper("a claim with an extra scope field", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "x", "spec", "scope", "network", "uid")
+	})
+	tamper("a claim of another family", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "IPv4", "spec", "ipFamily")
+	})
+	tamper("a claim another policy reclaims", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "Retain", "spec", "reclaimPolicy")
+	})
+	// The fields the IPAM service writes into every claim on create do not
+	// make a conflict: addressScope from the class, ownerRef replaced by the
+	// requesting project, and the default target.
 	claim := unstructuredObject(ipClaimGVK, "default", demandAddressClaimName(world.gateway, laptopKey, "default", "dfw", demandAddressPool))
 	if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(claim), claim); err != nil {
 		t.Fatal(err)
 	}
-	_ = unstructured.SetNestedField(claim.Object, "defaulted", "spec", "scope", "network", "uid")
+	_ = unstructured.SetNestedField(claim.Object, "Private", "spec", "addressScope")
+	_ = unstructured.SetNestedField(claim.Object, "Block", "spec", "target")
+	_ = unstructured.SetNestedMap(claim.Object, map[string]interface{}{"apiGroup": "resourcemanager.miloapis.com", "kind": "Project", "name": "customer"}, "spec", "ownerRef")
 	if err := world.customer.Update(world.ctx, claim); err != nil {
 		t.Fatal(err)
 	}

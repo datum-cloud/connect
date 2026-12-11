@@ -158,6 +158,67 @@ func TestReconcileConnectorRefusesDuplicatePublicKey(t *testing.T) {
 	}
 }
 
+func TestReconcileConnectorDuplicatePublicKeyTie(t *testing.T) {
+	ctx := context.Background()
+	key := strings.Repeat("cd", 32)
+	created := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	connector := func(name string) *connectv1alpha1.Connector {
+		return &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", CreationTimestamp: created}, Spec: connectv1alpha1.ConnectorSpec{ClassRef: "masque", PublicKey: key}}
+	}
+	classClient := testClient(t, &connectv1alpha1.ConnectorClass{ObjectMeta: metav1.ObjectMeta{Name: "masque"}, Spec: connectv1alpha1.ConnectorClassSpec{Transports: []string{"masque-v1"}}}).Build()
+	reconcileIn := func(projectClient client.Client, connector *connectv1alpha1.Connector) *connectv1alpha1.Connector {
+		t.Helper()
+		current := &connectv1alpha1.Connector{}
+		if err := projectClient.Get(ctx, client.ObjectKeyFromObject(connector), current); err != nil {
+			t.Fatal(err)
+		}
+		if err := reconcileConnector(ctx, projectClient, classClient, current); err != nil {
+			t.Fatal(err)
+		}
+		return current
+	}
+	reason := func(connector *connectv1alpha1.Connector) string {
+		if accepted := meta.FindStatusCondition(connector.Status.Conditions, "Accepted"); accepted != nil && accepted.Status == metav1.ConditionFalse {
+			return accepted.Reason
+		}
+		return ""
+	}
+
+	// A copy created in the same second, whose name sorts first, does not
+	// take the key from the original that already holds it.
+	original, copied := connector("laptop"), connector("aaa-copy")
+	projectClient := testClient(t, original).Build()
+	if got := reconcileIn(projectClient, original); !meta.IsStatusConditionTrue(got.Status.Conditions, "Ready") {
+		t.Fatalf("original refused: %v", got.Status.Conditions)
+	}
+	if err := projectClient.Create(ctx, copied); err != nil {
+		t.Fatal(err)
+	}
+	if got := reconcileIn(projectClient, copied); reason(got) != "DuplicatePublicKey" {
+		t.Fatalf("same-second copy reason %q, want DuplicatePublicKey", reason(got))
+	}
+	if got := reconcileIn(projectClient, original); !meta.IsStatusConditionTrue(got.Status.Conditions, "Ready") {
+		t.Fatalf("original lost its key to the copy: %v", got.Status.Conditions)
+	}
+
+	// When neither holds the key yet, neither name wins: both are refused
+	// until one is deleted, and then the other is accepted.
+	original, copied = connector("laptop"), connector("aaa-copy")
+	projectClient = testClient(t, original, copied).Build()
+	if got := reconcileIn(projectClient, copied); reason(got) != "DuplicatePublicKeyTie" {
+		t.Fatalf("copy reason %q, want DuplicatePublicKeyTie", reason(got))
+	}
+	if got := reconcileIn(projectClient, original); reason(got) != "DuplicatePublicKeyTie" {
+		t.Fatalf("original reason %q, want DuplicatePublicKeyTie", reason(got))
+	}
+	if err := projectClient.Delete(ctx, copied); err != nil {
+		t.Fatal(err)
+	}
+	if got := reconcileIn(projectClient, original); !meta.IsStatusConditionTrue(got.Status.Conditions, "Ready") {
+		t.Fatalf("original still refused after the copy was deleted: %v", got.Status.Conditions)
+	}
+}
+
 func TestReconcileProjectedConnectorClassProjectsBackingReadiness(t *testing.T) {
 	ctx := context.Background()
 	spec := connectv1alpha1.ConnectorClassSpec{
