@@ -16,7 +16,7 @@ import (
 // new controller process: the process-local evidence tracker starts empty.
 func (world *demandWorld) restart() {
 	old := world.service
-	world.service = &endpoints.Service{Demand: old.Demand, Reconciler: old.Reconciler, Root: old.Root, Customer: old.Customer, Namespace: old.Namespace, Domain: old.Domain, Provision: old.Provision, CheckReachability: old.CheckReachability, RunReachabilityCheck: old.RunReachabilityCheck}
+	world.service = &endpoints.Service{Demand: old.Demand, Reconciler: old.Reconciler, Root: old.Root, Customer: old.Customer, Namespace: old.Namespace, Domain: old.Domain, Provision: old.Provision, CheckReachability: old.CheckReachability, RunReachabilityCheck: old.RunReachabilityCheck, ReachabilityDisabled: old.ReachabilityDisabled}
 }
 
 func (world *demandWorld) readyTimes() (placement, gateway metav1.Time) {
@@ -183,5 +183,30 @@ func TestDemandReadyEndsAtExpiryWithdrawalAndDeletion(t *testing.T) {
 		if endpoints.ServingReady(copy, world.clock, 5*time.Minute) {
 			t.Fatalf("%s: still Ready", name)
 		}
+	}
+}
+
+// With the reachability check off, the default, a restart after a long quiet
+// spell keeps a programmed endpoint Ready: the gate that would wait for a
+// first check to pass does not run, so nothing seeded from an old
+// verification can lapse.
+func TestDemandRestartWithReachabilityOffKeepsReady(t *testing.T) {
+	world, _ := servedWorld(t)
+	world.service.ReachabilityDisabled = true
+	// A check that has not finished yet, as a real one has not on the first
+	// sweep after a restart.
+	world.service.RunReachabilityCheck = func(func()) {}
+	world.sweep(1)
+	world.requireReady(true, "before the quiet spell")
+	world.clock = world.clock.Add(10 * time.Minute)
+	world.sweep(1)
+	world.requireReady(true, "after ten quiet minutes")
+	world.restart()
+	world.observe("Serving", "", nil)
+	world.requireReady(true, "first report after restart with the check off")
+	for range 5 {
+		world.sweep(1)
+		world.requireReady(true, "after restart with the check off")
+		world.requireRoutes("after restart with the check off")
 	}
 }

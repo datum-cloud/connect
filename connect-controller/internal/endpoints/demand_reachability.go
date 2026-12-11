@@ -114,6 +114,9 @@ func (probes *demandProbes) get(uid types.UID) demandProbe {
 // its current revision, certificate and addresses, starting a check when one
 // is due. It never waits for a check.
 func (s *Service) demandReachable(ctx context.Context, endpoint *connect.ConnectEndpoint, now time.Time) error {
+	if s.ReachabilityDisabled {
+		return nil
+	}
 	if s.CheckReachability == nil {
 		return fmt.Errorf("no external reachability check is configured")
 	}
