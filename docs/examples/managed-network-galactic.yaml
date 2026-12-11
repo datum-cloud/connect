@@ -64,7 +64,6 @@ spec:
   - name: default
 ---
 # This second policy composes additively. The binding does not name either one.
-# Without spec.networkRefs it grants each selected gateway's own Network.
 apiVersion: connect.datumapis.com/v1alpha1
 kind: ConnectConnectionPolicy
 metadata:
@@ -78,6 +77,9 @@ spec:
       policy.connect.datum.net/access-domain: application
   access:
     permission: Network
+  networkRefs:
+  - name: default
+  - name: observability
 ---
 apiVersion: connect.datumapis.com/v1alpha1
 kind: ConnectNetworkBinding
