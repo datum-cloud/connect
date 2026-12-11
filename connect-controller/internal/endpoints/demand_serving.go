@@ -227,6 +227,16 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		endpoint.Spec.Assignment = state.Capacity.Assignment
 		return s.Reconciler.Project.Update(ctx, endpoint)
 	}
+	// Provider acknowledgments do not show that the public path works: a
+	// filtered UDP or TCP 443, or a certificate the public trust store
+	// rejects, still reports Serving. DNS is published, and Serving reported,
+	// only after an external check over both transports has passed. Once it
+	// has, Ready lapses only after no check passed for two minutes, and a
+	// failed check never withdraws records already published; that stays
+	// with the member's not-serving reports.
+	if err := s.demandReachable(ctx, endpoint, now); err != nil {
+		return s.demandNotReady(ctx, endpoint, "Unreachable", err)
+	}
 	if err := driver.publishRoutes(ctx, endpoint, true); err != nil {
 		return s.demandNotReady(ctx, endpoint, "DNSPending", err)
 	}
