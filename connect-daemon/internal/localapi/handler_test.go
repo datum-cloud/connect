@@ -178,7 +178,7 @@ func TestStatusCarriesNotices(t *testing.T) {
 func connectedNetwork() Network {
 	return Network{
 		Network: "staging-vpc", Project: "p1", BindingName: "laptop-staging-vpc",
-		GatewayResource: "gw-1", GatewayLocation: "us-central-1",
+		GatewayResource: "gw-1", GatewayLocation: "us-central-1", GatewaySelectedBy: "default",
 		Authority: "gw-example.connect.datum.net", Transport: "h3",
 		AssignedAddress: "fd20:db8:4c::6:0:1/128", Routes: []string{"fd20:db8:4c::/48", "fd53::53/128"},
 		InterfaceName: "dc0102030405", MTU: 1280,
@@ -188,7 +188,7 @@ func connectedNetwork() Network {
 	}
 }
 
-const connectedNetworkJSON = `{"assigned_address":"fd20:db8:4c::6:0:1/128","attachment_resolver":{"host":"fd53::53/128","suffix":"internal.example"},"authority":"gw-example.connect.datum.net","binding_name":"laptop-staging-vpc","connected":true,"desired_attached":true,"ephemeral":false,"gateway_location":"us-central-1","gateway_resource":"gw-1","interface_name":"dc0102030405","last_error":null,"managed_gateway":true,"mode":"gateway","mtu":1280,"network":"staging-vpc","packets_received":9,"packets_sent":7,"persistent":true,"project":"p1","routes":["fd20:db8:4c::/48","fd53::53/128"],"running":true,"state":"connected","transport":"h3","transport_type":"masque.connect.datum.net/v1"}`
+const connectedNetworkJSON = `{"assigned_address":"fd20:db8:4c::6:0:1/128","attachment_resolver":{"host":"fd53::53/128","suffix":"internal.example"},"authority":"gw-example.connect.datum.net","binding_name":"laptop-staging-vpc","connected":true,"desired_attached":true,"ephemeral":false,"gateway_location":"us-central-1","gateway_resource":"gw-1","gateway_selected_by":"default","interface_name":"dc0102030405","last_error":null,"managed_gateway":true,"mode":"gateway","mtu":1280,"network":"staging-vpc","packets_received":9,"packets_sent":7,"persistent":true,"project":"p1","routes":["fd20:db8:4c::/48","fd53::53/128"],"running":true,"state":"connected","transport":"h3","transport_type":"masque.connect.datum.net/v1"}`
 
 func TestStatusWithNetworks(t *testing.T) {
 	// A running attachment and an attachment that is only saved intent, each

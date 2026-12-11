@@ -446,14 +446,17 @@ this device's public key.
 3. Without a binding, the gateway is the one the join names with
    `--gateway`, else the one saved for the network from an earlier join,
    else the project's only `ConnectGateway` with
-   `contractVersion: managed-network-v1` that serves the network. A
+   `contractVersion: managed-network-v1` that serves the network, else the
+   project's default among several (see "The project's default gateway"
+   below). A
    gateway serves a network only when its `networkRef` names it: the
    control plane refuses a binding to a gateway that names no network
    (`NetworkNotReady`), so join passes such a gateway over and, when no
    other serves the network, offers to create one. A binding that already
    names one fails with the command that removes it. With
-   several and no choice the join answers 409 `gateway_required`, naming
-   them and the flag; a `--gateway` that cannot serve the network answers
+   several, no choice and no single default the join answers 409
+   `gateway_required`, naming them and the flag, and the defaults when more
+   than one is marked; a `--gateway` that cannot serve the network answers
    400 `gateway_not_found`. A saved gateway that no longer serves the
    network is passed over. The gateway the binding names is saved in
    `connectd.json` under `gateways`, also for a binding the upgrade from the
@@ -527,6 +530,39 @@ the network has left the host, the answer is 200 with the reason in
 `control_plane_binding_not_removed_reason`, and the command exits non-zero.
 A client of this API must read that field; the status code alone does not
 say the binding was removed.
+
+### The project's default gateway
+
+When several managed gateways serve a network, an administrator can mark
+one as the default that new devices join through:
+
+```sh
+datumctl label connectgateway GATEWAY policy.connect.datum.net/default-gateway=true --project PROJECT
+```
+
+A join that finds no binding, no `--gateway` and no saved gateway that still
+serves the network then uses it. Only the value `true` marks a default. Two
+or more defaults for the same network mark none, and the join answers 409
+`gateway_required` naming them. The label changes nothing for a device that
+already has a binding or a saved gateway: run `datumctl connect leave
+NETWORK --remove-binding`, then join again, to move it. Labelling a gateway
+needs `connectgateways.update`.
+
+The join says why it picked the gateway as `gateway_selected_by`, in its
+response and in the network's status:
+
+| Value | The gateway is |
+| --- | --- |
+| `binding` | the one the device's binding already names |
+| `flag` | the one the join named with `--gateway` |
+| `saved` | the one saved from an earlier join |
+| `only` | the project's only managed gateway for the network |
+| `default` | the project's default among several |
+| `created` | the one this join created |
+
+The daemon keeps the value in memory, so after a restart the status leaves
+it out until the network is joined again. The join's log line carries it as
+`selected_by`, and `datumctl connect` prints it after the gateway's name.
 
 ### The nearest location
 

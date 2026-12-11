@@ -269,6 +269,10 @@ type Network struct {
 	// Empty leaves the field out.
 	GatewayResource string
 	GatewayLocation string
+	// GatewaySelectedBy says why the join picked the gateway: "binding",
+	// "flag", "saved", "only", "default" or "created". Empty leaves the
+	// field out.
+	GatewaySelectedBy string
 	// Authority is the gateway authority the session connects to.
 	Authority string
 	// Transport is the HTTP version of the session: "h3", "h2" or empty.

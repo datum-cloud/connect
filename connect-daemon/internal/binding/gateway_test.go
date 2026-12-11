@@ -82,7 +82,7 @@ func TestEnsureBindingGatewaySetup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if joined != (Joined{Binding: bindingName(), Gateway: wantName, Created: true}) {
+		if joined != (Joined{Binding: bindingName(), Gateway: wantName, Created: true, GatewaySource: GatewayFromCreated}) {
 			t.Errorf("joined %+v", joined)
 		}
 		if got := f.writes(); !slices.Equal(got, []string{"POST " + gatewaysPath, "POST " + connectorsPath, "POST " + bindingsPath}) {

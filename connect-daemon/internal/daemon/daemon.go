@@ -245,6 +245,10 @@ type project struct {
 	// saved, while it is still unsaved; tokens tries again. Empty when
 	// there is nothing to save.
 	tokenURIUnsaved string
+	// selectedBy is why the last join of each network in this run of the
+	// daemon attached through its gateway. It is not saved: after a
+	// restart the status leaves it out until the next join.
+	selectedBy map[string]binding.GatewaySource
 }
 
 var _ localapi.Backend = (*Daemon)(nil)
@@ -986,13 +990,33 @@ func (d *Daemon) ensureBinding(ctx context.Context, id, network, gateway string,
 	}
 	if joined.Created {
 		d.log.Info("created the network's binding", "project", id, "network", network, "binding", joined.Binding, "gateway", joined.Gateway,
-			"preferred_location", joined.PreferredLocation)
+			"preferred_location", joined.PreferredLocation, "selected_by", string(joined.GatewaySource))
 	} else {
 		d.log.Info("the network's binding is ready", "project", id, "network", network, "binding", joined.Binding, "gateway", joined.Gateway,
-			"preferred_location", joined.PreferredLocation)
+			"preferred_location", joined.PreferredLocation, "selected_by", string(joined.GatewaySource))
 	}
 	d.rememberGateway(id, network, joined.Gateway)
+	if joined.GatewaySource != "" {
+		d.mu.Lock()
+		p := d.project(id)
+		if p.selectedBy == nil {
+			p.selectedBy = map[string]binding.GatewaySource{}
+		}
+		p.selectedBy[network] = joined.GatewaySource
+		d.mu.Unlock()
+	}
 	return nil
+}
+
+// selectedBy returns why the network's last join in this run picked its
+// gateway, or "" when no join did.
+func (d *Daemon) selectedBy(id, network string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if p := d.projects[id]; p != nil {
+		return string(p.selectedBy[network])
+	}
+	return ""
 }
 
 // rememberGateway saves the gateway the network's binding names, so that a
@@ -1053,7 +1077,17 @@ func (d *Daemon) Setup(ctx context.Context, id, network, gateway string) (locala
 // waits for it to come up. An attachment that fails its first attempt is
 // taken back, intent included, and Join returns why. One that is still
 // connecting after Options.JoinWait is left running and reported as it is.
+// The answer says why the gateway was picked when this run of the daemon
+// joined the network (see selectedBy).
 func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.JoinOptions) (localapi.Network, error) {
+	n, err := d.join(ctx, id, network, options)
+	if err == nil {
+		n.GatewaySelectedBy = d.selectedBy(id, network)
+	}
+	return n, err
+}
+
+func (d *Daemon) join(ctx context.Context, id, network string, options localapi.JoinOptions) (localapi.Network, error) {
 	interactive := options.Interactive
 	d.mutation.Lock()
 	defer d.mutation.Unlock()
@@ -1463,7 +1497,9 @@ func (d *Daemon) Status(_ context.Context, id string) (localapi.ProjectStatus, e
 
 	for _, network := range saved.Networks {
 		if a := attachments[network]; a != nil {
-			status.Networks = append(status.Networks, a.status())
+			n := a.status()
+			n.GatewaySelectedBy = d.selectedBy(id, network)
+			status.Networks = append(status.Networks, n)
 			continue
 		}
 		status.Networks = append(status.Networks, localapi.Network{

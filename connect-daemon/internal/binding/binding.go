@@ -103,11 +103,18 @@ type AmbiguousGatewayError struct {
 	Network string
 	// Gateways are the names of the candidate ConnectGateways, sorted.
 	Gateways []string
+	// Defaults are the candidates marked as the project's default, sorted.
+	// It is set only when more than one is, and none of them then wins.
+	Defaults []string
 }
 
 func (e *AmbiguousGatewayError) Error() string {
-	return fmt.Sprintf("binding: more than one managed ConnectGateway can serve network %q: %s; choose one with `datumctl connect join %s --gateway GATEWAY`",
-		e.Network, strings.Join(e.Gateways, ", "), e.Network)
+	if len(e.Defaults) > 1 {
+		return fmt.Sprintf("binding: more than one managed ConnectGateway can serve network %q: %s; %s are all marked %s=true, so none is the default; choose one with `datumctl connect join %s --gateway GATEWAY`",
+			e.Network, strings.Join(e.Gateways, ", "), strings.Join(e.Defaults, ", "), DefaultGatewayLabel, e.Network)
+	}
+	return fmt.Sprintf("binding: more than one managed ConnectGateway can serve network %q: %s; choose one with `datumctl connect join %s --gateway GATEWAY`, or have an administrator label one %s=true",
+		e.Network, strings.Join(e.Gateways, ", "), e.Network, DefaultGatewayLabel)
 }
 
 // Is makes the error match ErrBindingNotFound: there is no binding either way.
@@ -340,6 +347,9 @@ type objectMeta struct {
 	UID             string `json:"uid,omitempty"`
 	ResourceVersion string `json:"resourceVersion,omitempty"`
 	Generation      int64  `json:"generation,omitempty"`
+	// Labels are read from gateways, where an administrator marks the
+	// project's default (see DefaultGatewayLabel). The daemon writes none.
+	Labels map[string]string `json:"labels,omitempty"`
 }
 
 type condition struct {
@@ -511,15 +521,19 @@ func (r *Resolver) notFound(ctx context.Context, network, name string) error {
 		}
 		return fmt.Errorf("%w: %s", ErrBindingNotFound, name)
 	}
-	var managed []string
+	var managed []gatewayItem
 	for _, gateway := range gateways.Items {
 		if servesNetwork(gateway, network) {
-			managed = append(managed, gateway.Metadata.Name)
+			managed = append(managed, gateway)
 		}
 	}
 	if len(managed) > 1 {
-		slices.Sort(managed)
-		return &AmbiguousGatewayError{Network: network, Gateways: managed}
+		// A join picks the one default among several, as EnsureBinding
+		// does, so only no default or several of them is ambiguous.
+		defaults := defaultGateways(managed)
+		if len(defaults) != 1 {
+			return ambiguous(network, managed, defaults)
+		}
 	}
 	return fmt.Errorf("%w: %s", ErrBindingNotFound, name)
 }
