@@ -58,6 +58,11 @@ the file's type, owner and permissions, and keeps the rotated refresh token in
 a private copy. The daemon always runs as a user, never as a privileged
 service.
 
+The credentials file's principal is not tied to one Connector: it can reach
+every resource its grants cover in the project. The proposed
+[per-Connector identity](../enhancements/connector-identity/README.md) gives
+each unattended device a service account limited to its own Connector.
+
 ## Local Daemon Token
 
 The loopback API accepts one bearer token, the setup token, which the daemon
@@ -108,3 +113,4 @@ file are root-owned and validated before privileged use.
 - [Multi-Tenancy](./multi-tenancy.md)
 - [Network Helper Architecture](../components/network-helper-architecture.md)
 - [Headless preview validation](../headless-preview.md)
+- [Per-Connector identity (proposed)](../enhancements/connector-identity/README.md)

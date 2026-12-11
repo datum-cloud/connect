@@ -55,6 +55,8 @@ Connect runs on macOS and Linux. Connect does not support Windows yet.
 - [Resource ownership and state](architecture/resource-model.md)
 - [Multi-tenancy](architecture/multi-tenancy.md)
 - [Observability and diagnostics](architecture/observability.md)
+- [Per-Connector identity](enhancements/connector-identity/README.md), a
+  proposal not yet implemented
 
 ### Implementation Guides
 
