@@ -82,8 +82,9 @@ during reconciliation.
 In demand mode (`--gateway-demand`) the binding is not the grant. The
 controller authorizes every Ready Connector in the project on every managed
 gateway, with the Network prefix as its baseline route, whether or not a
-binding exists. A binding adds the private DNS resolver route and publishes
-connection details. Deleting it removes only those. To revoke a device, delete
+binding exists. A binding publishes connection details and, with
+`--demand-private-dns`, adds the private DNS resolver route. Deleting it
+removes only those. To revoke a device, delete
 its `Connector`: the controller then deletes that Connector's key on every
 gateway and Location in the project. A Connector that is no longer Ready, a
 rotated key, or a withdrawn gateway or Location also removes the key.

@@ -501,15 +501,15 @@ func TestLeaveRemoveBindingSaysTheDeviceIsNotRevoked(t *testing.T) {
 		return stdout.String(), err
 	}
 
-	const revoke = "To revoke this device on every gateway and network in the project, an administrator deletes its Connector: datumctl delete connectors.connect.datumapis.com NAME (datumctl connect status shows NAME).\n"
+	const revoke = `To revoke this device on every gateway and network in the project, an administrator deletes its Connector: datumctl delete connectors.connect.datumapis.com NAME --project "demo" (datumctl connect status shows NAME).` + "\n"
 	stdout, err := run("table", "vpc", "--remove-binding")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
 		"Left vpc; local attachment removed.\n",
-		"ConnectNetworkBinding removed: this Connector no longer gets private DNS or connection details for vpc from it.\n",
-		"This device is not revoked: a demand gateway still authorizes every Ready Connector in the project for its network, binding or not.\n",
+		"ConnectNetworkBinding removed: this Connector no longer gets connection details or private DNS for vpc from it.\n",
+		"This may not revoke the device: a gateway in demand mode authorizes every Ready Connector in the project for its network, binding or not.\n",
 		revoke,
 	} {
 		if !strings.Contains(stdout, want) {

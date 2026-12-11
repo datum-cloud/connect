@@ -137,8 +137,8 @@ control planes.
 - Gateway Ready means the assigned endpoint and network attachment are
   available, not that an end-to-end destination probe succeeded.
 - On the managed path, deleting a binding removes its grant on the next
-  reconciliation. In demand mode, deleting a binding removes only its private
-  DNS route; deleting the Connector revokes its key on every gateway.
+  reconciliation. In demand mode, deleting a binding removes only any private
+  DNS route it added; deleting the Connector revokes its key on every gateway.
 
 ## External References
 

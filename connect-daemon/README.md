@@ -465,11 +465,12 @@ binding in the control plane, unlike the Rust daemon, which deletes it on
 every leave, so a later `join` finds and reuses it and creates nothing.
 Deleting it could disconnect other Connectors, so removal is explicit.
 While the binding stays, the control plane still grants the Connector its
-address and gateway access for the network. Deleting the binding does not
-revoke the device: a demand gateway authorizes every Ready Connector in the
-project for its network, binding or not, so a removal takes away only private
-DNS and the published connection details. After a removal, `datumctl connect
-leave` says so and names the Connector deletion that revokes the device. A leave that kept a binding
+address and gateway access for the network. On a gateway in demand mode,
+deleting the binding does not revoke the device: such a gateway authorizes
+every Ready Connector in the project for its network, binding or not, so a
+removal takes away only the published connection details and any private
+DNS route. After a removal, `datumctl connect leave` says so and names the
+Connector deletion that revokes the device. A leave that kept a binding
 the control plane had not withdrawn answers
 `control_plane_binding_kept: true`, and `datumctl connect leave` then says
 the binding was kept, what it still grants, and the command that removes
