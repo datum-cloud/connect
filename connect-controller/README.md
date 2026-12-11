@@ -94,7 +94,8 @@ binding would be granted falls inside it, the endpoint sweep withdraws all keys
 for that endpoint and bindings report `ResolverRouteConflict` rather than
 granting the overlapping route. A NetworkContext that yields no resolver, for
 another network or location or with a nameserver Connect cannot use, changes
-nothing. Moving the resolver outside the prefix restores normal
+nothing. A resolver the NetworkContext stops yielding stays granted for a
+two-minute hold-down, so a brief loss does not end connected sessions. Moving the resolver outside the prefix restores normal
 reconciliation. The controller checks the allocation; it does not change it.
 
 For the service Project writer, `--endpoint-project-kubeconfig` must contain one
