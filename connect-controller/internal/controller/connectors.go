@@ -350,6 +350,15 @@ func reconcileConnector(ctx context.Context, c, classClient client.Client, obj *
 			accepted, acceptedReason, acceptedMessage = metav1.ConditionFalse, "TransportUnsupported", "ConnectorClass does not advertise masque-v1"
 		}
 	}
+	if accepted == metav1.ConditionTrue {
+		reason, message, err := duplicateKeyRefusal(ctx, c, obj)
+		if err != nil {
+			return err
+		}
+		if reason != "" {
+			accepted, acceptedReason, acceptedMessage = metav1.ConditionFalse, reason, message
+		}
+	}
 	meta.SetStatusCondition(&obj.Status.Conditions, metav1.Condition{Type: "Accepted", Status: accepted, Reason: acceptedReason, Message: acceptedMessage, ObservedGeneration: obj.Generation})
 	ready, readyReason, readyMessage := metav1.ConditionFalse, "NotReady", "waiting for a valid Connector configuration"
 	if accepted == metav1.ConditionTrue {
@@ -361,6 +370,66 @@ func reconcileConnector(ctx context.Context, c, classClient client.Client, obj *
 		return nil
 	}
 	return c.Status().Update(ctx, obj)
+}
+
+// duplicateKeyRefusal says why obj may not hold its public key because another
+// Connector in the project holds it, as a reason and message, or returns ""
+// when obj may hold it. A Connector already accepted with the key keeps it;
+// otherwise the oldest one does and every later one is refused with
+// DuplicatePublicKey. That refusal stays until the refused Connector's spec
+// changes, so deleting the original does not hand its key to a copy, and a
+// refused Connector never blocks another.
+//
+// Creation times have one-second resolution, so a copy can share the
+// original's. Neither name nor UID says which came first, so when neither
+// holds the key both are refused with DuplicatePublicKeyTie. That refusal is
+// decided again on every reconcile: once either is deleted, the other is
+// accepted.
+func duplicateKeyRefusal(ctx context.Context, c client.Client, obj *connectv1alpha1.Connector) (string, string, error) {
+	if previous := meta.FindStatusCondition(obj.Status.Conditions, "Accepted"); previous != nil && previous.Reason == "DuplicatePublicKey" && previous.ObservedGeneration == obj.Generation {
+		return previous.Reason, previous.Message, nil
+	}
+	var connectors connectv1alpha1.ConnectorList
+	if err := c.List(ctx, &connectors); err != nil {
+		return "", "", err
+	}
+	key := normalizedPublicKey(obj)
+	self := client.ObjectKeyFromObject(obj)
+	// Only an acceptance granted for the Connector's current generation counts.
+	// An older one may have been granted for another key, so a Connector that
+	// edits its spec cannot carry it onto a key it did not hold.
+	holds := func(connector *connectv1alpha1.Connector) bool {
+		accepted := meta.FindStatusCondition(connector.Status.Conditions, "Accepted")
+		return accepted != nil && accepted.Status == metav1.ConditionTrue && accepted.ObservedGeneration == connector.Generation
+	}
+	var tie *connectv1alpha1.Connector
+	for index := range connectors.Items {
+		other := &connectors.Items[index]
+		if client.ObjectKeyFromObject(other) == self || normalizedPublicKey(other) != key {
+			continue
+		}
+		// A refused copy holds nothing, so it cannot lock out the device
+		// that owns the key when that device registers again.
+		if refused := meta.FindStatusCondition(other.Status.Conditions, "Accepted"); refused != nil && refused.Reason == "DuplicatePublicKey" {
+			continue
+		}
+		switch {
+		case holds(other) && !holds(obj):
+		case holds(obj) && !holds(other):
+			continue
+		case other.CreationTimestamp.Before(&obj.CreationTimestamp):
+		case other.CreationTimestamp.Equal(&obj.CreationTimestamp):
+			tie = other
+			continue
+		default:
+			continue
+		}
+		return "DuplicatePublicKey", fmt.Sprintf("Connector %s already holds this public key", client.ObjectKeyFromObject(other)), nil
+	}
+	if tie != nil {
+		return "DuplicatePublicKeyTie", fmt.Sprintf("Connector %s was created in the same second with this public key; delete the one that is not this device's", client.ObjectKeyFromObject(tie)), nil
+	}
+	return "", "", nil
 }
 
 func reconcileAdvertisement(ctx context.Context, c client.Client, obj *connectv1alpha1.ConnectorAdvertisement) error {

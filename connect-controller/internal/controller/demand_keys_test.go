@@ -1325,4 +1325,93 @@ func TestDemandAddressesReleasedAndRefused(t *testing.T) {
 	wantReason("an unbound pool", "AddressPending")
 	rebind(demandAddressPool, bound(pool), map[string]string{demandAddressGatewayLabel: "another-gateway"})
 	wantReason("a claim of another gateway", "AddressConflict")
+
+	// The gateway's label alone does not make a claim the gateway's: its
+	// controller reference and the spec Connect sets must match too.
+	rebind(demandAddressPool, bound(pool), demandAddressLabels(world.gateway, laptopKey, "default", "dfw"))
+	if condition := readyCondition(world.reconcile("laptop-default")); condition != nil && condition.Reason == "AddressConflict" {
+		t.Fatalf("restored claim still conflicts: %+v", condition)
+	}
+	tamper := func(context string, mutate func(*unstructured.Unstructured)) {
+		t.Helper()
+		claim := unstructuredObject(ipClaimGVK, "default", demandAddressClaimName(world.gateway, laptopKey, "default", "dfw", demandAddressPool))
+		if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(claim), claim); err != nil {
+			t.Fatal(err)
+		}
+		original := claim.DeepCopy()
+		mutate(claim)
+		if err := world.customer.Update(world.ctx, claim); err != nil {
+			t.Fatal(err)
+		}
+		wantReason(context, "AddressConflict")
+		if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(claim), claim); err != nil {
+			t.Fatal(err)
+		}
+		original.SetResourceVersion(claim.GetResourceVersion())
+		if err := world.customer.Update(world.ctx, original); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tamper("a claim without an owner", func(claim *unstructured.Unstructured) { claim.SetOwnerReferences(nil) })
+	tamper("a claim another gateway controls", func(claim *unstructured.Unstructured) {
+		owners := claim.GetOwnerReferences()
+		owners[0].UID = "another-gateway"
+		claim.SetOwnerReferences(owners)
+	})
+	tamper("a claim of another class", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "another-class", "spec", "className")
+	})
+	tamper("a claim for another network", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "other", "spec", "scope", "network", "name")
+	})
+	tamper("a claim for another key", func(claim *unstructured.Unstructured) {
+		labels := claim.GetLabels()
+		labels[demandAddressKeyLabel] = demandAddressKey(phoneKey)
+		claim.SetLabels(labels)
+	})
+	// A planted claim that matches everything Connect checks but adds a
+	// field of its own cannot steer the block or widen the claim.
+	tamper("a claim pinning an address", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "fd00:dead::/96", "spec", "address")
+	})
+	tamper("a claim choosing its prefix length", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, int64(64), "spec", "prefixLength")
+	})
+	tamper("a claim of another target", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "ScopeRange", "spec", "target")
+	})
+	tamper("a claim of an unknown field", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "x", "spec", "futureField")
+	})
+	tamper("a claim for another location", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "other", "spec", "scope", "location", "name")
+	})
+	tamper("a claim with an extra scope role", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedMap(claim.Object, map[string]interface{}{"apiGroup": "networking.datumapis.com", "kind": "Subnet", "name": "other"}, "spec", "scope", "subnet")
+	})
+	tamper("a claim with an extra scope field", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "x", "spec", "scope", "network", "uid")
+	})
+	tamper("a claim of another family", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "IPv4", "spec", "ipFamily")
+	})
+	tamper("a claim another policy reclaims", func(claim *unstructured.Unstructured) {
+		_ = unstructured.SetNestedField(claim.Object, "Retain", "spec", "reclaimPolicy")
+	})
+	// The fields the IPAM service writes into every claim on create do not
+	// make a conflict: addressScope from the class, ownerRef replaced by the
+	// requesting project, and the default target.
+	claim := unstructuredObject(ipClaimGVK, "default", demandAddressClaimName(world.gateway, laptopKey, "default", "dfw", demandAddressPool))
+	if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(claim), claim); err != nil {
+		t.Fatal(err)
+	}
+	_ = unstructured.SetNestedField(claim.Object, "Private", "spec", "addressScope")
+	_ = unstructured.SetNestedField(claim.Object, "Block", "spec", "target")
+	_ = unstructured.SetNestedMap(claim.Object, map[string]interface{}{"apiGroup": "resourcemanager.miloapis.com", "kind": "Project", "name": "customer"}, "spec", "ownerRef")
+	if err := world.customer.Update(world.ctx, claim); err != nil {
+		t.Fatal(err)
+	}
+	if condition := readyCondition(world.reconcile("laptop-default")); condition != nil && condition.Reason == "AddressConflict" {
+		t.Fatalf("defaulted spec field conflicts: %+v", condition)
+	}
 }

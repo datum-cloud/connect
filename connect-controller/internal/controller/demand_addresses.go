@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
+	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -50,6 +52,78 @@ func demandAddressClaimName(gateway *connectv1alpha1.ConnectGateway, publicKey, 
 	return "connect-" + role + "-" + hex.EncodeToString(sum[:16])
 }
 
+func demandAddressLabels(gateway *connectv1alpha1.ConnectGateway, publicKey, network, location string) map[string]string {
+	return map[string]string{demandAddressGatewayLabel: string(gateway.UID), demandAddressKeyLabel: demandAddressKey(publicKey), demandAddressNetworkLabel: network, demandAddressLocationLabel: location}
+}
+
+func demandAddressSpec(gateway *connectv1alpha1.ConnectGateway, network, location string) map[string]interface{} {
+	return map[string]interface{}{
+		"className":     demandAddressClass,
+		"ipFamily":      "IPv6",
+		"reclaimPolicy": "Delete",
+		"ownerRef":      map[string]interface{}{"apiGroup": connectv1alpha1.GroupVersion.Group, "kind": "ConnectGateway", "name": gateway.Name},
+		"scope": map[string]interface{}{
+			"location": map[string]interface{}{"apiGroup": "networking.datumapis.com", "kind": "Location", "name": location},
+			"network":  map[string]interface{}{"apiGroup": "networking.datumapis.com", "kind": "Network", "name": network},
+		},
+	}
+}
+
+// isDemandAddressClaim reports whether an existing claim is the one Connect
+// would have made for the key: the gateway is its controller, its labels have
+// the expected values, and its spec is exactly the one Connect sets. A
+// matching name or label alone is not enough, since anyone who can write
+// claims can set them.
+func isDemandAddressClaim(claim *unstructured.Unstructured, gateway *connectv1alpha1.ConnectGateway, publicKey, network, location string) bool {
+	owner := metav1.GetControllerOfNoCopy(claim)
+	if owner == nil || owner.UID != gateway.UID || owner.Kind != "ConnectGateway" || !strings.HasPrefix(owner.APIVersion, connectv1alpha1.GroupVersion.Group+"/") {
+		return false
+	}
+	labels := claim.GetLabels()
+	for name, value := range demandAddressLabels(gateway, publicKey, network, location) {
+		if labels[name] != value {
+			return false
+		}
+	}
+	spec, _, _ := unstructured.NestedMap(claim.Object, "spec")
+	return isDemandAddressSpec(spec, demandAddressSpec(gateway, network, location))
+}
+
+// isDemandAddressSpec reports whether a claim's spec is exactly the one
+// Connect writes. Any field Connect does not set refuses the claim, so a
+// planted claim cannot choose its block with spec.address, spec.prefixLength
+// or spec.target, and a field added to IPClaim later fails closed.
+//
+// Two fields are exempt because the IPAM service rewrites them on create,
+// whoever made the claim: spec.addressScope is copied from the class, and
+// spec.ownerRef is replaced by the project the request came from. Neither
+// tells Connect's claim apart from another project writer's.
+func isDemandAddressSpec(got, want map[string]interface{}) bool {
+	for name, value := range got {
+		switch name {
+		case "addressScope", "ownerRef":
+			continue
+		case "target":
+			if value != "" && value != "Block" {
+				return false
+			}
+			continue
+		}
+		if _, ok := want[name]; !ok {
+			return false
+		}
+	}
+	for name, value := range want {
+		if name == "ownerRef" {
+			continue
+		}
+		if !reflect.DeepEqual(got[name], value) {
+			return false
+		}
+	}
+	return true
+}
+
 // demandAddresses returns the /96 a Connector key has on a gateway and the
 // range the gateway's side of its tunnel uses, both claimed from the IPAM
 // service out of the Network's subnet at the Location. It creates the claims
@@ -57,10 +131,11 @@ func demandAddressClaimName(gateway *connectv1alpha1.ConnectGateway, publicKey, 
 // and a message in their place: AddressPending while a claim is not bound,
 // AddressReleasing while a claim is being deleted, AddressInvalid when the
 // IPAM service bound something other than two distinct /96s, and
-// AddressConflict when a claim of that name belongs to something else.
-// AddressPending is reported only when it is the sole problem, since its key
-// is held rather than revoked. The gateway owns the claims, so they go when
-// it does; pruneDemandAddresses removes the others that are no longer needed.
+// AddressConflict when a claim of that name is not the one Connect would have
+// made for the key. AddressPending is reported only when it is the sole
+// problem, since its key is held rather than revoked. The gateway owns the
+// claims, so they go when it does; pruneDemandAddresses removes the others
+// that are no longer needed.
 func demandAddresses(ctx context.Context, customer client.Client, gateway *connectv1alpha1.ConnectGateway, publicKey, network, location string) (prefix, pool, reason, message string, err error) {
 	ranges := make([]string, 0, 2)
 	// Both claims are made before either is judged, so they bind together.
@@ -76,25 +151,16 @@ func demandAddresses(ctx context.Context, customer client.Client, gateway *conne
 		claim.SetName(demandAddressClaimName(gateway, publicKey, network, location, role))
 		err := customer.Get(ctx, client.ObjectKeyFromObject(claim), claim)
 		if apierrors.IsNotFound(err) {
-			claim.SetLabels(map[string]string{demandAddressGatewayLabel: string(gateway.UID), demandAddressKeyLabel: demandAddressKey(publicKey), demandAddressNetworkLabel: network, demandAddressLocationLabel: location})
+			claim.SetLabels(demandAddressLabels(gateway, publicKey, network, location))
 			claim.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(gateway, connectv1alpha1.GroupVersion.WithKind("ConnectGateway"))})
-			claim.Object["spec"] = map[string]interface{}{
-				"className":     demandAddressClass,
-				"ipFamily":      "IPv6",
-				"reclaimPolicy": "Delete",
-				"ownerRef":      map[string]interface{}{"apiGroup": connectv1alpha1.GroupVersion.Group, "kind": "ConnectGateway", "name": gateway.Name},
-				"scope": map[string]interface{}{
-					"location": map[string]interface{}{"apiGroup": "networking.datumapis.com", "kind": "Location", "name": location},
-					"network":  map[string]interface{}{"apiGroup": "networking.datumapis.com", "kind": "Network", "name": network},
-				},
-			}
+			claim.Object["spec"] = demandAddressSpec(gateway, network, location)
 			if err := customer.Create(ctx, claim); err != nil && !apierrors.IsAlreadyExists(err) {
 				return "", "", "", "", fmt.Errorf("claim the %s range: %w", role, err)
 			}
 		} else if err != nil {
 			return "", "", "", "", err
 		}
-		if claim.GetLabels()[demandAddressGatewayLabel] != string(gateway.UID) {
+		if !isDemandAddressClaim(claim, gateway, publicKey, network, location) {
 			refuse("AddressConflict", fmt.Sprintf("IPClaim %s is not this gateway's", claim.GetName()))
 			continue
 		}
