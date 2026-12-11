@@ -91,8 +91,12 @@ intent.
 
 ## Deletion Semantics
 
-- Deleting a ConnectNetworkBinding removes the gateway grant on reconciliation.
-- Deleting a Connector revokes the enrollment; `up` does not recreate it.
+- On the managed path, deleting a ConnectNetworkBinding removes the gateway
+  grant on reconciliation. In demand mode it removes only private DNS
+  eligibility and the published connection details: every Ready Connector in
+  the project keeps a baseline key on every managed gateway, binding or not.
+- Deleting a Connector revokes the enrollment and, in demand mode, its key on
+  every gateway and Location in the project; `up` does not recreate it.
 - `leave` closes the local path and keeps the binding. `leave --remove-binding`
   deletes it afterwards, so a deletion failure cannot leave traffic flowing
   contrary to local intent.

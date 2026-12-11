@@ -621,6 +621,66 @@ func TestDemandResolverProjection(t *testing.T) {
 	}
 }
 
+// The revocation boundary in demand mode: deleting a Connector's binding
+// takes away only its private DNS route, and the Connector keeps its baseline
+// key on the gateway. Deleting the Connector revokes that key and leaves
+// every other Connector's untouched.
+func TestDemandBindingDeletionKeepsBaselineKey(t *testing.T) {
+	world := newKeyWorld(t)
+	world.service.PrivateDNS = true
+	obj := unstructuredObject(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "NetworkContext"}, "default", world.vpc.Name)
+	obj.SetGeneration(1)
+	obj.SetLabels(map[string]string{"networking.datumapis.com/network-uid": "network-uid"})
+	dns := map[string]any{"nameservers": []any{"fd53::53"}, "contextRef": map[string]any{"name": "dns"}, "accessBindingRef": map[string]any{"name": "access"}, "searches": []any{"example.internal"}}
+	obj.Object["spec"] = map[string]any{"network": map[string]any{"name": "default"}, "location": map[string]any{"name": "dfw"}, "dns": dns}
+	obj.Object["status"] = map[string]any{"conditions": []any{map[string]any{"type": "DNSReady", "status": "True", "observedGeneration": int64(1)}}}
+	if err := world.customer.Create(world.ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	routes := func(publicKey string) []string {
+		t.Helper()
+		key := world.keyNamed(publicKey)
+		if key == nil {
+			t.Fatalf("no key for %s", publicKey)
+		}
+		got, _, _ := unstructured.NestedStringSlice(key.Object, "spec", "routes")
+		return got
+	}
+
+	world.bind("laptop-default", "laptop")
+	world.sweep(1)
+	if got := routes(laptopKey); !slices.Equal(got, []string{networkPrefixValue, "fd53::53/128"}) {
+		t.Fatalf("bound key routes: %v", got)
+	}
+	laptop := world.keyNamed(laptopKey)
+	phone := world.keyNamed(phoneKey)
+
+	if err := world.customer.Delete(world.ctx, &connectv1alpha1.ConnectNetworkBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "laptop-default"}}); err != nil {
+		t.Fatal(err)
+	}
+	world.deletions = nil
+	world.sweep(3)
+	if key := world.keyNamed(laptopKey); key == nil || key.GetUID() != laptop.GetUID() {
+		t.Fatalf("deleting the binding revoked the Connector's key: %v", key)
+	}
+	if got := routes(laptopKey); !slices.Equal(got, []string{networkPrefixValue}) {
+		t.Fatalf("key routes after the binding was deleted: %v, want the baseline route only", got)
+	}
+	if len(world.deletions) != 0 {
+		t.Fatalf("deleting the binding deleted hub objects: %v", world.deletions)
+	}
+
+	if err := world.customer.Delete(world.ctx, &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "laptop"}}); err != nil {
+		t.Fatal(err)
+	}
+	world.deletions = nil
+	world.sweep(3)
+	world.requireRevoked(laptop, "connector deleted")
+	if key := world.keyNamed(phoneKey); key == nil || key.GetUID() != phone.GetUID() {
+		t.Fatal("deleting one Connector touched another Connector's key")
+	}
+}
+
 func TestDemandResolverRouteConflict(t *testing.T) {
 	const host = "fd20:1::53"
 	for _, test := range []struct {

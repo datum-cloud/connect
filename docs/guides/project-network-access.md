@@ -244,6 +244,36 @@ Confirm with `datumctl connect status`. If the interface or route remains after
 a failed operation, run `datumctl connect doctor` and follow the diagnostics in
 the [daemon guide](../../connect-daemon/README.md).
 
+Leaving works at three levels, and only the last one revokes the device:
+
+1. `leave` detaches this device. The daemon closes the tunnel, removes the
+   interface, its routes and its private DNS, and stops reconnecting. Nothing
+   changes in the project.
+2. `leave --remove-binding` also deletes this device's binding. The Connector
+   no longer gets private DNS or connection details for the network from it.
+   It is not revoked: a gateway authorizes every Ready Connector in the
+   project for its network, with or without a binding.
+3. Deleting the device's Connector revokes it. See
+   [Revoke a device](#revoke-a-device).
+
+## Revoke a device
+
+To stop a device from reaching the project's networks, an administrator
+deletes its Connector. `datumctl connect status` on the device shows the
+Connector name:
+
+```sh
+datumctl delete connectors.connect.datumapis.com NAME
+```
+
+This revokes the device's key on every gateway, Location and network in the
+project, not only one network. Other Connectors keep their access. Its
+bindings stay in the project and report `ConnectorNotFound`; delete them with
+`datumctl delete connectnetworkbinding NAME` if you no longer want them.
+`datumctl connect up` on the device does not recreate a deleted Connector.
+
+Deleting a binding is not a revocation, as the previous section explains.
+
 ## Current constraints
 
 Managed attachments use IPv6 inside the VPC. Site routing carries IPv4 hosts

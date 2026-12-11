@@ -249,7 +249,11 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 		fmt.Fprintf(&out, "Left %s; local attachment removed.\n", value.Network)
 		switch {
 		case value.BindingRemoved:
-			out.WriteString("ConnectNetworkBinding removed.\n")
+			// Deleting the binding is not a revocation: a demand gateway
+			// authorizes every Ready Connector in the project without one.
+			fmt.Fprintf(&out, "ConnectNetworkBinding removed: this Connector no longer gets private DNS or connection details for %s from it.\n", value.Network)
+			out.WriteString("This device is not revoked: a demand gateway still authorizes every Ready Connector in the project for its network, binding or not.\n")
+			out.WriteString("To revoke this device on every gateway and network in the project, an administrator deletes its Connector: datumctl delete connectors.connect.datumapis.com NAME (datumctl connect status shows NAME).\n")
 		case value.BindingNotRemoved != "":
 			out.WriteString("ConnectNetworkBinding NOT removed.\n")
 		case value.BindingKept:

@@ -116,7 +116,9 @@ readiness without opening an interface.
 
 Joined networks reconnect when the daemon or project resumes. `leave` detaches
 the device and keeps the binding in the project; `leave --remove-binding`
-deletes it as well. Routing between the IPv4 sites behind two Connectors of a
+deletes it as well. Deleting a binding does not revoke the device: an
+administrator deletes its Connector to do that, as the
+[guide](docs/guides/project-network-access.md#revoke-a-device) describes. Routing between the IPv4 sites behind two Connectors of a
 managed VPC is described in the
 [project network guide](docs/guides/project-network-access.md#connect-two-sites).
 
