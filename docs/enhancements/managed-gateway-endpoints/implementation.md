@@ -482,19 +482,11 @@ instantaneous withdrawal. Missing shared-listener evidence also blocks cleanup
 confirmation rather than assuming old sessions stopped; independent disable
 delivery still runs first and no shared listener is deleted as a shortcut.
 
-The optional broker requires `--credential-listen-address`,
-`--credential-tls-cert` and `--credential-tls-key`. Its POST route is:
-
-```text
-/apis/resourcemanager.miloapis.com/v1alpha1/projects/{project}/control-plane/apis/connect.datumapis.com/v1alpha1/namespaces/{namespace}/connectnetworkbindings/{binding}/connection-credentials
-```
-
-It uses only the caller's bearer token for a named binding `create`
-`connectnetworkbindings/connection-credentials` SelfSubjectAccessReview and GET.
-Fresh privileged reads then enforce Connector readiness, policy, Project,
-gateway, Network and endpoint UIDs. A final read rejects revocation during mint.
-Responses are no-store, errors never return credentials. Frontend routing to this
-listener is a separate release gate and remains disabled by default.
+The controller no longer has a credential broker. The bearer-credential
+broker, its `--credential-*` flags and the Galactic grant issuer it called were
+removed (datum-cloud/connect#155): they ran only with `--managed-endpoints`,
+which cannot start, and clients now sign their own key tokens against a
+`MASQUEAuthorizedKey`.
 
 The service-project writer is an authenticated Milo IAM ServiceAccount, not a
 synthetic mTLS group or system:masters. Configure the guard from observed username
@@ -588,7 +580,7 @@ Dependencies:
   the old version before upgrading rather than reinterpreting them as legacy
   grants.
 
-The Galactic dependency requires Go 1.26.4 and Kubernetes Go modules 0.37.2;
+The Galactic dependency requires Go 1.26.8 and Kubernetes Go modules 0.37.3;
 the controller module follows those minimum versions. Controller generation
 remains pinned to 0.21.0 for consistent existing manifests.
 

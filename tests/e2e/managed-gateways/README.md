@@ -123,25 +123,9 @@ installed client lifecycle above.
 
 ## Credential frontend route
 
-Forward POST without rewriting this complete path or stripping Authorization:
-
-```text
-/apis/resourcemanager.miloapis.com/v1alpha1/projects/{project}/control-plane/apis/connect.datumapis.com/v1alpha1/namespaces/{namespace}/connectnetworkbindings/{binding}/connection-credentials
-```
-
-Anchored HTTPRoute RegularExpression (POST method match also required):
-
-```text
-^/apis/resourcemanager\.miloapis\.com/v1alpha1/projects/[a-z0-9][a-z0-9.-]*/control-plane/apis/connect\.datumapis\.com/v1alpha1/namespaces/[a-z0-9][a-z0-9-]*/connectnetworkbindings/[a-z0-9][a-z0-9.-]*/connection-credentials$
-```
-
-The broker independently applies strict Kubernetes name validation, caller bearer
-SSAR, and fresh policy/binding checks. Route only this suffix to the broker Service;
-preserve Milo's catch-all. Require BackendTLSPolicy with the broker serving SAN and
-trusted CA, and a narrow ReferenceGrant for cross-namespace routing. Never trust
-forwarded identity headers or enable plaintext backend fallback. Verify an
-unauthenticated POST is Forbidden, unrelated API paths still reach Milo, and
-valid credentials remain no-store. Public route installation belongs to the deployment.
+None. The controller no longer serves `connection-credentials`: clients sign
+their own key tokens, and the controller publishes connection details in
+`ConnectNetworkBinding` status.
 
 ## Joined Linux client: private DNS acceptance
 

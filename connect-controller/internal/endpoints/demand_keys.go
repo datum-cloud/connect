@@ -18,18 +18,21 @@ import (
 
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
+	galactic "go.datum.net/galactic/api/v1alpha1"
 	"go.miloapis.com/milo/pkg/downstreamclient"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// authorizedKeyGVK is Galactic's MASQUEAuthorizedKey. Connect writes it on
-// the hub as an unstructured object; it takes no Go dependency on Galactic.
-var authorizedKeyGVK = schema.GroupVersionKind{Group: "galactic.datumapis.com", Version: "v1alpha1", Kind: "MASQUEAuthorizedKey"}
+// authorizedKeyGVK is Galactic's MASQUEAuthorizedKey. Connect builds its spec
+// from Galactic's Go type and writes it on the hub as an unstructured object,
+// so the hub client needs no Galactic scheme.
+var authorizedKeyGVK = galactic.GroupVersion.WithKind("MASQUEAuthorizedKey")
 
 var mappedNamespacePattern = regexp.MustCompile(`^ns-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
@@ -37,8 +40,14 @@ var mappedNamespacePattern = regexp.MustCompile(`^ns-[0-9a-f]{8}-[0-9a-f]{4}-[0-
 // Ready. Galactic's own reasons (VPCNotFound, KeyConflict, ...) pass through.
 const (
 	ReasonAuthorizationPending = "AuthorizationPending"
+	ReasonAuthorizationStalled = "AuthorizationStalled"
 	ReasonPlacementMismatch    = "PlacementMismatch"
 )
+
+// KeyPendingDeadline is how long a key may stay AuthorizationPending before
+// it is reported AuthorizationStalled: delivery and a cell report normally
+// take seconds, so a key pending this long needs an operator.
+const KeyPendingDeadline = 5 * time.Minute
 
 // VPCRef names a Galactic VPC on a cell.
 type VPCRef struct {
@@ -103,36 +112,47 @@ func (s *Service) DemandVPC(ctx context.Context, endpoint *connect.ConnectEndpoi
 // both directions. Every Connector of a project is authorized on each of its
 // gateways, so this is the access every Connector has to the gateway's
 // Network. Without rules Galactic denies the key's sessions all traffic.
-func demandKeyTrafficPolicy() map[string]interface{} {
-	direction := func() map[string]interface{} {
-		return map[string]interface{}{"rules": []interface{}{map[string]interface{}{
-			"name": "allow-private", "action": "Allow", "match": map[string]interface{}{"path": "Private"},
+func demandKeyTrafficPolicy() *galactic.MASQUEAuthorizedKeyTrafficPolicy {
+	direction := func() *galactic.TrafficPolicySpec {
+		return &galactic.TrafficPolicySpec{Rules: []galactic.TrafficRule{{
+			Name: "allow-private", Action: galactic.ActionAllow, Match: &galactic.TrafficRuleMatch{Path: new(galactic.PathPrivate)},
 		}}}
 	}
-	return map[string]interface{}{"ingress": direction(), "egress": direction()}
+	return &galactic.MASQUEAuthorizedKeyTrafficPolicy{Ingress: direction(), Egress: direction()}
+}
+
+// authorizedKeySpec is the Galactic MASQUEAuthorizedKey spec for the key.
+// Building it from Galactic's type ties the hub object to the schema of the
+// Galactic version this module pins.
+func authorizedKeySpec(endpoint *connect.ConnectEndpoint, key AuthorizedKey) galactic.MASQUEAuthorizedKeySpec {
+	return galactic.MASQUEAuthorizedKeySpec{
+		EndpointRef:   galactic.MASQUEAuthorizedKeyEndpointReference{Name: endpoint.Name},
+		PublicKey:     key.PublicKey,
+		VPCRef:        galactic.MASQUEAuthorizedKeyVPCReference{Namespace: key.VPC.Namespace, Name: key.VPC.Name},
+		Routes:        key.Routes,
+		Prefix:        key.Prefix,
+		ClientPool:    key.ClientPool,
+		TrafficPolicy: demandKeyTrafficPolicy(),
+		Enabled:       true,
+	}
 }
 
 // authorizedKeyChildren returns the hub key and the policy that places it on
 // the same Location and single gateway cluster as the endpoint's request.
 func authorizedKeyChildren(endpoint *connect.ConnectEndpoint, key AuthorizedKey, namespace string) (*unstructured.Unstructured, *unstructured.Unstructured) {
 	name := AuthorizedKeyName(endpoint.Name, key)
-	routes := make([]interface{}, 0, len(key.Routes))
-	for _, route := range key.Routes {
-		routes = append(routes, route)
-	}
 	authorized := object(authorizedKeyGVK, namespace, name)
-	authorized.Object["spec"] = map[string]interface{}{
-		"endpointRef": map[string]interface{}{"name": endpoint.Name},
-		"publicKey":   key.PublicKey,
-		"vpcRef":      map[string]interface{}{"namespace": key.VPC.Namespace, "name": key.VPC.Name},
-		"routes":      routes,
-		"enabled":     true,
+	keySpec := authorizedKeySpec(endpoint, key)
+	if keySpec.Prefix == "" {
+		// Galactic accepts prefix and clientPool only together.
+		keySpec.ClientPool = ""
 	}
-	if key.Prefix != "" {
-		spec := authorized.Object["spec"].(map[string]interface{})
-		spec["prefix"], spec["clientPool"] = key.Prefix, key.ClientPool
+	converted, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&keySpec)
+	if err != nil {
+		// The spec holds only strings, a bool and nested structs of them.
+		panic(fmt.Sprintf("convert MASQUEAuthorizedKey spec: %v", err))
 	}
-	authorized.Object["spec"].(map[string]interface{})["trafficPolicy"] = demandKeyTrafficPolicy()
+	authorized.Object["spec"] = converted
 	_, requestPolicy := demandChildren(endpoint, namespace)
 	policy := object(policyGVK, namespace, name)
 	spec := requestPolicy.Object["spec"].(map[string]interface{})
@@ -177,6 +197,7 @@ func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.Conn
 	}
 	_, err = s.Demand.removeAuthorizedKeys(ctx, endpoint, keep)
 	s.keyRetries.retain(endpoint.Name, keep)
+	s.keyPending.retain(endpoint.Name, keep)
 	return errors.Join(result, err, s.healKeyPlacement(ctx, endpoint, placed, now))
 }
 
@@ -474,12 +495,79 @@ type keyReflection struct {
 	} `json:"ready"`
 }
 
+// keyPending is the process-local record of when each key was first seen
+// AuthorizationPending. A restart starts the clock again, so a stall is
+// never reported early.
+type keyPending struct {
+	mu    sync.Mutex
+	since map[string]time.Time
+}
+
+// observe records the key as pending at now, unless it already is, and
+// returns since when it has been pending.
+func (pending *keyPending) observe(name string, now time.Time) time.Time {
+	pending.mu.Lock()
+	defer pending.mu.Unlock()
+	if pending.since == nil {
+		pending.since = map[string]time.Time{}
+	}
+	since, found := pending.since[name]
+	if !found {
+		since = now
+		pending.since[name] = since
+	}
+	return since
+}
+
+func (pending *keyPending) clear(name string) {
+	pending.mu.Lock()
+	defer pending.mu.Unlock()
+	delete(pending.since, name)
+}
+
+// retain forgets the endpoint's keys that are no longer wanted.
+func (pending *keyPending) retain(endpoint string, keep map[string]bool) {
+	pending.mu.Lock()
+	defer pending.mu.Unlock()
+	for name := range pending.since {
+		if strings.HasPrefix(name, endpoint+"-") && !keep[name] {
+			delete(pending.since, name)
+		}
+	}
+}
+
+func (s *Service) keyClock() time.Time {
+	if s.Reconciler != nil && s.Reconciler.Now != nil {
+		return s.Reconciler.Now()
+	}
+	return time.Now()
+}
+
 // AuthorizedKeyState reads the key's reflected cell status from its own
 // ResourceBinding's aggregatedStatus on the hub, never from a Work. It is
 // Ready only when the key's binding names exactly the request's cluster, that
 // cluster is the gateway's reported cell, and the reflection describes the
-// current hub spec.
+// current hub spec. A key that stays AuthorizationPending for
+// KeyPendingDeadline is reported AuthorizationStalled with the same message.
 func (s *Service) AuthorizedKeyState(ctx context.Context, endpoint *connect.ConnectEndpoint, key AuthorizedKey) (KeyState, error) {
+	state, err := s.authorizedKeyState(ctx, endpoint, key)
+	if err != nil {
+		return state, err
+	}
+	name := AuthorizedKeyName(endpoint.Name, key)
+	if state.Reason != ReasonAuthorizationPending {
+		s.keyPending.clear(name)
+		return state, nil
+	}
+	now := s.keyClock()
+	if now.Sub(s.keyPending.observe(name, now)) >= KeyPendingDeadline {
+		state.Reason = ReasonAuthorizationStalled
+		state.Message = fmt.Sprintf("the authorized key has been pending for over %s: %s", KeyPendingDeadline, state.Message)
+	}
+	return state, nil
+}
+
+func (s *Service) authorizedKeyState(ctx context.Context, endpoint *connect.ConnectEndpoint, key AuthorizedKey) (KeyState, error) {
 	hub, namespace := s.Demand.Karmada, s.Demand.RuntimeNamespace
 	pending := func(message string) (KeyState, error) {
 		return KeyState{Reason: ReasonAuthorizationPending, Message: message}, nil

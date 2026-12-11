@@ -63,6 +63,20 @@ func MatchPublicAddresses(actual []string, expected connect.EndpointAddresses) e
 	return nil
 }
 
+// AdvertisedTransports is the HTTP versions a client may use to reach the
+// assignment's listener: h3 over its UDP port and h2 over its TCP port.
+// Galactic serves HTTP/2 only on a listener with a TCP port.
+func AdvertisedTransports(listener connect.EndpointListenerReference) []string {
+	transports := []string{}
+	if listener.UDPBackendPort > 0 {
+		transports = append(transports, "h3")
+	}
+	if listener.TCPBackendPort > 0 {
+		transports = append(transports, "h2")
+	}
+	return transports
+}
+
 func ValidateAssignment(assignment connect.EndpointAssignment) error {
 	listener := assignment.ListenerRef
 	service := listener.ServiceRef
