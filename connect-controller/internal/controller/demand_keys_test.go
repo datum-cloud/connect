@@ -165,6 +165,8 @@ type keyWorld struct {
 	// mutateMember alters the cell's copy of a key before its status is
 	// reflected, to model a report about something other than the hub key.
 	mutateMember func(*unstructured.Unstructured)
+	// locations lists the Locations addLocation gave the gateway beyond dfw.
+	locations []string
 }
 
 var (
