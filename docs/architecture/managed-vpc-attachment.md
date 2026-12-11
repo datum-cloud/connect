@@ -76,7 +76,18 @@ Binding status contains:
 
 The same values are applied to the assigned gateway service. A binding is not
 Ready until the service has observed a configuration that includes the
-Connector. Deleting the binding removes the grant during reconciliation.
+Connector. On the older managed path, deleting the binding removes the grant
+during reconciliation.
+
+In demand mode (`--gateway-demand`) the binding is not the grant. The
+controller authorizes every Ready Connector in the project on every managed
+gateway, with the Network prefix as its baseline route, whether or not a
+binding exists. A binding publishes connection details and, with
+`--demand-private-dns`, adds the private DNS resolver route. Deleting it
+removes only those. To revoke a device, delete
+its `Connector`: the controller then deletes that Connector's key on every
+gateway and Location in the project. A Connector that is no longer Ready, a
+rotated key, or a withdrawn gateway or Location also removes the key.
 
 ## Join Flow
 
@@ -134,7 +145,8 @@ arbitrary source prefixes or change host firewall policy.
 | Route capacity exceeds 32 | Reconciliation reports an explicit capacity error |
 | Helper approval differs | No local interface is created until explicit replacement approval |
 | Session or daemon stops | Runtime interface is removed; durable managed intent is retried |
-| Binding is deleted | Controller removes the gateway grant; daemon `leave` clears local intent |
+| Binding is deleted | Managed path: controller removes the gateway grant. Demand mode: the Connector keeps its baseline key and loses private DNS. Daemon `leave` clears local intent |
+| Connector is deleted | Controller deletes the Connector's key on every gateway and Location in the project |
 
 ## Current Limitations
 

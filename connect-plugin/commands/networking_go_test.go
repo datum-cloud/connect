@@ -471,6 +471,71 @@ func TestLeaveSaysTheBindingWasKept(t *testing.T) {
 	}
 }
 
+// A leave that removed the binding separates the three levels: the local
+// detachment, the binding deletion, and the Connector's baseline gateway
+// authorization, which only deleting the Connector revokes. Structured
+// output carries the daemon's fields unchanged.
+func TestLeaveRemoveBindingSaysTheDeviceIsNotRevoked(t *testing.T) {
+	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method != http.MethodDelete:
+			io.WriteString(w, `{"status":"ok"}`)
+		case r.URL.Query().Get("remove_binding") != "true":
+			io.WriteString(w, `{"control_plane_binding_kept":true,"control_plane_binding_removed":false,"left":true,"network":"vpc"}`)
+		default:
+			io.WriteString(w, `{"control_plane_binding_removed":true,"left":true,"network":"vpc"}`)
+		}
+	}))
+	defer server.Close()
+	run := func(output string, args ...string) (string, error) {
+		var stdout strings.Builder
+		cmd := newLeave(&options{baseURL: server.URL, timeout: time.Second})
+		cmd.Flags().String("project", "demo", "")
+		cmd.Flags().String("output", output, "")
+		cmd.SetOut(&stdout)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return stdout.String(), err
+	}
+
+	const revoke = `To revoke this device on every gateway and network in the project, an administrator deletes its Connector: datumctl delete connectors.connect.datumapis.com NAME --project "demo" (datumctl connect status shows NAME).` + "\n"
+	stdout, err := run("table", "vpc", "--remove-binding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Left vpc; local attachment removed.\n",
+		"ConnectNetworkBinding removed: this Connector no longer gets connection details or private DNS for vpc from it.\n",
+		"This may not revoke the device: a gateway in demand mode authorizes every Ready Connector in the project for its network, binding or not.\n",
+		revoke,
+	} {
+		if !strings.Contains(stdout, want) {
+			t.Errorf("leave --remove-binding lacks %q:\n%s", want, stdout)
+		}
+	}
+
+	// A plain leave keeps the binding and does not offer Connector deletion.
+	if stdout, err := run("table", "vpc"); err != nil || strings.Contains(stdout, "revoke") {
+		t.Errorf("plain leave: %v\n%s", err, stdout)
+	}
+
+	for _, output := range []string{"json", "yaml"} {
+		stdout, err := run(output, "vpc", "--remove-binding")
+		var decoded map[string]any
+		if output == "json" {
+			err = errors.Join(err, json.Unmarshal([]byte(stdout), &decoded))
+		} else {
+			err = errors.Join(err, yaml.Unmarshal([]byte(stdout), &decoded))
+		}
+		if err != nil || decoded["control_plane_binding_removed"] != true || decoded["left"] != true || strings.Contains(stdout, "revoke") {
+			t.Errorf("%s output: %v\n%s", output, err, stdout)
+		}
+	}
+}
+
 // TestGoDaemonRejoinOfABlockedNetworkRunsTheSetup: the daemon answers a join
 // of a network that is joined already but waits for the helper with
 // network_setup_required, and the plan's action says what the helper

@@ -90,8 +90,10 @@ daemon adopts nothing. The daemon uses only the binding whose `connectorRef`
 and `networkRef` name this Connector and the network, and never deletes
 another Connector's binding.
 
-Deleting the Connector is a revocation boundary. `up` does not recreate a
-deleted Connector. Current key rotation requires resource
+Deleting the Connector is a revocation boundary. In demand mode a binding is
+not one: every Ready Connector in the project holds a baseline key on every
+managed gateway, and deleting a binding removes only any private DNS route it
+added. `up` does not recreate a deleted Connector. Current key rotation requires resource
 replacement and is not yet a production-grade lifecycle.
 
 ## Secret Handling
