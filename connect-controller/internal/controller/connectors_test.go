@@ -102,6 +102,53 @@ func TestReconcileConnectorChecksPlatformClass(t *testing.T) {
 	}
 }
 
+func TestReconcileConnectorRefusesDuplicatePublicKey(t *testing.T) {
+	ctx := context.Background()
+	key := strings.Repeat("ab", 32)
+	created := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	original := &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Name: "laptop", Namespace: "default", CreationTimestamp: created}, Spec: connectv1alpha1.ConnectorSpec{ClassRef: "masque", PublicKey: key}}
+	// The copy differs only in case, which normalizes to the same key.
+	copied := &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Name: "copy", Namespace: "default", CreationTimestamp: metav1.NewTime(created.Add(time.Hour))}, Spec: connectv1alpha1.ConnectorSpec{ClassRef: "masque", PublicKey: strings.ToUpper(key)}}
+	projectClient := testClient(t, original, copied).Build()
+	classClient := testClient(t, &connectv1alpha1.ConnectorClass{ObjectMeta: metav1.ObjectMeta{Name: "masque"}, Spec: connectv1alpha1.ConnectorClassSpec{Transports: []string{"masque-v1"}}}).Build()
+	reconcile := func(connector *connectv1alpha1.Connector) *connectv1alpha1.Connector {
+		t.Helper()
+		current := &connectv1alpha1.Connector{}
+		if err := projectClient.Get(ctx, client.ObjectKeyFromObject(connector), current); err != nil {
+			t.Fatal(err)
+		}
+		if err := reconcileConnector(ctx, projectClient, classClient, current); err != nil {
+			t.Fatal(err)
+		}
+		return current
+	}
+	if got := reconcile(original); !meta.IsStatusConditionTrue(got.Status.Conditions, "Ready") {
+		t.Fatalf("original refused: %v", got.Status.Conditions)
+	}
+	got := reconcile(copied)
+	if accepted := meta.FindStatusCondition(got.Status.Conditions, "Accepted"); accepted == nil || accepted.Status != metav1.ConditionFalse || accepted.Reason != "DuplicatePublicKey" || !strings.Contains(accepted.Message, "default/laptop") {
+		t.Fatalf("copy accepted: %+v", accepted)
+	}
+	if _, reason, _ := connectorKey(got); reason != "ConnectorNotReady" {
+		t.Fatalf("copy may hold its key: %q", reason)
+	}
+	// The refused copy leaves the original the only owner of the key's DNS.
+	var connectors connectv1alpha1.ConnectorList
+	if err := projectClient.List(ctx, &connectors); err != nil {
+		t.Fatal(err)
+	}
+	if owner := uniqueDNSOwners(connectors.Items)[key]; owner != client.ObjectKeyFromObject(original) {
+		t.Fatalf("DNS owner %v, want the original", owner)
+	}
+	// Deleting the original does not hand its key to the copy.
+	if err := projectClient.Delete(ctx, original); err != nil {
+		t.Fatal(err)
+	}
+	if got := reconcile(copied); meta.IsStatusConditionTrue(got.Status.Conditions, "Ready") {
+		t.Fatalf("copy took the deleted original's key: %v", got.Status.Conditions)
+	}
+}
+
 func TestReconcileProjectedConnectorClassProjectsBackingReadiness(t *testing.T) {
 	ctx := context.Background()
 	spec := connectv1alpha1.ConnectorClassSpec{

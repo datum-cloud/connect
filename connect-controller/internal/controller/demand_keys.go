@@ -196,6 +196,9 @@ func demandResolver(ctx context.Context, customer client.Client, service *endpoi
 		return nil, "", err
 	}
 	held := endpoint.Name + "/" + networkName + "/" + string(network.GetUID())
+	// The resolver comes from spec because propagation to a cell carries
+	// spec, not status. Only the network services operator may write
+	// spec.dns; its admission policy refuses project writers.
 	observation, err := read("NetworkContext", vpc.Name)
 	if err != nil {
 		return nil, "", err
@@ -336,6 +339,11 @@ func uniqueDNSOwners(connectors []connectv1alpha1.Connector) map[string]client.O
 	owners := make(map[string]client.ObjectKey, len(connectors))
 	for index := range connectors {
 		connector := &connectors[index]
+		// Only a Connector that may hold its key can own its DNS. A copy of
+		// another Connector's key is refused and must not make it ambiguous.
+		if _, reason, _ := connectorKey(connector); reason != "" {
+			continue
+		}
 		key := normalizedPublicKey(connector)
 		if _, exists := owners[key]; exists {
 			owners[key] = client.ObjectKey{}

@@ -350,6 +350,15 @@ func reconcileConnector(ctx context.Context, c, classClient client.Client, obj *
 			accepted, acceptedReason, acceptedMessage = metav1.ConditionFalse, "TransportUnsupported", "ConnectorClass does not advertise masque-v1"
 		}
 	}
+	if accepted == metav1.ConditionTrue {
+		message, err := duplicateKeyRefusal(ctx, c, obj)
+		if err != nil {
+			return err
+		}
+		if message != "" {
+			accepted, acceptedReason, acceptedMessage = metav1.ConditionFalse, "DuplicatePublicKey", message
+		}
+	}
 	meta.SetStatusCondition(&obj.Status.Conditions, metav1.Condition{Type: "Accepted", Status: accepted, Reason: acceptedReason, Message: acceptedMessage, ObservedGeneration: obj.Generation})
 	ready, readyReason, readyMessage := metav1.ConditionFalse, "NotReady", "waiting for a valid Connector configuration"
 	if accepted == metav1.ConditionTrue {
@@ -361,6 +370,39 @@ func reconcileConnector(ctx context.Context, c, classClient client.Client, obj *
 		return nil
 	}
 	return c.Status().Update(ctx, obj)
+}
+
+// duplicateKeyRefusal says why obj may not hold its public key because another
+// Connector in the project holds it, or returns "" when obj may hold it. The oldest Connector
+// with a key keeps it; every later one is refused. A Connector refused for its
+// key stays refused until its spec changes, so deleting the original does not
+// hand its key to a copy.
+func duplicateKeyRefusal(ctx context.Context, c client.Client, obj *connectv1alpha1.Connector) (string, error) {
+	if previous := meta.FindStatusCondition(obj.Status.Conditions, "Accepted"); previous != nil && previous.Reason == "DuplicatePublicKey" && previous.ObservedGeneration == obj.Generation {
+		return previous.Message, nil
+	}
+	var connectors connectv1alpha1.ConnectorList
+	if err := c.List(ctx, &connectors); err != nil {
+		return "", err
+	}
+	key := normalizedPublicKey(obj)
+	self := client.ObjectKeyFromObject(obj)
+	earlier := func(other *connectv1alpha1.Connector) bool {
+		if !other.CreationTimestamp.Equal(&obj.CreationTimestamp) {
+			return other.CreationTimestamp.Before(&obj.CreationTimestamp)
+		}
+		return client.ObjectKeyFromObject(other).String() < self.String()
+	}
+	for index := range connectors.Items {
+		other := &connectors.Items[index]
+		if client.ObjectKeyFromObject(other) == self || normalizedPublicKey(other) != key {
+			continue
+		}
+		if earlier(other) {
+			return fmt.Sprintf("Connector %s already holds this public key", client.ObjectKeyFromObject(other)), nil
+		}
+	}
+	return "", nil
 }
 
 func reconcileAdvertisement(ctx context.Context, c client.Client, obj *connectv1alpha1.ConnectorAdvertisement) error {

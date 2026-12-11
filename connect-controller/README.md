@@ -98,6 +98,23 @@ nothing. A resolver the NetworkContext stops yielding stays granted for a
 two-minute hold-down, so a brief loss does not end connected sessions. Moving the resolver outside the prefix restores normal
 reconciliation. The controller checks the allocation; it does not change it.
 
+Connect reads the resolver from `NetworkContext.spec.dns` because propagation
+to a cell carries spec, not status. A project cannot choose that route: the
+network services operator writes `spec.dns`, project roles grant only read
+access to NetworkContexts, and the operator's
+[`networkcontext-dns-writers` admission policy](https://github.com/datum-cloud/network-services-operator/blob/35b86149507ed60c3584464bafa9fc6b3ad388a2/config/components/networkcontext-dns-admission/networkcontext-dns-policy.yaml)
+refuses a change to `spec.dns` from any other identity. A deployment that
+enables `--demand-private-dns` must apply that policy to every project API.
+
+Two other inputs to a demand key are checked against the project. A Connector
+whose public key another Connector in the project already holds reports
+`Accepted=False` with reason `DuplicatePublicKey` and gets no key. The oldest
+Connector keeps the key, and a refused copy stays refused until its spec
+changes, so deleting the original does not hand its key to the copy. An
+existing IPClaim with a Connector range's name is used only when the gateway is
+its controller and its labels and the spec fields Connect sets match; any
+other claim reports `AddressConflict`.
+
 For the service Project writer, `--endpoint-project-kubeconfig` must contain one
 context for `--endpoint-namespace`, the HTTPS Project control-plane URL, and
 absolute paths to the trusted server CA and mounted client certificate/key.
