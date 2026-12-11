@@ -16,6 +16,7 @@ import (
 // than on the cell.
 func TestDemandKeyMatchesGalacticSchema(t *testing.T) {
 	world := newKeyWorld(t)
+	world.bind("laptop-default", "laptop")
 	world.sweep(1)
 	key := world.keyNamed(laptopKey)
 	encoded, err := json.Marshal(key.Object["spec"])
@@ -38,8 +39,8 @@ func TestDemandKeyMatchesGalacticSchema(t *testing.T) {
 // listener with a TCP port.
 func TestDemandBindingAdvertisesListenerTransports(t *testing.T) {
 	world := newKeyWorld(t)
-	world.sweep(1)
 	world.bind("laptop-default", "laptop")
+	world.sweep(1)
 	world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(true, "Authorized", 4))
 	binding := world.reconcile("laptop-default")
 	if binding.Status.Transport == nil || strings.Join(binding.Status.Transport.Transports, ",") != "h3,h2" {
@@ -62,8 +63,8 @@ func TestDemandBindingAdvertisesListenerTransports(t *testing.T) {
 // pending message. A report clears it.
 func TestDemandKeyPendingDeadline(t *testing.T) {
 	world := newKeyWorld(t)
-	world.sweep(1)
 	world.bind("laptop-default", "laptop")
+	world.sweep(1)
 	key := world.keyNamed(laptopKey)
 	world.placeKey(key, "cell-a", nil)
 	start := world.clock
