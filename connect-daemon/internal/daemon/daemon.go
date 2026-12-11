@@ -1061,6 +1061,7 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 		if err := d.helperReady(ctx, running, interactive); err != nil {
 			return localapi.Network{}, err
 		}
+		d.awaitMove(ctx, running)
 		return running.status(), nil
 	}
 
@@ -1153,9 +1154,9 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 // attachment is told to try again at once.
 func (d *Daemon) helperReady(ctx context.Context, a *attachment, interactive bool) error {
 	s := a.snapshot()
-	if s.pending != nil && !s.phase.blocked() {
-		// The binding moved and the running session waits for an approval
-		// of the new network: the setup is for that one.
+	if s.pending != nil {
+		// The binding moved and the attachment waits for an approval of
+		// the new network: the setup is for that one.
 		s.plan = s.pending
 	} else if !s.phase.blocked() {
 		return nil
@@ -1173,6 +1174,31 @@ func (d *Daemon) helperReady(ctx context.Context, a *attachment, interactive boo
 	}
 	a.wake()
 	return nil
+}
+
+// awaitMove waits, up to Options.JoinWait, for an attachment whose move
+// waited for an approval to make it, so a join after the approval reports
+// the new location rather than the old one.
+func (d *Daemon) awaitMove(ctx context.Context, a *attachment) {
+	if a.snapshot().pending == nil {
+		return
+	}
+	wait := time.NewTimer(d.joinWait)
+	defer wait.Stop()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-wait.C:
+			return
+		case <-tick.C:
+			if s := a.snapshot(); s.pending == nil && s.phase != phaseAttaching {
+				return
+			}
+		}
+	}
 }
 
 // Leave detaches the device from a network: the intent is forgotten first,

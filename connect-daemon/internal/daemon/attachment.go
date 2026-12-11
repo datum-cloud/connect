@@ -112,8 +112,9 @@ type attachment struct {
 	retry chan struct{}
 
 	// carried is a move that waited for an approval when its session
-	// failed. The next session under the same plan keeps waiting for it.
-	// Only run's goroutine uses it.
+	// failed. run makes the move once the approval is there, and the next
+	// session under the old plan keeps waiting for it meanwhile. Only
+	// run's goroutine uses it.
 	carried *binding.Event
 
 	mu sync.Mutex
@@ -192,6 +193,17 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 			}
 			continue
 		}
+		// A move that waited when the last session failed happens as soon
+		// as the helper is known to hold its approval, even when the old
+		// plan can no longer be opened.
+		if a.carried != nil {
+			if approved, known := a.approvalOf(ctx, a.carried.Plan); known && approved {
+				a.log.Info("the helper holds the approval for the moved binding; moving")
+				plan = a.accept(*a.carried)
+				delay = a.d.backoff.Initial
+				continue
+			}
+		}
 		a.update(func(s *snapshot) { s.plan = plan })
 		// A binding the daemon did not create, such as one an upgrade from
 		// the Rust daemon brought along, chose a gateway too: keep it for
@@ -200,7 +212,12 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 
 		changed, attached, err := a.session(ctx, *plan, events)
 		a.update(func(s *snapshot) {
-			s.network, s.transport, s.warnings, s.site, s.pending = connect.Network{}, "", nil, nil, nil
+			s.network, s.transport, s.warnings, s.site = connect.Network{}, "", nil, nil
+			// A move that still waits stays in the status, so a join
+			// still walks the administrator through its approval.
+			if a.carried == nil {
+				s.pending = nil
+			}
 		})
 		switch {
 		case changed != nil:
@@ -303,21 +320,36 @@ func (a *attachment) approvalCovers() bool {
 	return joinApproved(status, want, false)
 }
 
-// awaitsApproval reports whether the helper is known to hold no approval
-// that would open plan. It answers false when it cannot tell, so that a
-// plan change it cannot judge restarts the attachment as before.
-func (a *attachment) awaitsApproval(ctx context.Context, plan binding.Plan) bool {
+// approvalOf reports whether the helper holds an approval that would open
+// plan. known is false when it cannot tell: the plan cannot be approved at
+// all, or the helper cannot be inspected.
+func (a *attachment) approvalOf(ctx context.Context, plan binding.Plan) (approved, known bool) {
 	want, err := approvalFor(a.iface, plan, a.d.forwardNetworks, a.d.siteNetworks)
 	if err != nil {
-		return false
+		return false, false
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, approvalCheckTimeout)
 	defer cancel()
 	status, err := a.d.helper.Inspect(ctx)
 	if err != nil {
-		return false
+		return false, false
 	}
-	return !joinApproved(status, want, false)
+	return joinApproved(status, want, false), true
+}
+
+// approvalCheckTimeout bounds a look at the helper's approvals from a
+// running session, whose events wait meanwhile.
+const approvalCheckTimeout = 2 * time.Second
+
+// locationMove reports whether next only moves cur to another location of
+// the same binding: the same VPC, connection policy and routes, at another
+// gateway address or with another address claim. Only such a move waits
+// for an approval. Any other change, such as another VPC, restarts the
+// attachment at once, so the device never keeps access the control plane
+// took away.
+func locationMove(cur, next binding.Plan) bool {
+	return cur.Binding == next.Binding && cur.VPC == next.VPC && cur.PolicyRevision == next.PolicyRevision &&
+		slices.Equal(cur.AllowedRoutes, next.AllowedRoutes)
 }
 
 // pendingWarning is the status's warning for a move that waits for an
@@ -454,10 +486,7 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 	// attachment.
 	var pending *binding.Event
 	var recheck <-chan time.Time
-	moveTo := func(ev binding.Event) bool {
-		if !a.awaitsApproval(ctx, ev.Plan) {
-			return true
-		}
+	wait := func(ev binding.Event) {
 		if pending == nil {
 			a.log.Warn("the binding moved, and the helper holds no approval for the new network; staying attached until an administrator approves it",
 				"authority", ev.Plan.Authority, "address", ev.Plan.AllowedAddress)
@@ -469,16 +498,33 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 			ticker := time.NewTicker(a.d.backoff.Max)
 			stopTicker, recheck = ticker.Stop, ticker.C
 		}
+	}
+	// moveTo reports whether a plan change ends the session now. A
+	// location move the helper is known to hold no approval for waits.
+	moveTo := func(ev binding.Event) bool {
+		if !locationMove(plan, ev.Plan) {
+			return true
+		}
+		if approved, known := a.approvalOf(ctx, ev.Plan); approved || !known {
+			return true
+		}
+		wait(ev)
 		return false
+	}
+	// ready reports whether the waiting move may happen: only when the
+	// helper is known to hold its approval, never on a failed look.
+	ready := func() bool {
+		if pending == nil {
+			return false
+		}
+		approved, known := a.approvalOf(ctx, pending.Plan)
+		return known && approved
 	}
 	defer func() { stopTicker() }()
 	// A move that was waiting when the last session failed waits on.
 	if carried := a.carried; carried != nil {
 		a.carried = nil
-		if moveTo(*carried) {
-			halt()
-			return carried, wasUp(), nil
-		}
+		wait(*carried)
 	}
 	// A failure keeps the waiting move for the next session.
 	defer func() {
@@ -494,12 +540,12 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 	for {
 		select {
 		case <-a.retry:
-			if pending != nil && !a.awaitsApproval(ctx, pending.Plan) {
+			if ready() {
 				halt()
 				return pending, wasUp(), nil
 			}
 		case <-recheck:
-			if pending != nil && !a.awaitsApproval(ctx, pending.Plan) {
+			if ready() {
 				halt()
 				return pending, wasUp(), nil
 			}

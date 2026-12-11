@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.datum.net/connect-daemon/internal/binding"
 	"go.datum.net/connect-daemon/internal/localapi"
@@ -89,13 +90,14 @@ func TestMoveThatNeedsApprovalKeepsTheAttachment(t *testing.T) {
 		t.Fatal(err)
 	}
 	approveDocument(t, e, setup)
-	if _, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{Interactive: true}); err != nil {
+	// The join after the approval reports the new location.
+	got, err = e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{Interactive: true})
+	if err != nil {
 		t.Fatalf("join after the approval: %v", err)
 	}
-	eventually(t, "the move to the new location", func() bool {
-		got = e.status("net-a")
-		return got.State == localapi.StateConnected && got.Authority == moved.Authority && e.tunnels.started(iface) == 2
-	})
+	if got.State != localapi.StateConnected || got.Authority != moved.Authority || e.tunnels.started(iface) != 2 {
+		t.Fatalf("join after the approval reported %+v after %d tunnels", got, e.tunnels.started(iface))
+	}
 	if len(got.Warnings) != 0 || got.AssignedAddress != moved.AllowedAddress.Addr().Next().String() {
 		t.Errorf("status after the move %+v", got)
 	}
@@ -192,4 +194,90 @@ func TestPendingMoveSurvivesATunnelFailure(t *testing.T) {
 		got := e.status("net-a")
 		return got.State == localapi.StateConnected && got.Authority == moved.Authority && len(got.Warnings) == 0
 	})
+}
+
+// A change other than a move of location, such as another VPC, restarts
+// the attachment at once even when the helper holds no approval for it:
+// the device never keeps access the control plane took away.
+func TestOtherChangesDoNotWaitForApproval(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	plan, iface := firstJoin(t, e)
+	other := movedPlan(plan)
+	other.VPC = "ns/elsewhere"
+	other.PolicyRevision = "2"
+	e.resolver.set(other)
+	got := e.waitState("net-a", localapi.StateApprovalRequired)
+	if got.Connected || len(got.Warnings) != 0 {
+		t.Errorf("status after a VPC change %+v", got)
+	}
+	eventually(t, "the old network to leave the host", func() bool { return e.helper.session(iface) == nil })
+}
+
+// A failed look at the helper never makes the move: the session stays
+// until the helper is known to hold the approval.
+func TestPendingMoveWaitsThroughAHelperOutage(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	plan, iface := firstJoin(t, e)
+	e.resolver.set(movedPlan(plan))
+	waitPending(t, e)
+
+	e.helper.mu.Lock()
+	e.helper.inspectErr = errors.New("the helper is restarting")
+	e.helper.mu.Unlock()
+	// Several rechecks run at the test's backoff.
+	e.d.mu.Lock()
+	a := e.d.projects[testProject].attachments["net-a"]
+	e.d.mu.Unlock()
+	for range 5 {
+		a.wake()
+		time.Sleep(25 * time.Millisecond)
+	}
+	got := e.status("net-a")
+	if got.State != localapi.StateConnected || got.Authority != plan.Authority || e.tunnels.started(iface) != 1 {
+		t.Fatalf("the move happened during a helper outage: %+v after %d tunnels", got, e.tunnels.started(iface))
+	}
+	e.helper.mu.Lock()
+	e.helper.inspectErr = nil
+	e.helper.mu.Unlock()
+	waitPending(t, e)
+}
+
+// A move that waits survives an old plan that can no longer be opened:
+// once the helper holds the approval for the new location the attachment
+// moves, and a join in the meantime still asks for that approval.
+func TestPendingMoveWhenTheOldPlanCannotReopen(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	ctx := context.Background()
+	plan, iface := firstJoin(t, e)
+	moved := movedPlan(plan)
+	e.resolver.set(moved)
+	waitPending(t, e)
+
+	// The policy goes away, and with it the old plan's approval.
+	e.helper.mu.Lock()
+	e.helper.policy = nil
+	e.helper.mu.Unlock()
+	e.tunnels.fail(iface, errors.New("the gateway went away"))
+	got := e.waitState("net-a", localapi.StateApprovalRequired)
+	if !slices.ContainsFunc(got.Warnings, func(w string) bool { return strings.Contains(w, moved.Authority) }) {
+		t.Errorf("status lost the waiting move %+v", got)
+	}
+	if _, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{}); apiCode(err) != localapi.CodeNetworkSetupRequired {
+		t.Fatalf("join while the move waits: %v", err)
+	}
+	setup, err := e.d.Setup(ctx, testProject, "net-a", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	approveDocument(t, e, setup)
+	got, err = e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{})
+	if err != nil {
+		t.Fatalf("join after the approval: %v", err)
+	}
+	if got.State != localapi.StateConnected || got.Authority != moved.Authority || len(got.Warnings) != 0 {
+		t.Fatalf("join after the approval reported %+v", got)
+	}
 }
