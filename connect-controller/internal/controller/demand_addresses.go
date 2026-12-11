@@ -55,15 +55,16 @@ func demandAddressClaimName(gateway *connectv1alpha1.ConnectGateway, publicKey, 
 // service out of the Network's subnet at the Location. It creates the claims
 // when they are absent. When the ranges are not usable it returns the reason
 // and a message in their place: AddressPending while a claim is not bound,
-// AddressInvalid when the IPAM service bound something other than two
+// AddressReleasing while a claim is being deleted, AddressInvalid when the IPAM service bound something other than two
 // distinct /96s, and AddressConflict when a claim of that name belongs to
-// something else. The gateway owns the claims, so they go when it does;
+// something else. AddressPending is reported only when it is the sole
+// problem, since its key is held rather than revoked. The gateway owns the claims, so they go when it does;
 // pruneDemandAddresses removes the others that are no longer needed.
 func demandAddresses(ctx context.Context, customer client.Client, gateway *connectv1alpha1.ConnectGateway, publicKey, network, location string) (prefix, pool, reason, message string, err error) {
 	ranges := make([]string, 0, 2)
 	// Both claims are made before either is judged, so they bind together.
 	refuse := func(why, detail string) {
-		if reason == "" {
+		if reason == "" || reason == "AddressPending" {
 			reason, message = why, detail
 		}
 	}
@@ -96,8 +97,12 @@ func demandAddresses(ctx context.Context, customer client.Client, gateway *conne
 			refuse("AddressConflict", fmt.Sprintf("IPClaim %s is not this gateway's", claim.GetName()))
 			continue
 		}
+		if claim.GetDeletionTimestamp() != nil {
+			refuse("AddressReleasing", fmt.Sprintf("IPClaim %s is being released", claim.GetName()))
+			continue
+		}
 		phase, _, _ := unstructured.NestedString(claim.Object, "status", "phase")
-		if phase != "Bound" || claim.GetDeletionTimestamp() != nil {
+		if phase != "Bound" {
 			refuse("AddressPending", fmt.Sprintf("the IPAM service has not bound IPClaim %s", claim.GetName()))
 			continue
 		}

@@ -142,8 +142,9 @@ func authorizedKeyChildren(endpoint *connect.ConnectEndpoint, key AuthorizedKey,
 }
 
 // syncAuthorizedKeys converges the endpoint's hub keys on the set the
-// customer project currently authorizes. A failed read never revokes. A key
-// that Karmada scheduled away from the request's cluster is deleted with its
+// customer project currently authorizes. A failed read never revokes: a
+// failure for the whole endpoint stops the sweep, and one for a single key
+// holds only that key, so other keys are still revoked. A key that Karmada scheduled away from the request's cluster is deleted with its
 // policy and created again after a capped backoff.
 func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
 	customer, err := s.Customer(ctx, endpoint.Spec.CustomerProject)
@@ -156,9 +157,12 @@ func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.Conn
 	}
 	now := s.now()
 	keep := map[string]bool{}
-	var result error
+	for _, name := range desired.Held {
+		keep[name] = true
+	}
+	result := desired.Err
 	var placed []string
-	for _, key := range desired {
+	for _, key := range desired.Keys {
 		name := AuthorizedKeyName(endpoint.Name, key)
 		keep[name] = true
 		if s.keyRetries.waiting(name, now) {
@@ -244,10 +248,17 @@ func (d *KubernetesDriver) ensureHubChild(ctx context.Context, endpoint *connect
 		return err
 	}
 	if !reflect.DeepEqual(current.Object["spec"], desired.Object["spec"]) {
-		receipt := deliveryReceipt(endpoint, current)
-		if !mutable || receipt.UID == "" {
+		if !mutable {
 			return fmt.Errorf("hub %s %s differs from its immutable spec", current.GetKind(), current.GetName())
 		}
+		if deliveryReceipt(endpoint, current).UID == "" {
+			// ownedHubChild matched the attempt nonce, so this is the object
+			// an interrupted create made. Record its UID before changing it.
+			if err := d.rememberDelivery(ctx, endpoint, current); err != nil {
+				return err
+			}
+		}
+		receipt := deliveryReceipt(endpoint, current)
 		digest, err := deliveryDigest(desired)
 		if err != nil {
 			return err

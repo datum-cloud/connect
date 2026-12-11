@@ -123,7 +123,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		service := &endpoints.Service{Demand: driver, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now, ExpiryMargin: 5 * time.Minute}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
 		service.PresenceNetworks = controller.GatewayPresenceNetworks
 		service.PrivateDNS = options.PrivateDNS
-		service.AuthorizedKeys = func(ctx context.Context, customer client.Client, endpoint *connect.ConnectEndpoint) ([]endpoints.AuthorizedKey, error) {
+		service.AuthorizedKeys = func(ctx context.Context, customer client.Client, endpoint *connect.ConnectEndpoint) (endpoints.DesiredKeys, error) {
 			return controller.DemandAuthorizedKeys(ctx, customer, service, endpoint)
 		}
 		if err := registerEndpointService(mgr, service); err != nil {

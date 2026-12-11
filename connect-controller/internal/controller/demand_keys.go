@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -334,45 +335,49 @@ func uniqueDNSOwners(connectors []connectv1alpha1.Connector) map[string]client.O
 // each Ready Connector with a valid public key anywhere in the gateway's
 // project, on the gateway's own Network at the endpoint's Location. No
 // binding is needed for baseline routes; private DNS requires a binding.
-func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint) ([]endpoints.AuthorizedKey, error) {
+// A Connector whose address claim cannot be read or written, or is not bound
+// right now, has its key held: whatever was delivered for it stays as it is,
+// and every other key is still delivered or revoked.
+func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint) (endpoints.DesiredKeys, error) {
 	gateway := &connectv1alpha1.ConnectGateway{}
 	if err := customer.Get(ctx, client.ObjectKey{Namespace: endpoint.Spec.GatewayNamespace, Name: endpoint.Spec.GatewayName}, gateway); apierrors.IsNotFound(err) {
-		return nil, nil
+		return endpoints.DesiredKeys{}, nil
 	} else if err != nil {
-		return nil, err
+		return endpoints.DesiredKeys{}, err
 	}
 	if string(gateway.UID) != endpoint.Spec.GatewayUID {
-		return nil, nil
+		return endpoints.DesiredKeys{}, nil
 	}
 	networkName, prefix, reason, _, err := demandGatewayNetwork(ctx, customer, gateway)
 	if err != nil || reason != "" {
-		return nil, err
+		return endpoints.DesiredKeys{}, err
 	}
 	vpc, err := service.DemandVPC(ctx, endpoint, networkName)
 	if err != nil {
-		return nil, err
+		return endpoints.DesiredKeys{}, err
 	}
 	// Claims are listed before Connectors, so pruning never sees a claim
 	// made for a Connector that the Connector list is too old to hold.
 	claims, err := listDemandAddresses(ctx, customer, gateway)
 	if err != nil {
-		return nil, err
+		return endpoints.DesiredKeys{}, err
 	}
 	var connectors connectv1alpha1.ConnectorList
 	if err := customer.List(ctx, &connectors); err != nil {
-		return nil, err
+		return endpoints.DesiredKeys{}, err
 	}
 	keys := map[string]endpoints.AuthorizedKey{}
 	resolver, conflict, err := demandResolver(ctx, customer, service, endpoint, networkName, prefix, vpc)
 	if err != nil || conflict != "" {
-		return nil, err
+		return endpoints.DesiredKeys{}, err
 	}
+	var desired endpoints.DesiredKeys
 	var dnsOwners map[string]client.ObjectKey
 	bound := map[client.ObjectKey]bool{}
 	if resolver != nil {
 		var bindings connectv1alpha1.ConnectNetworkBindingList
 		if err := customer.List(ctx, &bindings, client.InNamespace(gateway.Namespace)); err != nil {
-			return nil, err
+			return endpoints.DesiredKeys{}, err
 		}
 		for index := range bindings.Items {
 			binding := &bindings.Items[index]
@@ -387,14 +392,23 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		if reason != "" {
 			continue
 		}
-		// A failed claim read or write fails the sweep, which revokes
-		// nothing: leaving the key out would revoke one already delivered.
+		// Leaving out a key whose addresses are unknown would revoke one
+		// already delivered, so it is held instead. Holding it alone keeps
+		// one Connector's failing claim from blocking every other revocation.
+		held := endpoints.AuthorizedKeyName(endpoint.Name, endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc})
 		assigned, pool, reason, _, err := demandAddresses(ctx, customer, gateway, publicKey, networkName, endpoint.Spec.Metro)
 		if err != nil {
-			return nil, err
+			desired.Held = append(desired.Held, held)
+			desired.Err = errors.Join(desired.Err, fmt.Errorf("Connector %s: %w", connectors.Items[index].Name, err))
+			continue
+		}
+		if reason == "AddressPending" {
+			// A new key is delivered once the IPAM service binds its ranges;
+			// a delivered one keeps its spec while its claim is not bound.
+			desired.Held = append(desired.Held, held)
+			continue
 		}
 		if reason != "" {
-			// The key is delivered once the IPAM service binds its ranges.
 			continue
 		}
 		key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}, Prefix: assigned, ClientPool: pool}
@@ -414,11 +428,13 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	result := make([]endpoints.AuthorizedKey, 0, len(names))
+	desired.Keys = make([]endpoints.AuthorizedKey, 0, len(names))
 	for _, name := range names {
-		result = append(result, keys[name])
+		desired.Keys = append(desired.Keys, keys[name])
 	}
-	return result, nil
+	sort.Strings(desired.Held)
+	desired.Held = slices.Compact(desired.Held)
+	return desired, nil
 }
 
 // demandPreferredGrace is how long a new binding waits for its preferred

@@ -174,7 +174,7 @@ var (
 
 func newKeyWorld(t *testing.T) *keyWorld {
 	world := &keyWorld{demandWorld: newDemandWorld(t), hook: newKeyLua(t), vpc: endpoints.VPCRef{Namespace: "ns-" + mappedNamespaceUID, Name: "default-dfw"}}
-	world.service.AuthorizedKeys = func(ctx context.Context, customer client.Client, endpoint *connectv1alpha1.ConnectEndpoint) ([]endpoints.AuthorizedKey, error) {
+	world.service.AuthorizedKeys = func(ctx context.Context, customer client.Client, endpoint *connectv1alpha1.ConnectEndpoint) (endpoints.DesiredKeys, error) {
 		return DemandAuthorizedKeys(ctx, customer, world.service, endpoint)
 	}
 	gateway := &connectv1alpha1.ConnectGateway{}
@@ -566,7 +566,7 @@ func TestDemandResolverProjection(t *testing.T) {
 	}
 	for _, failure := range []error{apierrors.NewTimeoutError("timed out", 1), apierrors.NewServiceUnavailable("retry later"), apierrors.NewForbidden(schema.GroupResource{Group: "networking.datumapis.com", Resource: "networkcontexts"}, obj.GetName(), errors.New("denied"))} {
 		failing := resolverReadFailure{Client: world.customer, failure: failure}
-		if keys, err := DemandAuthorizedKeys(world.ctx, failing, world.service, world.endpoint()); keys != nil || !errors.Is(err, failure) {
+		if keys, err := DemandAuthorizedKeys(world.ctx, failing, world.service, world.endpoint()); keys.Keys != nil || keys.Held != nil || !errors.Is(err, failure) {
 			t.Fatalf("failed resolver read produced keys %v, error %v; want %v", keys, err, failure)
 		}
 		if grant, _, _, err := resolveDemandBinding(world.ctx, failing, world.service, binding, gateway); grant != nil || !errors.Is(err, failure) {

@@ -115,7 +115,21 @@ type Service struct {
 
 	// AuthorizedKeys returns the Connector keys the customer project
 	// authorizes on a demand endpoint; nil disables key delivery.
-	AuthorizedKeys func(context.Context, client.Client, *connect.ConnectEndpoint) ([]AuthorizedKey, error)
+	AuthorizedKeys func(context.Context, client.Client, *connect.ConnectEndpoint) (DesiredKeys, error)
+}
+
+// DesiredKeys is the set of keys a demand endpoint should carry. An error
+// returned alongside it means nothing is known and the sweep revokes nothing.
+type DesiredKeys struct {
+	// Keys are delivered with exactly this spec.
+	Keys []AuthorizedKey
+	// Held names keys whose spec is unknown this sweep, such as a key whose
+	// address claim could not be read or is not bound right now. A held key
+	// keeps whatever was delivered: it is neither updated nor revoked.
+	Held []string
+	// Err collects the failures that held keys. The rest of the sweep,
+	// including revocation of other keys, still runs and reports it.
+	Err error
 }
 
 func (s *Service) Sync(ctx context.Context, customer client.Client, projectName string, gateway *connect.ConnectGateway, locations map[string]string) error {
