@@ -840,10 +840,8 @@ func TestGatewayRejectsDefaultRoute(t *testing.T) {
 	}
 }
 
-// connectorWithDeletion returns a Connector whose status says Accepted and
-// Ready, so that only its deletion timestamp, when deleting is set, can make a
-// reconciler refuse it. The fake client keeps an object with a deletion
-// timestamp only while it holds a finalizer.
+// The fake client keeps an object with a deletion timestamp only while it
+// holds a finalizer.
 func connectorWithDeletion(name, namespace string, deleting bool) *connectv1alpha1.Connector {
 	connector := &connectv1alpha1.Connector{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Generation: 1},
@@ -861,10 +859,7 @@ func connectorWithDeletion(name, namespace string, deleting bool) *connectv1alph
 	return connector
 }
 
-// A Connector being deleted loses its key, binding, advertisements and
-// gateway grant at once, while its status still says Accepted and Ready. Each
-// case also runs the same Connector without a deletion timestamp, so the
-// timestamp alone accounts for every refusal.
+// Each case runs a live control, so the deletion timestamp alone causes each refusal.
 func TestDeletingConnectorLosesKeyBindingAndAdvertisements(t *testing.T) {
 	ctx := context.Background()
 	cases := []struct {
