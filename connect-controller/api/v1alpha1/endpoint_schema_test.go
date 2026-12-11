@@ -175,6 +175,17 @@ func TestEndpointCRDSchema(t *testing.T) {
 			}
 		})
 	}
+	// A stale assignment is replaced by clearing it, then setting the new one.
+	assigned := endpoint.Spec.Assignment
+	endpoint.Spec.Assignment = EndpointAssignment{}
+	if err := project.Update(ctx, endpoint); err != nil {
+		t.Fatal("clearing a stale assignment rejected", err)
+	}
+	assigned.Cell = "other"
+	endpoint.Spec.Assignment = assigned
+	if err := project.Update(ctx, endpoint); err != nil {
+		t.Fatal("reassignment after clearing rejected", err)
+	}
 	endpoint.Spec.Lifecycle = "Deleting"
 	if err := project.Update(ctx, endpoint); err != nil {
 		t.Fatal(err)

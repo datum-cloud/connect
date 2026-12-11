@@ -177,6 +177,16 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 			continue
 		}
 		if endpoint.Spec.CustomerProjectUID == string(project.GetUID()) && endpoint.Spec.GatewayUID == string(gateway.UID) && endpoint.Spec.Lifecycle == "Active" && !slices.Contains(metros, endpoint.Spec.Metro) {
+			if s.Demand != nil && gateway.DeletionTimestamp.IsZero() && project.GetDeletionTimestamp().IsZero() {
+				// A demand hostname is never reused once retired, so a Location
+				// that stops matching keeps its endpoint through the hold.
+				if released, err := s.locationReleased(ctx, endpoint, true); err != nil || !released {
+					if err != nil {
+						return err
+					}
+					continue
+				}
+			}
 			endpoint.Spec.Lifecycle = "Deleting"
 			if err := s.Reconciler.Project.Update(ctx, endpoint); err != nil {
 				return err
@@ -223,6 +233,11 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 		}
 		if endpoint.Spec.Lifecycle != "Active" {
 			return fmt.Errorf("endpoint is draining or retired")
+		}
+		if s.Demand != nil {
+			if _, err := s.locationReleased(ctx, endpoint, false); err != nil {
+				return err
+			}
 		}
 		if s.Demand == nil && endpoint.Spec.Assignment.Cell == "" {
 			for _, capacity := range s.Capacity {
@@ -411,7 +426,60 @@ func (s *Service) ownerGone(ctx context.Context, endpoint *connect.ConnectEndpoi
 	if s.Demand == nil {
 		return false, nil
 	}
-	return demandLocationGone(ctx, customer, gateway, endpoint.Spec.Metro)
+	if demandGatewayUnplaced(gateway) {
+		return true, nil
+	}
+	unmatched, err := demandLocationGone(ctx, customer, gateway, endpoint.Spec.Metro)
+	if err != nil || !unmatched {
+		// Sync, which sees every selected Location, ends the hold.
+		return false, err
+	}
+	return s.locationReleased(ctx, endpoint, true)
+}
+
+// LocationHold is how long a demand endpoint's Location must stay missing or
+// unmatched by the gateway's selector before the endpoint drains. Draining
+// retires the hostname for good, so a brief Location edit or outage must not.
+const LocationHold = 10 * time.Minute
+
+// locationUnmatchedAnnotation records, in RFC 3339, when the endpoint's
+// Location was first seen missing or unmatched. Metadata changes leave the
+// reservation generation, and so the placement epoch, alone.
+const locationUnmatchedAnnotation = "connect.datum.net/location-unmatched-since"
+
+// locationReleased tracks the Location hold. With unmatched false it ends the
+// hold. With unmatched true it starts the hold if none is running and reports
+// whether the hold has lasted LocationHold.
+func (s *Service) locationReleased(ctx context.Context, endpoint *connect.ConnectEndpoint, unmatched bool) (bool, error) {
+	recorded, held := endpoint.Annotations[locationUnmatchedAnnotation]
+	if !unmatched {
+		if !held {
+			return false, nil
+		}
+		delete(endpoint.Annotations, locationUnmatchedAnnotation)
+		return false, s.Reconciler.Project.Update(ctx, endpoint)
+	}
+	now := s.now()
+	since, err := time.Parse(time.RFC3339, recorded)
+	if held && err == nil && !since.After(now) {
+		return now.Sub(since) >= LocationHold, nil
+	}
+	if endpoint.Annotations == nil {
+		endpoint.Annotations = map[string]string{}
+	}
+	endpoint.Annotations[locationUnmatchedAnnotation] = now.UTC().Format(time.RFC3339)
+	log.FromContext(ctx).Info("gateway Location no longer matches; holding endpoint", "endpoint", endpoint.Name, "location", endpoint.Spec.Metro, "hold", LocationHold)
+	return false, s.Reconciler.Project.Update(ctx, endpoint)
+}
+
+// demandGatewayUnplaced reports a gateway that no longer selects Locations for
+// managed demand at all.
+func demandGatewayUnplaced(gateway *connect.ConnectGateway) bool {
+	if gateway.Spec.ContractVersion != "managed-network-v1" || gateway.Spec.Placement == nil {
+		return true
+	}
+	selector, err := metav1.LabelSelectorAsSelector(&gateway.Spec.Placement.LocationSelector)
+	return err != nil || selector.Empty()
 }
 
 func demandLocationGone(ctx context.Context, customer client.Client, gateway *connect.ConnectGateway, metro string) (bool, error) {
