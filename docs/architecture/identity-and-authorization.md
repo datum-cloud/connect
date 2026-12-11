@@ -113,4 +113,3 @@ file are root-owned and validated before privileged use.
 - [Multi-Tenancy](./multi-tenancy.md)
 - [Network Helper Architecture](../components/network-helper-architecture.md)
 - [Headless preview validation](../headless-preview.md)
-- [Per-Connector identity (proposed)](../enhancements/connector-identity/README.md)
