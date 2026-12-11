@@ -197,7 +197,7 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 		// as the helper is known to hold its approval, even when the old
 		// plan can no longer be opened.
 		if a.carried != nil {
-			if approved, known := a.approvalOf(ctx, a.carried.Plan); known && approved {
+			if approved, err := a.approvalOf(ctx, a.carried.Plan); err == nil && approved {
 				a.log.Info("the helper holds the approval for the moved binding; moving")
 				plan = a.accept(*a.carried)
 				delay = a.d.backoff.Initial
@@ -250,10 +250,35 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 			continue
 		case ev := <-events:
 			timer.Stop()
-			plan = a.accept(ev)
+			plan = a.next(*plan, ev)
 		}
 		delay = min(2*delay, a.d.backoff.Max)
 	}
+}
+
+// next takes a watch event that arrived between attempts under plan and
+// returns the plan to attach with, or nil when the event withdraws it. While
+// a move waits for an approval, a further location move replaces the
+// waiting one and the attachment keeps reconnecting to plan; run makes the
+// move once the helper holds the approval.
+func (a *attachment) next(plan binding.Plan, ev binding.Event) *binding.Plan {
+	if a.carried == nil || ev.Withdrawn() {
+		return a.accept(ev)
+	}
+	if ev.Plan.SameAttachment(plan) {
+		// The binding moved back.
+		a.carried = nil
+		next := ev.Plan
+		a.update(func(s *snapshot) { s.plan, s.pending = &next, nil })
+		return &next
+	}
+	if locationMove(plan, ev.Plan) && a.approvable(ev.Plan) {
+		a.carried = &ev
+		waiting := ev.Plan
+		a.update(func(s *snapshot) { s.pending = &waiting })
+		return &plan
+	}
+	return a.accept(ev)
 }
 
 // accept takes a watch event and returns the plan to attach with, or nil
@@ -263,7 +288,7 @@ func (a *attachment) accept(ev binding.Event) *binding.Plan {
 		a.carried = nil
 		a.log.Warn("the binding was withdrawn; waiting for it to return", "err", ev.Err)
 		a.update(func(s *snapshot) {
-			s.phase, s.err, s.stage = phaseWithdrawn, ev.Err.Error(), stageBinding
+			s.phase, s.err, s.stage, s.pending = phaseWithdrawn, ev.Err.Error(), stageBinding, nil
 		})
 		a.outcome()
 		return nil
@@ -320,21 +345,31 @@ func (a *attachment) approvalCovers() bool {
 	return joinApproved(status, want, false)
 }
 
+// errUnapprovable reports a plan the helper could never be asked to
+// approve, so waiting for its approval is pointless.
+var errUnapprovable = errors.New("the plan cannot be approved")
+
+// approvable reports whether the helper could be asked to approve plan.
+func (a *attachment) approvable(plan binding.Plan) bool {
+	_, err := approvalFor(a.iface, plan, a.d.forwardNetworks, a.d.siteNetworks)
+	return err == nil
+}
+
 // approvalOf reports whether the helper holds an approval that would open
-// plan. known is false when it cannot tell: the plan cannot be approved at
-// all, or the helper cannot be inspected.
-func (a *attachment) approvalOf(ctx context.Context, plan binding.Plan) (approved, known bool) {
+// plan. The error is errUnapprovable when the plan cannot be approved at
+// all, or why the helper could not be inspected.
+func (a *attachment) approvalOf(ctx context.Context, plan binding.Plan) (bool, error) {
 	want, err := approvalFor(a.iface, plan, a.d.forwardNetworks, a.d.siteNetworks)
 	if err != nil {
-		return false, false
+		return false, errUnapprovable
 	}
 	ctx, cancel := context.WithTimeout(ctx, approvalCheckTimeout)
 	defer cancel()
 	status, err := a.d.helper.Inspect(ctx)
 	if err != nil {
-		return false, false
+		return false, err
 	}
-	return joinApproved(status, want, false), true
+	return joinApproved(status, want, false), nil
 }
 
 // approvalCheckTimeout bounds a look at the helper's approvals from a
@@ -505,9 +540,15 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 		if !locationMove(plan, ev.Plan) {
 			return true
 		}
-		if approved, known := a.approvalOf(ctx, ev.Plan); approved || !known {
+		if pending != nil && ev.Plan.Equal(pending.Plan) {
+			return false
+		}
+		approved, err := a.approvalOf(ctx, ev.Plan)
+		if approved || errors.Is(err, errUnapprovable) {
 			return true
 		}
+		// No approval, or a helper that cannot be reached: the working
+		// session stays until the approval is known to be there.
 		wait(ev)
 		return false
 	}
@@ -517,8 +558,8 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 		if pending == nil {
 			return false
 		}
-		approved, known := a.approvalOf(ctx, pending.Plan)
-		return known && approved
+		approved, err := a.approvalOf(ctx, pending.Plan)
+		return err == nil && approved
 	}
 	defer func() { stopTicker() }()
 	// A move that was waiting when the last session failed waits on.

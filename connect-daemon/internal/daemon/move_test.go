@@ -238,6 +238,17 @@ func TestPendingMoveWaitsThroughAHelperOutage(t *testing.T) {
 	if got.State != localapi.StateConnected || got.Authority != plan.Authority || e.tunnels.started(iface) != 1 {
 		t.Fatalf("the move happened during a helper outage: %+v after %d tunnels", got, e.tunnels.started(iface))
 	}
+	// A further change of the moved binding during the outage waits too.
+	further := movedPlan(plan)
+	further.Placement = "placement-3"
+	e.resolver.set(further)
+	eventually(t, "the further change to arrive", func() bool {
+		s := a.snapshot()
+		return s.pending != nil && s.pending.Placement == "placement-3"
+	})
+	if got := e.status("net-a"); got.State != localapi.StateConnected || got.Authority != plan.Authority || e.tunnels.started(iface) != 1 {
+		t.Fatalf("a change during a helper outage moved the device: %+v", got)
+	}
 	e.helper.mu.Lock()
 	e.helper.inspectErr = nil
 	e.helper.mu.Unlock()
@@ -265,6 +276,20 @@ func TestPendingMoveWhenTheOldPlanCannotReopen(t *testing.T) {
 	if !slices.ContainsFunc(got.Warnings, func(w string) bool { return strings.Contains(w, moved.Authority) }) {
 		t.Errorf("status lost the waiting move %+v", got)
 	}
+	// A further change of the moved binding between attempts replaces
+	// the waiting move and leaves the attachment on the old plan.
+	moved.Placement = "placement-3"
+	e.resolver.set(moved)
+	e.d.mu.Lock()
+	a := e.d.projects[testProject].attachments["net-a"]
+	e.d.mu.Unlock()
+	eventually(t, "the further change to wait", func() bool {
+		s := a.snapshot()
+		return s.pending != nil && s.pending.Placement == "placement-3"
+	})
+	if got := e.status("net-a"); got.Authority != plan.Authority {
+		t.Fatalf("a change between attempts dropped the waiting move: %+v", got)
+	}
 	if _, err := e.d.Join(ctx, testProject, "net-a", localapi.JoinOptions{}); apiCode(err) != localapi.CodeNetworkSetupRequired {
 		t.Fatalf("join while the move waits: %v", err)
 	}
@@ -279,5 +304,28 @@ func TestPendingMoveWhenTheOldPlanCannotReopen(t *testing.T) {
 	}
 	if got.State != localapi.StateConnected || got.Authority != moved.Authority || len(got.Warnings) != 0 {
 		t.Fatalf("join after the approval reported %+v", got)
+	}
+}
+
+// A withdrawal while a carried move waits between attempts clears it.
+func TestWithdrawalClearsACarriedMove(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	plan, iface := firstJoin(t, e)
+	e.resolver.set(movedPlan(plan))
+	waitPending(t, e)
+	e.helper.mu.Lock()
+	e.helper.policy = nil
+	e.helper.mu.Unlock()
+	e.tunnels.fail(iface, errors.New("the gateway went away"))
+	e.waitState("net-a", localapi.StateApprovalRequired)
+
+	e.resolver.withdraw("net-a", &binding.NotReadyError{Binding: plan.Binding, Condition: "Ready", Status: "False", Reason: "PolicyDenied"})
+	got := e.waitState("net-a", localapi.StateInactive)
+	if len(got.Warnings) != 0 {
+		t.Errorf("a withdrawn network still reports a waiting move: %+v", got)
+	}
+	if _, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{}); err != nil {
+		t.Errorf("join of the withdrawn network: %v", err)
 	}
 }

@@ -1058,10 +1058,13 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 				return localapi.Network{}, err
 			}
 		}
-		if err := d.helperReady(ctx, running, interactive); err != nil {
+		moving, err := d.helperReady(ctx, running, interactive)
+		if err != nil {
 			return localapi.Network{}, err
 		}
-		d.awaitMove(ctx, running)
+		if moving {
+			d.awaitMove(ctx, running)
+		}
 		return running.status(), nil
 	}
 
@@ -1151,29 +1154,33 @@ func (d *Daemon) Join(ctx context.Context, id, network string, options localapi.
 // plan, or whose binding moved to a network the helper holds no approval
 // for, answers localapi.SetupRequired as a first join does, so the plugin
 // walks the administrator through the setup. Once the helper is ready the
-// attachment is told to try again at once.
-func (d *Daemon) helperReady(ctx context.Context, a *attachment, interactive bool) error {
+// attachment is told to try again at once. moving reports that the
+// attachment will now make a move that waited for the approval.
+func (d *Daemon) helperReady(ctx context.Context, a *attachment, interactive bool) (moving bool, err error) {
 	s := a.snapshot()
 	if s.pending != nil {
 		// The binding moved and the attachment waits for an approval of
 		// the new network: the setup is for that one.
 		s.plan = s.pending
 	} else if !s.phase.blocked() {
-		return nil
+		return false, nil
 	}
 	status, err := d.helper.Inspect(ctx)
 	if err != nil {
 		d.log.Warn("the network helper cannot be inspected", "err", err)
-		return localapi.SetupRequired()
+		return false, localapi.SetupRequired()
 	}
+	approved := false
 	if s.plan != nil {
 		want, err := approvalFor(a.iface, *s.plan, d.forwardNetworks, d.siteNetworks)
 		if err == nil && !joinApproved(status, want, interactive) {
-			return localapi.SetupRequired()
+			return false, localapi.SetupRequired()
 		}
+		approved = err == nil
 	}
 	a.wake()
-	return nil
+	// Only an approval the attachment can see makes a waiting move happen.
+	return s.pending != nil && approved, nil
 }
 
 // awaitMove waits, up to Options.JoinWait, for an attachment whose move
