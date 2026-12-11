@@ -536,11 +536,20 @@ say the binding was removed.
 ### The project's default gateway
 
 When several managed gateways serve a network, an administrator can mark
-one as the default that new devices join through:
+one as the default that new devices join through. Edit the gateway and add
+the label under `metadata.labels`:
 
 ```sh
-datumctl label connectgateway GATEWAY policy.connect.datum.net/default-gateway=true --project PROJECT
+datumctl edit connectgateway GATEWAY --project PROJECT
 ```
+
+```yaml
+metadata:
+  labels:
+    policy.connect.datum.net/default-gateway: "true"
+```
+
+Remove the label the same way: edit the gateway and delete that line.
 
 A join that finds no binding, no `--gateway` and no saved gateway that still
 serves the network then uses it. Only the value `true` marks a default. Two
