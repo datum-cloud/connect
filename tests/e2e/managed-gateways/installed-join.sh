@@ -37,24 +37,77 @@ with socket.create_connection((host, int(port)), timeout=5) as connection:
         sys.exit('wrong TCP destination')
 PY
 }
+# Bindings live in namespace default and name their Connector and network.
+bindings() { "$ctl" get connectnetworkbindings --project "$PROJECT" --namespace default -o json </dev/null; }
+# own_bindings prints the UIDs of this Connector's live bindings for NETWORK.
+own_bindings() {
+  bindings | jq -r --arg c "$connector" --arg n "$NETWORK" '
+    .items[]? | select(.spec.connectorRef == $c and .spec.networkRef == $n and .metadata.deletionTimestamp == null) | .metadata.uid'
+}
+# binding_present requires the recorded binding, by name and UID, with its refs.
+binding_present() {
+  bindings | jq -e --arg name "$binding" --arg uid "$binding_uid" --arg c "$connector" --arg n "$NETWORK" '
+    any(.items[]?; .metadata.name == $name and .metadata.uid == $uid and .metadata.deletionTimestamp == null
+      and .spec.connectorRef == $c and .spec.networkRef == $n)' >/dev/null
+}
+binding_gone() { bindings | jq -e --arg uid "$binding_uid" 'all(.items[]?; .metadata.uid != $uid)' >/dev/null; }
+status_binding() { status | jq -r --arg n "$NETWORK" 'first(.networks[]? | select(.network == $n) | .binding_name) // empty'; }
+leave() { connect leave "$NETWORK" "$@" -o json; }
 connect version
 status | jq -e --arg p "$PROJECT" '.project == $p and .enrolled and .running and ([.networks[]?]|length==0)' >/dev/null
+connector=$(status | jq -r '.connector.name // empty')
+[[ -n $connector ]]
+# The fixture must start with no binding for this Connector and network, so
+# any binding cleanup finds for them was created by this run.
+[[ -z $(own_bindings) ]] || { echo 'A binding for this Connector and network already exists; the fixture is not clean' >&2; exit 1; }
+binding='' binding_uid=''
 offset=$(stat -c %s "$PUBLIC_LOG")
 identity=$(stat -c '%d:%i' "$PUBLIC_LOG")
 negative; no_route
-cleanup() { connect leave "$NETWORK" >/dev/null || echo 'Check fixture binding cleanup before reuse' >&2; }
+# cleanup removes only the fixture-owned binding: the UID this run recorded
+# or, before recording, this Connector's binding for NETWORK, which the
+# pre-check showed did not exist. Anything else is left in place and named.
+cleanup() {
+  local uids
+  uids=$(own_bindings) || uids='?'
+  if [[ -z $uids ]]; then
+    connect leave "$NETWORK" >/dev/null || echo 'Check the fixture attachment before reuse' >&2
+  elif [[ $uids != *$'\n'* && $uids != '?' && ( -z $binding_uid || $uids == "$binding_uid" ) ]]; then
+    connect leave "$NETWORK" --remove-binding >/dev/null || echo "Remove fixture binding UID $uids before reuse" >&2
+  else
+    connect leave "$NETWORK" >/dev/null || true
+    echo "Not removing binding(s) for $NETWORK (UIDs: ${uids//$'\n'/ }; recorded: ${binding_uid:-none}); the fixture owner must check them" >&2
+  fi
+}
 trap cleanup EXIT
 connect join "$NETWORK"
 wait_for attached; wait_for positive
+binding=$(status_binding)
+[[ -n $binding ]]
+binding_uid=$(bindings | jq -r --arg name "$binding" 'first(.items[]? | select(.metadata.name == $name) | .metadata.uid) // empty')
+[[ -n $binding_uid ]]
+binding_present
+echo "Binding $binding UID $binding_uid"
 connect daemon stop
 trap 'connect daemon start; cleanup' EXIT
 wait_for no_route; negative
 connect daemon start
 trap cleanup EXIT
 wait_for attached; wait_for positive
-connect leave "$NETWORK"
-trap - EXIT
+[[ $(status_binding) == "$binding" ]]; binding_present
+# A plain leave detaches and keeps the binding.
+leave | jq -e '.left and .control_plane_binding_kept and (.control_plane_binding_removed | not)' >/dev/null
 wait_for detached; wait_for no_route; negative
+binding_present
+# Joining again reuses the same binding.
+connect join "$NETWORK"
+wait_for attached; wait_for positive
+[[ $(status_binding) == "$binding" ]]; binding_present
+# leave --remove-binding deletes it.
+leave --remove-binding | jq -e '.left and .control_plane_binding_removed' >/dev/null
+wait_for detached; wait_for no_route; negative
+wait_for binding_gone
+trap - EXIT
 canary="probe-$(date +%s)-$$.$PUBLIC_CANARY_ZONE"
 getent hosts "$canary." >/dev/null || true
 new_log() { tail -c "+$((offset+1))" "$PUBLIC_LOG"; }
@@ -63,4 +116,4 @@ wait_for seen_canary
 [[ $(stat -c '%d:%i' "$PUBLIC_LOG") == "$identity" && $(stat -c %s "$PUBLIC_LOG") -gt $offset ]]
 log_window=$(new_log)
 if [[ ${log_window,,} == *"${SUFFIX,,}"* ]]; then echo 'Private suffix reached public DNS' >&2; exit 1; fi
-echo 'PASS: installed join, managed session, OS AAAA, TCP, daemon reconnect, leave, and public-upstream witness'
+echo "PASS: installed join, managed session, OS AAAA, TCP, daemon reconnect, leave keeping binding UID $binding_uid, rejoin reusing it, leave --remove-binding deleting it, and public-upstream witness"
