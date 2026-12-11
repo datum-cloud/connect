@@ -2,6 +2,7 @@ package controller
 
 import (
 	"testing"
+	"time"
 
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
@@ -10,6 +11,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 // state runs the gateway controller's placement and status steps and returns
@@ -41,10 +43,35 @@ func (world *demandWorld) requireState(context, reason string, progressing metav
 	return status
 }
 
-// A Location with no cell that can serve it is reported as not served, and
-// does not keep its gateway progressing. Once a cell appears the placement
-// goes back to pending and then to Ready.
+// metricValue reads a gauge or counter from the controller-runtime registry.
+func metricValue(t *testing.T, name string) float64 {
+	t.Helper()
+	families, err := ctrlmetrics.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		if family.GetName() != name || len(family.GetMetric()) != 1 {
+			continue
+		}
+		metric := family.GetMetric()[0]
+		if gauge := metric.GetGauge(); gauge != nil {
+			return gauge.GetValue()
+		}
+		return metric.GetCounter().GetValue()
+	}
+	t.Fatalf("metric %s is not registered", name)
+	return 0
+}
+
+// A Location with no cell that can serve it is reported as not served, on
+// the placement and the endpoint, and does not keep its gateway progressing.
+// Karmada does not schedule the request again by itself once a cell appears,
+// so the controller changes the request on a backoff until Karmada places it;
+// the placement then goes back to pending and to Ready.
 func TestDemandLocationWithoutACellIsNotServed(t *testing.T) {
+	retries := func() float64 { return metricValue(t, "connect_gateway_request_schedule_retries_total") }
+	before := retries()
 	world := newDemandWorld(t)
 	world.noCell = true
 	world.gatewayReady()
@@ -55,24 +82,41 @@ func TestDemandLocationWithoutACellIsNotServed(t *testing.T) {
 	if status.Matched != 1 || status.Ready != 0 || status.Unavailable != 1 || !meta.IsStatusConditionFalse(status.Conditions, "Ready") {
 		t.Fatalf("counts changed meaning: %+v", status)
 	}
+	if ready := meta.FindStatusCondition(world.endpoint().Status.Conditions, "Ready"); ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != endpoints.ReasonLocationNotServed {
+		t.Fatalf("endpoint Ready = %+v, want False/%s rather than a pending certificate", ready, endpoints.ReasonLocationNotServed)
+	}
+	if got := metricValue(t, "connect_gateway_requests_unscheduled"); got != 1 {
+		t.Fatalf("unscheduled requests = %v, want 1", got)
+	}
 
-	// A cluster joins the Location: the scheduler places the request.
+	// The first retry ran as soon as the binding reported NoClusterFit; the
+	// next waits 5 seconds.
+	if got := retries() - before; got != 1 {
+		t.Fatalf("schedule retries after the first NoClusterFit = %v, want 1", got)
+	}
+	world.sweep(2)
+	if got := retries() - before; got != 1 {
+		t.Fatalf("schedule retries inside the backoff = %v, want 1", got)
+	}
+	world.sweep(1)
+	if got := retries() - before; got != 2 {
+		t.Fatalf("schedule retries once the backoff passed = %v, want 2", got)
+	}
+	world.requireState("still no cluster fits", endpoints.ReasonLocationNotServed, metav1.ConditionFalse, "LocationsNotServed")
+
+	// A cluster joins the Location. Karmada keeps its NoClusterFit result
+	// until the controller changes the request again.
 	world.noCell = false
-	binding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: world.name + "-binding"}}
-	if err := world.hubGet(binding); err != nil {
-		t.Fatal(err)
-	}
-	binding.Spec.Clusters = []bindingapi.TargetCluster{{Name: "cell-a"}}
-	binding.Generation++
-	binding.Status.SchedulerObservedGeneration = binding.Generation
-	binding.Status.Conditions = []metav1.Condition{{Type: bindingapi.Scheduled, Status: metav1.ConditionTrue, Reason: bindingapi.BindingReasonSuccess}}
-	if err := world.hubRaw.Update(world.ctx, binding); err != nil {
-		t.Fatal(err)
-	}
+	world.requireState("cell appeared, binding unchanged", endpoints.ReasonLocationNotServed, metav1.ConditionFalse, "LocationsNotServed")
+	world.clock = world.clock.Add(5 * time.Minute)
+	world.sweep(1)
 	world.requireState("cell appeared", "EndpointPending", metav1.ConditionTrue, "PlacementsPending")
 
 	world.issue()
 	world.sweep(2)
+	if got := metricValue(t, "connect_gateway_requests_unscheduled"); got != 0 {
+		t.Fatalf("unscheduled requests once scheduled = %v, want 0", got)
+	}
 	world.place()
 	world.observe("Serving", "", nil)
 	world.sweep(1)
@@ -124,6 +168,14 @@ func TestDemandUnscheduledOnlyOnNoClusterFitAtCurrentGeneration(t *testing.T) {
 				t.Fatal(err)
 			}
 			world.requireState(test.name, "EndpointPending", metav1.ConditionTrue, "PlacementsPending")
+			// Nor does the controller change the request to have it
+			// scheduled again.
+			revision := world.endpoint().Status.Revision
+			world.clock = world.clock.Add(10 * time.Minute)
+			world.sweep(1)
+			if got := world.endpoint().Status.Revision; got != revision {
+				t.Fatalf("%s: endpoint revision moved %d -> %d", test.name, revision, got)
+			}
 		})
 	}
 }

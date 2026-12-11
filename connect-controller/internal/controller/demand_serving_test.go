@@ -430,7 +430,7 @@ func (world *demandWorld) schedule() {
 		binding.Labels = map[string]string{policyapi.PropagationPolicyPermanentIDLabel: "pid", bindingapi.ResourceBindingPermanentIDLabel: id}
 		binding.Annotations = map[string]string{policyapi.PropagationPolicyNameAnnotation: policy.GetName(), policyapi.PropagationPolicyNamespaceAnnotation: policy.GetNamespace()}
 		binding.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(owner, gvk)}
-		binding.Spec.Resource = bindingapi.ObjectReference{APIVersion: gvk.GroupVersion().String(), Kind: gvk.Kind, Namespace: owner.GetNamespace(), Name: owner.GetName(), UID: owner.GetUID()}
+		binding.Spec.Resource = bindingapi.ObjectReference{APIVersion: gvk.GroupVersion().String(), Kind: gvk.Kind, Namespace: owner.GetNamespace(), Name: owner.GetName(), UID: owner.GetUID(), ResourceVersion: owner.GetResourceVersion()}
 		binding.Spec.Clusters = []bindingapi.TargetCluster{{Name: cluster}}
 		binding.Spec.Placement = &spec.Placement
 		binding.Status.SchedulerObservedGeneration = 1
@@ -443,7 +443,8 @@ func (world *demandWorld) schedule() {
 			t.Fatal(err)
 		}
 	}
-	if err := world.hubGet(&bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: world.name + "-binding"}}); apierrors.IsNotFound(err) {
+	requestBinding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: world.name + "-binding"}}
+	if err := world.hubGet(requestBinding); apierrors.IsNotFound(err) {
 		cluster := "cell-a"
 		if world.noCell {
 			cluster = ""
@@ -452,6 +453,22 @@ func (world *demandWorld) schedule() {
 		world.memberCreated = source.GetCreationTimestamp().Add(time.Second)
 	} else if err != nil {
 		t.Fatal(err)
+	} else if len(requestBinding.Spec.Clusters) == 0 && requestBinding.Spec.Resource.UID == source.GetUID() && requestBinding.Spec.Resource.ResourceVersion != source.GetResourceVersion() {
+		// Karmada does not look at a NoClusterFit binding again when a
+		// cluster starts to fit. Only a change to the request template bumps
+		// the binding's generation, and the scheduler runs again.
+		requestBinding.Generation++
+		requestBinding.Spec.Resource.ResourceVersion = source.GetResourceVersion()
+		requestBinding.Status.SchedulerObservedGeneration = requestBinding.Generation
+		if world.noCell {
+			requestBinding.Status.Conditions = []metav1.Condition{{Type: bindingapi.Scheduled, Status: metav1.ConditionFalse, Reason: bindingapi.BindingReasonNoClusterFit}}
+		} else {
+			requestBinding.Spec.Clusters = []bindingapi.TargetCluster{{Name: "cell-a"}}
+			requestBinding.Status.Conditions = []metav1.Condition{{Type: bindingapi.Scheduled, Status: metav1.ConditionTrue, Reason: bindingapi.BindingReasonSuccess}}
+		}
+		if err := world.hubRaw.Update(world.ctx, requestBinding); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var bindings bindingapi.ResourceBindingList
 	if err := world.hubRaw.List(world.ctx, &bindings); err != nil {
