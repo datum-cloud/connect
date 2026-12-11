@@ -164,6 +164,16 @@ func resolveDemandGrant(ctx context.Context, c client.Client, service *endpoints
 	return &demandGrant{resolver: resolver, endpoint: endpoint, placement: placement.Name, location: placement.Spec.LocationRef, revision: demandAccessRevision(key), key: key}, "", "", nil
 }
 
+// demandResolverHoldDown is how long a demand endpoint keeps granting a
+// resolver its NetworkContext no longer yields. Galactic ends every session
+// whose key routes change, so a resolver that is missing for less than this
+// changes no key.
+const demandResolverHoldDown = 2 * time.Minute
+
+// demandResolver returns the private DNS resolver the endpoint grants on the
+// network, or a conflict with the baseline route. A resolver the
+// NetworkContext stops yielding is still returned for demandResolverHoldDown;
+// one that moves, or a Network that is gone, takes effect at once.
 func demandResolver(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint, networkName, prefix string, vpc endpoints.VPCRef) (*networkdns.Candidate, string, error) {
 	if !service.PrivateDNS || endpoint.Spec.CustomerProject == "" {
 		return nil, "", nil
@@ -181,19 +191,24 @@ func demandResolver(ctx context.Context, customer client.Client, service *endpoi
 	}
 	network, err := read("Network", networkName)
 	if err != nil || network == nil || network.GetDeletionTimestamp() != nil {
+		// A held resolver is keyed by the Network's UID, so a Network that
+		// is gone or recreated never inherits it.
 		return nil, "", err
 	}
+	held := endpoint.Name + "/" + networkName + "/" + string(network.GetUID())
 	observation, err := read("NetworkContext", vpc.Name)
-	if err != nil || observation == nil {
+	if err != nil {
 		return nil, "", err
 	}
-	name, _, _ := unstructured.NestedString(observation.Object, "spec", "network", "name")
-	if name != networkName {
-		return nil, "", nil
+	var candidate *networkdns.Candidate
+	if observation != nil {
+		if name, _, _ := unstructured.NestedString(observation.Object, "spec", "network", "name"); name == networkName {
+			candidate = networkdns.Derive(observation, string(network.GetUID()), endpoint.Spec.Metro)
+		}
 	}
+	candidate = service.Resolvers.Observe(held, candidate, demandNow(service), demandResolverHoldDown)
 	// Only a resolver that would be granted can conflict. A context that
 	// yields none leaves the baseline route as it is.
-	candidate := networkdns.Derive(observation, string(network.GetUID()), endpoint.Spec.Metro)
 	if candidate == nil {
 		return nil, "", nil
 	}
@@ -471,6 +486,22 @@ func evaluateDemandPlacement(ctx context.Context, c client.Client, service *endp
 	return demandOutcome{grant: grant, state: state}, err
 }
 
+// reasonRoutesChanging is the Ready=False reason of a binding that was served
+// and whose key routes are changing. Galactic ends a session whose key routes
+// change, so a connected client is about to reconnect.
+const reasonRoutesChanging = "RoutesChanging"
+
+// demandRoutesChanging reports whether a binding whose previous status is
+// before is being moved to a key with revision: it was served with another
+// revision, or was already reporting the change.
+func demandRoutesChanging(before *connectv1alpha1.ConnectNetworkBindingStatus, revision string) bool {
+	ready := meta.FindStatusCondition(before.Conditions, "Ready")
+	if ready == nil || before.EffectivePolicyRevision == "" {
+		return false
+	}
+	return ready.Reason == reasonRoutesChanging || (ready.Status == metav1.ConditionTrue && before.EffectivePolicyRevision != revision)
+}
+
 // reconcileDemandNetworkBinding publishes, once the cell reports the binding's
 // key Ready for its current generation, everything a client needs to connect
 // except a credential: the client signs its own token with its Connector key.
@@ -541,6 +572,9 @@ func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding
 	binding.Status.Location = grant.location
 	binding.Status.EffectivePolicyRevision = grant.revision
 	if !state.Ready {
+		if state.Reason == endpoints.ReasonAuthorizationPending && demandRoutesChanging(before, grant.revision) {
+			return setCondition(metav1.ConditionFalse, reasonRoutesChanging, fmt.Sprintf("the gateway's routes for this Connector change to %s: the gateway ends the connected session, and the client reconnects with the new routes once the cell reports the updated key", strings.Join(grant.key.Routes, ", ")))
+		}
 		return setCondition(metav1.ConditionFalse, state.Reason, state.Message)
 	}
 	if state.Prefix != grant.key.Prefix {

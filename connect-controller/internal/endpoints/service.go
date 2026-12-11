@@ -9,6 +9,7 @@ import (
 
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
+	"go.datum.net/connect-controller/internal/networkdns"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -100,7 +101,10 @@ type Config struct {
 }
 
 type Service struct {
-	PrivateDNS       bool
+	PrivateDNS bool
+	// Resolvers holds each demand endpoint's last private DNS resolver
+	// through a brief loss, so its key routes do not flap.
+	Resolvers        networkdns.HoldDown
 	PresenceNetworks func(context.Context, client.Client, *connect.ConnectGateway) (map[string]string, error)
 	Demand           *KubernetesDriver
 	Reachability     []Reachability

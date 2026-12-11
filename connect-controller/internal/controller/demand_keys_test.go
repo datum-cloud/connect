@@ -610,16 +610,107 @@ func TestDemandResolverProjection(t *testing.T) {
 	world.bind("replacement", "laptop")
 	world.sweep(1)
 	assertRoutes(laptopKey, networkPrefixValue, "fd53::53/128")
+	world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(true, "Authorized", 4))
+	served := world.reconcile("replacement")
+	if ready := readyCondition(served); ready == nil || ready.Status != metav1.ConditionTrue {
+		t.Fatalf("replacement not served: %+v", served.Status)
+	}
 	unstructured.RemoveNestedField(obj.Object, "spec", "dns")
 	if err := world.customer.Update(world.ctx, obj); err != nil {
 		t.Fatal(err)
 	}
+	// The hold-down keeps the resolver route, and so the session, while
+	// the NetworkContext is missing its resolver for less than the period.
+	// Each sweep advances the clock by a second.
 	world.sweep(1)
+	world.clock = world.clock.Add(demandResolverHoldDown - 3*time.Second)
+	world.sweep(1)
+	assertRoutes(laptopKey, networkPrefixValue, "fd53::53/128")
+	if held := world.reconcile("replacement"); !equalJSON(held.Status, served.Status) {
+		t.Fatalf("held resolver changed the binding: %+v", held.Status)
+	}
+	world.clock = world.clock.Add(time.Second)
+	world.sweep(1)
+	assertRoutes(laptopKey, networkPrefixValue)
+	// Until the cell reports the new key, the binding says why its client
+	// is about to reconnect.
+	changing := world.reconcile("replacement")
+	if ready := readyCondition(changing); ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != reasonRoutesChanging || changing.Status.NetworkPlan != nil {
+		t.Fatalf("route change not reported: %+v", changing.Status)
+	}
+	if again := readyCondition(world.reconcile("replacement")); again == nil || again.Reason != reasonRoutesChanging {
+		t.Fatalf("route change report not kept: %+v", again)
+	}
 	key = world.keyNamed(laptopKey)
 	world.placeKey(key, "cell-a", galacticStatus(true, "Authorized", 4))
 	plan = world.reconcile("replacement").Status.NetworkPlan
 	if plan == nil || plan.ResolverIntent != nil || !slices.Equal(plan.DestinationPrefixes, []string{networkPrefixValue}) {
 		t.Fatalf("withdrawn plan: %+v", plan)
+	}
+}
+
+// A resolver that is missing briefly and comes back changes no key; one that
+// moves takes effect without waiting for the hold-down.
+func TestDemandResolverHoldDown(t *testing.T) {
+	world := newKeyWorld(t)
+	world.service.PrivateDNS = true
+	obj := unstructuredObject(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "NetworkContext"}, "default", world.vpc.Name)
+	obj.SetGeneration(2)
+	obj.SetLabels(map[string]string{"networking.datumapis.com/network-uid": "network-uid"})
+	dns := map[string]any{"nameservers": []any{"fd53::53"}, "contextRef": map[string]any{"name": "dns"}, "accessBindingRef": map[string]any{"name": "access"}, "searches": []any{"example.internal"}}
+	obj.Object["spec"] = map[string]any{"network": map[string]any{"name": "default"}, "location": map[string]any{"name": "dfw"}, "dns": dns}
+	if err := world.customer.Create(world.ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	world.bind("laptop-default", "laptop")
+	routes := func() []string {
+		t.Helper()
+		got, _, err := unstructured.NestedStringSlice(world.keyNamed(laptopKey).Object, "spec", "routes")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	setDNS := func(value any) {
+		t.Helper()
+		if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+			t.Fatal(err)
+		}
+		if value == nil {
+			unstructured.RemoveNestedField(obj.Object, "spec", "dns")
+		} else if err := unstructured.SetNestedField(obj.Object, value, "spec", "dns"); err != nil {
+			t.Fatal(err)
+		}
+		if err := world.customer.Update(world.ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	world.sweep(1)
+	withResolver := []string{networkPrefixValue, "fd53::53/128"}
+	if got := routes(); !slices.Equal(got, withResolver) {
+		t.Fatalf("routes %v, want %v", got, withResolver)
+	}
+	world.keyUpdates = 0
+	for range 2 {
+		setDNS(nil)
+		world.sweep(1)
+		world.clock = world.clock.Add(demandResolverHoldDown / 2)
+		world.sweep(1)
+		if got := routes(); !slices.Equal(got, withResolver) {
+			t.Fatalf("routes changed within the hold-down: %v", got)
+		}
+		setDNS(dns)
+		world.sweep(1)
+		world.clock = world.clock.Add(demandResolverHoldDown)
+	}
+	if world.keyUpdates != 0 {
+		t.Fatalf("a flapping resolver rewrote the key %d times", world.keyUpdates)
+	}
+	moved := map[string]any{"nameservers": []any{"fd53::54"}, "contextRef": map[string]any{"name": "dns"}, "accessBindingRef": map[string]any{"name": "access"}, "searches": []any{"example.internal"}}
+	setDNS(moved)
+	world.sweep(1)
+	if got := routes(); !slices.Equal(got, []string{networkPrefixValue, "fd53::54/128"}) {
+		t.Fatalf("moved resolver not granted at once: %v", got)
 	}
 }
 
