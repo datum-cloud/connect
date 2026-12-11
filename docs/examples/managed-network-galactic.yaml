@@ -1,3 +1,7 @@
+# Each managed gateway names the one Network it serves in spec.networkRef.
+# The controller refuses a binding to a gateway that names no Network
+# (NetworkNotReady), so a device that joins two Networks uses one gateway for
+# each.
 apiVersion: connect.datumapis.com/v1alpha1
 kind: ConnectGateway
 metadata:
@@ -8,6 +12,26 @@ metadata:
     policy.connect.datum.net/developer-access: "true"
 spec:
   contractVersion: managed-network-v1
+  networkRef: default
+  placement:
+    locationSelector:
+      matchExpressions:
+      - key: topology.datum.net/region
+        operator: In
+        values: [us-central-1]
+    availability:
+      minReady: 1
+---
+apiVersion: connect.datumapis.com/v1alpha1
+kind: ConnectGateway
+metadata:
+  name: production-observability
+  labels:
+    policy.connect.datum.net/environment: staging
+    policy.connect.datum.net/access-domain: observability
+spec:
+  contractVersion: managed-network-v1
+  networkRef: observability
   placement:
     locationSelector:
       matchExpressions:
@@ -40,21 +64,20 @@ spec:
   - name: default
 ---
 # This second policy composes additively. The binding does not name either one.
+# Without spec.networkRefs it grants each selected gateway's own Network.
 apiVersion: connect.datumapis.com/v1alpha1
 kind: ConnectConnectionPolicy
 metadata:
   name: production-operators
 spec:
-  gatewayRef:
-    name: production
+  gatewaySelector:
+    matchLabels:
+      policy.connect.datum.net/environment: staging
   connectorSelector:
     matchLabels:
       policy.connect.datum.net/access-domain: application
   access:
     permission: Network
-  networkRefs:
-  - name: default
-  - name: observability
 ---
 apiVersion: connect.datumapis.com/v1alpha1
 kind: ConnectNetworkBinding
@@ -70,6 +93,6 @@ kind: ConnectNetworkBinding
 metadata:
   name: laptop-observability
 spec:
-  gatewayRef: production
+  gatewayRef: production-observability
   connectorRef: laptop
   networkRef: observability

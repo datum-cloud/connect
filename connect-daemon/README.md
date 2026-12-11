@@ -433,7 +433,12 @@ this device's public key.
 3. Without a binding, the gateway is the one the join names with
    `--gateway`, else the one saved for the network from an earlier join,
    else the project's only `ConnectGateway` with
-   `contractVersion: managed-network-v1` that serves the network. With
+   `contractVersion: managed-network-v1` that serves the network. A
+   gateway serves a network only when its `networkRef` names it: the
+   control plane refuses a binding to a gateway that names no network
+   (`NetworkNotReady`), so join passes such a gateway over and, when no
+   other serves the network, offers to create one. A binding that already
+   names one fails with the command that removes it. With
    several and no choice the join answers 409 `gateway_required`, naming
    them and the flag; a `--gateway` that cannot serve the network answers
    400 `gateway_not_found`. A saved gateway that no longer serves the
