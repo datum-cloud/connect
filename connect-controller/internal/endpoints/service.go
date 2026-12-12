@@ -366,10 +366,13 @@ func (s *Service) requestBindings(ctx context.Context) ([]bindingapi.ResourceBin
 }
 
 func (s *Service) Sweep(ctx context.Context) error {
+	// The unscheduled gauge changes only after a Sweep visits every
+	// endpoint, so a failed list keeps the last count instead of clearing it.
+	complete := false
 	if s.Demand != nil {
 		s.sweepBindings = &sweepBindings{}
 		defer func() {
-			if !s.sweepBindings.failed {
+			if complete && !s.sweepBindings.failed {
 				requestsUnscheduled.Set(float64(s.sweepBindings.unscheduled))
 			}
 			s.sweepBindings = nil
@@ -440,6 +443,7 @@ func (s *Service) Sweep(ctx context.Context) error {
 			log.FromContext(ctx).V(1).Info("managed endpoint pending", "endpoint", endpoint.Name, "reason", err.Error())
 		}
 	}
+	complete = true
 	return nil
 }
 
@@ -458,6 +462,7 @@ func (s *Service) syncDemandEndpoint(ctx context.Context, endpoint *connect.Conn
 		if endpoint.Spec.Lifecycle == "Retired" {
 			s.tracker.forget(endpoint.UID)
 			s.probes.forget(endpoint.UID)
+			s.Demand.scheduleRetries.reset(endpoint.Name)
 		}
 		return nil
 	default:
