@@ -38,7 +38,8 @@ type KubernetesDriver struct {
 	Zone                 string
 	Domain               string
 	Now                  func() time.Time
-	secretRetries        secretRetries
+	secretRetries        retryBackoff
+	scheduleRetries      retryBackoff
 	ProbeEndpoint        func(context.Context, *connect.ConnectEndpoint, ListenerObservation, bool) error
 }
 
