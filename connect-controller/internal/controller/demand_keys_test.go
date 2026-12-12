@@ -633,9 +633,16 @@ func TestDemandResolverProjection(t *testing.T) {
 	if err := world.customer.Delete(world.ctx, binding); err != nil {
 		t.Fatal(err)
 	}
+	// The key reached cell-a, so it is disabled and kept until that cell
+	// reports it disabled.
 	world.sweep(1)
+	if world.keyEnabled(laptopKey) {
+		t.Fatal("a deleting binding's key is still enabled")
+	}
+	world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(false, "Disabled", 4))
+	world.sweep(3)
 	if world.keyNamed(laptopKey) != nil {
-		t.Fatal("a deleting binding kept its key")
+		t.Fatal("a deleting binding kept its key after the cell disabled it")
 	}
 	if next := world.reconcile(binding.Name); next.Status.NetworkPlan != nil {
 		t.Fatalf("deleting binding retained plan: %+v", next.Status)

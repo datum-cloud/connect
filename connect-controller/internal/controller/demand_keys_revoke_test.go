@@ -61,6 +61,8 @@ func (world *keyWorld) requireRevoking(key *unstructured.Unstructured, publicKey
 // and reported, and is deleted only once that cell reports it disabled.
 func TestDemandKeyRevocationWaitsForTheCell(t *testing.T) {
 	world := newKeyWorld(t)
+	world.bind("laptop-default", "laptop")
+	world.bind("phone-default", "phone")
 	world.sweep(1)
 	phone := world.keyNamed(phoneKey)
 	laptop := world.keyNamed(laptopKey)
@@ -113,6 +115,7 @@ func TestDemandKeyRevocationWaitsForTheCell(t *testing.T) {
 // key back, enabled, and nothing is deleted.
 func TestDemandKeyReauthorizedDuringRevocation(t *testing.T) {
 	world := newKeyWorld(t)
+	world.bind("phone-default", "phone")
 	world.sweep(1)
 	phone := world.keyNamed(phoneKey)
 	world.placeKey(phone, "cell-a", galacticStatus(true, "Authorized", 4))
@@ -138,6 +141,7 @@ func TestDemandKeyReauthorizedDuringRevocation(t *testing.T) {
 // and no revocation is reported.
 func TestDemandKeyNeverPropagatedIsDeletedAtOnce(t *testing.T) {
 	world := newKeyWorld(t)
+	world.bind("phone-default", "phone")
 	world.sweep(1)
 	phone := world.keyNamed(phoneKey)
 	world.setConnectorReady("phone", false)

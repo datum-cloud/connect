@@ -151,6 +151,10 @@ type WriterConfig struct {
 	// ConnectorTimeout bounds the wait for the Connector to become Ready.
 	// Zero means 60 seconds.
 	ConnectorTimeout time.Duration
+	// ConnectorClassTimeout bounds the wait for the platform to create a
+	// Ready ConnectorClass, which it does shortly after Connect is enabled
+	// for a project. Zero means 60 seconds.
+	ConnectorClassTimeout time.Duration
 	// BindingTimeout bounds the wait for a binding to become Ready, counted
 	// from when the wait starts and capped by JoinBudget. Zero means 240
 	// seconds, so JoinBudget is what ends the wait by default.
@@ -197,6 +201,7 @@ type Writer struct {
 
 	poll             time.Duration
 	connectorTimeout time.Duration
+	classTimeout     time.Duration
 	bindingTimeout   time.Duration
 	joinBudget       time.Duration
 }
@@ -222,6 +227,7 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 		minMeasure:       defaultMinMeasureTime,
 		poll:             cfg.PollInterval,
 		connectorTimeout: cfg.ConnectorTimeout,
+		classTimeout:     cfg.ConnectorClassTimeout,
 		bindingTimeout:   cfg.BindingTimeout,
 		joinBudget:       cfg.JoinBudget,
 	}
@@ -233,6 +239,9 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 	}
 	if w.connectorTimeout <= 0 {
 		w.connectorTimeout = 60 * time.Second
+	}
+	if w.classTimeout <= 0 {
+		w.classTimeout = 60 * time.Second
 	}
 	if w.bindingTimeout <= 0 {
 		w.bindingTimeout = 240 * time.Second
@@ -334,26 +343,45 @@ func (w *Writer) connectorReady(ctx context.Context, create bool) (ConnectorIden
 }
 
 // connectorClass returns the one Ready ConnectorClass that advertises
-// masque-v1.
+// masque-v1. Right after Connect is enabled for a project the platform has
+// not created the class yet, so it waits for one to appear; two or more are
+// an error at once.
 func (w *Writer) connectorClass(ctx context.Context) (string, error) {
-	var classes connectorClassList
-	found, err := w.api.get(ctx, clusterResource("connectorclasses"), &classes)
-	if err != nil {
-		return "", err
-	}
-	if !found {
-		return "", &APIError{Status: http.StatusNotFound, Resource: clusterResource("connectorclasses")}
-	}
-	var ready []string
-	for _, class := range classes.Items {
-		if slices.Contains(class.Spec.Transports, connectorTransport) && current(class.Metadata, class.Status.Conditions, "Ready") {
-			ready = append(ready, class.Metadata.Name)
+	deadline := time.Now().Add(w.classTimeout)
+	logged := false
+	for {
+		var classes connectorClassList
+		found, err := w.api.get(ctx, clusterResource("connectorclasses"), &classes)
+		if err != nil {
+			return "", err
+		}
+		if !found {
+			return "", &APIError{Status: http.StatusNotFound, Resource: clusterResource("connectorclasses")}
+		}
+		var ready []string
+		for _, class := range classes.Items {
+			if slices.Contains(class.Spec.Transports, connectorTransport) && current(class.Metadata, class.Status.Conditions, "Ready") {
+				ready = append(ready, class.Metadata.Name)
+			}
+		}
+		switch len(ready) {
+		case 1:
+			return ready[0], nil
+		case 0:
+			if !time.Now().Before(deadline) {
+				return "", &UnavailableError{Message: "Connect is enabled but its connector class is not ready yet; retry in a minute"}
+			}
+			if !logged {
+				w.log.Info("waiting for the Connect connector class to become ready")
+				logged = true
+			}
+			if err := sleep(ctx, w.poll); err != nil {
+				return "", err
+			}
+		default:
+			return "", &UnavailableError{Message: fmt.Sprintf("expected one Ready Connect ConnectorClass advertising %s; found %d", connectorTransport, len(ready))}
 		}
 	}
-	if len(ready) != 1 {
-		return "", &UnavailableError{Message: fmt.Sprintf("expected one Ready Connect ConnectorClass advertising %s; found %d", connectorTransport, len(ready))}
-	}
-	return ready[0], nil
 }
 
 // EnsureBinding attaches the Connector to network through the project's

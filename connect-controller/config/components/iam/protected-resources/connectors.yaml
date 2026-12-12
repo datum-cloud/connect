@@ -17,6 +17,7 @@ spec:
   - delete
   - watch
   - updateStatus
+  - updatepolicylabels
   subresources:
   - name: status
     permissions:

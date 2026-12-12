@@ -194,8 +194,9 @@ func servesNetwork(g gatewayItem, network string) bool {
 
 // DefaultGatewayLabel is the label an administrator sets to "true" on one
 // managed ConnectGateway to make it the one a join picks when several serve
-// the network and the user named none. It is under the policy prefix the
-// control plane keeps for administrator-owned labels.
+// the network and the user named none. It is under the policy prefix, which
+// the control plane's connect-policy-labels admission policy lets only an
+// identity with connectgateways.updatepolicylabels write.
 const DefaultGatewayLabel = "policy.connect.datum.net/default-gateway"
 
 // defaultGateways returns the gateways labelled DefaultGatewayLabel=true. Any
