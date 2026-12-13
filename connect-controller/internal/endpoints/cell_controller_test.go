@@ -438,10 +438,7 @@ func TestReconcileAsksToRunAgainOnlyAfterAFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The only wake allowed is the provider lease's deadline, 30s out.
-	if result.RequeueAfter != 0 && result.RequeueAfter < 30*time.Second {
-		t.Fatalf("RequeueAfter = %s, want none", result.RequeueAfter)
-	}
+	expectLeaseWake(t, "a request not serving yet", result.RequeueAfter, 0)
 	empty := newAgentFixture(t, false)
 	if err := empty.cell.Delete(t.Context(), empty.request); err != nil {
 		t.Fatal(err)
@@ -465,9 +462,8 @@ func TestReconcileAsksToRunAgainOnlyAfterAFailure(t *testing.T) {
 	// A clean round resets the streak and asks for no retry; the lease
 	// deadline wake, 30s out, is not one.
 	reconciler.Client, reconciler.Reader = f.cell, f.cell
-	if result, _ = reconciler.Reconcile(t.Context(), cellKey); result.RequeueAfter != 0 && result.RequeueAfter < 30*time.Second {
-		t.Fatalf("after a clean round: RequeueAfter = %s, want none", result.RequeueAfter)
-	}
+	result, _ = reconciler.Reconcile(t.Context(), cellKey)
+	expectLeaseWake(t, "after a clean round", result.RequeueAfter, 0)
 	reconciler.Client, reconciler.Reader = failing, failing
 	if result, _ = reconciler.Reconcile(t.Context(), cellKey); result.RequeueAfter != time.Second {
 		t.Fatalf("the backoff did not restart after a clean round: %s", result.RequeueAfter)

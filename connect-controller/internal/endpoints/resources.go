@@ -68,6 +68,11 @@ type KubernetesDriver struct {
 	// newer). The cell agent uses it to let the heartbeat that ends the wait
 	// wake a round.
 	Awaiting func(instance string, after time.Time)
+	// AwaitingRenewal, when set, is told when a provider instance was
+	// rejected only because its lease ran out: the first renewal after the
+	// given time makes it serving again, and the cell agent lets that
+	// renewal wake a round.
+	AwaitingRenewal func(instance string, after time.Time)
 	// WakeAt, when set, is told the time at which evidence rejected for being
 	// dated ahead of this clock would pass. Nothing changes when that time
 	// arrives, so the cell agent plans one wake for it.

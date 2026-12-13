@@ -19,7 +19,7 @@ func ObserveCellCapacity(ctx context.Context, cell client.Client, namespace stri
 // observeCellCapacity is ObserveCellCapacity telling awaiting which lease
 // renewal it would need to accept the evidence it rejected as too early.
 func observeCellCapacity(ctx context.Context, cell client.Client, namespace string, assignment connect.EndpointAssignment, now func() time.Time, awaiting func(string, time.Time), wakeAt func(time.Time)) (ListenerObservation, error) {
-	driver := &KubernetesDriver{Cells: map[string]client.Client{assignment.Cell: cell}, RuntimeNamespace: namespace, Now: now, TrustReportedState: true, Awaiting: awaiting, WakeAt: wakeAt}
+	driver := &KubernetesDriver{Cells: map[string]client.Client{assignment.Cell: cell}, RuntimeNamespace: namespace, Now: now, TrustReportedState: true, Awaiting: awaiting, AwaitingRenewal: awaiting, WakeAt: wakeAt}
 	endpoint := &connect.ConnectEndpoint{Spec: connect.ConnectEndpointSpec{Assignment: assignment}}
 	listener, err := driver.listener(ctx, endpoint)
 	if err != nil {

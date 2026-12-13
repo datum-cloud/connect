@@ -288,9 +288,8 @@ func TestRequestCreatedAheadOfTheClockWakesOnceWhenItIsNot(t *testing.T) {
 		if got := f.status() != nil; got != tc.counted {
 			t.Errorf("%s: served = %t, want %t", name, got, tc.counted)
 		}
-		// The only wake left is the provider lease's deadline, 30s out.
-		if tc.counted && result.RequeueAfter != 0 && result.RequeueAfter < 30*time.Second {
-			t.Errorf("%s: RequeueAfter = %s, want none before the lease deadline", name, result.RequeueAfter)
+		if tc.counted {
+			expectLeaseWake(t, name, result.RequeueAfter, 0)
 		}
 		if !tc.counted && (result.RequeueAfter < 15*time.Second || result.RequeueAfter > 20*time.Second) {
 			t.Errorf("%s: RequeueAfter = %s, want about %s", name, result.RequeueAfter, tc.ahead-providerClockSkew)
@@ -322,9 +321,8 @@ func TestLeaseAcquiredAheadOfTheClockWakesOnce(t *testing.T) {
 		if tc.wakes && (plan.wake < want || plan.wake > want+time.Second) {
 			t.Errorf("%s: wake = %s, want about %s", name, plan.wake, want)
 		}
-		// The only wake left is the lease's own deadline, 30s past its renewal.
-		if !tc.wakes && plan.wake != 0 && plan.wake < 30*time.Second {
-			t.Errorf("%s: wake = %s, want none before the lease deadline", name, plan.wake)
+		if !tc.wakes {
+			expectLeaseWake(t, name, plan.wake, tc.ahead)
 		}
 	}
 }
@@ -410,4 +408,71 @@ func TestCertificateWakesWhenItExpires(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.expectPhase("CapacityVerified", ReasonCertificateInvalid)
+}
+
+// expectLeaseWake checks that the only wake a round planned is the fixture
+// lease's deadline: renewed ahead after the clock, 30s duration, the skew and
+// a little slack. The clock is real in some callers, so allow a second early.
+func expectLeaseWake(t *testing.T, name string, got, ahead time.Duration) {
+	t.Helper()
+	want := ahead + 30*time.Second + providerClockSkew + wakeSlack
+	if got < want-time.Second-wakeSlack || got > want {
+		t.Errorf("%s: wake = %s, want the lease deadline, about %s", name, got, want)
+	}
+}
+
+// TestLeaseRenewedAfterExpiryReturnsCapacityToServing: a provider that was
+// only paused renews after its lease ran out. A renewal is noise to the watch,
+// so the round that rejected the lease has to say it waits for one.
+func TestLeaseRenewedAfterExpiryReturnsCapacityToServing(t *testing.T) {
+	f := newAgentFixture(t, false)
+	reconciler := &CellReconciler{Client: f.cell, Reader: f.cell, Config: f.config}
+	if _, err := reconciler.Reconcile(t.Context(), cellKey); err != nil {
+		t.Fatal(err)
+	}
+	f.expectPhase("CapacityVerified", "")
+	// The round reads the real clock: the lease last renewed 40s ago has run out.
+	f.expireLease(time.Now().Add(-40 * time.Second))
+	_, _ = reconciler.Reconcile(t.Context(), cellKey)
+	f.expectPhase("Pending", "")
+
+	lease := &coordinationv1.Lease{}
+	if err := f.cell.Get(t.Context(), client.ObjectKeyFromObject(object(edgeInstanceGVK, CellNamespace, "ei-pod-a")), lease); err != nil {
+		t.Fatal(err)
+	}
+	before := lease.DeepCopy()
+	f.renewLease(time.Now())
+	if err := f.cell.Get(t.Context(), client.ObjectKeyFromObject(lease), lease); err != nil {
+		t.Fatal(err)
+	}
+	// The watch must let the renewal through: nothing but the renewal moved.
+	if leaseChanged(before, lease) {
+		t.Fatal("test setup: the renewal changed more than renewal times")
+	}
+	if !reconciler.waiting.leaseRenewal(lease) {
+		t.Fatal("the renewal that would end the wait did not pass the watch")
+	}
+	earlier := before.DeepCopy()
+	if reconciler.waiting.leaseRenewal(earlier) {
+		t.Fatal("a renewal no newer than the expired one passed the watch")
+	}
+	if _, err := reconciler.Reconcile(t.Context(), cellKey); err != nil {
+		t.Fatal(err)
+	}
+	f.expectPhase("CapacityVerified", "")
+}
+
+// expireLease sets the fixture lease's renewal to at, moving its acquisition
+// back so the renewal does not precede it.
+func (f *agentFixture) expireLease(at time.Time) {
+	f.t.Helper()
+	lease := &coordinationv1.Lease{}
+	if err := f.cell.Get(f.t.Context(), client.ObjectKeyFromObject(object(edgeInstanceGVK, CellNamespace, "ei-pod-a")), lease); err != nil {
+		f.t.Fatal(err)
+	}
+	renewed, acquired := metav1.NewMicroTime(at), metav1.NewMicroTime(at.Add(-time.Minute))
+	lease.Spec.RenewTime, lease.Spec.AcquireTime = &renewed, &acquired
+	if err := f.cell.Update(f.t.Context(), lease); err != nil {
+		f.t.Fatal(err)
+	}
 }

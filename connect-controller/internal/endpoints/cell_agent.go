@@ -387,6 +387,7 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 	view := endpointView(request.GetName(), spec.Hostname, assignment, spec.Revision, ref.Revision)
 	driver := cellDriver(cell, assignment, now)
 	driver.Awaiting = plan.awaitAck
+	driver.AwaitingRenewal = plan.awaitRenew
 	driver.WakeAt = plan.wakeAtFunc(now)
 	if err := driver.applied(ctx, view, view, true); err != nil {
 		log.Printf("request %s: not serving: %v", request.GetName(), err)
