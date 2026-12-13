@@ -176,9 +176,9 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 			if advanced, err := s.deliverDemandCertificate(ctx, endpoint, certificate); err != nil || advanced {
 				return err
 			}
-			certificateErr = fmt.Errorf("issued certificate is not yet placed with the request")
+			certificateErr = waiting("issued certificate is not yet placed with the request")
 			if unscheduled {
-				certificateErr = fmt.Errorf("issued certificate waits for the request, which Karmada scheduled to no cluster")
+				certificateErr = waiting("issued certificate waits for the request, which Karmada scheduled to no cluster")
 			}
 		}
 	}

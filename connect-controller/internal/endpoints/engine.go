@@ -406,6 +406,27 @@ var projectGVK = schema.GroupVersionKind{Group: "resourcemanager.miloapis.com", 
 // taking down every other controller in the process.
 type lenient struct{ source.Source }
 
+// Start starts the source and, when it can report sync, counts it in
+// connect_endpoint_sources_unsynced until it has synced, so a source that
+// never syncs (missing RBAC or CRD) is visible to an alert and not only in
+// the logs.
+func (l lenient) Start(ctx context.Context, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
+	if err := l.Source.Start(ctx, queue); err != nil {
+		return err
+	}
+	syncing, ok := l.Source.(source.SyncingSource)
+	if !ok {
+		return nil
+	}
+	endpointSourcesUnsynced.Inc()
+	go func() {
+		if syncing.WaitForSync(ctx) == nil {
+			endpointSourcesUnsynced.Dec()
+		}
+	}()
+	return nil
+}
+
 // Watches returns what wakes an endpoint. Every source maps the object it
 // sees back to the endpoint it belongs to.
 func (s *Service) Watches(sources Sources) ([]source.Source, error) {

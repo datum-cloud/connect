@@ -29,6 +29,15 @@ var endpointSyncFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Help: "Endpoint reconcile steps that failed, by step; known waits are not counted.",
 }, []string{"step"})
 
+// endpointSourcesUnsynced counts the endpoint controller's watches that have
+// started but not yet synced. The controller does not wait for them, so a
+// watch whose RBAC or CRD is missing shows here; above zero for long means
+// endpoints fall back to the resync.
+var endpointSourcesUnsynced = prometheus.NewGauge(prometheus.GaugeOpts{
+	Name: "connect_endpoint_sources_unsynced",
+	Help: "Endpoint controller watches that have started but not synced.",
+})
+
 func init() {
-	metrics.Registry.MustRegister(requestsUnscheduled, requestScheduleRetries, endpointSyncFailures)
+	metrics.Registry.MustRegister(requestsUnscheduled, requestScheduleRetries, endpointSyncFailures, endpointSourcesUnsynced)
 }

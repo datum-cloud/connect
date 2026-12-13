@@ -142,7 +142,7 @@ func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.Co
 		return Certificate{}, err
 	}
 	if len(records) != 1 {
-		return Certificate{}, fmt.Errorf("waiting for exact challenge CNAME")
+		return Certificate{}, waiting("waiting for exact challenge CNAME")
 	}
 	record, ok := records[0].(map[string]interface{})
 	if !ok || record["type"] != "CNAME" || strings.TrimSuffix(fmt.Sprint(record["name"]), ".") != "_acme-challenge."+endpoint.Spec.Hostname {
@@ -164,7 +164,7 @@ func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.Co
 		}
 	}
 	if !ready || !request.GetDeletionTimestamp().IsZero() {
-		return Certificate{}, fmt.Errorf("certificate readiness pending")
+		return Certificate{}, waiting("certificate readiness pending")
 	}
 	revision, _, _ := unstructured.NestedString(request.Object, "status", "certificateRevision")
 	if revision == "" {
