@@ -106,11 +106,16 @@ func TestDemandReconcileReturnsForTheScheduleRetry(t *testing.T) {
 	world := newDemandWorld(t)
 	world.noCell = true
 	world.gatewayReady()
-	world.sweep(2)
-	world.sweep(2)
-	result := world.reconcileEndpoint()
-	if result.RequeueAfter <= 0 || result.RequeueAfter > 5*time.Second {
-		t.Fatalf("requeue after %v, want the end of the 5s schedule backoff", result.RequeueAfter)
+	// The pass that makes the attempt and the pass that waits on the backoff
+	// both come back when it ends.
+	for _, pass := range []string{"request", "attempt", "wait"} {
+		result := world.reconcileEndpoint()
+		if pass == "request" {
+			continue // creates the request; nothing is scheduled yet
+		}
+		if result.RequeueAfter <= 0 || result.RequeueAfter > 5*time.Second {
+			t.Fatalf("%s pass: requeue after %v, want the end of the 5s schedule backoff", pass, result.RequeueAfter)
+		}
 	}
 }
 
@@ -122,12 +127,15 @@ func TestDemandReconcileReturnsForTheSecretRedelivery(t *testing.T) {
 	newName := world.name + "-" + second
 	world.secretCluster[newName] = "cell-b"
 	var result reconcile.Result
-	for range 4 {
+	for pass := range 4 {
 		world.report("Serving", "", nil)
 		result = world.reconcileEndpoint()
-	}
-	if result.RequeueAfter <= 0 || result.RequeueAfter > 10*time.Second {
-		t.Fatalf("requeue after %v, want the end of the Secret re-delivery backoff, not the 30s reachability recheck", result.RequeueAfter)
+		if pass != 1 {
+			continue // the pass that finds the misplaced Secret and waits on the backoff
+		}
+		if result.RequeueAfter <= 0 || result.RequeueAfter > 10*time.Second {
+			t.Fatalf("requeue after %v, want the end of the Secret re-delivery backoff, not the 30s reachability recheck", result.RequeueAfter)
+		}
 	}
 }
 
