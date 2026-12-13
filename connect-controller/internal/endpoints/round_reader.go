@@ -13,9 +13,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 )
 
-// roundReuse bounds how long one round reuses a shared read. It stays well
-// inside the lease and heartbeat freshness checks, so a long round still
-// judges membership on current leases.
+// roundReuse bounds how long one round reuses a shared read, so a long round
+// still judges membership on current leases.
 const roundReuse = 5 * time.Second
 
 // roundShared lists the kinds every request of a round reads again: the

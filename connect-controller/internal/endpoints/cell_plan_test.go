@@ -26,7 +26,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
-func (f *agentFixture) plan() time.Duration {
+// plan runs a round and reports whether it asked to be retried.
+func (f *agentFixture) plan() bool {
 	f.t.Helper()
 	next, err := reconcileCellPlanned(f.t.Context(), f.cell, f.config, func() time.Time { return f.now })
 	if err != nil {
@@ -54,15 +55,15 @@ func (f *agentFixture) serve() {
 // nothing and plans no round.
 func TestUnchangedStatusIsNeverRewritten(t *testing.T) {
 	f := newAgentFixture(t, false)
-	if next := f.plan(); next != 0 {
-		t.Fatalf("after writing a status, next round in %s, want none", next)
+	if f.plan() {
+		t.Fatal("a clean round asked to run again")
 	}
 	written := object(demandGVK, CellNamespace, f.request.GetName())
 	f.get(written)
 	for _, age := range []time.Duration{3 * time.Second, 3 * time.Second, 3 * time.Second} {
 		f.now = f.now.Add(age)
-		if next := f.plan(); next != 0 {
-			t.Fatalf("with an unchanged status, next round in %s, want none", next)
+		if f.plan() {
+			t.Fatal("a clean round asked to run again")
 		}
 		again := object(demandGVK, CellNamespace, f.request.GetName())
 		f.get(again)
@@ -72,34 +73,22 @@ func TestUnchangedStatusIsNeverRewritten(t *testing.T) {
 	}
 }
 
-func TestServingRequestIsRecheckedWhenItsHeartbeatGoesStale(t *testing.T) {
+// TestServingIsJudgedFromReportedStateNotTimestampAge: the cell's control
+// plane is trusted, so an old heartbeat or lease renewal neither stops a
+// request serving nor plans a round.
+func TestServingIsJudgedFromReportedStateNotTimestampAge(t *testing.T) {
 	f := newAgentFixture(t, false)
 	f.serve()
-	if next := f.plan(); next != heartbeatFreshness+expirySlack {
-		t.Fatalf("next round in %s, want just after the heartbeat's %s freshness", next, heartbeatFreshness)
+	f.now = f.now.Add(10 * time.Minute)
+	if f.plan() {
+		t.Fatal("serving with an old heartbeat planned a retry")
 	}
-	f.now = f.now.Add(4 * time.Second)
-	f.acknowledge(1, f.endpointCertificate(), "Applied", f.now)
-	if next := f.plan(); next != heartbeatFreshness+expirySlack {
-		t.Fatalf("after a newer heartbeat, next round in %s", next)
-	}
-}
-
-func TestServingRequestIsRecheckedWhenItsLeaseExpires(t *testing.T) {
-	f := newAgentFixture(t, false)
-	f.serve()
-	lease := &coordinationv1.Lease{}
-	if err := f.cell.Get(t.Context(), client.ObjectKey{Namespace: CellNamespace, Name: "ei-pod-a"}, lease); err != nil {
-		t.Fatal(err)
-	}
-	seconds := int32(4)
-	lease.Spec.LeaseDurationSeconds = &seconds
-	if err := f.cell.Update(t.Context(), lease); err != nil {
-		t.Fatal(err)
-	}
-	if next := f.plan(); next != 4*time.Second+expirySlack {
-		t.Fatalf("next round in %s, want just after the lease's 4s", next)
-	}
+	f.expectPhase("Serving", "")
+	// The report itself still decides: a provider that stops acknowledging the
+	// revision withdraws serving.
+	f.acknowledge(1, f.endpointCertificate(), "Error", f.now)
+	f.plan()
+	f.expectPhase("CapacityVerified", ReasonProviderError)
 }
 
 func (f *agentFixture) endpointCertificate() string {
@@ -112,22 +101,22 @@ func (f *agentFixture) endpointCertificate() string {
 func TestMissingCertificateSecretPlansNoRetry(t *testing.T) {
 	f := newAgentFixture(t, false)
 	f.point(1, "b0000000000000000000000000000000000000000000000000000000000000ab")
-	if next := f.plan(); next != 0 {
-		t.Fatalf("next round in %s, want none", next)
+	if f.plan() {
+		t.Fatal("a missing Secret asked for a retry")
 	}
 	f.expectPhase("CapacityVerified", ReasonCertificateMissing)
 }
 
-func TestLostWriteIsRetriedAfterOneSecond(t *testing.T) {
+func TestLostWriteAsksForARetry(t *testing.T) {
 	f := newAgentFixture(t, false)
 	conflicting := interceptor.NewClient(f.cell.(client.WithWatch), interceptor.Funcs{
 		SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
 			return apierrors.NewConflict(schema.GroupResource{Group: "connect.datumapis.com", Resource: "gatewayprovisioningrequests"}, "ce", errors.New("changed"))
 		},
 	})
-	next, err := reconcileCellPlanned(t.Context(), conflicting, f.config, func() time.Time { return f.now })
-	if err == nil || next != time.Second {
-		t.Fatalf("next round in %s (err %v), want 1s", next, err)
+	retry, err := reconcileCellPlanned(t.Context(), conflicting, f.config, func() time.Time { return f.now })
+	if err == nil || !retry {
+		t.Fatalf("retry = %t (err %v), want a retry", retry, err)
 	}
 }
 
@@ -153,7 +142,7 @@ func TestCellClientReadsCachedKindsFromTheCacheAndTheRestLive(t *testing.T) {
 	}
 	lease := &coordinationv1.Lease{}
 	lease.Name, lease.Namespace = "ei-pod-a", CellNamespace
-	if err := cache.cell.Delete(ctx, lease); err != nil { // only the live store keeps the lease
+	if err := live.cell.Delete(ctx, lease); err != nil { // only the cache keeps the lease
 		t.Fatal(err)
 	}
 	if err := cache.cell.Delete(ctx, cache.request); err != nil { // only the live store keeps the request
@@ -177,7 +166,7 @@ func TestCellClientReadsCachedKindsFromTheCacheAndTheRestLive(t *testing.T) {
 		t.Fatalf("a Secret in neither store: %v", err)
 	}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(lease), lease); err != nil {
-		t.Fatalf("Lease not read live: %v", err)
+		t.Fatalf("Lease not read from the cache: %v", err)
 	}
 	requests := &unstructured.UnstructuredList{}
 	requests.SetGroupVersionKind(demandGVK.GroupVersion().WithKind(demandGVK.Kind + "List"))
@@ -288,10 +277,7 @@ func TestProbeMakesNoAPICalls(t *testing.T) {
 
 func TestAccessCheckRetriesWhileDeniedAndRecovers(t *testing.T) {
 	r := newReadyFixture(t, false)
-	if r.access.interval(nil) != time.Minute || r.access.interval(errors.New("denied")) != 10*time.Second {
-		t.Fatalf("intervals: ok %s, denied %s", r.access.interval(nil), r.access.interval(errors.New("denied")))
-	}
-	r.access.OKEvery, r.access.DeniedEvery = 20*time.Millisecond, 20*time.Millisecond
+	r.access.Backoff = func(int) time.Duration { return 20 * time.Millisecond }
 	r.deny(&authorizationv1.ResourceAttributes{Namespace: CellNamespace, Verb: "get", Resource: "secrets"})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -309,6 +295,36 @@ func TestAccessCheckRetriesWhileDeniedAndRecovers(t *testing.T) {
 	}
 	if err := r.check(); err != nil {
 		t.Fatalf("not ready after the permission came back: %v", err)
+	}
+}
+
+// TestAccessCheckRunsOncePerTriggerNotOnATimer: a confirmed answer is only
+// confirmed again when a round was refused.
+func TestAccessCheckRunsOncePerTriggerNotOnATimer(t *testing.T) {
+	r := newReadyFixture(t, false)
+	r.access.Backoff = func(int) time.Duration { return time.Millisecond }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = r.access.Run(ctx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for r.access.Result() != nil && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if err := r.access.Result(); err != nil {
+		t.Fatal(err)
+	}
+	perCheck := int32(len(r.access.Required))
+	time.Sleep(300 * time.Millisecond)
+	if got := r.reviews.Load(); got != perCheck {
+		t.Fatalf("%d reviews with nothing refused, want one check of %d", got, perCheck)
+	}
+	r.access.Recheck()
+	for r.reviews.Load() < 2*perCheck && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := r.reviews.Load(); got != 2*perCheck {
+		t.Fatalf("%d reviews after a recheck, want %d", got, 2*perCheck)
 	}
 }
 
@@ -432,9 +448,9 @@ func (c apiCall) needs() []string {
 	verbs := []string{c.verb}
 	if (c.verb == "get" || c.verb == "list") && cachedKinds[schema.GroupKind{Group: c.group, Kind: kindOf(c.resource)}] {
 		verbs = []string{"list", "watch"}
-		if c.resource == "secrets" {
+		if c.resource == "secrets" || c.resource == "leases" {
 			// A Secret missing from the cache is read live before it counts
-			// as missing.
+			// as missing, and leader election gets its Lease.
 			verbs = append(verbs, "get")
 		}
 	}
@@ -442,7 +458,7 @@ func (c apiCall) needs() []string {
 }
 
 func kindOf(resource string) string {
-	for kind := range map[string]bool{"GatewayProvisioningRequest": true, "MASQUEEndpoint": true, "EdgeInstance": true, "Secret": true} {
+	for kind := range map[string]bool{"GatewayProvisioningRequest": true, "MASQUEEndpoint": true, "EdgeInstance": true, "Secret": true, "Lease": true} {
 		if strings.ToLower(kind)+"s" == resource {
 			return kind
 		}
@@ -539,7 +555,7 @@ func TestForbiddenRoundKeepsTheLeaderReady(t *testing.T) {
 }
 
 // TestPanickingRoundRetriesOnTheAgentsSchedule: a panic is the round's error,
-// so the next round runs within errorRetry instead of on the work queue's
+// so the next round runs on the agent's own backoff instead of on the work queue's
 // doubling backoff, and readiness sees the round.
 func TestPanickingRoundRetriesOnTheAgentsSchedule(t *testing.T) {
 	r := newReadyFixture(t, true)
@@ -553,8 +569,8 @@ func TestPanickingRoundRetriesOnTheAgentsSchedule(t *testing.T) {
 		if err != nil {
 			t.Fatalf("a panicking round returned %v to the work queue", err)
 		}
-		if result.RequeueAfter <= 0 || result.RequeueAfter > errorRetry {
-			t.Fatalf("RequeueAfter = %s, want within %s", result.RequeueAfter, errorRetry)
+		if result.RequeueAfter <= 0 || result.RequeueAfter > roundRetryCap {
+			t.Fatalf("RequeueAfter = %s, want within %s", result.RequeueAfter, roundRetryCap)
 		}
 	}
 	r.reconciler.mu.Lock()

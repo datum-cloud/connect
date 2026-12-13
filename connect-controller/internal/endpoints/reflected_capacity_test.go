@@ -77,6 +77,32 @@ func TestReflectedCapacityLifecycle(t *testing.T) {
 	verify := func(raw json.RawMessage, at time.Time) *reflectedCapacity {
 		return verifyReflectedCapacity(endpoint, source, placement, raw, at)
 	}
+	// A report is not judged by its age or by when this controller began
+	// watching the placement, so what rejects one from an earlier placement
+	// epoch is identity: the binding and work it was written under, the member
+	// UID and generation it observed, and the source delivery.
+	t.Run("earlier placement epoch", func(t *testing.T) {
+		later := placement
+		later.CurrentSince = now.Add(time.Hour) // the report predates this epoch
+		for _, tc := range []struct {
+			name, change string
+			accept       bool
+		}{
+			{"same identity", "", true},
+			{"earlier binding", "obj.metadata.labels['resourcebinding.karmada.io/permanent-id']='binding-prev'", false},
+			{"earlier work", "obj.metadata.labels['work.karmada.io/permanent-id']='work-prev'", false},
+			{"earlier member", "obj.metadata.uid='member-prev'", false},
+			{"earlier member generation", "obj.metadata.generation=2", false},
+			{"earlier source delivery", "obj.metadata.annotations['resourcetemplate.karmada.io/uid']='source-prev'", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				raw := reflect(tc.change)
+				if accepted := verifyReflectedCapacity(endpoint, source, later, raw, now.Add(time.Hour)) != nil; accepted != tc.accept {
+					t.Fatalf("accepted = %t, want %t: %s", accepted, tc.accept, raw)
+				}
+			})
+		}
+	})
 	t.Run("creation boundary", func(t *testing.T) {
 		for _, tc := range []struct {
 			name, change string

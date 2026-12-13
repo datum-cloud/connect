@@ -112,9 +112,6 @@ func main() {
 		log.Fatal(err)
 	}
 	reconciler := &endpoints.CellReconciler{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Config: config}
-	if err = reconciler.SetupWithManager(mgr); err != nil {
-		log.Fatal(err)
-	}
 	if err = mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		log.Fatal(err)
 	}
@@ -123,6 +120,12 @@ func main() {
 		leaseName = leaderElectionID
 	}
 	access := &endpoints.AccessCheck{Client: mgr.GetClient(), Required: endpoints.RequiredAccess(config.Assignment, leaseName)}
+	// Permissions are confirmed at start, and again only when a round is
+	// refused.
+	reconciler.AccessRecheck = access.Recheck
+	if err = reconciler.SetupWithManager(mgr); err != nil {
+		log.Fatal(err)
+	}
 	// The check runs on every replica, leader or not, and the probe only reads
 	// its answer.
 	if err = mgr.Add(nonLeaderElection{manager.RunnableFunc(access.Run)}); err != nil {

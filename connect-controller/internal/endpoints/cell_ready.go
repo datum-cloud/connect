@@ -18,8 +18,6 @@ import (
 )
 
 const (
-	// accessCacheTTL is how often confirmed permissions are confirmed again.
-	accessCacheTTL = 60 * time.Second
 	// readyTimeout bounds the work of one readiness probe.
 	readyTimeout = 3 * time.Second
 )
@@ -115,7 +113,8 @@ func CachesSynced(ctx context.Context, informers cache.Cache) error {
 //   - EdgeInstances: list and watch (the cache; providerInstances lists them);
 //   - Secrets: list and watch (the cache, held to DeliveredSecretLabel), get
 //     (serveDemand, from the cache, live when the cache lacks the Secret);
-//   - Leases: get (providerInstances reads each instance's lease live);
+//   - Leases: list and watch (the cache; providerInstances reads each
+//     instance's lease from it), and get for leader election;
 //   - EdgeAttachments in the cell namespace: get (listenerBackends and
 //     forwardingStopped);
 //   - the assignment's EdgeProvider (cluster-scoped), its EdgeService and its
@@ -149,7 +148,8 @@ func RequiredAccess(assignment connect.EndpointAssignment, leaseName string) []a
 			at(CellNamespace, verb, demand, "gatewayprovisioningrequests", "", ""),
 			at(CellNamespace, verb, galactic, "masqueendpoints", "", ""),
 			at(CellNamespace, verb, galactic, "edgeinstances", "", ""),
-			at(CellNamespace, verb, "", "secrets", "", ""))
+			at(CellNamespace, verb, "", "secrets", "", ""),
+			at(CellNamespace, verb, "coordination.k8s.io", "leases", "", ""))
 	}
 	if leaseName != "" {
 		required = append(required, at(CellNamespace, "create", "coordination.k8s.io", "leases", "", ""), at(CellNamespace, "update", "coordination.k8s.io", "leases", "", leaseName))
@@ -158,23 +158,25 @@ func RequiredAccess(assignment connect.EndpointAssignment, leaseName string) []a
 }
 
 // AccessCheck confirms with SelfSubjectAccessReviews that the replica holds
-// every permission in Required. Run does it in the background, at start and
-// then every OKEvery, or every DeniedEvery while something is refused, and
-// Result only reads the latest answer, so a readiness probe never waits on the
-// API server. Creating a SelfSubjectAccessReview needs no grant of its own:
-// the system:basic-user ClusterRole gives it to every authenticated identity.
+// every permission in Required. Run does it in the background once at start,
+// again when Recheck is called (a round was refused), and while something is
+// refused with exponential backoff until it is granted. A confirmed answer is
+// never re-confirmed on a timer. Result only reads the latest answer, so a
+// readiness probe never waits on the API server. Creating a
+// SelfSubjectAccessReview needs no grant of its own: the system:basic-user
+// ClusterRole gives it to every authenticated identity.
 type AccessCheck struct {
 	Client   client.Client
 	Required []authorizationv1.ResourceAttributes
-	// OKEvery and DeniedEvery default to accessCacheTTL and accessRetry.
-	OKEvery, DeniedEvery time.Duration
+	// Backoff is the wait before asking again after the streak'th refusal in a
+	// row; it defaults to the rounds' backoff.
+	Backoff func(streak int) time.Duration
 
 	mu      sync.Mutex
 	result  error
 	checked bool
+	recheck chan struct{}
 }
-
-const accessRetry = 10 * time.Second
 
 // Result returns the latest answer, or an error before the first one.
 func (a *AccessCheck) Result() error {
@@ -186,30 +188,46 @@ func (a *AccessCheck) Result() error {
 	return a.result
 }
 
-// Run checks until ctx ends.
-func (a *AccessCheck) Run(ctx context.Context) error {
-	for {
-		wait := a.interval(a.refresh(ctx))
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(wait):
-		}
+func (a *AccessCheck) trigger() chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.recheck == nil {
+		a.recheck = make(chan struct{}, 1)
+	}
+	return a.recheck
+}
+
+// Recheck asks Run to confirm the permissions again. It never blocks, and
+// calls made while a check is already pending count once.
+func (a *AccessCheck) Recheck() {
+	select {
+	case a.trigger() <- struct{}{}:
+	default:
 	}
 }
 
-func (a *AccessCheck) interval(denied error) time.Duration {
-	every, retry := a.OKEvery, a.DeniedEvery
-	if every == 0 {
-		every = accessCacheTTL
+// Run checks until ctx ends.
+func (a *AccessCheck) Run(ctx context.Context) error {
+	backoff := a.Backoff
+	if backoff == nil {
+		backoff = roundRetryDelay
 	}
-	if retry == 0 {
-		retry = accessRetry
+	trigger := a.trigger()
+	for streak := 1; ; {
+		var retry <-chan time.Time
+		if a.refresh(ctx) != nil {
+			retry = time.After(backoff(streak))
+			streak++
+		} else {
+			streak = 1
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-trigger:
+		case <-retry:
+		}
 	}
-	if denied != nil {
-		return retry
-	}
-	return every
 }
 
 // refresh asks about every permission once and records the answer.

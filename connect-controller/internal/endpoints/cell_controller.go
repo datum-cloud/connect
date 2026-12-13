@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -58,9 +59,14 @@ type CellReconciler struct {
 	// Timeout bounds a round; zero means CellRoundTimeout.
 	Timeout time.Duration
 
+	// AccessRecheck, when set, is called when a round is refused (Forbidden or
+	// Unauthorized), so the permission check runs again then and only then.
+	AccessRecheck func()
+
 	mu        sync.Mutex
 	lastRound *time.Time
 	lastErr   error
+	failures  int              // rounds in a row that asked for a retry
 	clock     func() time.Time // tests only
 }
 
@@ -79,9 +85,25 @@ func (r *CellReconciler) roundDone(err error) {
 	r.lastRound, r.lastErr = &at, err
 }
 
-// Reconcile runs a round and asks to run again only when the round needs it:
-// after a failure, or at a deadline it computed from what it observed. With
-// nothing to retry, only a watched change starts the next round.
+// roundRetryBase and roundRetryCap bound the backoff between rounds that keep failing:
+// 1s, 2s, 4s and so on up to 5 minutes, starting over after a clean round.
+const (
+	roundRetryBase = time.Second
+	roundRetryCap  = 5 * time.Minute
+)
+
+// roundRetryDelay is the wait after the streak'th failed round in a row.
+func roundRetryDelay(streak int) time.Duration {
+	delay := roundRetryBase
+	for ; streak > 1 && delay < roundRetryCap; streak-- {
+		delay *= 2
+	}
+	return min(delay, roundRetryCap)
+}
+
+// Reconcile runs a round and asks to run again only after a failure, with
+// exponential backoff while failures continue. A clean round asks for
+// nothing: only a watched change starts the next one.
 func (r *CellReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {
 	timeout := r.Timeout
 	if timeout == 0 {
@@ -89,26 +111,35 @@ func (r *CellReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 	}
 	round, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	next, err := r.round(round)
+	retry, err := r.round(round)
 	r.roundDone(err)
 	if err != nil {
-		// The error is not returned: the work queue would back off for far
-		// longer than a round may wait, and one failing request must not slow
-		// the rest. The round has already asked to run again.
+		// The error is not returned: the backoff is the agent's own, so it
+		// restarts after a clean round and a panic is retried like any failure.
 		log.Printf("cell agent round: %v", err)
+		if r.AccessRecheck != nil && (apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err)) {
+			r.AccessRecheck()
+		}
 	}
-	return reconcile.Result{RequeueAfter: next}, nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !retry {
+		r.failures = 0
+		return reconcile.Result{}, nil
+	}
+	r.failures++
+	return reconcile.Result{RequeueAfter: roundRetryDelay(r.failures)}, nil
 }
 
 // round runs one round. A panic in it (a malformed object, say) becomes the
 // round's error, so the round is retried on the agent's own schedule: left to
 // the work queue, a panic would be retried with a backoff that doubles without
 // a useful cap.
-func (r *CellReconciler) round(ctx context.Context) (next time.Duration, err error) {
+func (r *CellReconciler) round(ctx context.Context) (retry bool, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			log.Printf("cell agent round panicked: %v\n%s", recovered, debug.Stack())
-			next, err = errorRetry, roundPanic{recovered}
+			retry, err = true, roundPanic{recovered}
 		}
 	}()
 	return reconcileCellPlanned(ctx, cellClient{Client: r.Client, reader: r.Reader}, r.Config, time.Now)
@@ -151,11 +182,13 @@ func (w cellWatch) predicate() predicate.Predicate {
 //   - certificate Secrets, which a request waits for and which can land after
 //     the request that names them. The cache holds only Secrets that carry
 //     DeliveredSecretLabel (see CellCacheOptions), and only those named like a
-//     request's certificate Secret start a round.
+//     request's certificate Secret start a round;
+//   - provider Leases, when created, deleted or changed in anything but the
+//     renewal time, so a released or replaced lease starts a round and the
+//     renewals every few seconds do not.
 //
-// Leases, and the provider, service, listener and attachment the round pins,
-// are not watched: leases renew every few seconds and would start a round
-// each time.
+// The provider, service, listener and attachment the round pins are not
+// watched.
 func cellWatches() []cellWatch {
 	return []cellWatch{
 		{name: "GatewayProvisioningRequest", object: unstructuredOf(demandGVK), update: func(e event.UpdateEvent) bool { return demandChanged(e.ObjectOld, e.ObjectNew) }},
@@ -165,7 +198,35 @@ func cellWatches() []cellWatch {
 			_, ok := secretRequest(object.GetName())
 			return ok
 		}},
+		{name: "Lease", object: &coordinationv1.Lease{}, update: func(e event.UpdateEvent) bool { return leaseChanged(e.ObjectOld, e.ObjectNew) }, accept: func(object client.Object) bool {
+			return object.GetLabels()[providerLeaseLabel] != ""
+		}},
 	}
+}
+
+// providerLeaseLabel marks the Leases of provider instances, as opposed to the
+// agent's own election Lease.
+const providerLeaseLabel = "galactic.datumapis.com/edge-provider"
+
+// leaseChanged reports whether an update changed what a round reads from a
+// provider lease other than when it was renewed: its holder, incarnation,
+// duration, release marker or deletion. Renewals, which also move the
+// edge-sequence and edge-renew-start annotations, do not count.
+func leaseChanged(previous, current client.Object) bool {
+	before, ok := previous.(*coordinationv1.Lease)
+	after, okAfter := current.(*coordinationv1.Lease)
+	if !ok || !okAfter {
+		return true
+	}
+	same := func(a, b *string) bool { return ptr.Deref(a, "") == ptr.Deref(b, "") }
+	return !same(before.Spec.HolderIdentity, after.Spec.HolderIdentity) ||
+		!reflect.DeepEqual(before.Spec.AcquireTime, after.Spec.AcquireTime) ||
+		!reflect.DeepEqual(before.Spec.LeaseDurationSeconds, after.Spec.LeaseDurationSeconds) ||
+		before.Annotations["galactic.datumapis.com/edge-released"] != after.Annotations["galactic.datumapis.com/edge-released"] ||
+		before.Annotations["galactic.datumapis.com/edge-pod-uid"] != after.Annotations["galactic.datumapis.com/edge-pod-uid"] ||
+		before.Labels[providerLeaseLabel] != after.Labels[providerLeaseLabel] ||
+		before.UID != after.UID ||
+		(before.DeletionTimestamp == nil) != (after.DeletionTimestamp == nil)
 }
 
 // DeliveredSecretLabel is the label the agent's Secret cache selects on.
@@ -304,16 +365,16 @@ func unstructuredOf(kind schema.GroupVersionKind) *unstructured.Unstructured {
 // the update that follows carries the resourceVersion it read, so a stale
 // write is refused and the next round redoes it.
 var cachedKinds = map[schema.GroupKind]bool{
-	demandGVK.GroupKind():       true,
-	registrationGVK.GroupKind(): true,
-	edgeInstanceGVK.GroupKind(): true,
-	{Kind: "Secret"}:            true,
+	demandGVK.GroupKind():                         true,
+	registrationGVK.GroupKind():                   true,
+	edgeInstanceGVK.GroupKind():                   true,
+	{Kind: "Secret"}:                              true,
+	{Group: "coordination.k8s.io", Kind: "Lease"}: true,
 }
 
 // cellClient reads cached kinds from the cache and everything else from the
 // API server. That is the pinned provider, service, listener and attachment,
-// which live outside the cell namespace, and the leases, which renew every
-// few seconds and whose freshness the round judges. A Secret the cache does
+// which live outside the cell namespace, and the attachments. A Secret the cache does
 // not hold (one without DeliveredSecretLabel, or not yet delivered to the
 // cache) is read live once before it counts as missing.
 type cellClient struct {

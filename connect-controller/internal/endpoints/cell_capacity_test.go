@@ -17,7 +17,7 @@ func TestCapacityLeaseEvidence(t *testing.T) {
 		stale                 bool
 	}{
 		{"fresh", 120 * time.Second, 45 * time.Second, false},
-		{"long lease stale evidence", 120 * time.Second, 90 * time.Second, true},
+		{"old renewal is not judged by age", 120 * time.Second, 90 * time.Second, false},
 		{"renewed at creation", 30 * time.Second, 30 * time.Second, true},
 		{"renewed before creation", 30 * time.Second, 31 * time.Second, true},
 	} {
@@ -43,7 +43,7 @@ func TestCapacityLeaseEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, err := ObserveCellCapacity(t.Context(), cell, registration.GetNamespace(), endpoint.Spec.Assignment, func() time.Time { return now })
-			if tc.stale && (err == nil || err.Error() != "stale capacity lease") || !tc.stale && err != nil {
+			if tc.stale && (err == nil || err.Error() != "capacity lease predates its instance") || !tc.stale && err != nil {
 				t.Fatalf("stale=%v, got %v", tc.stale, err)
 			}
 		})
@@ -64,8 +64,8 @@ func TestCellCapacityWithoutRegistration(t *testing.T) {
 	if err != nil || got.UID != endpoint.Spec.Assignment.ListenerRef.UID || got.Generation != 1 || got.ResourceVersion == "" {
 		t.Fatalf("observation: %+v, %v", got, err)
 	}
-	if _, err := observe(now.Add(time.Hour)); err == nil {
-		t.Fatal("expired lease accepted")
+	if _, err := observe(now.Add(time.Hour)); err != nil {
+		t.Fatalf("an old lease renewal was judged by its age: %v", err)
 	}
 	listener := galacticObject("EdgeListener", endpoint.Spec.Assignment.ListenerRef.Namespace, endpoint.Spec.Assignment.ListenerRef.Name)
 	if err := cell.Get(t.Context(), client.ObjectKeyFromObject(listener), listener); err != nil {

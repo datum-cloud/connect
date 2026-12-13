@@ -29,10 +29,11 @@ rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [edgeattachments]
     verbs: [get]
-  # Provider instance leases, read live.
+  # Provider instance leases: the cache lists and watches them, so a released
+  # or replaced lease starts a round; get is also used by leader election.
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
-    verbs: [get]
+    verbs: [get, list, watch]
   # Leader election: one Lease, named by --leader-elect's ID. The API server
   # authorizes create before the object has a name in the request path, so
   # resourceNames cannot pin it; update is pinned.

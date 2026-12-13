@@ -10,11 +10,14 @@ import (
 	"testing"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -62,16 +65,22 @@ func (s *clientInformers) GetInformer(ctx context.Context, obj client.Object, _ 
 	// Not apiutil.GVKForObject: the fake client registers kinds on the scheme
 	// as it serves them, which races with a scheme lookup.
 	gvk := obj.GetObjectKind().GroupVersionKind()
-	if _, typed := obj.(*corev1.Secret); typed {
-		gvk = corev1.SchemeGroupVersion.WithKind("Secret")
-	}
 	newList := func() client.ObjectList {
-		if _, typed := obj.(*unstructured.Unstructured); typed {
-			list := &unstructured.UnstructuredList{}
-			list.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
-			return list
+		switch obj.(type) {
+		case *corev1.Secret:
+			return &corev1.SecretList{}
+		case *coordinationv1.Lease:
+			return &coordinationv1.LeaseList{}
 		}
-		return &corev1.SecretList{} // the only typed kind the controller watches
+		list := &unstructured.UnstructuredList{}
+		list.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
+		return list
+	}
+	switch obj.(type) {
+	case *corev1.Secret:
+		gvk = corev1.SchemeGroupVersion.WithKind("Secret")
+	case *coordinationv1.Lease:
+		gvk = coordinationv1.SchemeGroupVersion.WithKind("Lease")
 	}
 	informer := toolscache.NewSharedIndexInformer(listWatch{&toolscache.ListWatch{
 		ListWithContextFunc: func(ctx context.Context, _ metav1.ListOptions) (runtime.Object, error) {
@@ -417,8 +426,53 @@ func TestReconcileAsksToRunAgainOnlyAfterAFailure(t *testing.T) {
 		},
 	})
 	reconciler = &CellReconciler{Client: failing, Reader: failing, Config: f.config}
-	if result, err = reconciler.Reconcile(t.Context(), cellKey); err != nil || result.RequeueAfter != errorRetry {
-		t.Fatalf("after a failed round: RequeueAfter = %s (%v), want %s", result.RequeueAfter, err, errorRetry)
+	// Failures back off exponentially up to the cap.
+	for _, want := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second} {
+		if result, err = reconciler.Reconcile(t.Context(), cellKey); err != nil || result.RequeueAfter != want {
+			t.Fatalf("after a failed round: RequeueAfter = %s (%v), want %s", result.RequeueAfter, err, want)
+		}
+	}
+	// A clean round resets the streak and asks for nothing.
+	reconciler.Client, reconciler.Reader = f.cell, f.cell
+	if result, _ = reconciler.Reconcile(t.Context(), cellKey); result.RequeueAfter != 0 {
+		t.Fatalf("after a clean round: RequeueAfter = %s, want none", result.RequeueAfter)
+	}
+	reconciler.Client, reconciler.Reader = failing, failing
+	if result, _ = reconciler.Reconcile(t.Context(), cellKey); result.RequeueAfter != time.Second {
+		t.Fatalf("the backoff did not restart after a clean round: %s", result.RequeueAfter)
+	}
+}
+
+func TestRoundRetryDelayDoublesToTheCap(t *testing.T) {
+	for streak, want := range map[int]time.Duration{1: time.Second, 2: 2 * time.Second, 3: 4 * time.Second, 9: 256 * time.Second, 10: 5 * time.Minute, 11: 5 * time.Minute, 1000: 5 * time.Minute} {
+		if got := roundRetryDelay(streak); got != want {
+			t.Errorf("roundRetryDelay(%d) = %s, want %s", streak, got, want)
+		}
+	}
+}
+
+func TestRefusedRoundAsksForAnotherPermissionCheck(t *testing.T) {
+	f := newAgentFixture(t, false)
+	for name, failure := range map[string]error{
+		"forbidden":    apierrors.NewForbidden(schema.GroupResource{Resource: "gatewayprovisioningrequests"}, "one", errors.New("denied")),
+		"unauthorized": apierrors.NewUnauthorized("expired"),
+		"other":        errors.New("list failed"),
+	} {
+		failing := interceptor.NewClient(f.cell.(client.WithWatch), interceptor.Funcs{
+			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error { return failure },
+		})
+		rechecks := 0
+		reconciler := &CellReconciler{Client: failing, Reader: failing, Config: f.config, AccessRecheck: func() { rechecks++ }}
+		if _, err := reconciler.Reconcile(t.Context(), cellKey); err != nil {
+			t.Fatal(err)
+		}
+		if want := name != "other"; (rechecks == 1) != want || rechecks > 1 {
+			t.Errorf("%s: %d rechecks", name, rechecks)
+		}
+	}
+	clean := &CellReconciler{Client: f.cell, Reader: f.cell, Config: f.config, AccessRecheck: func() { t.Error("a clean round asked for a recheck") }}
+	if _, err := clean.Reconcile(t.Context(), cellKey); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -464,5 +518,62 @@ func TestStatusWritesAndSpecChangesOfRequests(t *testing.T) {
 	deleting.SetDeletionTimestamp(&now)
 	if !demandChanged(request, deleting) {
 		t.Fatal("a deletion did not count as a change")
+	}
+}
+
+func providerLease(name string) *coordinationv1.Lease {
+	holder, duration := "pod-a", int32(15)
+	acquired, renewed := metav1.NewMicroTime(time.Unix(1000, 0)), metav1.NewMicroTime(time.Unix(1010, 0))
+	return &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Namespace: CellNamespace, Name: name, UID: "lease-a", Labels: map[string]string{providerLeaseLabel: "shared"}, Annotations: map[string]string{"galactic.datumapis.com/edge-pod-uid": "pod-a", "galactic.datumapis.com/edge-released": "false", "galactic.datumapis.com/edge-sequence": "1"}},
+		Spec:       coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &duration, AcquireTime: &acquired, RenewTime: &renewed},
+	}
+}
+
+// TestProviderLeaseStateChangesStartARound: a renewal only moves times, but a
+// released, replaced or deleted lease is a state change the round reads.
+func TestProviderLeaseStateChangesStartARound(t *testing.T) {
+	var watch cellWatch
+	for _, candidate := range cellWatches() {
+		if candidate.name == "Lease" {
+			watch = candidate
+		}
+	}
+	predicate := watch.predicate()
+	lease := providerLease("ei-pod-a")
+	if !predicate.Create(event.CreateEvent{Object: lease}) || !predicate.Delete(event.DeleteEvent{Object: lease}) {
+		t.Fatal("a provider lease created or deleted did not count")
+	}
+	election := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Namespace: CellNamespace, Name: "election"}}
+	if predicate.Create(event.CreateEvent{Object: election}) || predicate.Update(event.UpdateEvent{ObjectOld: election, ObjectNew: election}) {
+		t.Fatal("the election lease counted")
+	}
+	update := func(change func(*coordinationv1.Lease)) bool {
+		changed := lease.DeepCopy()
+		change(changed)
+		return predicate.Update(event.UpdateEvent{ObjectOld: lease, ObjectNew: changed})
+	}
+	if update(func(l *coordinationv1.Lease) {
+		renewed := metav1.NewMicroTime(time.Unix(2000, 0))
+		l.Spec.RenewTime = &renewed
+		l.Annotations["galactic.datumapis.com/edge-sequence"] = "2"
+		l.ResourceVersion = "9"
+	}) {
+		t.Fatal("a renewal started a round")
+	}
+	for name, change := range map[string]func(*coordinationv1.Lease){
+		"released":    func(l *coordinationv1.Lease) { l.Annotations["galactic.datumapis.com/edge-released"] = "true" },
+		"holder gone": func(l *coordinationv1.Lease) { l.Spec.HolderIdentity = nil },
+		"new holder":  func(l *coordinationv1.Lease) { holder := "pod-b"; l.Spec.HolderIdentity = &holder },
+		"reacquired": func(l *coordinationv1.Lease) {
+			acquired := metav1.NewMicroTime(time.Unix(3000, 0))
+			l.Spec.AcquireTime = &acquired
+		},
+		"new instance": func(l *coordinationv1.Lease) { l.UID = "lease-b" },
+		"deleting":     func(l *coordinationv1.Lease) { now := metav1.Now(); l.DeletionTimestamp = &now },
+	} {
+		if !update(change) {
+			t.Errorf("%s did not start a round", name)
+		}
 	}
 }

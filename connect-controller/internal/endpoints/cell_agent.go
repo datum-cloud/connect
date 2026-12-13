@@ -105,43 +105,17 @@ func reconcileCell(ctx context.Context, cell client.Client, config Capacity, now
 	return err
 }
 
-// errorRetry is how soon a round runs again after it failed: an API error, a
-// failed write or a panic. Nothing watched announces the recovery of what
-// failed, so the round asks for itself. A round that succeeded never asks.
-const errorRetry = 15 * time.Second
+// roundPlan notes whether the round left something only a retry can fix:
+// a write or read that failed without failing the round.
+type roundPlan struct{ retry bool }
 
-// conflictRetry is how soon a round runs again after a write lost a race: the
-// object has already changed, so the next round starts from its new state.
-const conflictRetry = time.Second
-
-// expirySlack makes a planned round start just after the evidence it
-// re-checks has gone stale, not at the instant it is still accepted.
-const expirySlack = 100 * time.Millisecond
-
-// roundPlan collects when the next round must run even if nothing changes.
-type roundPlan struct {
-	next time.Duration
-	set  bool
-}
-
-func (p *roundPlan) within(delay time.Duration) {
-	if !p.set || delay < p.next {
-		p.next, p.set = max(delay, time.Millisecond), true
-	}
-}
-
-// reconcileCellPlanned runs one round and returns how long the caller may
-// wait before the next one, zero when only a change should start it.
-func reconcileCellPlanned(ctx context.Context, cell client.Client, config Capacity, now func() time.Time) (time.Duration, error) {
+// reconcileCellPlanned runs one round and reports whether the caller should
+// run another after a backoff, because the round failed or left a failed write
+// behind. A clean round never asks: only a watched change starts the next.
+func reconcileCellPlanned(ctx context.Context, cell client.Client, config Capacity, now func() time.Time) (bool, error) {
 	plan := &roundPlan{}
 	err := reconcileCellRound(ctx, cell, config, now, plan)
-	if err != nil {
-		plan.within(errorRetry)
-		if apierrors.IsConflict(err) {
-			plan.within(conflictRetry)
-		}
-	}
-	return plan.next, err
+	return plan.retry || err != nil, err
 }
 
 func reconcileCellRound(ctx context.Context, cell client.Client, config Capacity, now func() time.Time, plan *roundPlan) error {
@@ -236,16 +210,6 @@ func serveRequests(ctx context.Context, cell client.Client, config Capacity, val
 	return errors.Join(observeErr, writeErr)
 }
 
-// planWriteFailure plans the retry of a failed write: quickly when it lost a
-// race, after errorRetry otherwise.
-func planWriteFailure(plan *roundPlan, err error) {
-	if apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) {
-		plan.within(conflictRetry)
-		return
-	}
-	plan.within(errorRetry)
-}
-
 func nestedMap(object map[string]any, field string) map[string]any {
 	value, _ := object[field].(map[string]any)
 	return value
@@ -313,12 +277,12 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 		endpoint.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: demandGVK.GroupVersion().String(), Kind: demandGVK.Kind, Name: request.GetName(), UID: request.GetUID(), Controller: new(true)}})
 		if err := cell.Create(ctx, endpoint); err != nil {
 			log.Printf("request %s: create endpoint: %v", request.GetName(), err)
-			planWriteFailure(plan, err)
+			plan.retry = true
 			return reason(ReasonEndpointPending)
 		}
 	case err != nil:
 		log.Printf("request %s: read endpoint: %v", request.GetName(), err)
-		plan.within(errorRetry)
+		plan.retry = true
 		return reason(ReasonEndpointPending)
 	default:
 		if owner := metav1.GetControllerOf(endpoint); owner == nil || owner.UID != request.GetUID() || owner.Kind != demandGVK.Kind || owner.APIVersion != demandGVK.GroupVersion().String() {
@@ -345,14 +309,13 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 			}
 			if err := cell.Update(ctx, endpoint); err != nil {
 				log.Printf("request %s: update endpoint: %v", request.GetName(), err)
-				planWriteFailure(plan, err)
+				plan.retry = true
 				return reason(ReasonEndpointPending)
 			}
 		}
 	}
 	view := endpointView(request.GetName(), spec.Hostname, assignment, spec.Revision, ref.Revision)
 	driver := cellDriver(cell, assignment, now)
-	driver.Expiry = func(at time.Time) { plan.within(at.Add(expirySlack).Sub(now())) }
 	if err := driver.applied(ctx, view, view, true); err != nil {
 		log.Printf("request %s: not serving: %v", request.GetName(), err)
 		var failed *ProviderError
@@ -429,7 +392,7 @@ func ownedSpecMatches(current, desired map[string]any) bool {
 }
 
 func cellDriver(cell client.Client, assignment connect.EndpointAssignment, now func() time.Time) *KubernetesDriver {
-	return &KubernetesDriver{Cells: map[string]client.Client{assignment.Cell: cell}, RuntimeNamespace: CellNamespace, Now: now}
+	return &KubernetesDriver{Cells: map[string]client.Client{assignment.Cell: cell}, RuntimeNamespace: CellNamespace, Now: now, TrustReportedState: true}
 }
 
 // endpointView adapts a request to the ConnectEndpoint shape the managed
