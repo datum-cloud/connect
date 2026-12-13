@@ -10,9 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/signal"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -259,10 +257,11 @@ func newJoin(opts *options) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		// The join, from its first request, ends when the user interrupts or
-		// --wait-timeout passes.
-		joinCtx, stopSignals := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-		defer stopSignals()
+		// The join, from its first request, ends when --wait-timeout passes.
+		// Signals are captured only while a request waits on the daemon (see
+		// captureSignals), so Ctrl-C at a prompt or during the helper install
+		// ends the process as usual.
+		joinCtx := cmd.Context()
 		if waitTimeout > 0 {
 			var cancel context.CancelFunc
 			joinCtx, cancel = context.WithTimeout(joinCtx, waitTimeout)
@@ -278,12 +277,19 @@ func newJoin(opts *options) *cobra.Command {
 			if createGateway {
 				body["create_gateway"] = true
 			}
-			return client.Request(ctx, http.MethodPost, "/v1/networks", project, body)
+			requestCtx, stop := captureSignals(ctx)
+			defer stop()
+			result, err := client.Request(requestCtx, http.MethodPost, "/v1/networks", project, body)
+			if err != nil && requestCtx.Err() != nil && ctx.Err() == nil {
+				err = &interruptedError{err}
+			}
+			return result, err
 		}
 		join := func() (json.RawMessage, error) { return joinWith(joinCtx) }
 		wait := func(result json.RawMessage, err error) (json.RawMessage, error) {
 			var answered *connectapi.HTTPError
-			if err != nil && joinCtx.Err() != nil && !errors.As(err, &answered) {
+			var interrupted *interruptedError
+			if err != nil && (joinCtx.Err() != nil || errors.As(err, &interrupted)) && !errors.As(err, &answered) {
 				return nil, joinStopped(joinCtx, err, project, args[0], waitTimeout)
 			}
 			return waitForGateway(cmd, joinCtx, joinWith, result, err, project, args[0], waitTimeout)

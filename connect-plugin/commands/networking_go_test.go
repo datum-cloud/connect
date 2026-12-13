@@ -2,6 +2,7 @@ package commands
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -724,8 +725,23 @@ func TestGoDaemonJoinSetsUpTheHelperAfterWaitingForAGateway(t *testing.T) {
 	})
 	guidedSetupEnabled = func(*cobra.Command, *options) bool { return true }
 	joinPollInterval, gatewayWaitRetry = time.Millisecond, time.Millisecond
+	// Signals are captured only while a request waits on the daemon: a
+	// prompt or the helper install under a capturing context could not be
+	// ended by Ctrl-C.
+	previousCapture := captureSignals
+	t.Cleanup(func() { captureSignals = previousCapture })
+	capturing, captures := 0, 0
+	captureSignals = func(ctx context.Context) (context.Context, context.CancelFunc) {
+		capturing++
+		captures++
+		ctx, cancel := context.WithCancel(ctx)
+		return ctx, func() { capturing--; cancel() }
+	}
 	setups := 0
 	ensureGoNetworking = func(*cobra.Command, string, string, uint32, []byte, bool, bool) error {
+		if capturing != 0 {
+			t.Error("the helper install ran while signals were captured")
+		}
 		setups++
 		return nil
 	}
@@ -763,12 +779,28 @@ func TestGoDaemonJoinSetsUpTheHelperAfterWaitingForAGateway(t *testing.T) {
 	var out bytes.Buffer
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(&out)
-	cmd.SetIn(strings.NewReader("y\n"))
+	cmd.SetIn(&promptReader{Reader: strings.NewReader("y\n"), onRead: func() {
+		if capturing != 0 {
+			t.Error("a prompt was read while signals were captured")
+		}
+	}})
 	cmd.SetArgs([]string{"vpc", "--create-gateway"})
-	if err := cmd.Execute(); err != nil || setups != 1 || joins != 4 {
+	if err := cmd.Execute(); err != nil || setups != 1 || joins != 4 || captures == 0 || capturing != 0 {
 		t.Fatalf("join: %v, %d setups, %d joins\n%s", err, setups, joins, out.String())
 	}
 	if !strings.Contains(out.String(), "is being set up") {
 		t.Errorf("no progress line:\n%s", out.String())
 	}
+}
+
+// promptReader calls onRead before each read, so a test sees the state the
+// terminal is read in.
+type promptReader struct {
+	io.Reader
+	onRead func()
+}
+
+func (r *promptReader) Read(p []byte) (int, error) {
+	r.onRead()
+	return r.Reader.Read(p)
 }

@@ -27,6 +27,8 @@ type gatewayDaemon struct {
 	server    *httptest.Server
 	bodies    []map[string]any
 	afterJoin func(w http.ResponseWriter)
+	// beforeJoin, when set, runs before every answer to a join.
+	beforeJoin func(r *http.Request)
 }
 
 func newGatewayDaemon(t *testing.T, body string) *gatewayDaemon {
@@ -45,6 +47,9 @@ func newGatewayDaemon(t *testing.T, body string) *gatewayDaemon {
 			var request map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&request)
 			d.bodies = append(d.bodies, request)
+			if d.beforeJoin != nil {
+				d.beforeJoin(r)
+			}
 			if request["create_gateway"] == nil {
 				w.WriteHeader(http.StatusConflict)
 				io.WriteString(w, body)
@@ -348,20 +353,29 @@ func TestWaitForGatewayReportsTheAnswerThatCameWithTheInterrupt(t *testing.T) {
 	}
 }
 
-// --wait-timeout counts from the first request: a join that is slow before
-// any gateway_provisioning answer is bounded too.
+// --wait-timeout counts from the first request: a daemon that holds the
+// first join open is cut off at the deadline, and the user is told how to
+// continue. Were the first request not bound by it, the held join would end
+// with the daemon's own answer after two seconds, a success here.
 func TestJoinWaitTimeoutCountsFromTheFirstRequest(t *testing.T) {
-	d := provisioningDaemon(t, 1<<30, nil)
-	first := d.afterJoin
-	calls := 0
-	d.afterJoin = func(w http.ResponseWriter) {
-		if calls++; calls == 1 {
-			time.Sleep(150 * time.Millisecond)
+	d := newGatewayDaemon(t, setupRequiredBody)
+	d.beforeJoin = func(r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
 		}
-		first(w)
 	}
+	started := time.Now()
 	_, err := d.join(t, false, failingReader{t}, "json", "--create-gateway", "--wait-timeout", "100ms")
-	if err == nil || !strings.Contains(err.Error(), "stopped waiting after 100ms") || !strings.Contains(err.Error(), "Run the same command again") {
-		t.Fatalf("%v", err)
+	if err == nil {
+		t.Fatal("the join succeeded")
+	}
+	for _, want := range []string{"stopped waiting after 100ms", "Run the same command again", "datumctl connect join vpc"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q:\n%v", want, err)
+		}
+	}
+	if took := time.Since(started); took > time.Second {
+		t.Errorf("the join took %s, the timeout is 100ms", took)
 	}
 }

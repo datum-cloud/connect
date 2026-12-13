@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -99,6 +102,20 @@ func confirmGatewayCreation(cmd *cobra.Command, network, gateway string) error {
 // being asked in a tight loop.
 var gatewayWaitRetry = 2 * time.Second
 
+// captureSignals makes an interrupt or a terminate signal end the returned
+// context instead of the process. It is installed only while join waits on
+// the daemon, never at a prompt or during the helper's install, where the
+// default behavior, ending the process at once, is what the user wants.
+var captureSignals = func(ctx context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+}
+
+// interruptedError is a daemon request that ended because the user
+// interrupted it.
+type interruptedError struct{ error }
+
+func (e *interruptedError) Unwrap() error { return e.error }
+
 // waitForGateway keeps a join going while the gateway it attaches through is
 // being set up. The daemon's join is idempotent and waits for the gateway
 // for as long as its own budget allows; when that runs out it answers
@@ -116,6 +133,8 @@ func waitForGateway(cmd *cobra.Command, ctx context.Context, join func(context.C
 		return result, err
 	}
 	provisioning := apiError
+	ctx, stop := captureSignals(ctx)
+	defer stop()
 	details := parseGatewayDetails(provisioning.Details)
 	if details.Network != "" {
 		network = details.Network
@@ -150,8 +169,9 @@ func waitForGateway(cmd *cobra.Command, ctx context.Context, join func(context.C
 			}
 			continue
 		}
+		var interrupted *interruptedError
 		cancelled := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-		if err != nil && cancelled && ctx.Err() != nil {
+		if err != nil && (errors.As(err, &interrupted) || cancelled && ctx.Err() != nil) {
 			return stopped()
 		}
 		return result, err
