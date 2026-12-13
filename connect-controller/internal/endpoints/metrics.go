@@ -38,6 +38,27 @@ var endpointSourcesUnsynced = prometheus.NewGauge(prometheus.GaugeOpts{
 	Help: "Endpoint controller watches that have started but not synced.",
 })
 
+// Why a cell agent round started. The set is fixed so the label stays small.
+const (
+	// roundCauseEvent is a watched change, or the startup round.
+	roundCauseEvent = "event"
+	// roundCauseWake is the one-shot wake at a deadline a round computed.
+	roundCauseWake = "wake"
+	// roundCauseRetry is the backoff after a failed round.
+	roundCauseRetry = "retry"
+)
+
+// cellAgentRounds counts the rounds the cell agent started, by what started
+// them. Heartbeats and lease renewals pass the watch while a round runs, so a
+// high event rate with long rounds shows rounds chaining into each other.
+var cellAgentRounds = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "connect_cell_agent_rounds_total",
+	Help: "Cell agent rounds started, by cause: event (a watched change or startup), wake (a planned deadline) or retry (after a failed round).",
+}, []string{"cause"})
+
 func init() {
-	metrics.Registry.MustRegister(requestsUnscheduled, requestScheduleRetries, endpointSyncFailures, endpointSourcesUnsynced)
+	metrics.Registry.MustRegister(requestsUnscheduled, requestScheduleRetries, endpointSyncFailures, endpointSourcesUnsynced, cellAgentRounds)
+	for _, cause := range []string{roundCauseEvent, roundCauseWake, roundCauseRetry} {
+		cellAgentRounds.WithLabelValues(cause)
+	}
 }

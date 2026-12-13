@@ -68,9 +68,14 @@ type CellReconciler struct {
 	mu        sync.Mutex
 	lastRound *time.Time
 	lastErr   error
-	failures  int              // rounds in a row that asked for a retry
-	waiting   cellWaiting      // what the last round waits for
-	clock     func() time.Time // tests only
+	failures  int         // rounds in a row that asked for a retry
+	waiting   cellWaiting // what the last round waits for
+	// requeueAt and requeueCause describe the timer the last round asked the
+	// queue for, so the round that starts after it can be told from one a
+	// change started. Zero requeueAt means no timer was asked for.
+	requeueAt    time.Time
+	requeueCause string
+	clock        func() time.Time // tests only
 }
 
 func (r *CellReconciler) now() time.Time {
@@ -86,6 +91,19 @@ func (r *CellReconciler) roundDone(err error) {
 	defer r.mu.Unlock()
 	at := r.now()
 	r.lastRound, r.lastErr = &at, err
+}
+
+// startCause says what started the round that begins now: the timer the last
+// round asked for, if it has passed, otherwise a change. A change that lands
+// before the timer runs the round early and counts as an event; the timer's
+// later firing is then counted by whatever the next round asked for.
+func (r *CellReconciler) startCause() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.requeueAt.IsZero() && !r.now().Before(r.requeueAt) {
+		return r.requeueCause
+	}
+	return roundCauseEvent
 }
 
 // roundRetryBase and roundRetryCap bound the backoff between rounds that keep failing:
@@ -108,6 +126,7 @@ func roundRetryDelay(streak int) time.Duration {
 // exponential backoff while failures continue. A clean round asks for
 // nothing: only a watched change starts the next one.
 func (r *CellReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {
+	cellAgentRounds.WithLabelValues(r.startCause()).Inc()
 	timeout := r.Timeout
 	if timeout == 0 {
 		timeout = CellRoundTimeout
@@ -128,6 +147,7 @@ func (r *CellReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var wait time.Duration
+	cause := roundCauseRetry
 	if retry {
 		r.failures++
 		wait = roundRetryDelay(r.failures)
@@ -138,7 +158,11 @@ func (r *CellReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 	// certificate that is not yet valid, a request created a moment ahead of
 	// this clock). It fires once and is planned again only if still needed.
 	if plan.wake > 0 && (wait == 0 || plan.wake < wait) {
-		wait = plan.wake
+		wait, cause = plan.wake, roundCauseWake
+	}
+	r.requeueAt, r.requeueCause = time.Time{}, ""
+	if wait > 0 {
+		r.requeueAt, r.requeueCause = r.now().Add(wait), cause
 	}
 	return reconcile.Result{RequeueAfter: wait}, nil
 }
