@@ -37,11 +37,11 @@ func TestDemandHubRoles(t *testing.T) {
 	var runtime rbac.Role
 	read("runtime.yaml", &runtime)
 	if runtime.Kind != "Role" || runtime.Namespace != "masque-system" || !reflect.DeepEqual(runtime.Rules, []rbac.PolicyRule{
-		rule("connect.datumapis.com", "gatewayprovisioningrequests", "get", "create", "update", "delete"),
-		rule("policy.karmada.io", "propagationpolicies", "get", "create", "update", "delete"),
+		rule("connect.datumapis.com", "gatewayprovisioningrequests", "get", "list", "watch", "create", "update", "delete"),
+		rule("policy.karmada.io", "propagationpolicies", "get", "list", "watch", "create", "update", "delete"),
 		rule("", "secrets", "get", "create", "delete"),
-		rule("galactic.datumapis.com", "masqueauthorizedkeys", "get", "create", "update", "delete"),
-		rule("work.karmada.io", "resourcebindings", "list"),
+		rule("galactic.datumapis.com", "masqueauthorizedkeys", "get", "list", "watch", "create", "update", "delete"),
+		rule("work.karmada.io", "resourcebindings", "list", "watch"),
 	}) {
 		t.Fatalf("unexpected runtime permissions: %+v", runtime)
 	}
