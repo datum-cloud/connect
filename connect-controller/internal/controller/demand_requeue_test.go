@@ -9,6 +9,7 @@ import (
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/endpoints"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -59,28 +60,48 @@ func TestDemandReconcileReturnsWhenTheWithdrawalWindowEnds(t *testing.T) {
 	world.report("CapacityVerified", "ProviderPending", nil)
 	result := world.reconcileEndpoint()
 	// Not serving was first seen about a minute and a half before the window
-	// ends; the reachability recheck is not part of a not-serving endpoint.
+	// ends.
 	if result.RequeueAfter < 60*time.Second || result.RequeueAfter > 2*time.Minute {
 		t.Fatalf("requeue after %v, want what is left of the two minute withdrawal window", result.RequeueAfter)
 	}
 }
 
-// A serving endpoint is looked at again when its external reachability check
-// is due, not at the resync.
-func TestDemandReconcileReturnsForTheReachabilityRecheck(t *testing.T) {
+// A serving endpoint asks for no later look but the one deadline it knows:
+// the certificate's expiry margin.
+func TestDemandReconcileOfServingEndpointAsksForNoRecheck(t *testing.T) {
 	world, _ := servedWorld(t)
+	for range 3 {
+		world.report("Serving", "", nil)
+		result := world.reconcileEndpoint()
+		margin := world.endpoint().Status.NotAfter.Sub(world.clock) - 5*time.Minute
+		if result.RequeueAfter < margin-5*time.Second || result.RequeueAfter > margin {
+			t.Fatalf("serving endpoint asked to run again after %v, want only the %v until the expiry margin", result.RequeueAfter, margin)
+		}
+	}
+}
+
+// At the certificate's expiry margin, with no renewal delivered, the endpoint
+// stops being Ready on its own wake, and its records stay.
+func TestDemandCertificateExpiryEndsReady(t *testing.T) {
+	world, _ := servedWorld(t)
+	world.requireReady(true, "before the margin")
+	world.clock = world.endpoint().Status.NotAfter.Add(-5 * time.Minute).Add(time.Second)
 	world.report("Serving", "", nil)
 	result := world.reconcileEndpoint()
-	if result.RequeueAfter < 25*time.Second || result.RequeueAfter > 30*time.Second {
-		t.Fatalf("requeue after %v, want the reachability recheck in about 30s", result.RequeueAfter)
+	if result.RequeueAfter != 0 {
+		t.Fatalf("expired endpoint asks to run again after %v", result.RequeueAfter)
 	}
+	endpoint := world.endpoint()
+	if condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready"); condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "CertificateExpiring" {
+		t.Fatalf("Ready condition %+v, want False/CertificateExpiring", condition)
+	}
+	world.requireRoutes("after the margin")
 }
 
 // A Location that stops matching is held for ten minutes before its endpoint
 // drains, and the controller comes back when the hold ends.
 func TestDemandReconcileReturnsWhenTheLocationHoldEnds(t *testing.T) {
 	world, _ := servedWorld(t)
-	world.service.ReachabilityDisabled = true
 	location := unstructuredObject(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", "dfw")
 	if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(location), location); err != nil {
 		t.Fatal(err)
@@ -134,7 +155,7 @@ func TestDemandReconcileReturnsForTheSecretRedelivery(t *testing.T) {
 			continue // the pass that finds the misplaced Secret and waits on the backoff
 		}
 		if result.RequeueAfter <= 0 || result.RequeueAfter > 10*time.Second {
-			t.Fatalf("requeue after %v, want the end of the Secret re-delivery backoff, not the 30s reachability recheck", result.RequeueAfter)
+			t.Fatalf("requeue after %v, want the end of the Secret re-delivery backoff", result.RequeueAfter)
 		}
 	}
 }
@@ -158,8 +179,9 @@ func TestDemandReconcileReturnsForTheKeyRedelivery(t *testing.T) {
 }
 
 // Cleanup waits for the member to report the endpoint disabled. That wait is
-// not a failure and is not counted as one: the endpoint is checked again
-// shortly.
+// not a failure and is not counted as one, and no timer polls it: the member's
+// report arrives through the request's binding, and the endpoint comes back
+// at the deadline after which cleanup goes on without it.
 func TestDemandReconcileTreatsCleanupWaitsAsWaits(t *testing.T) {
 	world, _ := servedWorld(t)
 	if err := world.customer.Delete(world.ctx, world.gateway); err != nil {
@@ -168,8 +190,8 @@ func TestDemandReconcileTreatsCleanupWaitsAsWaits(t *testing.T) {
 	world.reconcileEndpoint() // the gateway is gone: the endpoint starts to drain
 	failures := syncFailures(t)
 	result := world.reconcileEndpoint()
-	if result.RequeueAfter != 2*time.Second {
-		t.Fatalf("requeue after %v while waiting for the member, want 2s", result.RequeueAfter)
+	if result.RequeueAfter < 9*time.Minute || result.RequeueAfter > 10*time.Minute {
+		t.Fatalf("requeue after %v while waiting for the member, want the end of the ten minute disable deadline", result.RequeueAfter)
 	}
 	if got := syncFailures(t) - failures; got != 0 {
 		t.Fatalf("a wait was counted as %v failures", got)

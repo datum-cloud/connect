@@ -898,7 +898,7 @@ func (w *wakeLog) expectWoken(t *testing.T, context string, before map[string]in
 // and deleting or changing a Connector, wake the endpoints of the gateways
 // they affect at once.
 func TestBindingAndConnectorChangesWakeTheirGatewaysEndpoints(t *testing.T) {
-	svc := &endpoints.Service{Namespace: "service", ResyncPeriod: time.Hour, Demand: &endpoints.KubernetesDriver{}}
+	svc := &endpoints.Service{Namespace: "service", Demand: &endpoints.KubernetesDriver{}}
 	wakes := observeEndpointWakes(t, svc)
 	gateway := func(name string) *connectv1alpha1.ConnectGateway {
 		return &connectv1alpha1.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: name}, Spec: connectv1alpha1.ConnectGatewaySpec{ContractVersion: managedGatewayContract}}

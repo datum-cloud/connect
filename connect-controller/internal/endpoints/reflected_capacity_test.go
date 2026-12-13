@@ -171,6 +171,35 @@ func TestReflectedCapacityLifecycle(t *testing.T) {
 			t.Fatal("expired serving evidence accepted")
 		}
 	})
+	// Demand evidence is judged by identity, not by age: a report ten minutes
+	// old, with matching identity, still counts, and so does one when the
+	// placement carries no start time. Legacy rules are unchanged.
+	t.Run("identity only", func(t *testing.T) {
+		identity := placement
+		identity.IdentityOnly = true
+		if verify(good, now.Add(10*time.Minute)) != nil {
+			t.Fatal("legacy mode accepted a report ten minutes old")
+		}
+		if capacity := verifyReflectedCapacity(endpoint, source, identity, good, now.Add(10*time.Minute)); capacity == nil || capacity.ListenerResourceVersion != "opaque" {
+			t.Fatal("identity-only mode rejected a ten minute old report with matching identity")
+		}
+		identity.CurrentSince = time.Time{}
+		if verifyReflectedCapacity(endpoint, source, identity, good, now) == nil {
+			t.Fatal("identity-only mode rejected a report because the placement has no start time")
+		}
+		// A cell clock ahead of the controller's does not discard a report.
+		future := reflect("obj.status.observedAt='2026-01-01T12:00:30Z'")
+		if verifyReflectedCapacity(endpoint, source, identity, future, now) == nil {
+			t.Fatal("identity-only mode rejected a report stamped 30s in the future")
+		}
+		if verify(future, now) != nil {
+			t.Fatal("legacy mode accepted a report stamped in the future")
+		}
+		identity.CurrentSince = now
+		if verifyReflectedCapacity(endpoint, source, identity, reflect("obj.metadata.labels['resourcebinding.karmada.io/permanent-id']='binding-b'"), now.Add(10*time.Minute)) != nil {
+			t.Fatal("identity-only mode accepted another binding's report")
+		}
+	})
 	placement.CurrentSince = now.Add(time.Nanosecond)
 	if verify(good, now.Add(time.Second)) != nil {
 		t.Fatal("accepted evidence from before reselection")

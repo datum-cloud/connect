@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"math/big"
 	"reflect"
@@ -84,13 +83,11 @@ type demandWorld struct {
 	// projects other than "customer".
 	keyUpdates int
 	projects   map[string]client.Client
-	// unreachable makes the external reachability check fail; reachability
-	// counts the checks run.
-	unreachable  error
-	reachability int
 	// noCell simulates a Location with no gateway-enabled member cluster:
 	// the scheduler finds no cluster fit for the request.
 	noCell bool
+	// failRoutes makes creating an address record fail.
+	failRoutes bool
 	// failBindingList makes hub ResourceBinding lists fail.
 	failBindingList bool
 }
@@ -105,6 +102,9 @@ func newDemandWorld(t *testing.T) *demandWorld {
 		}
 	}
 	stamp := func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if world.failRoutes && obj.GetObjectKind().GroupVersionKind() == demandRecordGVK && strings.Contains(obj.GetName(), "-route-") {
+			return fmt.Errorf("record store unavailable")
+		}
 		if obj.GetUID() == "" {
 			obj.SetUID(types.UID(fmt.Sprintf("uid-%s-%d", obj.GetName(), world.clock.UnixNano())))
 		}
@@ -126,7 +126,20 @@ func newDemandWorld(t *testing.T) *demandWorld {
 	world.certificates = build(interceptor.Funcs{})
 	zone := unstructuredObject(schema.GroupVersionKind{Group: demandRecordGVK.Group, Version: demandRecordGVK.Version, Kind: "DNSZone"}, "service", "shared")
 	zone.Object["spec"] = map[string]any{"domainName": "connect.example.test"}
-	world.store = build(interceptor.Funcs{Delete: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+	world.store = build(interceptor.Funcs{Update: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		// The API server raises an endpoint's generation when its spec changes.
+		if endpoint, ok := obj.(*connectv1alpha1.ConnectEndpoint); ok {
+			current := &connectv1alpha1.ConnectEndpoint{}
+			if err := target.Get(ctx, client.ObjectKeyFromObject(endpoint), current); err != nil {
+				return err
+			}
+			endpoint.Generation = current.Generation
+			if !reflect.DeepEqual(current.Spec, endpoint.Spec) {
+				endpoint.Generation++
+			}
+		}
+		return target.Update(ctx, obj, opts...)
+	}, Delete: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 		world.deletions = append(world.deletions, "project/"+obj.GetObjectKind().GroupVersionKind().Kind+"/"+obj.GetName())
 		if err := target.Delete(ctx, obj, opts...); err != nil {
 			return err
@@ -164,17 +177,6 @@ func newDemandWorld(t *testing.T) *demandWorld {
 		}
 		return world.customer, nil
 	}, Namespace: "service", Domain: "connect.example.test", Provision: true}
-	world.service.CheckReachability = func(_ context.Context, hostname, certificateRevision string, addresses connectv1alpha1.EndpointAddresses) error {
-		world.reachability++
-		endpoint := world.endpoint()
-		if hostname != endpoint.Spec.Hostname || certificateRevision != endpoint.Status.CertificateRevision || addresses != world.assignment.Addresses {
-			t.Errorf("reachability checked %s/%s/%+v, want the endpoint's hostname, certificate and assigned addresses", hostname, certificateRevision, addresses)
-		}
-		return world.unreachable
-	}
-	// Checks run inline so each sweep sees its own check's result; the
-	// background path has its own tests.
-	world.service.RunReachabilityCheck = func(check func()) { check() }
 	world.name = endpoints.Name("customer-uid", "gw-uid", "dfw")
 	world.assignment = connectv1alpha1.EndpointAssignment{Cell: "cell-a", Provider: "shared", ProviderUID: "provider-uid", Frontend: "a.example.test", ListenerRef: connectv1alpha1.EndpointListenerReference{Namespace: "masque", Name: "public", UID: "listener-uid", ServiceRef: connectv1alpha1.EndpointVPCReference{Namespace: "ingress", Name: "public", UID: "service-uid"}, TCPBackendPort: 8443, UDPBackendPort: 8443}, Addresses: connectv1alpha1.EndpointAddresses{IPv4: "192.0.2.10", IPv6: "2001:db8::10"}}
 	return world
@@ -715,15 +717,16 @@ func TestDemandGatewayServesOnlyOnReflectedEvidence(t *testing.T) {
 	}
 
 	// Capacity alone, an older revision, or another certificate never
-	// produce Ready or address records.
+	// produce Ready. The records name the cell's reported addresses as soon
+	// as the endpoint has them, for a new endpoint that never served.
 	world.observe("CapacityVerified", "ProviderPending", nil)
 	world.observe("Serving", "", func(evidence map[string]any) {
 		evidence["serving"] = map[string]any{"revision": 1, "certificateRevision": strings.Repeat("b", 64)}
 	})
 	world.observe("Serving", "", func(evidence map[string]any) { evidence["sourceUID"] = "replayed" })
 	world.sweep(3)
-	if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
-		t.Fatalf("addresses published without serving evidence: %v", records)
+	if records := world.records(); records["route-a"] != "A 192.0.2.10" || records["route-aaaa"] != "AAAA 2001:db8::10" {
+		t.Fatalf("addresses not published for a new endpoint with an assignment: %v", records)
 	}
 	world.requireReady(false, "no serving evidence")
 
@@ -769,6 +772,11 @@ func TestDemandGatewayServesOnlyOnReflectedEvidence(t *testing.T) {
 	}
 	if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
 		t.Fatalf("records kept after sustained not-serving reports: %v", records)
+	}
+	// Withdrawn records stay withdrawn while the member keeps not serving.
+	world.observe("CapacityVerified", "ProviderPending", nil)
+	if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
+		t.Fatalf("records published again before the member served: %v", records)
 	}
 	world.observe("Serving", "", nil)
 	if records := world.records(); records["route-a"] != "A 192.0.2.10" {
@@ -870,88 +878,6 @@ func TestDemandGatewayRotationAndCleanup(t *testing.T) {
 
 // servedWorld is a gateway whose first certificate the member reports
 // Serving, with DNS published.
-// TestDemandGatewayRequiresExternalReachability shows that member Serving
-// reports alone never publish DNS or report Serving: the public path must
-// also answer over both transports with the delivered certificate.
-func TestDemandGatewayRequiresExternalReachability(t *testing.T) {
-	world := newDemandWorld(t)
-	world.serve()
-	world.sweep(2)
-	world.unreachable = errors.New("UDP 443 filtered")
-	world.observe("Serving", "", nil)
-	world.sweep(1)
-	if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
-		t.Fatalf("addresses published for an unreachable gateway: %v", records)
-	}
-	world.requireReady(false, "unreachable")
-	if condition := meta.FindStatusCondition(world.endpoint().Status.Conditions, "Ready"); condition == nil || condition.Reason != "Unreachable" {
-		t.Fatalf("Ready condition = %+v, want reason Unreachable", condition)
-	}
-	// A failed check is retried after a pause, not on every sweep.
-	checks := world.reachability
-	world.report("Serving", "", nil)
-	world.sweep(1)
-	if world.reachability != checks {
-		t.Fatalf("failed check repeated within the retry interval: %d checks, want %d", world.reachability, checks)
-	}
-
-	world.unreachable = nil
-	world.clock = world.clock.Add(10 * time.Second)
-	world.observe("Serving", "", nil)
-	if records := world.records(); records["route-a"] != "A 192.0.2.10" || records["route-aaaa"] != "AAAA 2001:db8::10" {
-		t.Fatalf("address records after a passed check: %v", records)
-	}
-	world.requireReady(true, "reachable")
-
-	// A short failure of the controller's own path, after the gateway passed,
-	// keeps it Ready: devices are not moved off a gateway they still reach.
-	passed := world.clock
-	world.unreachable = errors.New("UDP 443 filtered on the controller's egress")
-	checks = world.reachability
-	for world.clock.Sub(passed) < 90*time.Second {
-		world.report("Serving", "", nil)
-		world.sweep(1)
-		world.requireReady(true, "short reachability failure after a pass")
-	}
-	if world.reachability-checks < 3 {
-		t.Fatalf("failing check retried %d times in 90s, want it retried every 10s", world.reachability-checks)
-	}
-	world.unreachable = nil
-	for range 12 {
-		world.report("Serving", "", nil)
-		world.sweep(1)
-		world.requireReady(true, "recovered path")
-	}
-
-	// A path that stays broken clears Ready once no check has passed for two
-	// minutes, but never withdraws the records on its own.
-	world.unreachable = errors.New("certificate not publicly trusted")
-	broke := world.clock
-	ready := true
-	for ready && world.clock.Sub(broke) < 3*time.Minute {
-		world.report("Serving", "", nil)
-		world.sweep(1)
-		ready = endpoints.Ready(world.endpoint(), world.clock, 5*time.Minute)
-	}
-	if lapsed := world.clock.Sub(broke); ready || lapsed < 90*time.Second || lapsed > 2*time.Minute+5*time.Second {
-		t.Fatalf("broken path cleared Ready after %s (ready=%v), want between 90s and two minutes after the last pass", lapsed, ready)
-	}
-	world.requireReady(false, "path broke")
-	if condition := meta.FindStatusCondition(world.endpoint().Status.Conditions, "Ready"); condition == nil || condition.Reason != "Unreachable" {
-		t.Fatalf("Ready condition = %+v, want reason Unreachable", condition)
-	}
-	if records := world.records(); records["route-a"] == "" {
-		t.Fatal("records withdrawn on a failed reachability check")
-	}
-
-	// Without a configured check, demand mode never reports Serving.
-	world.unreachable = nil
-	world.service.CheckReachability = nil
-	world.clock = world.clock.Add(time.Minute)
-	world.observe("Serving", "", nil)
-	world.requireReady(false, "no reachability check")
-}
-
 func servedWorld(t *testing.T) (*demandWorld, string) {
 	t.Helper()
 	world := newDemandWorld(t)

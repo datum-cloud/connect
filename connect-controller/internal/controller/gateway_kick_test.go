@@ -98,7 +98,7 @@ func TestGatewayReconcileWakesItsEndpoints(t *testing.T) {
 		}}).Build(), wantErr: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			svc := &endpoints.Service{Namespace: "service", ResyncPeriod: time.Hour}
+			svc := &endpoints.Service{Namespace: "service"}
 			project := &endpointCache{endpoints: []connectv1alpha1.ConnectEndpoint{member("ce-mine", "gw"), member("ce-other", "other")}}
 			sources, err := svc.Watches(endpoints.Sources{Project: project})
 			if err != nil {

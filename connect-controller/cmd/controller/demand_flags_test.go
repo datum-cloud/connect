@@ -1,12 +1,9 @@
 package main
 
 import (
-	"context"
 	"flag"
 	"strings"
 	"testing"
-
-	connect "go.datum.net/connect-controller/api/v1alpha1"
 )
 
 func TestGatewayDemandFlags(t *testing.T) {
@@ -38,25 +35,15 @@ func TestGatewayDemandFlags(t *testing.T) {
 	}
 }
 
-func TestGatewayDemandReachabilityCheck(t *testing.T) {
-	ctx := context.Background()
-	if err := demandReachabilityCheck(false)(ctx, "gw.connect.example.test", "digest", connect.EndpointAddresses{}); err != nil {
-		t.Fatalf("disabled check failed: %v", err)
-	}
-	// The enabled check refuses a listener with no public address before it
-	// dials anything.
-	if err := demandReachabilityCheck(true)(ctx, "gw.connect.example.test", "digest", connect.EndpointAddresses{}); err == nil {
-		t.Fatal("enabled check passed a listener with no address")
-	}
-}
-
-// The reachability check needs outbound UDP and TCP 443 from the controller,
-// so it stays off until an environment enables it.
-func TestGatewayDemandReachabilityCheckDefaultsOff(t *testing.T) {
+// The reachability check flag is accepted so existing deployments start, but
+// it does nothing: reachability is left to external monitoring.
+func TestGatewayDemandReachabilityFlagIsAcceptedAndIgnored(t *testing.T) {
 	var options endpointFlags
 	options.register()
-	registered := flag.Lookup("gateway-demand-reachability-check")
-	if registered == nil || registered.DefValue != "false" || options.DemandReachability {
-		t.Fatalf("gateway-demand-reachability-check default = %+v, want false", registered)
+	for _, name := range []string{"gateway-demand-reachability-check", "endpoint-resync"} {
+		registered := flag.Lookup(name)
+		if registered == nil || !strings.Contains(registered.Usage, "deprecated and ignored") {
+			t.Fatalf("flag %s = %+v, want it registered and documented as deprecated and ignored", name, registered)
+		}
 	}
 }

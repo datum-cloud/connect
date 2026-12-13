@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
@@ -28,7 +29,16 @@ var registrationGVK = galactic.GroupVersion.WithKind("MASQUEEndpoint")
 var policyGVK = schema.GroupVersionKind{Group: "policy.karmada.io", Version: "v1alpha1", Kind: "PropagationPolicy"}
 
 type KubernetesDriver struct {
-	Project      client.Client
+	Project client.Client
+	// ProjectReader, when set, serves the reads of the service project's
+	// TLSCertificate and DNSRecordSet requests from the controller's cache,
+	// which already watches them. Writes always go to Project. Nil reads
+	// through Project.
+	ProjectReader client.Reader
+	// zoneVerified holds the shared DNSZones whose domain was confirmed, so a
+	// cached-read driver checks each once. The zone is not watched, because
+	// the controller has no list or watch on DNSZone.
+	zoneVerified sync.Map
 	Certificates client.Client
 	Karmada      client.Client
 	// KarmadaReader reads the hub from the API server, bypassing the cache
@@ -64,14 +74,40 @@ func owned(endpoint *connect.ConnectEndpoint, resource client.Object) bool {
 	return endpoint.UID != "" && resource.GetLabels()[OwnerLabel] == string(endpoint.UID)
 }
 
-func ensure(ctx context.Context, target client.Client, endpoint *connect.ConnectEndpoint, desired *unstructured.Unstructured) error {
+// projectReader is where the driver reads the service project's requests to
+// create or update them: the cache when one is set, the API otherwise.
+func (d *KubernetesDriver) projectReader() client.Reader {
+	if d.ProjectReader != nil {
+		return d.ProjectReader
+	}
+	return d.Project
+}
+
+// liveReader is where the driver reads what it is about to withdraw or
+// remove. A cache that has not yet seen an object created a moment ago says
+// NotFound, and withdrawal must never treat that as done.
+func (d *KubernetesDriver) liveReader() client.Reader { return d.Project }
+
+// ensureRead converges desired in the target cluster, reading what exists from
+// reader and writing to target. A cache can miss an object created a moment
+// ago; the create then reports it exists, and the object is read from target
+// before going on.
+func ensureRead(ctx context.Context, reader client.Reader, target client.Client, endpoint *connect.ConnectEndpoint, desired *unstructured.Unstructured) error {
+	return ensureOnce(ctx, reader, target, endpoint, desired, true)
+}
+
+func ensureOnce(ctx context.Context, reader client.Reader, target client.Client, endpoint *connect.ConnectEndpoint, desired *unstructured.Unstructured, retry bool) error {
 	desired.SetLabels(map[string]string{OwnerLabel: string(endpoint.UID)})
 	current := object(desired.GroupVersionKind(), desired.GetNamespace(), desired.GetName())
-	if err := target.Get(ctx, client.ObjectKeyFromObject(current), current); err != nil {
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(current), current); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return err
 		}
-		return target.Create(ctx, desired)
+		err := target.Create(ctx, desired)
+		if !apierrors.IsAlreadyExists(err) || !retry {
+			return err
+		}
+		return ensureOnce(ctx, target, target, endpoint, desired, false)
 	}
 	if !owned(endpoint, current) {
 		return fmt.Errorf("resource ownership mismatch: %s", current.GetKind())
@@ -105,8 +141,11 @@ func ensure(ctx context.Context, target client.Client, endpoint *connect.Connect
 	return target.Update(ctx, current)
 }
 
-func remove(ctx context.Context, target client.Client, endpoint *connect.ConnectEndpoint, resource client.Object) (bool, error) {
-	if err := target.Get(ctx, client.ObjectKeyFromObject(resource), resource); err != nil {
+// removeRead deletes an owned resource through target, reading it from reader.
+// The delete's UID and resourceVersion preconditions reject a cached copy that
+// is out of date.
+func removeRead(ctx context.Context, reader client.Reader, target client.Client, endpoint *connect.ConnectEndpoint, resource client.Object) (bool, error) {
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(resource), resource); err != nil {
 		return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
 	}
 	if !owned(endpoint, resource) {
@@ -127,7 +166,7 @@ func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.Co
 		spec["managedWriterUID"] = d.CertificateWriterUID
 	}
 	request.Object["spec"] = spec
-	if err := ensure(ctx, d.Project, endpoint, request); err != nil {
+	if err := ensureRead(ctx, d.projectReader(), d.Project, endpoint, request); err != nil {
 		return Certificate{}, err
 	}
 	if request.GetUID() == "" {
@@ -221,7 +260,29 @@ func ValidateCertificate(secret *corev1.Secret, hostname, revision string, now t
 func (d *KubernetesDriver) record(ctx context.Context, endpoint *connect.ConnectEndpoint, suffix, name, recordType, content string) error {
 	name = strings.TrimSuffix(name, ".")
 	domain := strings.TrimSuffix(d.Domain, ".")
-	zone := object(schema.GroupVersionKind{Group: recordGVK.Group, Version: recordGVK.Version, Kind: "DNSZone"}, endpoint.Namespace, d.Zone)
+	if err := d.verifyZone(ctx, endpoint.Namespace, domain); err != nil {
+		return err
+	}
+	if !strings.HasSuffix(name, "."+domain) {
+		return fmt.Errorf("DNS name outside managed zone")
+	}
+	resource := object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix)
+	resource.Object["spec"] = map[string]interface{}{"dnsZoneRef": map[string]interface{}{"name": d.Zone}, "recordType": recordType, "records": []interface{}{map[string]interface{}{"name": strings.TrimSuffix(name, "."+domain), "ttl": int64(60), strings.ToLower(recordType): map[string]interface{}{"content": content}}}}
+	return ensureRead(ctx, d.projectReader(), d.Project, endpoint, resource)
+}
+
+// verifyZone checks that the shared DNSZone serves the managed domain. With a
+// cached-read driver a confirmed zone is not read again for the life of the
+// process: the domain of a zone is not changed in place, and the controller
+// cannot watch DNSZone to hear of it.
+func (d *KubernetesDriver) verifyZone(ctx context.Context, namespace, domain string) error {
+	key := namespace + "/" + d.Zone
+	if d.ProjectReader != nil {
+		if verified, ok := d.zoneVerified.Load(key); ok && verified == domain {
+			return nil
+		}
+	}
+	zone := object(schema.GroupVersionKind{Group: recordGVK.Group, Version: recordGVK.Version, Kind: "DNSZone"}, namespace, d.Zone)
 	if err := d.Project.Get(ctx, client.ObjectKeyFromObject(zone), zone); err != nil {
 		return err
 	}
@@ -229,12 +290,8 @@ func (d *KubernetesDriver) record(ctx context.Context, endpoint *connect.Connect
 	if strings.TrimSuffix(zoneDomain, ".") != domain {
 		return fmt.Errorf("shared DNSZone domain mismatch")
 	}
-	if !strings.HasSuffix(name, "."+domain) {
-		return fmt.Errorf("DNS name outside managed zone")
-	}
-	resource := object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix)
-	resource.Object["spec"] = map[string]interface{}{"dnsZoneRef": map[string]interface{}{"name": d.Zone}, "recordType": recordType, "records": []interface{}{map[string]interface{}{"name": strings.TrimSuffix(name, "."+domain), "ttl": int64(60), strings.ToLower(recordType): map[string]interface{}{"content": content}}}}
-	return ensure(ctx, d.Project, endpoint, resource)
+	d.zoneVerified.Store(key, domain)
+	return nil
 }
 
 func (d *KubernetesDriver) Route(ctx context.Context, endpoint *connect.ConnectEndpoint, enabled bool) error {
@@ -249,8 +306,12 @@ func (d *KubernetesDriver) Route(ctx context.Context, endpoint *connect.ConnectE
 // publishRoutes converges the hostname's A/AAAA records on the endpoint's
 // assignment addresses, or removes them. Callers supply the serving evidence.
 func (d *KubernetesDriver) publishRoutes(ctx context.Context, endpoint *connect.ConnectEndpoint, enabled bool) error {
+	reader := d.projectReader()
+	if !enabled {
+		reader = d.liveReader()
+	}
 	removeRoute := func(suffix string) error {
-		done, err := remove(ctx, d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix))
+		done, err := removeRead(ctx, reader, d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix))
 		if err == nil && !done {
 			return fmt.Errorf("%s record deletion pending", suffix)
 		}
@@ -448,7 +509,7 @@ func (d *KubernetesDriver) RemoveDelivery(ctx context.Context, endpoint *connect
 
 func (d *KubernetesDriver) RemoveCertificate(ctx context.Context, endpoint *connect.ConnectEndpoint) (bool, error) {
 	if endpoint.Status.CertificateRef.Name != "" {
-		done, err := remove(ctx, d.Project, endpoint, object(certificateGVK, endpoint.Namespace, endpoint.Status.CertificateRef.Name))
+		done, err := removeRead(ctx, d.liveReader(), d.Project, endpoint, object(certificateGVK, endpoint.Namespace, endpoint.Status.CertificateRef.Name))
 		if err != nil || !done {
 			return false, err
 		}
@@ -461,5 +522,5 @@ func (d *KubernetesDriver) RemoveCertificate(ctx context.Context, endpoint *conn
 			return false, err
 		}
 	}
-	return remove(ctx, d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-challenge"))
+	return removeRead(ctx, d.liveReader(), d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-challenge"))
 }

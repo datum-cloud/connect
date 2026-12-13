@@ -1,0 +1,207 @@
+package controller
+
+import (
+	"testing"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+)
+
+// A new endpoint's records name the addresses its cell reports as soon as it
+// has them, before the member reports Serving.
+func TestDemandPublishesRecordsBeforeServing(t *testing.T) {
+	world := newDemandWorld(t)
+	world.serve()
+	world.sweep(2)
+	if records := world.records(); records["route-a"] != "" {
+		t.Fatalf("records published before the cell reported: %v", records)
+	}
+	world.observe("CapacityVerified", "ProviderPending", nil)
+	world.sweep(1)
+	if endpoint := world.endpoint(); endpoint.Spec.Assignment != world.assignment {
+		t.Fatalf("assignment not persisted from the capacity report: %+v", endpoint.Spec.Assignment)
+	}
+	if records := world.records(); records["route-a"] != "A 192.0.2.10" || records["route-aaaa"] != "AAAA 2001:db8::10" {
+		t.Fatalf("records before Serving: %v", records)
+	}
+	world.requireReady(false, "published but not serving")
+	world.observe("Serving", "", nil)
+	world.requireReady(true, "serving")
+}
+
+// An endpoint that already served does not have its records switched to new
+// addresses until the member serves them: the old records are withdrawn when
+// the addresses change, and the new ones wait for Serving.
+func TestDemandDoesNotMoveRecordsBeforeServing(t *testing.T) {
+	world, _ := servedWorld(t)
+	world.requireRoutes("before the move")
+	world.assignment.ListenerRef.UID = "listener-replacement"
+	world.assignment.Addresses.IPv4 = "192.0.2.20"
+	world.assignment.Addresses.IPv6 = "2001:db8::20"
+	for range 4 {
+		world.observe("CapacityVerified", "ProviderPending", nil)
+		world.sweep(1)
+		if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
+			t.Fatalf("records follow the new addresses before the member serves them: %v", records)
+		}
+	}
+	world.requireReady(false, "moved but not serving")
+	world.observe("Serving", "", nil)
+	world.sweep(1)
+	if records := world.records(); records["route-a"] != "A 192.0.2.20" || records["route-aaaa"] != "AAAA 2001:db8::20" {
+		t.Fatalf("records after the new addresses served: %v", records)
+	}
+	world.requireReady(true, "serving the new addresses")
+}
+
+// VerifiedAt marks when the endpoint began to serve. A pass over an endpoint
+// that keeps serving leaves it, and the whole status, alone.
+func TestDemandVerifiedAtIsNotRefreshed(t *testing.T) {
+	world, _ := servedWorld(t)
+	before := world.endpoint()
+	if before.Status.VerifiedAt == nil {
+		t.Fatal("Serving did not set VerifiedAt")
+	}
+	for range 5 {
+		world.clock = world.clock.Add(time.Minute)
+		world.report("Serving", "", nil)
+		world.sweep(1)
+	}
+	after := world.endpoint()
+	if !after.Status.VerifiedAt.Equal(before.Status.VerifiedAt) {
+		t.Fatalf("VerifiedAt moved from %v to %v on unchanged serving passes", before.Status.VerifiedAt, after.Status.VerifiedAt)
+	}
+	if after.ResourceVersion != before.ResourceVersion {
+		t.Fatalf("serving passes wrote the endpoint: resourceVersion %s to %s", before.ResourceVersion, after.ResourceVersion)
+	}
+	if !meta.IsStatusConditionTrue(after.Status.Conditions, "Ready") {
+		t.Fatalf("endpoint not Ready: %+v", after.Status.Conditions)
+	}
+}
+
+// Persisting the assignment raises the reservation's generation. The report
+// that carried the assignment still counts as evidence for it, so the endpoint
+// is Ready from that one report, with no later report, and a report naming
+// other addresses is still stale.
+func TestDemandReadyFromTheReportThatCarriedTheAssignment(t *testing.T) {
+	world := newDemandWorld(t)
+	world.serve()
+	world.sweep(2)
+	world.place()
+	world.sweep(1)
+	world.clock = world.clock.Add(time.Second)
+	world.report("Serving", "", nil)
+	world.sweep(1)
+	endpoint := world.endpoint()
+	if endpoint.Spec.Assignment != world.assignment || endpoint.Generation == 0 {
+		t.Fatalf("assignment %+v at generation %d, want it persisted with a generation bump", endpoint.Spec.Assignment, endpoint.Generation)
+	}
+	world.requireReady(true, "the one Serving report, no report after the assignment write")
+}
+
+// The same when the pass that persisted the assignment could not publish the
+// records: the retry has the new generation and no new report, and still
+// counts the report that carried the assignment.
+func TestDemandRetryAfterTheAssignmentNeedsNoNewReport(t *testing.T) {
+	world := newDemandWorld(t)
+	world.serve()
+	world.sweep(2)
+	world.place()
+	world.sweep(1)
+	world.clock = world.clock.Add(time.Second)
+	world.report("Serving", "", nil)
+	world.failRoutes = true
+	world.sweep(1)
+	if world.endpoint().Spec.Assignment != world.assignment {
+		t.Fatal("assignment not persisted")
+	}
+	world.requireReady(false, "records could not be published")
+	world.failRoutes = false
+	world.sweep(1)
+	world.requireReady(true, "retry with no new report")
+}
+
+// Inside the certificate's expiry margin the endpoint is not Ready, but the
+// member's reports still decide its records: a changed listener is reassigned
+// and sustained not-serving reports withdraw them.
+func TestDemandExpiringCertificateStillFollowsTheMember(t *testing.T) {
+	t.Run("reassignment", func(t *testing.T) {
+		world, _ := servedWorld(t)
+		world.clock = world.endpoint().Status.NotAfter.Add(-5 * time.Minute).Add(time.Second)
+		world.assignment.ListenerRef.UID = "listener-replacement"
+		world.assignment.Addresses.IPv4 = "192.0.2.20"
+		world.observe("CapacityVerified", "ProviderPending", nil)
+		world.sweep(2)
+		if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
+			t.Fatalf("records kept the old addresses inside the expiry margin: %v", records)
+		}
+		if endpoint := world.endpoint(); endpoint.Status.Revision < 2 {
+			t.Fatalf("stale assignment not reassigned inside the expiry margin: revision %d", endpoint.Status.Revision)
+		}
+	})
+	t.Run("withdrawal", func(t *testing.T) {
+		world, _ := servedWorld(t)
+		world.clock = world.endpoint().Status.NotAfter.Add(-5 * time.Minute).Add(time.Second)
+		world.observe("CapacityVerified", "ProviderPending", nil)
+		for range 130 {
+			world.clock = world.clock.Add(time.Second)
+			world.report("CapacityVerified", "ProviderPending", nil)
+			world.sweep(1)
+		}
+		if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
+			t.Fatalf("records kept after sustained not-serving reports inside the expiry margin: %v", records)
+		}
+	})
+}
+
+// A report is judged by identity, not age: one that is ten minutes old and
+// names the request, binding and assignment still counts, and a cell that
+// writes status only when it changes is never aged out.
+func TestDemandOldReportWithMatchingIdentityCounts(t *testing.T) {
+	world := newDemandWorld(t)
+	world.serve()
+	world.sweep(2)
+	world.place()
+	world.sweep(1)
+	world.clock = world.clock.Add(time.Second)
+	world.report("Serving", "", nil)
+	world.clock = world.clock.Add(10 * time.Minute)
+	world.sweep(3)
+	world.requireReady(true, "a ten minute old report")
+	world.restart()
+	world.clock = world.clock.Add(time.Hour)
+	world.sweep(3)
+	world.requireReady(true, "an hour old report after a restart")
+}
+
+// A report stamped ahead of the controller's clock, because the cell's clock
+// runs fast, counts at once. Nothing re-evaluates it later, so rejecting it
+// would leave a new endpoint waiting for a report that never comes.
+func TestDemandFutureStampedReportCounts(t *testing.T) {
+	world := newDemandWorld(t)
+	world.serve()
+	world.sweep(2)
+	world.place()
+	world.sweep(1)
+	world.clock = world.clock.Add(time.Second)
+	world.report("Serving", "", func(evidence map[string]any) { evidence["observedAt"] = world.clock.Add(30 * time.Second) })
+	world.sweep(1)
+	world.requireReady(true, "a report stamped 30s ahead")
+}
+
+// Records published again clear the withdrawal even when the certificate is
+// inside its expiry margin and the endpoint is not Ready.
+func TestDemandRepublishClearsWithdrawalWhileExpiring(t *testing.T) {
+	world := withdrawnWorld(t)
+	world.clock = world.endpoint().Status.NotAfter.Add(-5 * time.Minute).Add(time.Second)
+	world.observe("Serving", "", nil)
+	world.sweep(1)
+	world.requireRoutes("republished")
+	endpoint := world.endpoint()
+	if meta.IsStatusConditionTrue(endpoint.Status.Conditions, "DNSWithdrawn") {
+		t.Fatalf("withdrawal kept with the records published: %+v", endpoint.Status.Conditions)
+	}
+	if condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready"); condition == nil || condition.Reason != "CertificateExpiring" {
+		t.Fatalf("Ready condition %+v, want CertificateExpiring", condition)
+	}
+}

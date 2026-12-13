@@ -54,10 +54,8 @@ func TestDemandStaleAssignmentReassigns(t *testing.T) {
 				Customer:   func(context.Context, string) (client.Client, error) { return readers.locations.(client.Client), nil },
 			}
 
-			// The first sweep only starts the placement epoch.
-			if state, cell := svc.observeDemand(ctx, endpoint); state != nil || cell != "" {
-				t.Fatalf("new placement epoch counted: %v %q", state, cell)
-			}
+			// The first observation already counts: a report is judged by its
+			// identity, not by when this process first saw the placement.
 			clock = now.Add(2 * time.Second)
 			state, cell := svc.observeDemand(ctx, endpoint)
 			want := map[string]string{"cell moved": "CellChanged", "listener recreated": "ListenerChanged"}[scenario]
