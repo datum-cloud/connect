@@ -5,9 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -105,24 +102,21 @@ var gatewayWaitRetry = 2 * time.Second
 // waitForGateway keeps a join going while the gateway it attaches through is
 // being set up. The daemon's join is idempotent and waits for the gateway
 // for as long as its own budget allows; when that runs out it answers
-// gateway_provisioning, and the join is sent again. The wait ends when the
-// join succeeds, fails for any other reason, which includes a gateway that
-// reports it cannot run, when waitTimeout passes (zero means no limit), or
-// when the user interrupts. The last two return an error that says how to
-// continue. result and err are the outcome of the join already made.
-func waitForGateway(cmd *cobra.Command, join func(context.Context) (json.RawMessage, error), result json.RawMessage, err error, projectID, network string, waitTimeout time.Duration) (json.RawMessage, error) {
+// gateway_provisioning, and the join is sent again. It returns at once when
+// err is not that answer. Otherwise it returns the first other outcome of
+// the join, success or any other error, as it is, so the caller handles it
+// the same way as one that came without a wait. It stops with an error that
+// says how to continue when ctx ends, by the user's interrupt or by
+// --wait-timeout, while the last answer was gateway_provisioning or the
+// call itself was cancelled. result and err are the outcome of the join
+// already made.
+func waitForGateway(cmd *cobra.Command, ctx context.Context, join func(context.Context) (json.RawMessage, error), result json.RawMessage, err error, projectID, network string, waitTimeout time.Duration) (json.RawMessage, error) {
 	var apiError *connectapi.HTTPError
 	if !errors.As(err, &apiError) || apiError.Code != "gateway_provisioning" {
 		return result, err
 	}
-	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if waitTimeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, waitTimeout)
-		defer cancel()
-	}
-	details := parseGatewayDetails(apiError.Details)
+	provisioning := apiError
+	details := parseGatewayDetails(provisioning.Details)
 	if details.Network != "" {
 		network = details.Network
 	}
@@ -130,29 +124,49 @@ func waitForGateway(cmd *cobra.Command, join func(context.Context) (json.RawMess
 	if details.Gateway != "" {
 		what = "Gateway " + details.Gateway
 	}
+	stopped := func() (json.RawMessage, error) {
+		reason := "interrupted"
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			reason = fmt.Sprintf("stopped waiting after %s", waitTimeout)
+		}
+		return nil, &codedError{cause: provisioning, message: fmt.Sprintf(
+			"%s for network %q is still being set up (%s).\nRun the same command again to continue where it left off:\n  %s",
+			what, network, reason, joinCommand(projectID, network, ""))}
+	}
 	// One line when the wait starts. The daemon reports nothing finer while
 	// it waits, so there is no other state change to show.
 	fmt.Fprintf(cmd.ErrOrStderr(), "%s for network %q is being set up. Waiting for it to become ready; this can take a few minutes. Press Ctrl-C to stop.\n", what, network)
 	for {
 		select {
 		case <-ctx.Done():
+			return stopped()
 		case <-time.After(gatewayWaitRetry):
 		}
-		if ctx.Err() == nil {
-			result, err = join(ctx)
-			if errors.As(err, &apiError) && apiError.Code == "gateway_provisioning" {
-				continue
+		result, err = join(ctx)
+		if errors.As(err, &apiError) && apiError.Code == "gateway_provisioning" {
+			provisioning = apiError
+			if ctx.Err() != nil {
+				return stopped()
 			}
+			continue
 		}
-		if ctx.Err() == nil {
-			return result, err
+		cancelled := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+		if err != nil && cancelled && ctx.Err() != nil {
+			return stopped()
 		}
-		reason := "interrupted"
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			reason = fmt.Sprintf("stopped waiting after %s", waitTimeout)
-		}
-		return nil, &codedError{cause: apiError, message: fmt.Sprintf(
-			"%s for network %q is still being set up (%s).\nRun the same command again to continue where it left off:\n  %s",
-			what, network, reason, joinCommand(projectID, network, ""))}
+		return result, err
 	}
+}
+
+// joinStopped is the error for a join whose own request was cut off because
+// ctx ended, by the user's interrupt or by --wait-timeout, before the daemon
+// answered. It says how to continue.
+func joinStopped(ctx context.Context, cause error, projectID, network string, waitTimeout time.Duration) error {
+	reason := "interrupted"
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		reason = fmt.Sprintf("stopped waiting after %s", waitTimeout)
+	}
+	return &codedError{cause: cause, message: fmt.Sprintf(
+		"The join did not finish (%s).\nRun the same command again to continue where it left off:\n  %s",
+		reason, joinCommand(projectID, network, ""))}
 }

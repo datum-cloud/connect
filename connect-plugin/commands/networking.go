@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -197,7 +199,7 @@ func scriptedSetupError(cmd *cobra.Command, opts *options, client *connectapi.Cl
 
 // joinLong and joinExample are the join command's help.
 const (
-	joinLong    = "Join NETWORK, a project network. The daemon uses this device's ConnectNetworkBinding for the network, whatever its name, or creates one through the project's managed gateway, and attaches through the gateway the binding names. When more than one managed gateway can serve the network, choose one with --gateway; the daemon remembers the choice for later joins of the network.\n\nWhen the project has no managed gateway for the network, join can create one, with your consent. An interactive join explains what that means and asks; a script passes --create-gateway, which creates one ConnectGateway for the network, named after it, and has no effect when a gateway exists. The gateway runs in every available location. It counts against the project's gateway quota, and every device connected to the project can use it. Leaving the network does not delete it; delete it yourself with datumctl delete connectgateway NAME. A new gateway can take a few minutes to come up: join waits until it is ready, prints when it is still being set up, and stops only if the gateway reports a failure, you press Ctrl-C, or --wait-timeout passes. When it stops early, run the same command again to continue where it left off.\n\nWhen the gateway runs in several locations, join measures the connection time to each ready location with a short TCP connect to its gateway address, which sends no credentials, and asks to be served from the fastest. This happens at join: a device that moves is served from the nearest location the next time it joins. When join cannot measure, the platform chooses the location.\n\nThe first join asks for administrator approval of a networking policy for your user that covers that network's assigned addresses and routes, and nothing else. Later joins of networks inside that policy do not prompt. A network outside the policy asks again, for the policy widened by that network's ranges; approving it keeps the networks joined already. A network that makes this device a site router for its LAN asks for an approval of its own. Site routing is never covered by the policy.\n\nJoined networks reconnect when the daemon or project resumes. Scripts never prompt or elevate: when an approval is needed, they print the exact command for an administrator to run."
+	joinLong    = "Join NETWORK, a project network. The daemon uses this device's ConnectNetworkBinding for the network, whatever its name, or creates one through the project's managed gateway, and attaches through the gateway the binding names. When more than one managed gateway can serve the network, choose one with --gateway; the daemon remembers the choice for later joins of the network.\n\nWhen the project has no managed gateway for the network, join can create one, with your consent. An interactive join explains what that means and asks; a script passes --create-gateway, which creates one ConnectGateway for the network, named after it, and has no effect when a gateway exists. The gateway runs in every available location. It counts against the project's gateway quota, and every device connected to the project can use it. Leaving the network does not delete it; delete it yourself with datumctl delete connectgateway NAME. A new gateway can take a few minutes to come up: join waits until it is ready and prints when it is still being set up. It stops when the join succeeds, on any other error, when you press Ctrl-C, or when --wait-timeout passes; Ctrl-C and the timeout exit with status 1. Then run the same command again to continue where it left off.\n\nWhen the gateway runs in several locations, join measures the connection time to each ready location with a short TCP connect to its gateway address, which sends no credentials, and asks to be served from the fastest. This happens at join: a device that moves is served from the nearest location the next time it joins. When join cannot measure, the platform chooses the location.\n\nThe first join asks for administrator approval of a networking policy for your user that covers that network's assigned addresses and routes, and nothing else. Later joins of networks inside that policy do not prompt. A network outside the policy asks again, for the policy widened by that network's ranges; approving it keeps the networks joined already. A network that makes this device a site router for its LAN asks for an approval of its own. Site routing is never covered by the policy.\n\nJoined networks reconnect when the daemon or project resumes. Scripts never prompt or elevate: when an approval is needed, they print the exact command for an administrator to run."
 	joinExample = "  datumctl connect join NETWORK\n  datumctl connect join NETWORK --gateway GATEWAY\n  datumctl connect join NETWORK --create-gateway"
 )
 
@@ -257,6 +259,15 @@ func newJoin(opts *options) *cobra.Command {
 		if err != nil {
 			return err
 		}
+		// The join, from its first request, ends when the user interrupts or
+		// --wait-timeout passes.
+		joinCtx, stopSignals := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+		defer stopSignals()
+		if waitTimeout > 0 {
+			var cancel context.CancelFunc
+			joinCtx, cancel = context.WithTimeout(joinCtx, waitTimeout)
+			defer cancel()
+		}
 		joinWith := func(ctx context.Context) (json.RawMessage, error) {
 			// An interactive join is told about an approval the daemon would
 			// otherwise do without, such as a site router's.
@@ -269,7 +280,14 @@ func newJoin(opts *options) *cobra.Command {
 			}
 			return client.Request(ctx, http.MethodPost, "/v1/networks", project, body)
 		}
-		join := func() (json.RawMessage, error) { return joinWith(cmd.Context()) }
+		join := func() (json.RawMessage, error) { return joinWith(joinCtx) }
+		wait := func(result json.RawMessage, err error) (json.RawMessage, error) {
+			var answered *connectapi.HTTPError
+			if err != nil && joinCtx.Err() != nil && !errors.As(err, &answered) {
+				return nil, joinStopped(joinCtx, err, project, args[0], waitTimeout)
+			}
+			return waitForGateway(cmd, joinCtx, joinWith, result, err, project, args[0], waitTimeout)
+		}
 		var result json.RawMessage
 		if !upgrade {
 			result, err = join()
@@ -285,6 +303,13 @@ func newJoin(opts *options) *cobra.Command {
 			}
 			createGateway = true
 			result, err = join()
+		}
+		// A new gateway answers gateway_provisioning before anything else,
+		// and the setup the join needs, if any, is answered after the wait.
+		result, err = wait(result, err)
+		var waited *codedError
+		if errors.As(err, &waited) {
+			return err
 		}
 		needsSetup := errors.As(err, &apiError) && apiError.Code == "network_setup_required"
 		if upgrade || needsSetup {
@@ -374,10 +399,8 @@ func newJoin(opts *options) *cobra.Command {
 				}
 			}
 		}
-		// A gateway that is still being set up is waited for, not reported
-		// as a failure.
-		result, err = waitForGateway(cmd, joinWith, result, err, project, args[0], waitTimeout)
-		var waited *codedError
+		// The joins after a setup can still find the gateway being set up.
+		result, err = wait(result, err)
 		if errors.As(err, &waited) {
 			return err
 		}
@@ -389,7 +412,7 @@ func newJoin(opts *options) *cobra.Command {
 	cmd.Flags().StringVar(&executable, "helper-executable", "", "Explicit local helper build instead of downloading this plugin's release")
 	cmd.Flags().StringVar(&gateway, "gateway", "", "Managed ConnectGateway to join through when more than one can serve the network; the daemon remembers it for later joins")
 	cmd.Flags().BoolVar(&createGateway, "create-gateway", false, "Create a gateway for the network if the project has none; it runs in every available location, counts against the project's gateway quota, and every device in the project can use it. Has no effect when a gateway exists")
-	cmd.Flags().DurationVar(&waitTimeout, "wait-timeout", 0, "Longest to wait for a gateway that is still being set up, such as 10m; 0 waits until it is ready, it fails, or you press Ctrl-C. When the wait stops early, run the same command again to continue")
+	cmd.Flags().DurationVar(&waitTimeout, "wait-timeout", 0, "Longest the whole join may take, from its first request and including any approval prompt, such as 10m; 0 means no limit. On timeout or Ctrl-C join exits with status 1; run the same command again to continue")
 	cmd.Flags().BoolVar(&upgrade, "upgrade-helper", false, "Approve matching-helper upgrade; active IP attachments disconnect")
 	cmd.Flags().BoolVar(&replaceApproval, "replace-helper-approval", false, "Replace a changed administrator approval for this network; active IP attachments disconnect")
 	return cmd

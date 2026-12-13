@@ -305,3 +305,63 @@ func TestJoinInterruptStopsWithTheHint(t *testing.T) {
 		}
 	}
 }
+
+// A join that succeeds or fails for another reason as the user interrupts is
+// reported as it is, not as an interruption.
+func TestWaitForGatewayReportsTheAnswerThatCameWithTheInterrupt(t *testing.T) {
+	previous := gatewayWaitRetry
+	gatewayWaitRetry = time.Millisecond
+	t.Cleanup(func() { gatewayWaitRetry = previous })
+	provisioning := &connectapi.HTTPError{Code: "gateway_provisioning"}
+	other := errors.New("no location available")
+	for _, tt := range []struct {
+		name    string
+		result  json.RawMessage
+		err     error
+		wantErr error
+	}{
+		{"success", json.RawMessage(`{}`), nil, nil},
+		{"other error", nil, other, other},
+		{"provisioning", nil, provisioning, nil},
+		{"call cancelled", nil, context.Canceled, nil},
+	} {
+		ctx, cancel := context.WithCancel(context.Background())
+		join := func(context.Context) (json.RawMessage, error) {
+			cancel()
+			return tt.result, tt.err
+		}
+		cmd := &cobra.Command{}
+		cmd.SetErr(io.Discard)
+		result, err := waitForGateway(cmd, ctx, join, nil, provisioning, "demo", "vpc", 0)
+		interrupted := err != nil && strings.Contains(err.Error(), "interrupted")
+		switch tt.name {
+		case "provisioning", "call cancelled":
+			if !interrupted {
+				t.Errorf("%s: %v", tt.name, err)
+			}
+		default:
+			if interrupted || !errors.Is(err, tt.wantErr) || string(result) != string(tt.result) {
+				t.Errorf("%s: %s, %v", tt.name, result, err)
+			}
+		}
+		cancel()
+	}
+}
+
+// --wait-timeout counts from the first request: a join that is slow before
+// any gateway_provisioning answer is bounded too.
+func TestJoinWaitTimeoutCountsFromTheFirstRequest(t *testing.T) {
+	d := provisioningDaemon(t, 1<<30, nil)
+	first := d.afterJoin
+	calls := 0
+	d.afterJoin = func(w http.ResponseWriter) {
+		if calls++; calls == 1 {
+			time.Sleep(150 * time.Millisecond)
+		}
+		first(w)
+	}
+	_, err := d.join(t, false, failingReader{t}, "json", "--create-gateway", "--wait-timeout", "100ms")
+	if err == nil || !strings.Contains(err.Error(), "stopped waiting after 100ms") || !strings.Contains(err.Error(), "Run the same command again") {
+		t.Fatalf("%v", err)
+	}
+}

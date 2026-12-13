@@ -711,3 +711,64 @@ func TestGoDaemonJoinWidensOnlyOnce(t *testing.T) {
 		t.Fatalf("join: %v, %d setups, %d joins\n%s", err, setups, joins, stderr)
 	}
 }
+
+// TestGoDaemonJoinSetsUpTheHelperAfterWaitingForAGateway: a new gateway
+// answers gateway_provisioning before the helper's approval is asked for, so
+// the approval comes after the wait and must be handled as it is without one.
+func TestGoDaemonJoinSetsUpTheHelperAfterWaitingForAGateway(t *testing.T) {
+	uid := goTestUID(t)
+	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
+	previousGuided, previousGo, previousPoll, previousRetry := guidedSetupEnabled, ensureGoNetworking, joinPollInterval, gatewayWaitRetry
+	t.Cleanup(func() {
+		guidedSetupEnabled, ensureGoNetworking, joinPollInterval, gatewayWaitRetry = previousGuided, previousGo, previousPoll, previousRetry
+	})
+	guidedSetupEnabled = func(*cobra.Command, *options) bool { return true }
+	joinPollInterval, gatewayWaitRetry = time.Millisecond, time.Millisecond
+	setups := 0
+	ensureGoNetworking = func(*cobra.Command, string, string, uint32, []byte, bool, bool) error {
+		setups++
+		return nil
+	}
+	joins := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/health":
+			io.WriteString(w, `{"status":"ok"}`)
+		case "/v1/status":
+			io.WriteString(w, `{"running":true}`)
+		case "/v1/networks/vpc/setup":
+			io.WriteString(w, goPlan(uid, "install", goPolicyDocument(uid)))
+		case "/v1/networks":
+			joins++
+			switch {
+			case joins <= 2:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				io.WriteString(w, provisioningBody)
+			case setups == 0:
+				w.WriteHeader(http.StatusConflict)
+				io.WriteString(w, `{"error":"approval required","code":"network_setup_required"}`)
+			default:
+				io.WriteString(w, `{"network":"vpc","running":true,"connected":true}`)
+			}
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	cmd := newJoin(&options{baseURL: server.URL, timeout: time.Second})
+	cmd.Flags().String("project", "demo", "")
+	cmd.Flags().String("output", "json", "")
+	var out bytes.Buffer
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(&out)
+	cmd.SetIn(strings.NewReader("y\n"))
+	cmd.SetArgs([]string{"vpc", "--create-gateway"})
+	if err := cmd.Execute(); err != nil || setups != 1 || joins != 4 {
+		t.Fatalf("join: %v, %d setups, %d joins\n%s", err, setups, joins, out.String())
+	}
+	if !strings.Contains(out.String(), "is being set up") {
+		t.Errorf("no progress line:\n%s", out.String())
+	}
+}
