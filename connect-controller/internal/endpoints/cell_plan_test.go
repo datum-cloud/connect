@@ -4,8 +4,13 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
+
+	authorizationv1 "k8s.io/api/authorization/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -103,8 +108,8 @@ func TestLostWriteIsRetriedAfterOneSecond(t *testing.T) {
 		},
 	})
 	next, err := reconcileCellPlanned(t.Context(), conflicting, f.config, func() time.Time { return f.now })
-	if err == nil || next != conflictRetry {
-		t.Fatalf("next round in %s (err %v), want %s", next, err, conflictRetry)
+	if err == nil || next != time.Second {
+		t.Fatalf("next round in %s (err %v), want 1s", next, err)
 	}
 }
 
@@ -156,44 +161,138 @@ func TestCellClientReadsCachedKindsFromTheCacheAndTheRestLive(t *testing.T) {
 	}
 }
 
-func TestReadinessOfTheLeaderWaitsForAnAdmittedRound(t *testing.T) {
-	f := newAgentFixture(t, false)
-	reconciler := &CellReconciler{Client: f.cell, Reader: f.cell, Config: f.config, Resync: time.Minute}
-	elected, notElected := make(chan struct{}), make(chan struct{})
-	close(elected)
-	synced := true
-	check := reconciler.ReadyCheck(elected, func() bool { return synced })
-	standby := reconciler.ReadyCheck(notElected, func() bool { return false })
-	request := &http.Request{}
+// readyFixture builds the pieces of a readiness check around a clock the test
+// moves.
+type readyFixture struct {
+	f          *agentFixture
+	now        time.Time
+	reconciler *CellReconciler
+	cachesErr  error
+	denied     string // "verb resource" the access review refuses
+	reviews    int
+	access     *AccessCheck
+	elected    chan struct{}
+}
 
-	if err := standby(request); err != nil {
-		t.Fatalf("a replica without the Lease is not ready: %v", err)
+func newReadyFixture(t *testing.T, leader bool) *readyFixture {
+	t.Helper()
+	r := &readyFixture{f: newAgentFixture(t, false), elected: make(chan struct{})}
+	r.now = r.f.now
+	if leader {
+		close(r.elected)
 	}
-	if check(request) == nil {
+	r.reconciler = &CellReconciler{Client: r.f.cell, Reader: r.f.cell, Config: r.f.config, Resync: time.Minute, clock: func() time.Time { return r.now }}
+	reviewer := interceptor.NewClient(r.f.cell.(client.WithWatch), interceptor.Funcs{
+		Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
+			review := obj.(*authorizationv1.SelfSubjectAccessReview)
+			attributes := review.Spec.ResourceAttributes
+			r.reviews++
+			review.Status.Allowed = attributes.Verb+" "+attributes.Resource != r.denied
+			return nil
+		},
+	})
+	r.access = &AccessCheck{Client: reviewer, Required: RequiredAccess(leaderElectionTestID), clock: func() time.Time { return r.now }}
+	return r
+}
+
+const leaderElectionTestID = "example-election"
+
+func (r *readyFixture) check() error {
+	return r.reconciler.ReadyCheck(ReadyConfig{
+		Elected: r.elected,
+		Caches:  func(context.Context) error { return r.cachesErr },
+		Access:  r.access.Check,
+	})(&http.Request{})
+}
+
+func TestStandbyWithUnsyncedCachesIsNotReady(t *testing.T) {
+	r := newReadyFixture(t, false)
+	if err := r.check(); err != nil {
+		t.Fatalf("a healthy standby is not ready: %v", err)
+	}
+	r.cachesErr = errors.New("cache for MASQUEEndpoint has not synced")
+	if r.check() == nil {
+		t.Fatal("a standby whose caches have not synced is ready")
+	}
+}
+
+func TestStandbyMissingAPermissionIsNotReady(t *testing.T) {
+	for _, denied := range []string{"update leases", "create leases", "watch edgeinstances", "get secrets", "update gatewayprovisioningrequests", "delete masqueendpoints"} {
+		r := newReadyFixture(t, false)
+		r.denied = denied
+		err := r.check()
+		if err == nil || !strings.Contains(err.Error(), strings.Fields(denied)[0]) {
+			t.Fatalf("a standby denied %q: %v", denied, err)
+		}
+	}
+}
+
+func TestAccessConfirmationIsCachedForAMinute(t *testing.T) {
+	r := newReadyFixture(t, false)
+	if err := r.check(); err != nil {
+		t.Fatal(err)
+	}
+	asked := r.reviews
+	r.now = r.now.Add(30 * time.Second)
+	r.denied = "get secrets"
+	if err := r.check(); err != nil || r.reviews != asked {
+		t.Fatalf("within the minute the confirmation is reused: %v, %d new reviews", err, r.reviews-asked)
+	}
+	r.now = r.now.Add(31 * time.Second)
+	if r.check() == nil {
+		t.Fatal("after the minute a revoked permission is still accepted")
+	}
+}
+
+func TestLeaderReadinessNeedsARecentAdmittedRound(t *testing.T) {
+	r := newReadyFixture(t, true)
+	if r.check() == nil {
 		t.Fatal("the leader is ready before any round")
 	}
-	if _, err := reconciler.Reconcile(t.Context(), cellKey); err != nil {
+	if _, err := r.reconciler.Reconcile(t.Context(), cellKey); err != nil {
 		t.Fatal(err)
 	}
-	if err := check(request); err != nil {
+	if err := r.check(); err != nil {
 		t.Fatalf("the leader is not ready after a round: %v", err)
 	}
-	synced = false
-	if check(request) == nil {
-		t.Fatal("the leader is ready with unsynced caches")
+	r.now = r.now.Add(3*time.Minute + time.Second)
+	r.access.confirmed = time.Time{}
+	if r.check() == nil {
+		t.Fatal("a leader whose last round is over three resync intervals old is ready")
 	}
-	synced = true
+}
 
-	denied := &CellReconciler{Config: f.config, Resync: time.Minute, Reader: f.cell, Client: interceptor.NewClient(f.cell.(client.WithWatch), interceptor.Funcs{
-		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
-			return apierrors.NewForbidden(schema.GroupResource{Resource: "gatewayprovisioningrequests"}, "", errors.New("no list"))
-		},
-	})}
-	if _, err := denied.Reconcile(t.Context(), cellKey); err != nil {
-		t.Fatal(err)
+func TestLeaderIsNotReadyAfterADeniedOrNoMatchRound(t *testing.T) {
+	for name, failure := range map[string]error{
+		"denied":   apierrors.NewForbidden(schema.GroupResource{Resource: "gatewayprovisioningrequests"}, "", errors.New("no list")),
+		"no match": &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "connect.datumapis.com", Kind: "GatewayProvisioningRequest"}},
+	} {
+		r := newReadyFixture(t, true)
+		r.reconciler.Client = interceptor.NewClient(r.f.cell.(client.WithWatch), interceptor.Funcs{
+			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error { return failure },
+		})
+		if _, err := r.reconciler.Reconcile(t.Context(), cellKey); err != nil {
+			t.Fatal(err)
+		}
+		if r.check() == nil {
+			t.Fatalf("the leader is ready though its round hit a %s error", name)
+		}
 	}
-	if denied.ReadyCheck(elected, func() bool { return true })(request) == nil {
-		t.Fatal("the leader is ready though its round was denied")
+}
+
+type missingKindCache struct {
+	cache.Cache
+	err error
+}
+
+func (c missingKindCache) GetInformer(context.Context, client.Object, ...cache.InformerGetOption) (cache.Informer, error) {
+	return nil, c.err
+}
+
+func TestCachesSyncedNamesAMissingCRD(t *testing.T) {
+	err := CachesSynced(t.Context(), missingKindCache{err: &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "galactic.datumapis.com", Kind: "MASQUEEndpoint"}}})
+	if err == nil || !strings.Contains(err.Error(), "CRD") {
+		t.Fatalf("error: %v", err)
 	}
 }
 

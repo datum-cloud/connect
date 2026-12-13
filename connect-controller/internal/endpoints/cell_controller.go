@@ -2,15 +2,11 @@ package endpoints
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"log"
-	"net/http"
 	"reflect"
 	"sync"
 	"time"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -23,7 +19,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
@@ -61,41 +56,22 @@ type CellReconciler struct {
 	mu        sync.Mutex
 	lastRound *time.Time
 	lastErr   error
+	clock     func() time.Time // tests only
+}
+
+func (r *CellReconciler) now() time.Time {
+	if r.clock != nil {
+		return r.clock()
+	}
+	return time.Now()
 }
 
 // roundDone records that a round finished and how.
 func (r *CellReconciler) roundDone(err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	at := time.Now()
+	at := r.now()
 	r.lastRound, r.lastErr = &at, err
-}
-
-// ReadyCheck reports readiness. A replica that does not hold the leader Lease
-// is ready: it has nothing to do until it does. The leader is ready only when
-// its caches have synced and its latest round completed without being denied,
-// so a rollout whose RBAC or CRDs are missing stops at the first new replica
-// instead of replacing a working one.
-func (r *CellReconciler) ReadyCheck(elected <-chan struct{}, cachesSynced func() bool) healthz.Checker {
-	return func(*http.Request) error {
-		select {
-		case <-elected:
-		default:
-			return nil
-		}
-		if !cachesSynced() {
-			return errors.New("caches have not synced")
-		}
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		switch {
-		case r.lastRound == nil:
-			return errors.New("no round has completed")
-		case apierrors.IsForbidden(r.lastErr) || apierrors.IsUnauthorized(r.lastErr):
-			return fmt.Errorf("latest round was denied: %w", r.lastErr)
-		}
-		return nil
-	}
 }
 
 // Reconcile runs a round and asks to run again when the round needs it, and
@@ -210,8 +186,10 @@ func cellControllerOptions() controller.Options {
 		RecoverPanic: ptr.To(true),
 		// A missing CRD or a Forbidden list keeps the sources retrying and
 		// logging every few seconds, as the polling loop did, instead of
-		// exiting when the default two minutes pass. Readiness reports the
-		// stall.
+		// exiting when the default two minutes pass. The caches start on
+		// every replica, and readiness (ReadyCheck) fails on any replica whose
+		// caches cannot sync or whose permissions are missing, so a rollout
+		// stops at that replica and the working one is not replaced.
 		CacheSyncTimeout: 24 * time.Hour,
 	}
 }

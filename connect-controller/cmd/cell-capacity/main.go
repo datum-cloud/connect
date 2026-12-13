@@ -118,12 +118,17 @@ func main() {
 	if err = mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		log.Fatal(err)
 	}
-	synced := func() bool {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		return mgr.GetCache().WaitForCacheSync(ctx)
+	leaseName := ""
+	if opts.leaderElect {
+		leaseName = leaderElectionID
 	}
-	if err = mgr.AddReadyzCheck("readyz", reconciler.ReadyCheck(mgr.Elected(), synced)); err != nil {
+	access := &endpoints.AccessCheck{Client: mgr.GetClient(), Required: endpoints.RequiredAccess(leaseName)}
+	ready := reconciler.ReadyCheck(endpoints.ReadyConfig{
+		Elected: mgr.Elected(),
+		Caches:  func(ctx context.Context) error { return endpoints.CachesSynced(ctx, mgr.GetCache()) },
+		Access:  access.Check,
+	})
+	if err = mgr.AddReadyzCheck("readyz", ready); err != nil {
 		log.Fatal(err)
 	}
 	if err = mgr.Start(ctrl.SetupSignalHandler()); err != nil {
