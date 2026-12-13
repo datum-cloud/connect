@@ -101,6 +101,121 @@ func ReconcileCell(ctx context.Context, cell client.Client, config Capacity) err
 const retirementShare = 3
 
 func reconcileCell(ctx context.Context, cell client.Client, config Capacity, now func() time.Time) error {
+	_, err := reconcileCellPlanned(ctx, cell, config, now, nil)
+	return err
+}
+
+// statusRefresh is the age at which an unchanged request status is written
+// again, leaving margin before the consumer's 60-second expiry.
+const statusRefresh = 30 * time.Second
+
+// pendingRetry is how soon a round runs again when it left work that no
+// watched object will announce: a request that is not Serving, or an error.
+const pendingRetry = 15 * time.Second
+
+// conflictRetry is how soon a round runs again after a write lost a race: the
+// object has already changed, so the next round starts from its new state.
+const conflictRetry = time.Second
+
+// secretRetry is how soon a round runs again while a request waits for its
+// certificate Secret. Certificate Secrets are not watched (that would need
+// list and watch on every Secret in the namespace); placing one bumps the
+// request's revision, which the request watch announces, and this retry
+// covers a Secret that lands after it.
+const secretRetry = 2 * time.Second
+
+// secretPatience is how long a request's certificate Secret is retried every
+// secretRetry. A Secret still missing after that was not merely late, so the
+// round falls back to pendingRetry rather than reading it every two seconds
+// for as long as delivery stays broken.
+const secretPatience = 30 * time.Second
+
+// certificateWaits remembers since when each request has waited for a given
+// certificate Secret, across rounds. A nil *certificateWaits always retries
+// at secretRetry.
+type certificateWaits struct {
+	since map[string]time.Time
+	seen  map[string]bool
+}
+
+func newCertificateWaits() *certificateWaits {
+	return &certificateWaits{since: map[string]time.Time{}, seen: map[string]bool{}}
+}
+
+// retry reports how soon to look again for the Secret of request at revision.
+func (w *certificateWaits) retry(request types.UID, revision string, now time.Time) time.Duration {
+	if w == nil {
+		return secretRetry
+	}
+	key := string(request) + "/" + revision
+	w.seen[key] = true
+	first, ok := w.since[key]
+	if !ok {
+		w.since[key], first = now, now
+	}
+	if now.Sub(first) < secretPatience {
+		return secretRetry
+	}
+	return pendingRetry
+}
+
+// begin starts a round's bookkeeping, and end forgets the waits the round no
+// longer saw, so a Secret that arrived or a request that left does not linger.
+func (w *certificateWaits) begin() {
+	if w != nil {
+		w.seen = map[string]bool{}
+	}
+}
+
+func (w *certificateWaits) end() {
+	if w == nil {
+		return
+	}
+	for key := range w.since {
+		if !w.seen[key] {
+			delete(w.since, key)
+		}
+	}
+}
+
+// expirySlack makes a planned round start just after the evidence it
+// re-checks has gone stale, not at the instant it is still accepted.
+const expirySlack = 100 * time.Millisecond
+
+// roundPlan collects when the next round must run even if nothing changes.
+type roundPlan struct {
+	next  time.Duration
+	set   bool
+	waits *certificateWaits
+}
+
+func (p *roundPlan) within(delay time.Duration) {
+	if !p.set || delay < p.next {
+		p.next, p.set = max(delay, time.Millisecond), true
+	}
+}
+
+// reconcileCellPlanned runs one round and returns how long the caller may
+// wait before the next one, zero when only a change should start it.
+func reconcileCellPlanned(ctx context.Context, cell client.Client, config Capacity, now func() time.Time, waits *certificateWaits) (time.Duration, error) {
+	plan := &roundPlan{waits: waits}
+	waits.begin()
+	err := reconcileCellRound(ctx, cell, config, now, plan)
+	if err == nil {
+		// A round that failed may not have reached every waiting request,
+		// so only a clean round forgets the waits it did not see.
+		waits.end()
+	}
+	if err != nil {
+		plan.within(pendingRetry)
+		if apierrors.IsConflict(err) {
+			plan.within(conflictRetry)
+		}
+	}
+	return plan.next, err
+}
+
+func reconcileCellRound(ctx context.Context, cell client.Client, config Capacity, now func() time.Time, plan *roundPlan) error {
 	cell = newRoundReader(cell, now)
 	requests := &unstructured.UnstructuredList{}
 	requests.SetGroupVersionKind(demandGVK.GroupVersion().WithKind(demandGVK.Kind + "List"))
@@ -128,7 +243,7 @@ func reconcileCell(ctx context.Context, cell client.Client, config Capacity, now
 	}
 	serving, stop := servingBudget(ctx)
 	defer stop()
-	serveErr := serveRequests(serving, cell, config, valid, specs, at, now)
+	serveErr := serveRequests(serving, cell, config, valid, specs, at, now, plan)
 	return errors.Join(serveErr, retireDemandEndpoints(ctx, cell, wanted, revisions, config.Assignment, now))
 }
 
@@ -143,7 +258,7 @@ func servingBudget(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, remaining-remaining/retirementShare)
 }
 
-func serveRequests(ctx context.Context, cell client.Client, config Capacity, valid []*unstructured.Unstructured, specs map[types.UID]DemandSpec, at time.Time, now func() time.Time) error {
+func serveRequests(ctx context.Context, cell client.Client, config Capacity, valid []*unstructured.Unstructured, specs map[types.UID]DemandSpec, at time.Time, now func() time.Time, plan *roundPlan) error {
 	if len(valid) == 0 {
 		return nil
 	}
@@ -167,7 +282,10 @@ func serveRequests(ctx context.Context, cell client.Client, config Capacity, val
 		}
 		spec := specs[request.GetUID()]
 		if spec.CertificateRef != nil {
-			reason, message := serveDemand(ctx, cell, request, spec, config.Assignment, now)
+			reason, message := serveDemand(ctx, cell, request, spec, config.Assignment, now, plan)
+			if reason == ReasonCertificateMissing {
+				plan.within(plan.waits.retry(request.GetUID(), spec.CertificateRef.Revision, now()))
+			}
 			if reason == "" && observeErr != nil {
 				reason = ReasonCapacityUnavailable
 			}
@@ -181,15 +299,29 @@ func serveRequests(ctx context.Context, cell client.Client, config Capacity, val
 				}
 			}
 		}
+		if _, failed := status["reason"]; failed || status["phase"] == "Pending" {
+			plan.within(pendingRetry)
+		}
 		if freshUnchanged(request, status, at, now()) {
+			plan.within(statusAge(request).Add(statusRefresh).Sub(now()))
 			continue
 		}
 		request.Object["status"] = status
 		if err := cell.Status().Update(ctx, request); err != nil {
 			writeErr = errors.Join(writeErr, err)
+			planConflict(plan, err)
+			continue
 		}
+		plan.within(at.Add(statusRefresh).Sub(now()))
 	}
 	return errors.Join(observeErr, writeErr)
+}
+
+// planConflict plans a quick retry for a write that lost a race.
+func planConflict(plan *roundPlan, err error) {
+	if apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) {
+		plan.within(conflictRetry)
+	}
 }
 
 func nestedMap(object map[string]any, field string) map[string]any {
@@ -197,11 +329,19 @@ func nestedMap(object map[string]any, field string) map[string]any {
 	return value
 }
 
+// statusAge returns when the request's current status was observed.
+func statusAge(request *unstructured.Unstructured) time.Time {
+	prior, _ := request.Object["status"].(map[string]any)
+	stamp, _ := prior["observedAt"].(string)
+	observed, _ := time.Parse(time.RFC3339Nano, stamp)
+	return observed
+}
+
 func freshUnchanged(request *unstructured.Unstructured, desired map[string]any, snapshot, now time.Time) bool {
 	prior, ok := request.Object["status"].(map[string]any)
 	stamp, _ := prior["observedAt"].(string)
 	observed, err := time.Parse(time.RFC3339Nano, stamp)
-	if !ok || err != nil || observed.Before(request.GetCreationTimestamp().Time) || observed.After(snapshot) || now.Sub(observed) >= 30*time.Second || len(prior) != len(desired) {
+	if !ok || err != nil || observed.Before(request.GetCreationTimestamp().Time) || observed.After(snapshot) || now.Sub(observed) >= statusRefresh || len(prior) != len(desired) {
 		return false
 	}
 	for key, value := range desired {
@@ -228,7 +368,7 @@ func truncateMessage(message string) string {
 // MASQUEEndpoint and returns no reason only when every live provider instance
 // has acknowledged the request's revision and certificate. With
 // ProviderPending or ProviderError it also returns the provider's message.
-func serveDemand(ctx context.Context, cell client.Client, request *unstructured.Unstructured, spec DemandSpec, assignment connect.EndpointAssignment, now func() time.Time) (string, string) {
+func serveDemand(ctx context.Context, cell client.Client, request *unstructured.Unstructured, spec DemandSpec, assignment connect.EndpointAssignment, now func() time.Time, plan *roundPlan) (string, string) {
 	reason := func(reason string) (string, string) { return reason, "" }
 	ref := spec.CertificateRef
 	if spec.Revision <= 0 || !certificateRevisionPattern.MatchString(ref.Revision) || ref.Name != DemandSecretName(request.GetName(), ref.Revision) {
@@ -258,6 +398,7 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 		endpoint.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: demandGVK.GroupVersion().String(), Kind: demandGVK.Kind, Name: request.GetName(), UID: request.GetUID(), Controller: new(true)}})
 		if err := cell.Create(ctx, endpoint); err != nil {
 			log.Printf("request %s: create endpoint: %v", request.GetName(), err)
+			planConflict(plan, err)
 			return reason(ReasonEndpointPending)
 		}
 	case err != nil:
@@ -288,12 +429,15 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 			}
 			if err := cell.Update(ctx, endpoint); err != nil {
 				log.Printf("request %s: update endpoint: %v", request.GetName(), err)
+				planConflict(plan, err)
 				return reason(ReasonEndpointPending)
 			}
 		}
 	}
 	view := endpointView(request.GetName(), spec.Hostname, assignment, spec.Revision, ref.Revision)
-	if err := cellDriver(cell, assignment, now).applied(ctx, view, view, true); err != nil {
+	driver := cellDriver(cell, assignment, now)
+	driver.Expiry = func(at time.Time) { plan.within(at.Add(expirySlack).Sub(now())) }
+	if err := driver.applied(ctx, view, view, true); err != nil {
 		log.Printf("request %s: not serving: %v", request.GetName(), err)
 		var failed *ProviderError
 		if errors.As(err, &failed) {

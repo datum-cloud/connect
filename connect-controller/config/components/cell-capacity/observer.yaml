@@ -8,7 +8,7 @@ metadata: {name: connect-cell-capacity, namespace: masque-system}
 rules:
   - apiGroups: [connect.datumapis.com]
     resources: [gatewayprovisioningrequests]
-    verbs: [list]
+    verbs: [list, watch]
   - apiGroups: [connect.datumapis.com]
     resources: [gatewayprovisioningrequests/status]
     verbs: [update]
@@ -19,16 +19,30 @@ rules:
     verbs: [get]
   - apiGroups: [galactic.datumapis.com]
     resources: [masqueendpoints]
-    verbs: [get, list, create, update, delete]
+    verbs: [get, list, watch, create, update, delete]
   - apiGroups: [galactic.datumapis.com]
     resources: [edgeinstances]
-    verbs: [list]
+    verbs: [list, watch]
   - apiGroups: [galactic.datumapis.com]
     resources: [edgeattachments]
     verbs: [get]
+  # Provider instance leases, read live every round.
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [get]
+  # Leader election: one Lease, named by --leader-elect's ID. The API server
+  # authorizes create before the object has a name in the request path, so
+  # resourceNames cannot pin it; update is pinned.
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [connect-cell-capacity.connect.datumapis.com]
+    verbs: [update]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -75,6 +89,12 @@ kind: Deployment
 metadata: {name: connect-cell-capacity, namespace: masque-system}
 spec:
   replicas: 0
+  # A new replica must be ready for 10 seconds before it replaces a working
+  # one, and the working one is never taken down first.
+  minReadySeconds: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
   selector: {matchLabels: {app: connect-cell-capacity}}
   template:
     metadata: {labels: {app: connect-cell-capacity}}
@@ -85,6 +105,12 @@ spec:
         - name: observer
           image: ghcr.io/datum-cloud/connect-controller:cell-capacity-build-required
           command: [/cell-capacity]
+          args: [--leader-elect=true, --resync-interval=60s, --health-probe-bind-address=:8081, --metrics-bind-address=:8080]
+          ports:
+            - {name: metrics, containerPort: 8080}
+            - {name: probes, containerPort: 8081}
+          livenessProbe: {httpGet: {path: /healthz, port: probes}, initialDelaySeconds: 15, periodSeconds: 20}
+          readinessProbe: {httpGet: {path: /readyz, port: probes}, initialDelaySeconds: 5, periodSeconds: 10, timeoutSeconds: 5}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           volumeMounts: [{name: config, mountPath: /etc/connect, readOnly: true}]
       volumes:

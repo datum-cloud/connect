@@ -45,6 +45,11 @@ type KubernetesDriver struct {
 	secretRetries        retryBackoff
 	scheduleRetries      retryBackoff
 	ProbeEndpoint        func(context.Context, *connect.ConnectEndpoint, ListenerObservation, bool) error
+
+	// Expiry, when set, is told each time a provider instance's evidence
+	// stops being accepted: heartbeat freshness or lease expiry. The cell
+	// agent plans its next round from it.
+	Expiry func(time.Time)
 }
 
 func object(gvk schema.GroupVersionKind, namespace, name string) *unstructured.Unstructured {
