@@ -64,8 +64,11 @@ func TestCellCapacityWithoutRegistration(t *testing.T) {
 	if err != nil || got.UID != endpoint.Spec.Assignment.ListenerRef.UID || got.Generation != 1 || got.ResourceVersion == "" {
 		t.Fatalf("observation: %+v, %v", got, err)
 	}
-	if _, err := observe(now.Add(time.Hour)); err != nil {
-		t.Fatalf("an old lease renewal was judged by its age: %v", err)
+	if _, err := observe(now.Add(10 * time.Second)); err != nil {
+		t.Fatalf("a lease inside its duration was refused: %v", err)
+	}
+	if _, err := observe(now.Add(time.Hour)); err == nil {
+		t.Fatal("a lease past its duration still counted")
 	}
 	listener := galacticObject("EdgeListener", endpoint.Spec.Assignment.ListenerRef.Namespace, endpoint.Spec.Assignment.ListenerRef.Name)
 	if err := cell.Get(t.Context(), client.ObjectKeyFromObject(listener), listener); err != nil {

@@ -74,12 +74,14 @@ func TestUnchangedStatusIsNeverRewritten(t *testing.T) {
 }
 
 // TestServingIsJudgedFromReportedStateNotTimestampAge: the cell's control
-// plane is trusted, so an old heartbeat or lease renewal neither stops a
-// request serving nor plans a round.
+// plane is trusted, so an old heartbeat neither stops a request serving nor
+// plans a round. The lease has to be within its duration: see
+// TestLeaseThatStopsRenewingTurnsCapacityUnreadyAtItsDeadline.
 func TestServingIsJudgedFromReportedStateNotTimestampAge(t *testing.T) {
 	f := newAgentFixture(t, false)
 	f.serve()
 	f.now = f.now.Add(10 * time.Minute)
+	f.renewLease(f.now)
 	if f.plan() {
 		t.Fatal("serving with an old heartbeat planned a retry")
 	}

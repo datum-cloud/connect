@@ -438,7 +438,8 @@ func TestReconcileAsksToRunAgainOnlyAfterAFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.RequeueAfter != 0 {
+	// The only wake allowed is the provider lease's deadline, 30s out.
+	if result.RequeueAfter != 0 && result.RequeueAfter < 30*time.Second {
 		t.Fatalf("RequeueAfter = %s, want none", result.RequeueAfter)
 	}
 	empty := newAgentFixture(t, false)
@@ -461,9 +462,10 @@ func TestReconcileAsksToRunAgainOnlyAfterAFailure(t *testing.T) {
 			t.Fatalf("after a failed round: RequeueAfter = %s (%v), want %s", result.RequeueAfter, err, want)
 		}
 	}
-	// A clean round resets the streak and asks for nothing.
+	// A clean round resets the streak and asks for no retry; the lease
+	// deadline wake, 30s out, is not one.
 	reconciler.Client, reconciler.Reader = f.cell, f.cell
-	if result, _ = reconciler.Reconcile(t.Context(), cellKey); result.RequeueAfter != 0 {
+	if result, _ = reconciler.Reconcile(t.Context(), cellKey); result.RequeueAfter != 0 && result.RequeueAfter < 30*time.Second {
 		t.Fatalf("after a clean round: RequeueAfter = %s, want none", result.RequeueAfter)
 	}
 	reconciler.Client, reconciler.Reader = failing, failing

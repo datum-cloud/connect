@@ -288,8 +288,9 @@ func TestRequestCreatedAheadOfTheClockWakesOnceWhenItIsNot(t *testing.T) {
 		if got := f.status() != nil; got != tc.counted {
 			t.Errorf("%s: served = %t, want %t", name, got, tc.counted)
 		}
-		if tc.counted && result.RequeueAfter != 0 {
-			t.Errorf("%s: RequeueAfter = %s, want none", name, result.RequeueAfter)
+		// The only wake left is the provider lease's deadline, 30s out.
+		if tc.counted && result.RequeueAfter != 0 && result.RequeueAfter < 30*time.Second {
+			t.Errorf("%s: RequeueAfter = %s, want none before the lease deadline", name, result.RequeueAfter)
 		}
 		if !tc.counted && (result.RequeueAfter < 15*time.Second || result.RequeueAfter > 20*time.Second) {
 			t.Errorf("%s: RequeueAfter = %s, want about %s", name, result.RequeueAfter, tc.ahead-providerClockSkew)
@@ -321,8 +322,71 @@ func TestLeaseAcquiredAheadOfTheClockWakesOnce(t *testing.T) {
 		if tc.wakes && (plan.wake < want || plan.wake > want+time.Second) {
 			t.Errorf("%s: wake = %s, want about %s", name, plan.wake, want)
 		}
-		if !tc.wakes && plan.wake != 0 {
-			t.Errorf("%s: wake = %s, want none", name, plan.wake)
+		// The only wake left is the lease's own deadline, 30s past its renewal.
+		if !tc.wakes && plan.wake != 0 && plan.wake < 30*time.Second {
+			t.Errorf("%s: wake = %s, want none before the lease deadline", name, plan.wake)
 		}
+	}
+}
+
+// renewLease moves the fixture's provider lease renewal to at.
+func (f *agentFixture) renewLease(at time.Time) {
+	f.t.Helper()
+	lease := &coordinationv1.Lease{}
+	if err := f.cell.Get(f.t.Context(), client.ObjectKeyFromObject(object(edgeInstanceGVK, CellNamespace, "ei-pod-a")), lease); err != nil {
+		f.t.Fatal(err)
+	}
+	renewed := metav1.NewMicroTime(at)
+	lease.Spec.RenewTime = &renewed
+	if err := f.cell.Update(f.t.Context(), lease); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// TestLeaseThatStopsRenewingTurnsCapacityUnreadyAtItsDeadline: nothing changes
+// when a lease runs out, so the round plans one wake for it, and the round
+// that wake starts finds the provider gone.
+func TestLeaseThatStopsRenewingTurnsCapacityUnreadyAtItsDeadline(t *testing.T) {
+	f := newAgentFixture(t, false)
+	plan := &roundPlan{}
+	_ = reconcileCellWithPlan(t.Context(), f.cell, f.config, func() time.Time { return f.now }, plan)
+	f.expectPhase("CapacityVerified", "")
+	// The 30s lease, plus the skew and a little slack.
+	want := 30*time.Second + providerClockSkew
+	if plan.wake < want || plan.wake > want+time.Second {
+		t.Fatalf("wake = %s, want about %s", plan.wake, want)
+	}
+	f.now = f.now.Add(plan.wake)
+	// The round reports the lost provider as its error; the status is what counts.
+	_ = f.round()
+	f.expectPhase("Pending", "")
+}
+
+// TestRenewalBeforeTheDeadlineKeepsCapacityWithoutAWrite: the wake only reads
+// the cache. A lease renewed meanwhile plans the next wake and writes nothing.
+func TestRenewalBeforeTheDeadlineKeepsCapacityWithoutAWrite(t *testing.T) {
+	f := newAgentFixture(t, false)
+	if err := f.round(); err != nil {
+		t.Fatal(err)
+	}
+	f.expectPhase("CapacityVerified", "")
+	f.get(f.request)
+	before := f.request.GetResourceVersion()
+	f.now = f.now.Add(20 * time.Second)
+	f.renewLease(f.now)
+	f.now = f.now.Add(15 * time.Second) // past the first deadline
+	plan := &roundPlan{}
+	if err := reconcileCellWithPlan(t.Context(), f.cell, f.config, func() time.Time { return f.now }, plan); err != nil {
+		t.Fatal(err)
+	}
+	f.expectPhase("CapacityVerified", "")
+	f.get(f.request)
+	if after := f.request.GetResourceVersion(); after != before {
+		t.Fatalf("status was written: resourceVersion %s -> %s", before, after)
+	}
+	// The next deadline is 20s + 30s + skew after the start, 15s from now.
+	want := 15*time.Second + providerClockSkew
+	if plan.wake < want || plan.wake > want+time.Second {
+		t.Fatalf("wake = %s, want about %s", plan.wake, want)
 	}
 }
