@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	connect "go.datum.net/connect-controller/api/v1alpha1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -17,7 +18,7 @@ import (
 )
 
 const (
-	// accessCacheTTL is how long a confirmed set of permissions is trusted.
+	// accessCacheTTL is how often confirmed permissions are confirmed again.
 	accessCacheTTL = 60 * time.Second
 	// readyTimeout bounds the work of one readiness probe.
 	readyTimeout = 3 * time.Second
@@ -32,9 +33,9 @@ type ReadyConfig struct {
 	Elected <-chan struct{}
 	// Caches reports whether the manager's cache has synced every watched kind.
 	Caches func(context.Context) error
-	// Access reports whether this replica's identity holds the permissions it
-	// needs.
-	Access func(context.Context) error
+	// Access reports the latest confirmation of the permissions this replica's
+	// identity needs; it must not call the API server.
+	Access func() error
 }
 
 // ReadyCheck reports readiness. Every replica, leader or standby, is ready
@@ -55,7 +56,7 @@ func (r *CellReconciler) ReadyCheck(config ReadyConfig) healthz.Checker {
 		if err := config.Caches(ctx); err != nil {
 			return err
 		}
-		if err := config.Access(ctx); err != nil {
+		if err := config.Access(); err != nil {
 			return err
 		}
 		select {
@@ -103,56 +104,123 @@ func CachesSynced(ctx context.Context, informers cache.Cache) error {
 	return nil
 }
 
-// RequiredAccess lists what the agent needs in the cell namespace. A leaseName
-// of "" leaves out leader election.
-func RequiredAccess(leaseName string) []authorizationv1.ResourceAttributes {
-	in := func(verb, group, resource, subresource, name string) authorizationv1.ResourceAttributes {
-		return authorizationv1.ResourceAttributes{Namespace: CellNamespace, Verb: verb, Group: group, Resource: resource, Subresource: subresource, Name: name}
+// RequiredAccess lists what a round and leader election ask the API server
+// for, traced to their call sites:
+//
+//   - requests: list and watch (the cache, cell_agent.go reads them through
+//     cachedKinds), status update (cell_agent.go serveRequests);
+//   - MASQUEEndpoints: list and watch (the cache), create (serveDemand), update
+//     (serveDemand, retireDemandEndpoints) and delete (retireDemandEndpoints);
+//   - EdgeInstances: list and watch (the cache; providerInstances lists them);
+//   - Secrets: get (serveDemand), live, never cached;
+//   - Leases: get (providerInstances reads each instance's lease live);
+//   - EdgeAttachments in the cell namespace: get (listenerBackends and
+//     forwardingStopped);
+//   - the assignment's EdgeProvider (cluster-scoped), its EdgeService and its
+//     EdgeListener, each by name: get (KubernetesDriver.listener, applied);
+//   - with leader election, create on Leases and update on the election Lease.
+//
+// TestRequiredAccessCoversEveryCallOfARound checks this list against the calls
+// a round makes. The Role also grants get on MASQUEEndpoints and events
+// create and patch; nothing in a round uses them (reads come from the cache,
+// and the election's event recorder is best effort), so they are not required.
+// A leaseName of "" leaves out leader election.
+func RequiredAccess(assignment connect.EndpointAssignment, leaseName string) []authorizationv1.ResourceAttributes {
+	at := func(namespace, verb, group, resource, subresource, name string) authorizationv1.ResourceAttributes {
+		return authorizationv1.ResourceAttributes{Namespace: namespace, Verb: verb, Group: group, Resource: resource, Subresource: subresource, Name: name}
 	}
-	demand, galactic := demandGVK.Group, registrationGVK.Group
+	demand, galactic, listener := demandGVK.Group, registrationGVK.Group, assignment.ListenerRef
 	required := []authorizationv1.ResourceAttributes{
-		in("get", "", "secrets", "", ""),
-		in("update", demand, "gatewayprovisioningrequests", "status", ""),
-		in("update", galactic, "masqueendpoints", "", ""),
-		in("delete", galactic, "masqueendpoints", "", ""),
+		at(CellNamespace, "update", demand, "gatewayprovisioningrequests", "status", ""),
+		at(CellNamespace, "get", "", "secrets", "", ""),
+		at(CellNamespace, "create", galactic, "masqueendpoints", "", ""),
+		at(CellNamespace, "update", galactic, "masqueendpoints", "", ""),
+		at(CellNamespace, "delete", galactic, "masqueendpoints", "", ""),
+		at(CellNamespace, "get", "coordination.k8s.io", "leases", "", ""),
+		at(CellNamespace, "get", galactic, "edgeattachments", "", ""),
+		at("", "get", galactic, "edgeproviders", "", assignment.Provider),
+		at(listener.ServiceRef.Namespace, "get", galactic, "edgeservices", "", listener.ServiceRef.Name),
+		at(listener.Namespace, "get", galactic, "edgelisteners", "", listener.Name),
 	}
 	for _, verb := range []string{"list", "watch"} {
 		required = append(required,
-			in(verb, demand, "gatewayprovisioningrequests", "", ""),
-			in(verb, galactic, "masqueendpoints", "", ""),
-			in(verb, galactic, "edgeinstances", "", ""))
+			at(CellNamespace, verb, demand, "gatewayprovisioningrequests", "", ""),
+			at(CellNamespace, verb, galactic, "masqueendpoints", "", ""),
+			at(CellNamespace, verb, galactic, "edgeinstances", "", ""))
 	}
 	if leaseName != "" {
-		required = append(required, in("create", "coordination.k8s.io", "leases", "", ""), in("update", "coordination.k8s.io", "leases", "", leaseName))
+		required = append(required, at(CellNamespace, "create", "coordination.k8s.io", "leases", "", ""), at(CellNamespace, "update", "coordination.k8s.io", "leases", "", leaseName))
 	}
 	return required
 }
 
 // AccessCheck confirms with SelfSubjectAccessReviews that the replica holds
-// every permission in required, and trusts a confirmation for accessCacheTTL.
-// A failure is not kept, so a fixed role is noticed by the next probe. Creating
-// a SelfSubjectAccessReview needs no grant of its own: the system:basic-user
-// ClusterRole gives it to every authenticated identity.
+// every permission in Required. Run does it in the background, at start and
+// then every OKEvery, or every DeniedEvery while something is refused, and
+// Result only reads the latest answer, so a readiness probe never waits on the
+// API server. Creating a SelfSubjectAccessReview needs no grant of its own:
+// the system:basic-user ClusterRole gives it to every authenticated identity.
 type AccessCheck struct {
 	Client   client.Client
 	Required []authorizationv1.ResourceAttributes
+	// OKEvery and DeniedEvery default to accessCacheTTL and accessRetry.
+	OKEvery, DeniedEvery time.Duration
 
-	mu        sync.Mutex
-	confirmed time.Time
-	clock     func() time.Time // tests only
+	mu      sync.Mutex
+	result  error
+	checked bool
 }
 
-// Check returns nil when every permission is held.
-func (a *AccessCheck) Check(ctx context.Context) error {
+const accessRetry = 10 * time.Second
+
+// Result returns the latest answer, or an error before the first one.
+func (a *AccessCheck) Result() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	now := time.Now
-	if a.clock != nil {
-		now = a.clock
+	if a.result == nil && !a.checked {
+		return errors.New("permissions not yet confirmed")
 	}
-	if !a.confirmed.IsZero() && now().Sub(a.confirmed) < accessCacheTTL {
-		return nil
+	return a.result
+}
+
+// Run checks until ctx ends.
+func (a *AccessCheck) Run(ctx context.Context) error {
+	for {
+		wait := a.interval(a.refresh(ctx))
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(wait):
+		}
 	}
+}
+
+func (a *AccessCheck) interval(denied error) time.Duration {
+	every, retry := a.OKEvery, a.DeniedEvery
+	if every == 0 {
+		every = accessCacheTTL
+	}
+	if retry == 0 {
+		retry = accessRetry
+	}
+	if denied != nil {
+		return retry
+	}
+	return every
+}
+
+// refresh asks about every permission once and records the answer.
+func (a *AccessCheck) refresh(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	err := a.review(ctx)
+	a.mu.Lock()
+	a.result, a.checked = err, true
+	a.mu.Unlock()
+	return err
+}
+
+func (a *AccessCheck) review(ctx context.Context) error {
 	for index := range a.Required {
 		review := &authorizationv1.SelfSubjectAccessReview{Spec: authorizationv1.SelfSubjectAccessReviewSpec{ResourceAttributes: &a.Required[index]}}
 		if err := a.Client.Create(ctx, review); err != nil {
@@ -164,9 +232,11 @@ func (a *AccessCheck) Check(ctx context.Context) error {
 			if attributes.Subresource != "" {
 				resource += "/" + attributes.Subresource
 			}
+			if attributes.Name != "" {
+				resource += "/" + attributes.Name
+			}
 			return fmt.Errorf("missing permission: %s %s in %s", attributes.Verb, resource, attributes.Namespace)
 		}
 	}
-	a.confirmed = now()
 	return nil
 }

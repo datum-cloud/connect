@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
@@ -122,11 +123,16 @@ func main() {
 	if opts.leaderElect {
 		leaseName = leaderElectionID
 	}
-	access := &endpoints.AccessCheck{Client: mgr.GetClient(), Required: endpoints.RequiredAccess(leaseName)}
+	access := &endpoints.AccessCheck{Client: mgr.GetClient(), Required: endpoints.RequiredAccess(config.Assignment, leaseName)}
+	// The check runs on every replica, leader or not, and the probe only reads
+	// its answer.
+	if err = mgr.Add(nonLeaderElection{manager.RunnableFunc(access.Run)}); err != nil {
+		log.Fatal(err)
+	}
 	ready := reconciler.ReadyCheck(endpoints.ReadyConfig{
 		Elected: mgr.Elected(),
 		Caches:  func(ctx context.Context) error { return endpoints.CachesSynced(ctx, mgr.GetCache()) },
-		Access:  access.Check,
+		Access:  access.Result,
 	})
 	if err = mgr.AddReadyzCheck("readyz", ready); err != nil {
 		log.Fatal(err)
@@ -135,3 +141,8 @@ func main() {
 		log.Fatal(err)
 	}
 }
+
+// nonLeaderElection runs on every replica.
+type nonLeaderElection struct{ manager.Runnable }
+
+func (nonLeaderElection) NeedLeaderElection() bool { return false }

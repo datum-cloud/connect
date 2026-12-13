@@ -5,11 +5,15 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	connect "go.datum.net/connect-controller/api/v1alpha1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -18,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
@@ -168,10 +173,11 @@ type readyFixture struct {
 	now        time.Time
 	reconciler *CellReconciler
 	cachesErr  error
-	denied     string // "verb resource" the access review refuses
-	reviews    int
+	denied     *authorizationv1.ResourceAttributes // the review the cell refuses
+	reviews    atomic.Int32
 	access     *AccessCheck
 	elected    chan struct{}
+	mu         sync.Mutex
 }
 
 func newReadyFixture(t *testing.T, leader bool) *readyFixture {
@@ -185,14 +191,21 @@ func newReadyFixture(t *testing.T, leader bool) *readyFixture {
 	reviewer := interceptor.NewClient(r.f.cell.(client.WithWatch), interceptor.Funcs{
 		Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
 			review := obj.(*authorizationv1.SelfSubjectAccessReview)
-			attributes := review.Spec.ResourceAttributes
-			r.reviews++
-			review.Status.Allowed = attributes.Verb+" "+attributes.Resource != r.denied
+			r.reviews.Add(1)
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			review.Status.Allowed = r.denied == nil || *r.denied != *review.Spec.ResourceAttributes
 			return nil
 		},
 	})
-	r.access = &AccessCheck{Client: reviewer, Required: RequiredAccess(leaderElectionTestID), clock: func() time.Time { return r.now }}
+	r.access = &AccessCheck{Client: reviewer, Required: RequiredAccess(r.f.config.Assignment, leaderElectionTestID)}
 	return r
+}
+
+func (r *readyFixture) deny(attributes *authorizationv1.ResourceAttributes) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.denied = attributes
 }
 
 const leaderElectionTestID = "example-election"
@@ -201,12 +214,13 @@ func (r *readyFixture) check() error {
 	return r.reconciler.ReadyCheck(ReadyConfig{
 		Elected: r.elected,
 		Caches:  func(context.Context) error { return r.cachesErr },
-		Access:  r.access.Check,
+		Access:  r.access.Result,
 	})(&http.Request{})
 }
 
 func TestStandbyWithUnsyncedCachesIsNotReady(t *testing.T) {
 	r := newReadyFixture(t, false)
+	_ = r.access.refresh(t.Context())
 	if err := r.check(); err != nil {
 		t.Fatalf("a healthy standby is not ready: %v", err)
 	}
@@ -216,36 +230,66 @@ func TestStandbyWithUnsyncedCachesIsNotReady(t *testing.T) {
 	}
 }
 
-func TestStandbyMissingAPermissionIsNotReady(t *testing.T) {
-	for _, denied := range []string{"update leases", "create leases", "watch edgeinstances", "get secrets", "update gatewayprovisioningrequests", "delete masqueendpoints"} {
+func TestStandbyMissingAnyRequiredPermissionIsNotReady(t *testing.T) {
+	required := RequiredAccess(newAgentFixture(t, false).config.Assignment, leaderElectionTestID)
+	for index := range required {
 		r := newReadyFixture(t, false)
-		r.denied = denied
+		denied := required[index]
+		r.deny(&denied)
+		_ = r.access.refresh(t.Context())
 		err := r.check()
-		if err == nil || !strings.Contains(err.Error(), strings.Fields(denied)[0]) {
-			t.Fatalf("a standby denied %q: %v", denied, err)
+		if err == nil || !strings.Contains(err.Error(), denied.Verb+" "+denied.Resource) {
+			t.Fatalf("a standby denied %+v: %v", denied, err)
 		}
 	}
 }
 
-func TestAccessConfirmationIsCachedForAMinute(t *testing.T) {
+func TestProbeMakesNoAPICalls(t *testing.T) {
 	r := newReadyFixture(t, false)
-	if err := r.check(); err != nil {
-		t.Fatal(err)
-	}
-	asked := r.reviews
-	r.now = r.now.Add(30 * time.Second)
-	r.denied = "get secrets"
-	if err := r.check(); err != nil || r.reviews != asked {
-		t.Fatalf("within the minute the confirmation is reused: %v, %d new reviews", err, r.reviews-asked)
-	}
-	r.now = r.now.Add(31 * time.Second)
 	if r.check() == nil {
-		t.Fatal("after the minute a revoked permission is still accepted")
+		t.Fatal("ready before permissions were confirmed")
+	}
+	_ = r.access.refresh(t.Context())
+	asked := r.reviews.Load()
+	for range 5 {
+		if err := r.check(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r.reviews.Load() != asked {
+		t.Fatalf("probes made %d access reviews", r.reviews.Load()-asked)
+	}
+}
+
+func TestAccessCheckRetriesWhileDeniedAndRecovers(t *testing.T) {
+	r := newReadyFixture(t, false)
+	if r.access.interval(nil) != time.Minute || r.access.interval(errors.New("denied")) != 10*time.Second {
+		t.Fatalf("intervals: ok %s, denied %s", r.access.interval(nil), r.access.interval(errors.New("denied")))
+	}
+	r.access.OKEvery, r.access.DeniedEvery = 20*time.Millisecond, 20*time.Millisecond
+	r.deny(&authorizationv1.ResourceAttributes{Namespace: CellNamespace, Verb: "get", Resource: "secrets"})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = r.access.Run(ctx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for r.access.Result() == nil && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if r.check() == nil {
+		t.Fatal("ready while a permission is refused")
+	}
+	r.deny(nil)
+	for r.check() != nil && time.Now().Before(deadline.Add(2*time.Second)) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := r.check(); err != nil {
+		t.Fatalf("not ready after the permission came back: %v", err)
 	}
 }
 
 func TestLeaderReadinessNeedsARecentAdmittedRound(t *testing.T) {
 	r := newReadyFixture(t, true)
+	_ = r.access.refresh(t.Context())
 	if r.check() == nil {
 		t.Fatal("the leader is ready before any round")
 	}
@@ -256,7 +300,6 @@ func TestLeaderReadinessNeedsARecentAdmittedRound(t *testing.T) {
 		t.Fatalf("the leader is not ready after a round: %v", err)
 	}
 	r.now = r.now.Add(3*time.Minute + time.Second)
-	r.access.confirmed = time.Time{}
 	if r.check() == nil {
 		t.Fatal("a leader whose last round is over three resync intervals old is ready")
 	}
@@ -271,6 +314,7 @@ func TestLeaderIsNotReadyAfterADeniedOrNoMatchRound(t *testing.T) {
 		r.reconciler.Client = interceptor.NewClient(r.f.cell.(client.WithWatch), interceptor.Funcs{
 			List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error { return failure },
 		})
+		_ = r.access.refresh(t.Context())
 		if _, err := r.reconciler.Reconcile(t.Context(), cellKey); err != nil {
 			t.Fatal(err)
 		}
@@ -300,5 +344,145 @@ func TestControllerOptions(t *testing.T) {
 	options := cellControllerOptions()
 	if options.MaxConcurrentReconciles != 1 || options.RecoverPanic == nil || !*options.RecoverPanic || options.CacheSyncTimeout < time.Hour {
 		t.Fatalf("options: %+v", options)
+	}
+}
+
+// apiCall is one request a round sends to the API server.
+type apiCall struct {
+	verb, group, resource, subresource, namespace, name string
+}
+
+// recordCalls wraps cell so every call a round makes is noted.
+func recordCalls(t *testing.T, cell client.Client) (client.Client, func() []apiCall) {
+	t.Helper()
+	var mu sync.Mutex
+	var calls []apiCall
+	note := func(verb string, obj runtime.Object, subresource, namespace, name string) {
+		gvk, err := apiutil.GVKForObject(obj, cell.Scheme())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, apiCall{verb, gvk.Group, strings.ToLower(trimList(gvk.Kind)) + "s", subresource, namespace, name})
+	}
+	wrapped := interceptor.NewClient(cell.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			note("get", obj, "", key.Namespace, key.Name)
+			return c.Get(ctx, key, obj, opts...)
+		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			note("list", list, "", (&client.ListOptions{}).ApplyOptions(opts).Namespace, "")
+			return c.List(ctx, list, opts...)
+		},
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			note("create", obj, "", obj.GetNamespace(), obj.GetName())
+			return c.Create(ctx, obj, opts...)
+		},
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			note("update", obj, "", obj.GetNamespace(), obj.GetName())
+			return c.Update(ctx, obj, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			note("delete", obj, "", obj.GetNamespace(), obj.GetName())
+			return c.Delete(ctx, obj, opts...)
+		},
+		SubResourceUpdate: func(ctx context.Context, c client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			note("update", obj, subresource, obj.GetNamespace(), obj.GetName())
+			return c.SubResource(subresource).Update(ctx, obj, opts...)
+		},
+	})
+	return wrapped, func() []apiCall {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]apiCall(nil), calls...)
+	}
+}
+
+// needs is the permissions one call asks of the agent: a read of a cached
+// kind is served by the cache's list and watch, not by a get.
+func (c apiCall) needs() []string {
+	verbs := []string{c.verb}
+	if (c.verb == "get" || c.verb == "list") && cachedKinds[schema.GroupKind{Group: c.group, Kind: kindOf(c.resource)}] {
+		verbs = []string{"list", "watch"}
+	}
+	return verbs
+}
+
+func kindOf(resource string) string {
+	for kind := range map[string]bool{"GatewayProvisioningRequest": true, "MASQUEEndpoint": true, "EdgeInstance": true} {
+		if strings.ToLower(kind)+"s" == resource {
+			return kind
+		}
+	}
+	return resource
+}
+
+func TestRequiredAccessCoversEveryCallOfARound(t *testing.T) {
+	var all []apiCall
+	var assignment connect.EndpointAssignment
+	// Serve, then withdraw, once with the endpoint deleted by garbage
+	// collection and once left for the agent to delete: every kind of call a
+	// round makes.
+	for _, endpointDeleted := range []bool{true, false} {
+		f := newAgentFixture(t, false)
+		assignment = f.config.Assignment
+		recorded, calls := recordCalls(t, f.cell)
+		round := func() {
+			if _, err := reconcileCellPlanned(t.Context(), recorded, f.config, func() time.Time { return f.now }); err != nil {
+				t.Log(err) // rounds that wait on the provider report it
+			}
+		}
+		digest := f.deliver(1, "endpoint.connect.example.test")
+		round()
+		f.acknowledge(1, digest, "Applied", f.now)
+		round()
+		f.expectPhase("Serving", "")
+		if err := f.cell.Delete(t.Context(), f.request); err != nil {
+			t.Fatal(err)
+		}
+		if endpointDeleted {
+			if err := f.cell.Delete(t.Context(), f.endpoint()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		round()
+		f.report(2, 2, "Disabled", true)
+		round()
+		if f.endpoint() != nil {
+			t.Fatal("the withdrawal did not run to its end")
+		}
+		all = append(all, calls()...)
+	}
+
+	required := RequiredAccess(assignment, leaderElectionTestID)
+	covered := func(call apiCall, verb string) bool {
+		for _, r := range required {
+			if r.Verb == verb && r.Group == call.group && r.Resource == call.resource && r.Subresource == call.subresource && r.Namespace == call.namespace && (r.Name == "" || r.Name == call.name) {
+				return true
+			}
+		}
+		return false
+	}
+	used := map[int]bool{}
+	for _, call := range all {
+		for _, verb := range call.needs() {
+			if !covered(call, verb) {
+				t.Errorf("a round makes %s %s/%s %q in %q (%s) that RequiredAccess does not ask for", verb, call.resource, call.subresource, call.name, call.namespace, call.group)
+			}
+			for index, r := range required {
+				if r.Verb == verb && r.Group == call.group && r.Resource == call.resource && r.Subresource == call.subresource && r.Namespace == call.namespace && (r.Name == "" || r.Name == call.name) {
+					used[index] = true
+				}
+			}
+		}
+	}
+	for index, r := range required {
+		if r.Resource == "leases" && (r.Verb == "create" || r.Verb == "update") {
+			continue // leader election, not a round
+		}
+		if !used[index] {
+			t.Errorf("RequiredAccess asks for %+v, which no round used", r)
+		}
 	}
 }
