@@ -201,8 +201,9 @@ verification, isolated preview directories, and troubleshooting.
    passes `--create-gateway`. The gateway runs in every available location,
    counts against the project's gateway quota, and every device in the
    project can use it; leave does not delete it, and `datumctl delete connectgateway NAME` does. A new
-   gateway can take a few minutes: if join stops while it is being set up,
-   run the same command again. If you may not create gateways in the project,
+   gateway can take a few minutes: join waits for it. It stops on success, on any other
+   error, on Ctrl-C, or when `--wait-timeout` passes; the last two exit with
+   status 1, and running the same command again continues. If you may not create gateways in the project,
    an administrator must create it. If `curl` times out, check `datumctl connect status`,
    the gateway's status, the instance listener, and VPC firewall rules.
 

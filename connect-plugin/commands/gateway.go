@@ -1,10 +1,17 @@
 package commands
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
+	connectapi "go.datum.net/datumctl-plugins/connect/internal/api"
 )
 
 // gatewayDetails are the details of gateway_setup_required and
@@ -87,4 +94,116 @@ func confirmGatewayCreation(cmd *cobra.Command, network, gateway string) error {
 		return fmt.Errorf("gateway not created; nothing was changed")
 	}
 	return nil
+}
+
+// gatewayWaitRetry is the pause before a join is sent again after the daemon
+// answered gateway_provisioning. The daemon holds each join open while the
+// gateway comes up, so this only keeps a daemon that answers at once from
+// being asked in a tight loop.
+var gatewayWaitRetry = 2 * time.Second
+
+// captureSignals makes an interrupt or a terminate signal end the returned
+// context instead of the process. It is installed only while join waits on
+// the daemon, never at a prompt or during the helper's install, where the
+// default behavior, ending the process at once, is what the user wants.
+var captureSignals = func(ctx context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+}
+
+// interruptedError is a daemon request that ended because the user
+// interrupted it.
+type interruptedError struct{ error }
+
+func (e *interruptedError) Unwrap() error { return e.error }
+
+// cutOff reports whether err is a request that ended because ctx did. A
+// request cut off by a context ends in the HTTP client with the context's
+// cause, which for a signal is "interrupt signal received" and is not
+// context.Canceled, so the error alone does not tell. A transport error
+// while ctx is done is ours; so is one the request wrapped as interrupted.
+func cutOff(ctx context.Context, err error) bool {
+	var interrupted *interruptedError
+	var transport *connectapi.TransportError
+	switch {
+	case err == nil:
+		return false
+	case errors.As(err, &interrupted):
+		return true
+	case ctx.Err() == nil:
+		return false
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &transport)
+}
+
+// waitForGateway keeps a join going while the gateway it attaches through is
+// being set up. The daemon's join is idempotent and waits for the gateway
+// for as long as its own budget allows; when that runs out it answers
+// gateway_provisioning, and the join is sent again. It returns at once when
+// err is not that answer. Otherwise it returns the first other outcome of
+// the join, success or any other error, as it is, so the caller handles it
+// the same way as one that came without a wait. It stops with an error that
+// says how to continue when ctx ends, by the user's interrupt or by
+// --wait-timeout, while the last answer was gateway_provisioning or the
+// call itself was cancelled. result and err are the outcome of the join
+// already made.
+func waitForGateway(cmd *cobra.Command, ctx context.Context, join func(context.Context) (json.RawMessage, error), result json.RawMessage, err error, projectID, network string, waitTimeout time.Duration) (json.RawMessage, error) {
+	var apiError *connectapi.HTTPError
+	if !errors.As(err, &apiError) || apiError.Code != "gateway_provisioning" {
+		return result, err
+	}
+	provisioning := apiError
+	ctx, stop := captureSignals(ctx)
+	defer stop()
+	details := parseGatewayDetails(provisioning.Details)
+	if details.Network != "" {
+		network = details.Network
+	}
+	what := "The gateway"
+	if details.Gateway != "" {
+		what = "Gateway " + details.Gateway
+	}
+	stopped := func() (json.RawMessage, error) {
+		reason := "interrupted"
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			reason = fmt.Sprintf("stopped waiting after %s", waitTimeout)
+		}
+		return nil, &codedError{cause: provisioning, message: fmt.Sprintf(
+			"%s for network %q is still being set up (%s).\nRun the same command again to continue where it left off:\n  %s",
+			what, network, reason, joinCommand(projectID, network, ""))}
+	}
+	// One line when the wait starts. The daemon reports nothing finer while
+	// it waits, so there is no other state change to show.
+	fmt.Fprintf(cmd.ErrOrStderr(), "%s for network %q is being set up. Waiting for it to become ready; this can take a few minutes. Press Ctrl-C to stop.\n", what, network)
+	for {
+		select {
+		case <-ctx.Done():
+			return stopped()
+		case <-time.After(gatewayWaitRetry):
+		}
+		result, err = join(ctx)
+		if errors.As(err, &apiError) && apiError.Code == "gateway_provisioning" {
+			provisioning = apiError
+			if ctx.Err() != nil {
+				return stopped()
+			}
+			continue
+		}
+		if cutOff(ctx, err) {
+			return stopped()
+		}
+		return result, err
+	}
+}
+
+// joinStopped is the error for a join whose own request was cut off because
+// ctx ended, by the user's interrupt or by --wait-timeout, before the daemon
+// answered. It says how to continue.
+func joinStopped(ctx context.Context, cause error, projectID, network string, waitTimeout time.Duration) error {
+	reason := "interrupted"
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		reason = fmt.Sprintf("stopped waiting after %s", waitTimeout)
+	}
+	return &codedError{cause: cause, message: fmt.Sprintf(
+		"The join did not finish (%s).\nRun the same command again to continue where it left off:\n  %s",
+		reason, joinCommand(projectID, network, ""))}
 }

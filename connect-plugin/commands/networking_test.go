@@ -104,7 +104,7 @@ func TestJoinReportsMissingNetworkWithDatumctlLookup(t *testing.T) {
 // TestJoinTakesNoDirectPeerFlags checks that the flags of direct Connector
 // attachments are gone: the daemon joins managed networks only.
 func TestJoinTakesNoDirectPeerFlags(t *testing.T) {
-	for _, flag := range []string{"--peer", "--allow-tcp", "--allow-udp", "--allow-ping", "--routes", "--advertise-routes", "--wait", "--no-wait", "--wait-timeout"} {
+	for _, flag := range []string{"--peer", "--allow-tcp", "--allow-udp", "--allow-ping", "--routes", "--advertise-routes", "--wait", "--no-wait"} {
 		if newJoin(&options{}).Flags().Lookup(strings.TrimPrefix(flag, "--")) != nil {
 			t.Errorf("join still takes %s", flag)
 		}
