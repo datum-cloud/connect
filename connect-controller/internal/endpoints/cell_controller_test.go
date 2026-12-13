@@ -22,6 +22,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
+	clocktesting "k8s.io/utils/clock/testing"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -146,9 +147,16 @@ func (c *roundCounter) settle() {
 // startup round and the informers' first announcements have passed.
 func startCellController(t *testing.T, cell client.Client, reader client.Reader, config Capacity, informers *clientInformers, debounce, hold time.Duration) *roundCounter {
 	t.Helper()
+	return startCellControllerWithQueue(t, cell, reader, config, informers, debounce, hold, nil)
+}
+
+// startCellControllerWithQueue is startCellController with the controller's
+// work queue supplied by the test, so a test can own the queue's clock.
+func startCellControllerWithQueue(t *testing.T, cell client.Client, reader client.Reader, config Capacity, informers *clientInformers, debounce, hold time.Duration, newQueue func(string, workqueue.TypedRateLimiter[reconcile.Request]) workqueue.TypedRateLimitingInterface[reconcile.Request]) *roundCounter {
+	t.Helper()
 	reconciler := &CellReconciler{Client: cell, Reader: reader, Config: config}
 	counter := &roundCounter{Reconciler: reconciler, hold: hold, ran: make(chan struct{}, 1000)}
-	cellController, err := controller.NewUnmanaged("cell-agent", controller.Options{Reconciler: counter, MaxConcurrentReconciles: 1, SkipNameValidation: ptr.To(true)})
+	cellController, err := controller.NewUnmanaged("cell-agent", controller.Options{Reconciler: counter, MaxConcurrentReconciles: 1, SkipNameValidation: ptr.To(true), NewQueue: newQueue})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -400,19 +408,68 @@ func TestBurstIsHeldForTheDebounceWindow(t *testing.T) {
 
 func f20() client.Object { return object(demandGVK, CellNamespace, "ce-x") }
 
+// countingQueue counts the changes the handler announced, so a test knows the
+// whole burst has reached the queue.
+type countingQueue struct {
+	workqueue.TypedRateLimitingInterface[reconcile.Request]
+	announced *atomic.Int32
+}
+
+func (q countingQueue) AddAfter(item reconcile.Request, delay time.Duration) {
+	q.TypedRateLimitingInterface.AddAfter(item, delay)
+	q.announced.Add(1)
+}
+
+// A burst is held by the debounce window and shares one round. The queue runs
+// on a fake clock, so the window closes only when the test says so and how
+// fast the runner is cannot spread the burst over two windows.
 func TestBurstOfChangesRunsOneRound(t *testing.T) {
+	const burst = 20
 	f := newAgentFixture(t, false)
-	counter := startCellController(t, f.cell, f.cell, f.config, &clientInformers{t: t, client: f.cell.(client.WithWatch)}, 150*time.Millisecond, 0)
-	for index := range 20 {
-		f.addServedRequest(100+index, "burst.example.test")
-		time.Sleep(2 * time.Millisecond)
+	clock := clocktesting.NewFakeClock(time.Now())
+	var announced atomic.Int32
+	newQueue := func(name string, limiter workqueue.TypedRateLimiter[reconcile.Request]) workqueue.TypedRateLimitingInterface[reconcile.Request] {
+		queue := workqueue.NewTypedRateLimitingQueueWithConfig(limiter, workqueue.TypedRateLimitingQueueConfig[reconcile.Request]{Name: name, Clock: clock})
+		return countingQueue{TypedRateLimitingInterface: queue, announced: &announced}
 	}
-	counter.waitRound(t, 3*time.Second)
-	time.Sleep(500 * time.Millisecond)
-	// The agent's own writes may announce one more round; twenty rounds, or
-	// two at once, would mean the burst did not coalesce.
+	counter := startCellControllerWithQueue(t, f.cell, f.cell, f.config, &clientInformers{t: t, client: f.cell.(client.WithWatch)}, 150*time.Millisecond, 0, newQueue)
+	announced.Store(0)
+	for index := range burst {
+		f.addServedRequest(100+index, "burst.example.test")
+	}
+	// Every request announces itself at least once (its certificate Secret may
+	// too); each is stamped with the frozen clock, so all share one deadline.
+	for deadline := time.Now().Add(5 * time.Second); announced.Load() < burst; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d of %d changes reached the queue", announced.Load(), burst)
+		}
+	}
+	if len(counter.ran) != 0 {
+		t.Fatal("a change started a round before the debounce window passed")
+	}
+	step := func() {
+		// Wait for the queue to arm its timer, then close the window.
+		for deadline := time.Now().Add(5 * time.Second); !clock.HasWaiters(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the queue never waited on the debounce window")
+			}
+		}
+		clock.Step(150 * time.Millisecond)
+	}
+	step()
+	counter.waitRound(t, 5*time.Second)
+	// The clock is frozen again, so only a change that skipped the window
+	// could start another round now.
+	counter.settle()
+	if runs := counter.runs.Load(); runs != 2 || counter.overlapped.Load() != 0 {
+		t.Fatalf("%d new requests ran %d rounds (%d overlapping) after the startup round, want 1", burst, runs-1, counter.overlapped.Load())
+	}
+	// The agent's own writes may announce one more round, held by the window
+	// like any other change. Release it; nothing else may follow it.
+	step()
+	counter.settle()
 	if runs := counter.runs.Load(); runs > 3 || counter.overlapped.Load() != 0 {
-		t.Fatalf("20 new requests ran %d rounds (%d overlapping) after the startup round", runs-1, counter.overlapped.Load())
+		t.Fatalf("%d new requests ran %d rounds (%d overlapping) after the startup round, want at most 2", burst, runs-1, counter.overlapped.Load())
 	}
 }
 
