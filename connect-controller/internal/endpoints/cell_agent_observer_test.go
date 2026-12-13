@@ -49,10 +49,9 @@ func TestInvalidateOnlyLocalIncarnation(t *testing.T) {
 	}
 }
 
-func TestFreshVerifiedStatus(t *testing.T) {
+func TestUnchangedStatusIgnoresWhenItWasObserved(t *testing.T) {
 	now := time.Now().UTC()
-	request := &unstructured.Unstructured{}
-	request.SetCreationTimestamp(metav1.NewTime(now.Add(-time.Minute)))
+	request := &unstructured.Unstructured{Object: map[string]any{}}
 	desired := map[string]any{"observedRequestUID": "member", "observedGeneration": int64(2), "observedAt": now.Format(time.RFC3339Nano), "phase": "CapacityVerified", "capacity": map[string]any{"listenerResourceVersion": "abc"}}
 	for _, tc := range []struct {
 		name        string
@@ -61,7 +60,7 @@ func TestFreshVerifiedStatus(t *testing.T) {
 		replacement any
 		skip        bool
 	}{
-		{"fresh", 29 * time.Second, "", nil, true}, {"refresh", 30 * time.Second, "", nil, false}, {"future", -time.Second, "", nil, false}, {"incarnation", 0, "observedRequestUID", "old", false}, {"generation", 0, "observedGeneration", int64(1), false}, {"listener", 0, "capacity", map[string]any{"listenerResourceVersion": "old"}, false},
+		{"just written", 0, "", nil, true}, {"old", 24 * time.Hour, "", nil, true}, {"incarnation", 0, "observedRequestUID", "old", false}, {"generation", 0, "observedGeneration", int64(1), false}, {"listener", 0, "capacity", map[string]any{"listenerResourceVersion": "old"}, false}, {"phase", 0, "phase", "Pending", false}, {"extra field", 0, "reason", "CertificateMissing", false}, {"no observedAt", 0, "observedAt", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			prior := map[string]any{}
@@ -69,13 +68,20 @@ func TestFreshVerifiedStatus(t *testing.T) {
 				prior[key] = value
 			}
 			prior["observedAt"] = now.Add(-tc.age).Format(time.RFC3339Nano)
-			if tc.key != "" {
+			if tc.key == "observedAt" {
+				delete(prior, "observedAt")
+				prior["other"] = "x"
+			} else if tc.key != "" {
 				prior[tc.key] = tc.replacement
 			}
 			request.Object["status"] = prior
-			if got := freshUnchanged(request, desired, now, now); got != tc.skip {
+			if got := statusUnchanged(request, desired); got != tc.skip {
 				t.Fatalf("skip=%t", got)
 			}
 		})
+	}
+	delete(request.Object, "status")
+	if statusUnchanged(request, desired) {
+		t.Fatal("a request without status counted as unchanged")
 	}
 }

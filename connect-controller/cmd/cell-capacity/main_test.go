@@ -2,7 +2,6 @@ package main
 
 import (
 	"testing"
-	"time"
 )
 
 func TestParseOptions(t *testing.T) {
@@ -14,13 +13,13 @@ func TestParseOptions(t *testing.T) {
 	if err != nil || set.qps != 50 || set.burst != 100 {
 		t.Fatalf("flags: %+v, %v", set, err)
 	}
-	if defaults.resync != 60*time.Second || !defaults.leaderElect || defaults.probeAddress != ":8081" || defaults.metricsAddress != ":8080" {
+	if !defaults.leaderElect || defaults.probeAddress != ":8081" || defaults.metricsAddress != ":8080" {
 		t.Fatalf("defaults: %+v", defaults)
 	}
-	if set, err := parseOptions([]string{"--resync-interval=2m", "--leader-elect=false", "--metrics-bind-address=0"}); err != nil || set.resync != 2*time.Minute || set.leaderElect || set.metricsAddress != "0" {
+	if set, err := parseOptions([]string{"--resync-interval=2m", "--leader-elect=false", "--metrics-bind-address=0"}); err != nil || set.leaderElect || set.metricsAddress != "0" {
 		t.Fatalf("flags: %+v, %v", set, err)
 	}
-	for _, args := range [][]string{{"--resync-interval=0"}, {"--kube-api-qps=0"}, {"--kube-api-burst=-1"}, {"extra"}, {"--unknown"}} {
+	for _, args := range [][]string{{"--kube-api-qps=0"}, {"--kube-api-burst=-1"}, {"extra"}, {"--unknown"}} {
 		if _, err := parseOptions(args); err == nil {
 			t.Fatalf("%v accepted", args)
 		}

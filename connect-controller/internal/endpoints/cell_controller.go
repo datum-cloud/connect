@@ -5,17 +5,23 @@ import (
 	"fmt"
 	"log"
 	"reflect"
+	"regexp"
 	"runtime/debug"
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -49,17 +55,13 @@ type CellReconciler struct {
 	// hold.
 	Reader client.Reader
 	Config Capacity
-	// Resync is the longest wait between rounds: the safety net for changes
-	// no watch announces.
-	Resync time.Duration
 	// Timeout bounds a round; zero means CellRoundTimeout.
 	Timeout time.Duration
 
 	mu        sync.Mutex
 	lastRound *time.Time
 	lastErr   error
-	waits     *certificateWaits // rounds never overlap, so only one uses it
-	clock     func() time.Time  // tests only
+	clock     func() time.Time // tests only
 }
 
 func (r *CellReconciler) now() time.Time {
@@ -77,8 +79,9 @@ func (r *CellReconciler) roundDone(err error) {
 	r.lastRound, r.lastErr = &at, err
 }
 
-// Reconcile runs a round and asks to run again when the round needs it, and
-// no later than the resync interval.
+// Reconcile runs a round and asks to run again only when the round needs it:
+// after a failure, or at a deadline it computed from what it observed. With
+// nothing to retry, only a watched change starts the next round.
 func (r *CellReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {
 	timeout := r.Timeout
 	if timeout == 0 {
@@ -94,31 +97,21 @@ func (r *CellReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 		// the rest. The round has already asked to run again.
 		log.Printf("cell agent round: %v", err)
 	}
-	wait := r.Resync
-	if next > 0 && next < wait {
-		wait = next
-	}
-	return reconcile.Result{RequeueAfter: wait}, nil
+	return reconcile.Result{RequeueAfter: next}, nil
 }
 
 // round runs one round. A panic in it (a malformed object, say) becomes the
 // round's error, so the round is retried on the agent's own schedule: left to
 // the work queue, a panic would be retried with a backoff that doubles without
-// a useful cap and soon outlasts the consumer's status expiry.
+// a useful cap.
 func (r *CellReconciler) round(ctx context.Context) (next time.Duration, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			log.Printf("cell agent round panicked: %v\n%s", recovered, debug.Stack())
-			next, err = pendingRetry, roundPanic{recovered}
+			next, err = errorRetry, roundPanic{recovered}
 		}
 	}()
-	r.mu.Lock()
-	if r.waits == nil {
-		r.waits = newCertificateWaits()
-	}
-	waits := r.waits
-	r.mu.Unlock()
-	return reconcileCellPlanned(ctx, cellClient{Client: r.Client, reader: r.Reader}, r.Config, time.Now, waits)
+	return reconcileCellPlanned(ctx, cellClient{Client: r.Client, reader: r.Reader}, r.Config, time.Now)
 }
 
 // roundPanic is the error of a round that panicked. Readiness treats it as a
@@ -130,8 +123,22 @@ func (p roundPanic) Error() string { return fmt.Sprintf("cell agent round panick
 // cellWatch is a kind a round reads, with the updates of it that can change
 // the round's outcome.
 type cellWatch struct {
+	name   string
 	object client.Object
 	update func(event.UpdateEvent) bool
+	// accept, when set, drops events for objects that cannot change a round.
+	accept func(client.Object) bool
+}
+
+// predicate turns the watch's filters into the controller's predicate.
+func (w cellWatch) predicate() predicate.Predicate {
+	accepted := func(object client.Object) bool { return w.accept == nil || w.accept(object) }
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return accepted(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return accepted(e.Object) },
+		GenericFunc: func(e event.GenericEvent) bool { return accepted(e.Object) },
+		UpdateFunc:  func(e event.UpdateEvent) bool { return accepted(e.ObjectNew) && (w.update == nil || w.update(e)) },
+	}
 }
 
 // cellWatches lists what starts a round:
@@ -140,23 +147,73 @@ type cellWatch struct {
 //     the agent's own status writes do not count;
 //   - MASQUEEndpoints, so the provider's acknowledgements and the agent's own
 //     endpoint writes count, but not a heartbeat that only moves its timestamp;
-//   - EdgeInstances, when created, deleted or their spec changes.
-//
-// Certificate Secrets are not watched. Watching them needs list and watch on
-// every Secret in the namespace. Placing a certificate bumps the request's
-// revision and certificateRef, which the request watch announces, and a round
-// that finds the Secret missing runs again after secretRetry.
+//   - EdgeInstances, when created, deleted or their spec changes;
+//   - certificate Secrets, which a request waits for and which can land after
+//     the request that names them. The cache holds only Secrets that carry
+//     DeliveredSecretLabel (see CellCacheOptions), and only those named like a
+//     request's certificate Secret start a round.
 //
 // Leases, and the provider, service, listener and attachment the round pins,
 // are not watched: leases renew every few seconds and would start a round
-// each time, and the rest only matter to a request that is already waiting,
-// which the round runs again for by itself.
+// each time.
 func cellWatches() []cellWatch {
 	return []cellWatch{
-		{unstructuredOf(demandGVK), func(e event.UpdateEvent) bool { return demandChanged(e.ObjectOld, e.ObjectNew) }},
-		{unstructuredOf(registrationGVK), func(e event.UpdateEvent) bool { return endpointChanged(e.ObjectOld, e.ObjectNew) }},
-		{unstructuredOf(edgeInstanceGVK), func(e event.UpdateEvent) bool { return demandChanged(e.ObjectOld, e.ObjectNew) }},
+		{name: "GatewayProvisioningRequest", object: unstructuredOf(demandGVK), update: func(e event.UpdateEvent) bool { return demandChanged(e.ObjectOld, e.ObjectNew) }},
+		{name: "MASQUEEndpoint", object: unstructuredOf(registrationGVK), update: func(e event.UpdateEvent) bool { return endpointChanged(e.ObjectOld, e.ObjectNew) }},
+		{name: "EdgeInstance", object: unstructuredOf(edgeInstanceGVK), update: func(e event.UpdateEvent) bool { return demandChanged(e.ObjectOld, e.ObjectNew) }},
+		{name: "Secret", object: &corev1.Secret{}, update: func(e event.UpdateEvent) bool { return secretChanged(e.ObjectOld, e.ObjectNew) }, accept: func(object client.Object) bool {
+			_, ok := secretRequest(object.GetName())
+			return ok
+		}},
 	}
+}
+
+// DeliveredSecretLabel is the label the agent's Secret cache selects on.
+// Karmada stamps its work's permanent-id on every object it applies to a
+// member, the same label the request carries (capacity reflection reads it),
+// so delivered certificate Secrets have it and the cluster's other Secrets
+// do not.
+const DeliveredSecretLabel = "work.karmada.io/permanent-id"
+
+// CellCacheOptions is the agent's cache: only the cell namespace, and of the
+// Secrets in it only those Karmada delivered, so the agent never lists or
+// holds every Secret.
+func CellCacheOptions() cache.Options {
+	delivered, err := labels.NewRequirement(DeliveredSecretLabel, selection.Exists, nil)
+	if err != nil {
+		panic(err) // the key is a constant
+	}
+	namespaces := map[string]cache.Config{CellNamespace: {}}
+	return cache.Options{
+		DefaultNamespaces: namespaces,
+		ByObject: map[client.Object]cache.ByObject{
+			&corev1.Secret{}: {Namespaces: map[string]cache.Config{CellNamespace: {LabelSelector: labels.NewSelector().Add(*delivered)}}},
+		},
+	}
+}
+
+// secretRequest names the request a certificate Secret belongs to, from the
+// content-addressed Secret name; ok is false for any other Secret. A round
+// serves every request, so the request only filters events.
+func secretRequest(secret string) (string, bool) {
+	match := deliveredSecretName.FindStringSubmatch(secret)
+	if match == nil {
+		return "", false
+	}
+	return match[1], true
+}
+
+var deliveredSecretName = regexp.MustCompile(`^(ce-[a-f0-9]{40})-[0-9a-f]{64}$`)
+
+// secretChanged reports whether an update changed what a round reads from a
+// certificate Secret.
+func secretChanged(previous, current client.Object) bool {
+	before, ok := previous.(*corev1.Secret)
+	after, okAfter := current.(*corev1.Secret)
+	if !ok || !okAfter {
+		return true
+	}
+	return before.Type != after.Type || !reflect.DeepEqual(before.Data, after.Data) || before.Annotations[certificateRevisionAnnotation] != after.Annotations[certificateRevisionAnnotation] || (before.DeletionTimestamp == nil) != (after.DeletionTimestamp == nil)
 }
 
 // cellHandler maps any object to the one cell request, a debounce later.
@@ -214,7 +271,7 @@ func cellControllerOptions() controller.Options {
 		// restart and lose the leader Lease.
 		RecoverPanic: ptr.To(true),
 		// A missing CRD or a Forbidden list keeps the sources retrying and
-		// logging every few seconds, as the polling loop did, instead of
+		// logging every few seconds instead of
 		// exiting when the default two minutes pass. The caches start on
 		// every replica, and readiness (ReadyCheck) fails on any replica whose
 		// caches cannot sync or whose permissions are missing, so a rollout
@@ -230,7 +287,7 @@ func (r *CellReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WithOptions(cellControllerOptions()).
 		WatchesRawSource(startup)
 	for _, watch := range cellWatches() {
-		b = b.Watches(watch.object, cellHandler(CellDebounce), builder.WithPredicates(predicate.Funcs{UpdateFunc: watch.update}))
+		b = b.Watches(watch.object, cellHandler(CellDebounce), builder.WithPredicates(watch.predicate()))
 	}
 	return b.Complete(r)
 }
@@ -250,13 +307,15 @@ var cachedKinds = map[schema.GroupKind]bool{
 	demandGVK.GroupKind():       true,
 	registrationGVK.GroupKind(): true,
 	edgeInstanceGVK.GroupKind(): true,
+	{Kind: "Secret"}:            true,
 }
 
 // cellClient reads cached kinds from the cache and everything else from the
-// API server. That is the certificate Secrets, which are never cached so no
-// Secret list or watch is needed; the pinned provider, service, listener and
-// attachment, which live outside the cell namespace; and the leases, which
-// renew every few seconds and whose freshness the round judges.
+// API server. That is the pinned provider, service, listener and attachment,
+// which live outside the cell namespace, and the leases, which renew every
+// few seconds and whose freshness the round judges. A Secret the cache does
+// not hold (one without DeliveredSecretLabel, or not yet delivered to the
+// cache) is read live once before it counts as missing.
 type cellClient struct {
 	client.Client
 	reader client.Reader
@@ -264,7 +323,11 @@ type cellClient struct {
 
 func (c cellClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 	if c.cached(obj) {
-		return c.Client.Get(ctx, key, obj, opts...)
+		err := c.Client.Get(ctx, key, obj, opts...)
+		if _, secret := obj.(*corev1.Secret); secret && apierrors.IsNotFound(err) {
+			return c.reader.Get(ctx, key, obj, opts...)
+		}
+		return err
 	}
 	return c.reader.Get(ctx, key, obj, opts...)
 }

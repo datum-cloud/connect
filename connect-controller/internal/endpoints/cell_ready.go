@@ -22,9 +22,6 @@ const (
 	accessCacheTTL = 60 * time.Second
 	// readyTimeout bounds the work of one readiness probe.
 	readyTimeout = 3 * time.Second
-	// staleRounds is how many resync intervals may pass without a completed
-	// round before the leader reports itself wedged.
-	staleRounds = 3
 )
 
 // ReadyConfig is what a replica needs to know about itself to report ready.
@@ -42,8 +39,9 @@ type ReadyConfig struct {
 // only when its caches have synced and its permissions are confirmed: the
 // caches run on all replicas, and a standby that cannot sync or lacks a
 // permission would fail the moment it became leader. The leader must also have
-// completed a round within staleRounds resync intervals, and that round must
-// not have been refused or hit a missing CRD. A rollout on missing RBAC or
+// completed a round, and its latest round must not have been refused,
+// panicked or hit a missing CRD. Rounds run when something changes, so how
+// long ago the last one ran says nothing about health. A rollout on missing RBAC or
 // CRDs therefore stops at its first new replica and the working one stays.
 func (r *CellReconciler) ReadyCheck(config ReadyConfig) healthz.Checker {
 	return func(request *http.Request) error {
@@ -69,8 +67,6 @@ func (r *CellReconciler) ReadyCheck(config ReadyConfig) healthz.Checker {
 		switch {
 		case r.lastRound == nil:
 			return errors.New("no round has completed")
-		case r.now().Sub(*r.lastRound) > staleRounds*r.Resync:
-			return fmt.Errorf("no round has completed for %s, over %d resync intervals", r.now().Sub(*r.lastRound).Round(time.Second), staleRounds)
 		case apierrors.IsUnauthorized(r.lastErr):
 			// Missing permissions are caught by Access above; a Forbidden
 			// round error can also be admission refusing one request, which
@@ -95,7 +91,7 @@ func isNoMatch(err error) bool {
 // watched kind. It does not wait: a probe asks and gets an answer.
 func CachesSynced(ctx context.Context, informers cache.Cache) error {
 	for _, watch := range cellWatches() {
-		kind := watch.object.GetObjectKind().GroupVersionKind().Kind
+		kind := watch.name
 		informer, err := informers.GetInformer(ctx, watch.object, cache.BlockUntilSynced(false))
 		switch {
 		case isNoMatch(err):
@@ -117,7 +113,8 @@ func CachesSynced(ctx context.Context, informers cache.Cache) error {
 //   - MASQUEEndpoints: list and watch (the cache), create (serveDemand), update
 //     (serveDemand, retireDemandEndpoints) and delete (retireDemandEndpoints);
 //   - EdgeInstances: list and watch (the cache; providerInstances lists them);
-//   - Secrets: get (serveDemand), live, never cached;
+//   - Secrets: list and watch (the cache, held to DeliveredSecretLabel), get
+//     (serveDemand, from the cache, live when the cache lacks the Secret);
 //   - Leases: get (providerInstances reads each instance's lease live);
 //   - EdgeAttachments in the cell namespace: get (listenerBackends and
 //     forwardingStopped);
@@ -151,7 +148,8 @@ func RequiredAccess(assignment connect.EndpointAssignment, leaseName string) []a
 		required = append(required,
 			at(CellNamespace, verb, demand, "gatewayprovisioningrequests", "", ""),
 			at(CellNamespace, verb, galactic, "masqueendpoints", "", ""),
-			at(CellNamespace, verb, galactic, "edgeinstances", "", ""))
+			at(CellNamespace, verb, galactic, "edgeinstances", "", ""),
+			at(CellNamespace, verb, "", "secrets", "", ""))
 	}
 	if leaseName != "" {
 		required = append(required, at(CellNamespace, "create", "coordination.k8s.io", "leases", "", ""), at(CellNamespace, "update", "coordination.k8s.io", "leases", "", leaseName))
