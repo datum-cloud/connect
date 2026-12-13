@@ -1,0 +1,267 @@
+//go:build linux || darwin
+
+package helper
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+	"testing"
+
+	"go.datum.net/connect-go"
+	"go.datum.net/connect-go/netconfig"
+)
+
+// routingBackend is a fake backend that, like the Linux one, keeps the
+// resolver's host route per interface.
+type routingBackend struct {
+	*fakeBackend
+	// resolvers maps an interface to the resolver routes it holds, and applied
+	// to the routes the last Apply gave it.
+	resolvers map[string][]netip.Addr
+	applied   map[string][]netip.Prefix
+}
+
+func newRoutingBackend() *routingBackend {
+	return &routingBackend{fakeBackend: newFakeBackend(), resolvers: map[string][]netip.Addr{}, applied: map[string][]netip.Prefix{}}
+}
+
+func (b *routingBackend) Apply(name string, nw connect.Network, policy netconfig.RoutePolicy) error {
+	b.mu.Lock()
+	b.applied[name] = slices.Clone(nw.Routes)
+	b.mu.Unlock()
+	return b.fakeBackend.Apply(name, nw, policy)
+}
+
+func (b *routingBackend) ApplyResolverRoute(name string, src, resolver netip.Addr) error {
+	b.mu.Lock()
+	b.resolvers[name] = []netip.Addr{resolver}
+	b.mu.Unlock()
+	b.record("resolver-route %s %s %s", name, src, resolver)
+	return nil
+}
+
+func (b *routingBackend) ClearResolverRoute(name string, resolver netip.Addr) error {
+	b.mu.Lock()
+	delete(b.resolvers, name)
+	b.mu.Unlock()
+	b.record("resolver-unroute %s %s", name, resolver)
+	return nil
+}
+
+func (b *routingBackend) holds(name string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.resolvers[name]) > 0
+}
+
+// secondApproval is a network of another project: its own address space and
+// routes, and the same resolver.
+func secondApproval() Approval {
+	return Approval{
+		Interface:       "dcsecond",
+		AddressPrefixes: prefixes("fd30:1::6:0:0/96"),
+		Routes:          prefixes("fd30:1::/48", "fd53::53/128"),
+		MTU:             1400,
+		DNS:             &DNS{Resolver: netip.MustParseAddr("fd53::53"), Domains: []string{"other.internal"}},
+	}
+}
+
+func secondNetwork() connect.Network {
+	return connect.Network{
+		Prefix:  netip.MustParsePrefix("fd30:1::6:0:0/96"),
+		Address: netip.MustParseAddr("fd30:1::6:0:1"),
+		Routes:  prefixes("fd30:1::/48", "fd53::53/128"),
+		MTU:     1280,
+	}
+}
+
+func startRouting(t *testing.T, approvals ...Approval) (*harness, *routingBackend) {
+	t.Helper()
+	rb := newRoutingBackend()
+	h := startHarnessWith(t, func(h *harness) {
+		h.backend = rb.fakeBackend
+		h.server.Backend = rb
+	}, approvals...)
+	return h, rb
+}
+
+func TestTwoNetworksShareTheResolver(t *testing.T) {
+	first, second := dnsApproval(), secondApproval()
+	h, rb := startRouting(t, first, second)
+	sa, sb := h.open(first.Interface), h.open(second.Interface)
+
+	if err := sa.Apply(testNetwork()); err != nil {
+		t.Fatalf("first Apply: %v", err)
+	}
+	if err := sb.Apply(secondNetwork()); err != nil {
+		t.Fatalf("second Apply with the same resolver and disjoint prefixes: %v", err)
+	}
+
+	// Each interface holds its own resolver route, and netconfig never sees
+	// the shared route, which it would refuse on the second interface.
+	for _, name := range []string{first.Interface, second.Interface} {
+		if !rb.holds(name) {
+			t.Errorf("%s holds no route to the resolver", name)
+		}
+		if slices.Contains(rb.applied[name], netip.MustParsePrefix("fd53::53/128")) {
+			t.Errorf("%s: the resolver's host route went through Apply: %v", name, rb.applied[name])
+		}
+	}
+	if len(rb.applied[first.Interface]) != 1 || len(rb.applied[second.Interface]) != 1 {
+		t.Errorf("each interface should still apply its own prefix: %v", rb.applied)
+	}
+
+	// Each interface's DNS is its own domains, and its route is its own.
+	calls := rb.calls()
+	for _, want := range []string{
+		"resolver-route " + first.Interface + " fd20:db8:4c::6:0:1 fd53::53",
+		"dns " + first.Interface + " fd53::53 datum.internal",
+		"resolver-route " + second.Interface + " fd30:1::6:0:1 fd53::53",
+		"dns " + second.Interface + " fd53::53 other.internal",
+	} {
+		if !slices.Contains(calls, want) {
+			t.Errorf("missing call %q in %q", want, calls)
+		}
+	}
+	for _, call := range calls {
+		if strings.HasPrefix(call, "dns "+first.Interface) && strings.Contains(call, "other.internal") ||
+			strings.HasPrefix(call, "dns "+second.Interface) && strings.Contains(call, "datum.internal") {
+			t.Errorf("DNS for one network went to the other's interface: %q", call)
+		}
+	}
+	// The route goes in before the DNS that depends on it.
+	if r, d := slices.Index(calls, "resolver-route "+second.Interface+" fd30:1::6:0:1 fd53::53"), slices.Index(calls, "dns "+second.Interface+" fd53::53 other.internal"); r > d {
+		t.Errorf("DNS was set before the route to its resolver: %q", calls)
+	}
+}
+
+func TestRealOverlapsStillRefusedWithSharedResolver(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*Approval, *connect.Network)
+	}{
+		{"overlapping route", func(a *Approval, nw *connect.Network) {
+			a.Routes = prefixes("fd20:db8:4c:1::/64", "fd53::53/128")
+			nw.Routes = a.Routes
+		}},
+		{"address in the other's routes", func(a *Approval, nw *connect.Network) {
+			a.AddressPrefixes = prefixes("fd20:db8:4c::7:0:0/96")
+			nw.Prefix = netip.MustParsePrefix("fd20:db8:4c::7:0:0/96")
+			nw.Address = netip.MustParseAddr("fd20:db8:4c::7:0:1")
+		}},
+		{"wider route over the resolver", func(a *Approval, nw *connect.Network) {
+			a.Routes = prefixes("fd30:1::/48", "fd53::/32", "fd53::53/128")
+			nw.Routes = a.Routes
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			second := secondApproval()
+			nw := secondNetwork()
+			tt.change(&second, &nw)
+			h, rb := startRouting(t, dnsApproval(), second)
+			sa, sb := h.open(dnsApproval().Interface), h.open(second.Interface)
+			if err := sa.Apply(testNetwork()); err != nil {
+				t.Fatal(err)
+			}
+			if err := sb.Apply(nw); !errors.Is(err, ErrBusy) {
+				t.Fatalf("overlapping Apply = %v, want ErrBusy", err)
+			}
+			if rb.holds(second.Interface) {
+				t.Error("a refused network got a resolver route")
+			}
+		})
+	}
+}
+
+func TestSharedResolverNeedsDNSOnBothAndABackendThatCanRoute(t *testing.T) {
+	t.Run("approval without DNS", func(t *testing.T) {
+		second := secondApproval()
+		second.DNS = nil
+		h, _ := startRouting(t, dnsApproval(), second)
+		sa, sb := h.open(dnsApproval().Interface), h.open(second.Interface)
+		if err := sa.Apply(testNetwork()); err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.Apply(secondNetwork()); !errors.Is(err, ErrBusy) {
+			t.Fatalf("Apply without per-link DNS = %v, want ErrBusy", err)
+		}
+	})
+	t.Run("backend without resolver routes", func(t *testing.T) {
+		h := startHarness(t, dnsApproval(), secondApproval())
+		sa, sb := h.open(dnsApproval().Interface), h.open(secondApproval().Interface)
+		if err := sa.Apply(testNetwork()); err != nil {
+			t.Fatal(err)
+		}
+		if err := sb.Apply(secondNetwork()); !errors.Is(err, ErrBusy) {
+			t.Fatalf("Apply on a backend that cannot route per interface = %v, want ErrBusy", err)
+		}
+	})
+}
+
+func TestLeavingOneNetworkKeepsTheOthersResolver(t *testing.T) {
+	first, second := dnsApproval(), secondApproval()
+	h, rb := startRouting(t, first, second)
+	sa, sb := h.open(first.Interface), h.open(second.Interface)
+	if err := sa.Apply(testNetwork()); err != nil {
+		t.Fatal(err)
+	}
+	if err := sb.Apply(secondNetwork()); err != nil {
+		t.Fatal(err)
+	}
+	before := len(rb.calls())
+
+	if err := sa.Clear(testNetwork()); err != nil {
+		t.Fatal(err)
+	}
+	if rb.holds(first.Interface) {
+		t.Error("the cleared network kept its resolver route")
+	}
+	if !rb.holds(second.Interface) {
+		t.Error("clearing one network removed the other's resolver route")
+	}
+	for _, call := range rb.calls()[before:] {
+		if strings.Contains(call, second.Interface) {
+			t.Errorf("clearing %s touched %s: %q", first.Interface, second.Interface, call)
+		}
+	}
+	calls := rb.calls()
+	if !slices.Contains(calls, "cleardns "+first.Interface) || slices.Contains(calls, "cleardns "+second.Interface) {
+		t.Errorf("DNS clears = %q, want only %s", calls, first.Interface)
+	}
+
+	// The cleared network may come back while the other stays.
+	if err := sa.Apply(testNetwork()); err != nil {
+		t.Fatalf("Apply again after clearing: %v", err)
+	}
+	if !rb.holds(first.Interface) || !rb.holds(second.Interface) {
+		t.Error("both interfaces should hold a resolver route again")
+	}
+
+	// Ending a session drops its route before its interface.
+	sb.Close()
+	rb.wait(t, fmt.Sprintf("resolver-unroute %s fd53::53", second.Interface))
+	rb.wait(t, "delete "+second.Interface)
+	if !rb.holds(first.Interface) {
+		t.Error("ending one session removed the other's resolver route")
+	}
+}
+
+func TestResolverRouteDroppedWhenNetworkStopsCarryingIt(t *testing.T) {
+	h, rb := startRouting(t, dnsApproval())
+	s := h.open(dnsApproval().Interface)
+	if err := s.Apply(testNetwork()); err != nil {
+		t.Fatal(err)
+	}
+	narrow := testNetwork()
+	narrow.Routes = prefixes("fd20:db8:4c::/48")
+	if err := s.Apply(narrow); err != nil {
+		t.Fatal(err)
+	}
+	if rb.holds(dnsApproval().Interface) {
+		t.Error("the resolver route stayed after the network stopped carrying it")
+	}
+}

@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"go.datum.net/connect-go"
 	"go.datum.net/connect-go/netconfig"
@@ -146,6 +149,64 @@ func (kernelBackend) ApplyDNS(ctx context.Context, name string, dns DNS) error {
 
 func (kernelBackend) ClearDNS(ctx context.Context, name string) error {
 	return hostdns.Clear(ctx, name)
+}
+
+// resolverRouteProtocol marks the resolver routes this backend installs. It
+// is not the protocol netconfig uses for its own routes, so netconfig
+// neither plans around these routes nor removes them as stale.
+const resolverRouteProtocol netlink.RouteProtocol = 252
+
+// resolverRoute is the route that carries the resolver's host address out
+// of the interface. Its metric is the interface's own, so every interface
+// can hold a route to the same address; systemd-resolved binds the queries
+// for a link's domains to that link, and so reaches the resolver through
+// the route of that interface, whatever the other routes' metrics.
+func resolverRoute(index int, src, resolver netip.Addr) netlink.Route {
+	return netlink.Route{
+		LinkIndex: index,
+		Dst:       &net.IPNet{IP: net.IP(resolver.AsSlice()), Mask: net.CIDRMask(resolver.BitLen(), resolver.BitLen())},
+		Src:       net.IP(src.AsSlice()),
+		Scope:     netlink.SCOPE_LINK,
+		Protocol:  resolverRouteProtocol,
+		Family:    netlink.FAMILY_V6,
+		Table:     unix.RT_TABLE_MAIN,
+		Priority:  resolverMetric(index),
+	}
+}
+
+func (b kernelBackend) ApplyResolverRoute(name string, src, resolver netip.Addr) error {
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		return fmt.Errorf("helper: look up %s: %w", name, err)
+	}
+	if err := ownedLink(link, b.alias); err != nil {
+		return err
+	}
+	route := resolverRoute(link.Attrs().Index, src, resolver)
+	if err := netlink.RouteReplace(&route); err != nil {
+		return fmt.Errorf("helper: route %s through %s: %w", resolver, name, err)
+	}
+	return nil
+}
+
+func (b kernelBackend) ClearResolverRoute(name string, resolver netip.Addr) error {
+	link, err := netlink.LinkByName(name)
+	if errors.As(err, new(netlink.LinkNotFoundError)) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("helper: look up %s: %w", name, err)
+	}
+	if err := ownedLink(link, b.alias); err != nil {
+		return err
+	}
+	// The source address is not part of the route's identity.
+	route := resolverRoute(link.Attrs().Index, netip.Addr{}, resolver)
+	route.Src = nil
+	if err := netlink.RouteDel(&route); err != nil && !errors.Is(err, unix.ESRCH) {
+		return fmt.Errorf("helper: remove the route to %s from %s: %w", resolver, name, err)
+	}
+	return nil
 }
 
 // ownedLink reports whether link is an interface the helper with the alias

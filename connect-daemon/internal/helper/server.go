@@ -146,6 +146,10 @@ type session struct {
 	// dns is set while the host's resolver may hold settings for the
 	// interface: from before ApplyDNS is called until ClearDNS succeeds.
 	dns bool
+	// resolverRoute is the resolver's host route the backend installed for
+	// the session, or invalid. It is set from before the backend is asked
+	// until the backend has removed it.
+	resolverRoute netip.Prefix
 	// admitting is set while the interface's filter admits a network's
 	// packets rather than dropping everything.
 	admitting bool
@@ -604,9 +608,24 @@ func (s *Server) apply(sess *session, nw connect.Network) (warning string, rerr 
 		return "", errorf(CodeRefused, "%s: %v", name, err)
 	}
 
+	router, _ := s.Backend.(ResolverRouter)
+	host, sharing := resolverHostRoute(sess.approval.DNS, nw)
+	sharing = sharing && router != nil
 	s.mu.Lock()
 	for other, o := range s.active {
-		if other != name && o != nil && o.applied != nil && overlaps(nw, *o.applied) {
+		if other == name || o == nil || o.applied == nil {
+			continue
+		}
+		// The resolver's host route may be on two interfaces only when
+		// both networks have it, for the same resolver, and the backend
+		// gives each its own.
+		busy := overlaps(nw, *o.applied)
+		if busy && sharing {
+			if oHost, oSharing := resolverHostRoute(o.approval.DNS, *o.applied); oSharing && oHost == host {
+				busy = overlapsSharingResolver(nw, *o.applied, host.Addr())
+			}
+		}
+		if busy {
 			s.mu.Unlock()
 			return "", errorf(CodeBusy, "%s: the network overlaps the one applied to %s", name, other)
 		}
@@ -614,9 +633,31 @@ func (s *Server) apply(sess *session, nw connect.Network) (warning string, rerr 
 	// Record the network before the attempt, so that the end of the
 	// session clears whatever a failed attempt left behind.
 	sess.applied = &nw
+	if sharing {
+		sess.resolverRoute = host
+	}
+	held := sess.resolverRoute
 	s.mu.Unlock()
 
-	if err := s.Backend.Apply(name, nw, sess.approval.Policy()); err != nil {
+	// The backend's own route code refuses a destination another interface
+	// already routes, so the shared route goes through ResolverRouter and
+	// not through the network it applies.
+	toApply := nw
+	if sharing {
+		toApply = withoutRoute(nw, host)
+	}
+	if !sharing && held.IsValid() {
+		// The network no longer carries the route an earlier apply set.
+		if err := s.clearResolverRoute(sess); err != nil {
+			s.dropAll(sess)
+			return "", errorf(CodeFailed, "apply network to %s: %v", name, err)
+		}
+	}
+	err = s.Backend.Apply(name, toApply, sess.approval.Policy())
+	if err == nil && sharing {
+		err = router.ApplyResolverRoute(name, nw.Address, host.Addr())
+	}
+	if err != nil {
 		s.log().Error("apply network", "interface", name, "err", err)
 		s.dropAll(sess)
 		return "", errorf(CodeFailed, "apply network to %s: %v", name, err)
@@ -736,6 +777,7 @@ func (s *Server) clear(sess *session) *Error {
 	ctx, cancel := context.WithTimeout(context.Background(), dnsTimeout)
 	defer cancel()
 	s.clearDNS(ctx, sess)
+	routeErr := s.clearResolverRoute(sess)
 	s.mu.Lock()
 	applied := sess.applied
 	sess.applied = nil
@@ -750,6 +792,31 @@ func (s *Server) clear(sess *session) *Error {
 	if filterErr != nil {
 		return errorf(CodeFailed, "clear network on %s: reset the packet filter: %v", name, filterErr)
 	}
+	if routeErr != nil {
+		return errorf(CodeFailed, "clear network on %s: %v", name, routeErr)
+	}
+	return nil
+}
+
+// clearResolverRoute removes the resolver route the session's interface
+// holds, if it holds one. Another interface's route to the same address is
+// not touched.
+func (s *Server) clearResolverRoute(sess *session) error {
+	s.mu.Lock()
+	held := sess.resolverRoute
+	s.mu.Unlock()
+	router, _ := s.Backend.(ResolverRouter)
+	if !held.IsValid() || router == nil {
+		return nil
+	}
+	name := sess.approval.Interface
+	if err := router.ClearResolverRoute(name, held.Addr()); err != nil {
+		s.log().Error("clear resolver route", "interface", name, "err", err)
+		return fmt.Errorf("remove the route to the resolver: %w", err)
+	}
+	s.mu.Lock()
+	sess.resolverRoute = netip.Prefix{}
+	s.mu.Unlock()
 	return nil
 }
 
