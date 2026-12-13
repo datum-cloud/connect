@@ -332,6 +332,11 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 		}
 		return reason(ReasonCertificateInvalid)
 	}
+	// Nothing changes when the certificate expires, so wake once for it. The
+	// check above judges providerClockSkew early, so wake that much early.
+	if leaf := certificateLeaf(secret); leaf != nil {
+		plan.wakeIn(leaf.NotAfter.Sub(now()) - providerClockSkew + wakeSlack)
+	}
 	desired := masqueEndpointSpec(galactic.MASQUEEndpointSpec{Provider: assignment.Provider, Hostname: spec.Hostname, Enabled: true, Revision: spec.Revision, CertificateRef: galactic.MASQUEEndpointCertificateReference{Name: ref.Name, Revision: ref.Revision}})
 	endpoint := object(registrationGVK, CellNamespace, request.GetName())
 	err := cell.Get(ctx, client.ObjectKeyFromObject(endpoint), endpoint)

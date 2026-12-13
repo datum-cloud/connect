@@ -390,3 +390,24 @@ func TestRenewalBeforeTheDeadlineKeepsCapacityWithoutAWrite(t *testing.T) {
 		t.Fatalf("wake = %s, want about %s", plan.wake, want)
 	}
 }
+
+// TestCertificateWakesWhenItExpires: nothing changes when a certificate's
+// NotAfter passes, so the round plans one wake for it (judged the skew early,
+// like NotBefore), and the round after finds it invalid.
+func TestCertificateWakesWhenItExpires(t *testing.T) {
+	f := newAgentFixture(t, false)
+	secret, digest := tlsFixture(t, "endpoint.connect.example.test", time.Now().Add(-time.Hour+20*time.Second)) // expires in 20s
+	f.store(secret, digest, digest)
+	f.point(1, digest)
+	plan := &roundPlan{}
+	_ = reconcileCellWithPlan(t.Context(), f.cell, f.config, func() time.Time { return f.now }, plan)
+	want := 20*time.Second - providerClockSkew
+	if plan.wake < want-time.Second || plan.wake > want+2*time.Second {
+		t.Fatalf("wake = %s, want about %s", plan.wake, want)
+	}
+	f.now = f.now.Add(plan.wake + time.Second)
+	if err := f.round(); err != nil {
+		t.Fatal(err)
+	}
+	f.expectPhase("CapacityVerified", ReasonCertificateInvalid)
+}
