@@ -71,8 +71,11 @@ func (r *CellReconciler) ReadyCheck(config ReadyConfig) healthz.Checker {
 			return errors.New("no round has completed")
 		case r.now().Sub(*r.lastRound) > staleRounds*r.Resync:
 			return fmt.Errorf("no round has completed for %s, over %d resync intervals", r.now().Sub(*r.lastRound).Round(time.Second), staleRounds)
-		case apierrors.IsForbidden(r.lastErr) || apierrors.IsUnauthorized(r.lastErr):
-			return fmt.Errorf("latest round was denied: %w", r.lastErr)
+		case apierrors.IsUnauthorized(r.lastErr):
+			// Missing permissions are caught by Access above; a Forbidden
+			// round error can also be admission refusing one request, which
+			// must not take the whole agent out of service.
+			return fmt.Errorf("latest round was not authenticated: %w", r.lastErr)
 		case isNoMatch(r.lastErr):
 			return fmt.Errorf("latest round found a missing CRD: %w", r.lastErr)
 		}

@@ -2,8 +2,10 @@ package endpoints
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"reflect"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -56,7 +58,8 @@ type CellReconciler struct {
 	mu        sync.Mutex
 	lastRound *time.Time
 	lastErr   error
-	clock     func() time.Time // tests only
+	waits     *certificateWaits // rounds never overlap, so only one uses it
+	clock     func() time.Time  // tests only
 }
 
 func (r *CellReconciler) now() time.Time {
@@ -83,7 +86,7 @@ func (r *CellReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 	}
 	round, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	next, err := reconcileCellPlanned(round, cellClient{Client: r.Client, reader: r.Reader}, r.Config, time.Now)
+	next, err := r.round(round)
 	r.roundDone(err)
 	if err != nil {
 		// The error is not returned: the work queue would back off for far
@@ -96,6 +99,25 @@ func (r *CellReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 		wait = next
 	}
 	return reconcile.Result{RequeueAfter: wait}, nil
+}
+
+// round runs one round. A panic in it (a malformed object, say) becomes the
+// round's error, so the round is retried on the agent's own schedule: left to
+// the work queue, a panic would be retried with a backoff that doubles without
+// a useful cap and soon outlasts the consumer's status expiry.
+func (r *CellReconciler) round(ctx context.Context) (next time.Duration, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			next, err = pendingRetry, fmt.Errorf("cell agent round panicked: %v\n%s", recovered, debug.Stack())
+		}
+	}()
+	r.mu.Lock()
+	if r.waits == nil {
+		r.waits = newCertificateWaits()
+	}
+	waits := r.waits
+	r.mu.Unlock()
+	return reconcileCellPlanned(ctx, cellClient{Client: r.Client, reader: r.Reader}, r.Config, time.Now, waits)
 }
 
 // cellWatch is a kind a round reads, with the updates of it that can change
@@ -180,9 +202,9 @@ func cellControllerOptions() controller.Options {
 	return controller.Options{
 		// Rounds never overlap, and a burst of changes shares one round.
 		MaxConcurrentReconciles: 1,
-		// A panic in one round (a malformed object, say) is logged and the
-		// round retried, not allowed to restart the agent and lose the
-		// leader Lease.
+		// Reconcile turns a panic in a round into the round's error (see
+		// round); this catches one anywhere else, so the agent does not
+		// restart and lose the leader Lease.
 		RecoverPanic: ptr.To(true),
 		// A missing CRD or a Forbidden list keeps the sources retrying and
 		// logging every few seconds, as the polling loop did, instead of

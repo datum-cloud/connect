@@ -28,7 +28,7 @@ import (
 
 func (f *agentFixture) plan() time.Duration {
 	f.t.Helper()
-	next, err := reconcileCellPlanned(f.t.Context(), f.cell, f.config, func() time.Time { return f.now })
+	next, err := reconcileCellPlanned(f.t.Context(), f.cell, f.config, func() time.Time { return f.now }, nil)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestLostWriteIsRetriedAfterOneSecond(t *testing.T) {
 			return apierrors.NewConflict(schema.GroupResource{Group: "connect.datumapis.com", Resource: "gatewayprovisioningrequests"}, "ce", errors.New("changed"))
 		},
 	})
-	next, err := reconcileCellPlanned(t.Context(), conflicting, f.config, func() time.Time { return f.now })
+	next, err := reconcileCellPlanned(t.Context(), conflicting, f.config, func() time.Time { return f.now }, nil)
 	if err == nil || next != time.Second {
 		t.Fatalf("next round in %s (err %v), want 1s", next, err)
 	}
@@ -305,10 +305,10 @@ func TestLeaderReadinessNeedsARecentAdmittedRound(t *testing.T) {
 	}
 }
 
-func TestLeaderIsNotReadyAfterADeniedOrNoMatchRound(t *testing.T) {
+func TestLeaderIsNotReadyAfterAnUnauthenticatedOrNoMatchRound(t *testing.T) {
 	for name, failure := range map[string]error{
-		"denied":   apierrors.NewForbidden(schema.GroupResource{Resource: "gatewayprovisioningrequests"}, "", errors.New("no list")),
-		"no match": &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "connect.datumapis.com", Kind: "GatewayProvisioningRequest"}},
+		"unauthenticated": apierrors.NewUnauthorized("expired credentials"),
+		"no match":        &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "connect.datumapis.com", Kind: "GatewayProvisioningRequest"}},
 	} {
 		r := newReadyFixture(t, true)
 		r.reconciler.Client = interceptor.NewClient(r.f.cell.(client.WithWatch), interceptor.Funcs{
@@ -429,7 +429,7 @@ func TestRequiredAccessCoversEveryCallOfARound(t *testing.T) {
 		assignment = f.config.Assignment
 		recorded, calls := recordCalls(t, f.cell)
 		round := func() {
-			if _, err := reconcileCellPlanned(t.Context(), recorded, f.config, func() time.Time { return f.now }); err != nil {
+			if _, err := reconcileCellPlanned(t.Context(), recorded, f.config, func() time.Time { return f.now }, nil); err != nil {
 				t.Log(err) // rounds that wait on the provider report it
 			}
 		}
@@ -484,5 +484,83 @@ func TestRequiredAccessCoversEveryCallOfARound(t *testing.T) {
 		if !used[index] {
 			t.Errorf("RequiredAccess asks for %+v, which no round used", r)
 		}
+	}
+}
+
+// TestForbiddenRoundKeepsTheLeaderReady: admission refusing one request is
+// Forbidden too, and must not take the agent out of service. Missing
+// permissions are the access check's job.
+func TestForbiddenRoundKeepsTheLeaderReady(t *testing.T) {
+	r := newReadyFixture(t, true)
+	r.reconciler.Client = interceptor.NewClient(r.f.cell.(client.WithWatch), interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return apierrors.NewForbidden(schema.GroupResource{Resource: "gatewayprovisioningrequests"}, "one", errors.New("admission refused"))
+		},
+	})
+	_ = r.access.refresh(t.Context())
+	if _, err := r.reconciler.Reconcile(t.Context(), cellKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.check(); err != nil {
+		t.Fatalf("the leader is not ready after one Forbidden round: %v", err)
+	}
+}
+
+// TestPanickingRoundRetriesOnTheAgentsSchedule: a panic is the round's error,
+// so the next round runs within pendingRetry instead of on the work queue's
+// doubling backoff, and readiness sees the round.
+func TestPanickingRoundRetriesOnTheAgentsSchedule(t *testing.T) {
+	r := newReadyFixture(t, true)
+	r.reconciler.Client = interceptor.NewClient(r.f.cell.(client.WithWatch), interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			panic("malformed object")
+		},
+	})
+	for range 3 {
+		result, err := r.reconciler.Reconcile(t.Context(), cellKey)
+		if err != nil {
+			t.Fatalf("a panicking round returned %v to the work queue", err)
+		}
+		if result.RequeueAfter <= 0 || result.RequeueAfter > pendingRetry {
+			t.Fatalf("RequeueAfter = %s, want within %s", result.RequeueAfter, pendingRetry)
+		}
+	}
+	r.reconciler.mu.Lock()
+	defer r.reconciler.mu.Unlock()
+	if r.reconciler.lastRound == nil || r.reconciler.lastErr == nil || !strings.Contains(r.reconciler.lastErr.Error(), "malformed object") {
+		t.Fatalf("the panicking round was not recorded: last round %v, error %v", r.reconciler.lastRound, r.reconciler.lastErr)
+	}
+}
+
+func TestCertificateWaitsBackOffAndForget(t *testing.T) {
+	start := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	waits := newCertificateWaits()
+	round := func(at time.Time, revision string) time.Duration {
+		waits.begin()
+		defer waits.end()
+		if revision == "" {
+			return 0
+		}
+		return waits.retry("request", revision, at)
+	}
+	if got := round(start, "a"); got != secretRetry {
+		t.Fatalf("first wait retries after %s, want %s", got, secretRetry)
+	}
+	if got := round(start.Add(secretPatience-time.Second), "a"); got != secretRetry {
+		t.Fatalf("a wait inside the patience retries after %s, want %s", got, secretRetry)
+	}
+	if got := round(start.Add(secretPatience), "a"); got != pendingRetry {
+		t.Fatalf("a wait past the patience retries after %s, want %s", got, pendingRetry)
+	}
+	if got := round(start.Add(time.Hour), "b"); got != secretRetry {
+		t.Fatalf("a new certificate revision retries after %s, want %s", got, secretRetry)
+	}
+	round(start.Add(time.Hour), "")
+	if got := round(start.Add(2*time.Hour), "b"); got != secretRetry {
+		t.Fatalf("a wait the agent stopped seeing was not forgotten: retries after %s", got)
+	}
+	var none *certificateWaits
+	if got := none.retry("request", "a", start); got != secretRetry {
+		t.Fatalf("without memory the wait retries after %s, want %s", got, secretRetry)
 	}
 }

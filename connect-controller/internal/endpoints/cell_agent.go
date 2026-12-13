@@ -101,7 +101,7 @@ func ReconcileCell(ctx context.Context, cell client.Client, config Capacity) err
 const retirementShare = 3
 
 func reconcileCell(ctx context.Context, cell client.Client, config Capacity, now func() time.Time) error {
-	_, err := reconcileCellPlanned(ctx, cell, config, now)
+	_, err := reconcileCellPlanned(ctx, cell, config, now, nil)
 	return err
 }
 
@@ -124,14 +124,69 @@ const conflictRetry = time.Second
 // covers a Secret that lands after it.
 const secretRetry = 2 * time.Second
 
+// secretPatience is how long a request's certificate Secret is retried every
+// secretRetry. A Secret still missing after that was not merely late, so the
+// round falls back to pendingRetry rather than reading it every two seconds
+// for as long as delivery stays broken.
+const secretPatience = 30 * time.Second
+
+// certificateWaits remembers since when each request has waited for a given
+// certificate Secret, across rounds. A nil *certificateWaits always retries
+// at secretRetry.
+type certificateWaits struct {
+	since map[string]time.Time
+	seen  map[string]bool
+}
+
+func newCertificateWaits() *certificateWaits {
+	return &certificateWaits{since: map[string]time.Time{}}
+}
+
+// retry reports how soon to look again for the Secret of request at revision.
+func (w *certificateWaits) retry(request types.UID, revision string, now time.Time) time.Duration {
+	if w == nil {
+		return secretRetry
+	}
+	key := string(request) + "/" + revision
+	w.seen[key] = true
+	first, ok := w.since[key]
+	if !ok {
+		w.since[key], first = now, now
+	}
+	if now.Sub(first) < secretPatience {
+		return secretRetry
+	}
+	return pendingRetry
+}
+
+// begin starts a round's bookkeeping, and end forgets the waits the round no
+// longer saw, so a Secret that arrived or a request that left does not linger.
+func (w *certificateWaits) begin() {
+	if w != nil {
+		w.seen = map[string]bool{}
+	}
+}
+
+func (w *certificateWaits) end() {
+	if w == nil {
+		return
+	}
+	for key := range w.since {
+		if !w.seen[key] {
+			delete(w.since, key)
+		}
+	}
+}
+
 // expirySlack makes a planned round start just after the evidence it
 // re-checks has gone stale, not at the instant it is still accepted.
 const expirySlack = 100 * time.Millisecond
 
 // roundPlan collects when the next round must run even if nothing changes.
 type roundPlan struct {
-	next time.Duration
-	set  bool
+	next  time.Duration
+	set   bool
+	waits *certificateWaits
 }
 
 func (p *roundPlan) within(delay time.Duration) {
@@ -142,9 +197,11 @@ func (p *roundPlan) within(delay time.Duration) {
 
 // reconcileCellPlanned runs one round and returns how long the caller may
 // wait before the next one, zero when only a change should start it.
-func reconcileCellPlanned(ctx context.Context, cell client.Client, config Capacity, now func() time.Time) (time.Duration, error) {
-	plan := &roundPlan{}
+func reconcileCellPlanned(ctx context.Context, cell client.Client, config Capacity, now func() time.Time, waits *certificateWaits) (time.Duration, error) {
+	plan := &roundPlan{waits: waits}
+	waits.begin()
 	err := reconcileCellRound(ctx, cell, config, now, plan)
+	waits.end()
 	if err != nil {
 		plan.within(pendingRetry)
 		if apierrors.IsConflict(err) {
@@ -223,7 +280,7 @@ func serveRequests(ctx context.Context, cell client.Client, config Capacity, val
 		if spec.CertificateRef != nil {
 			reason, message := serveDemand(ctx, cell, request, spec, config.Assignment, now, plan)
 			if reason == ReasonCertificateMissing {
-				plan.within(secretRetry)
+				plan.within(plan.waits.retry(request.GetUID(), spec.CertificateRef.Revision, now()))
 			}
 			if reason == "" && observeErr != nil {
 				reason = ReasonCapacityUnavailable
