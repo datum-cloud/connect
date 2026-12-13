@@ -6,11 +6,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
@@ -20,7 +22,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 var certificateGVK = schema.GroupVersionKind{Group: "certificates.miloapis.com", Version: "v1alpha1", Kind: "TLSCertificate"}
@@ -39,8 +43,11 @@ type KubernetesDriver struct {
 	// cached-read driver checks each once. The zone is not watched, because
 	// the controller has no list or watch on DNSZone.
 	zoneVerified sync.Map
-	Certificates client.Client
-	Karmada      client.Client
+	// signalForbidden is set when the cluster refuses the annotation patch,
+	// which needs a grant the deployer may leave out.
+	signalForbidden atomic.Bool
+	Certificates    client.Client
+	Karmada         client.Client
 	// KarmadaReader reads the hub from the API server, bypassing the cache
 	// Karmada may read through. A delete decided from bindings is confirmed
 	// with it. Nil reads through Karmada.
@@ -216,6 +223,11 @@ func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.Co
 	if err := d.record(ctx, endpoint, "challenge", fmt.Sprint(record["name"]), "CNAME", content); err != nil {
 		return Certificate{}, err
 	}
+	// Best effort and error free, so it can never end the pass before the
+	// readiness and issued-certificate checks below. It must run before them:
+	// the certificate is not Ready until delegation passes, and the signal is
+	// what starts that check.
+	d.signalChallengePublished(ctx, endpoint, request, fmt.Sprint(record["name"]), content)
 	conditions, _, _ := unstructured.NestedSlice(request.Object, "status", "conditions")
 	ready := false
 	for _, item := range conditions {
@@ -286,6 +298,88 @@ func (d *KubernetesDriver) record(ctx context.Context, endpoint *connect.Connect
 	resource := object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix)
 	resource.Object["spec"] = map[string]interface{}{"dnsZoneRef": map[string]interface{}{"name": d.Zone}, "recordType": recordType, "records": []interface{}{map[string]interface{}{"name": strings.TrimSuffix(name, "."+domain), "ttl": int64(60), strings.ToLower(recordType): map[string]interface{}{"content": content}}}}
 	return ensureRead(ctx, d.projectReader(), d.Project, endpoint, resource)
+}
+
+// dnsRecordsPublishedAnnotation tells the certificates operator that the
+// records in the request's status.requiredDNSRecords are published, so it
+// checks delegation now instead of on its slow recheck. The operator treats the
+// value as an opaque token and acts on each new one.
+const dnsRecordsPublishedAnnotation = "certificates.miloapis.com/dns-records-published"
+
+// signalChallengePublished sets dnsRecordsPublishedAnnotation on the
+// certificate request once the challenge DNSRecordSet is programmed at its
+// current generation and holds the request's current required CNAME. Before
+// that it does nothing, and the operator falls back to its own recheck.
+//
+// The token hashes the record set's UID, name and target, so it changes when
+// the required record changes (a new order or token) or the record set is
+// recreated, and is stable otherwise. A request that already carries the token
+// is not written, so a repeat pass normally makes no API call; a cache that
+// lags the patch can send one identical no-op patch. The signal is an
+// optimisation: its errors are logged at V(1) and never returned, and a
+// Forbidden answer stops further attempts for every certificate until the
+// process restarts, so a permission granted later takes effect only after a
+// restart. The write is a merge
+// patch of this one annotation. The DNSRecordSet and TLSCertificate watches
+// wake the endpoint; the patch's own event finds the token in place and stops.
+func (d *KubernetesDriver) signalChallengePublished(ctx context.Context, endpoint *connect.ConnectEndpoint, request *unstructured.Unstructured, name, content string) {
+	if d.signalForbidden.Load() {
+		return
+	}
+	recordSet := object(recordGVK, endpoint.Namespace, endpoint.Name+"-challenge")
+	if err := d.projectReader().Get(ctx, client.ObjectKeyFromObject(recordSet), recordSet); err != nil {
+		if !apierrors.IsNotFound(err) {
+			log.FromContext(ctx).V(1).Info("could not read the challenge record to signal its publication", "reason", err.Error())
+		}
+		return
+	}
+	if !owned(endpoint, recordSet) || !recordSet.GetDeletionTimestamp().IsZero() || !challengeProgrammed(recordSet, name, content, d.Domain) {
+		return
+	}
+	sum := sha256.Sum256([]byte(string(recordSet.GetUID()) + "\x00" + strings.TrimSuffix(name, ".") + "\x00" + content))
+	token := hex.EncodeToString(sum[:8])
+	if request.GetAnnotations()[dnsRecordsPublishedAnnotation] == token {
+		return
+	}
+	patch, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"annotations": map[string]string{dnsRecordsPublishedAnnotation: token}}})
+	if err != nil {
+		return
+	}
+	target := object(certificateGVK, request.GetNamespace(), request.GetName())
+	if err := d.Project.Patch(ctx, target, client.RawPatch(types.MergePatchType, patch)); err != nil {
+		if apierrors.IsForbidden(err) {
+			// The grant is optional. Without it the operator's own recheck
+			// applies, so stop asking for the life of the process.
+			d.signalForbidden.Store(true)
+		}
+		log.FromContext(ctx).V(1).Info("could not signal the published challenge record", "reason", err.Error())
+	}
+}
+
+// challengeProgrammed reports whether the record set's current generation was
+// programmed by the DNS operator and its spec is the one CNAME the request
+// requires.
+func challengeProgrammed(recordSet *unstructured.Unstructured, name, content, domain string) bool {
+	conditions, _, _ := unstructured.NestedSlice(recordSet.Object, "status", "conditions")
+	programmed := false
+	for _, item := range conditions {
+		condition, ok := item.(map[string]interface{})
+		if ok && condition["type"] == "Programmed" && condition["status"] == "True" && condition["observedGeneration"] == recordSet.GetGeneration() {
+			programmed = true
+		}
+	}
+	records, _, _ := unstructured.NestedSlice(recordSet.Object, "spec", "records")
+	if !programmed || len(records) != 1 {
+		return false
+	}
+	record, ok := records[0].(map[string]interface{})
+	if !ok {
+		return false
+	}
+	relative := strings.TrimSuffix(strings.TrimSuffix(name, "."), "."+strings.TrimSuffix(domain, "."))
+	got, _, _ := unstructured.NestedString(record, "cname", "content")
+	recordType, _, _ := unstructured.NestedString(recordSet.Object, "spec", "recordType")
+	return recordType == "CNAME" && record["name"] == relative && got == content
 }
 
 // verifyZone checks that the shared DNSZone serves the managed domain. With a
