@@ -13,7 +13,13 @@ import (
 
 // ObserveCellCapacity verifies the shared backend independently of any tenant registration.
 func ObserveCellCapacity(ctx context.Context, cell client.Client, namespace string, assignment connect.EndpointAssignment, now func() time.Time) (ListenerObservation, error) {
-	driver := &KubernetesDriver{Cells: map[string]client.Client{assignment.Cell: cell}, RuntimeNamespace: namespace, Now: now, TrustReportedState: true}
+	return observeCellCapacity(ctx, cell, namespace, assignment, now, nil)
+}
+
+// observeCellCapacity is ObserveCellCapacity telling awaiting which lease
+// renewal it would need to accept the evidence it rejected as too early.
+func observeCellCapacity(ctx context.Context, cell client.Client, namespace string, assignment connect.EndpointAssignment, now func() time.Time, awaiting func(string, time.Time)) (ListenerObservation, error) {
+	driver := &KubernetesDriver{Cells: map[string]client.Client{assignment.Cell: cell}, RuntimeNamespace: namespace, Now: now, TrustReportedState: true, Awaiting: awaiting}
 	endpoint := &connect.ConnectEndpoint{Spec: connect.ConnectEndpointSpec{Assignment: assignment}}
 	listener, err := driver.listener(ctx, endpoint)
 	if err != nil {
@@ -25,6 +31,9 @@ func ObserveCellCapacity(ctx context.Context, cell client.Client, namespace stri
 		// incarnation. How long ago it was is not judged: the cell's control
 		// plane is trusted, and a lease it released or replaced is a change.
 		if !renewed.After(instance.GetCreationTimestamp().Time) {
+			if awaiting != nil {
+				awaiting(instance.GetName(), instance.GetCreationTimestamp().Time)
+			}
 			return time.Time{}, fmt.Errorf("capacity lease predates its instance")
 		}
 		return renewed, nil

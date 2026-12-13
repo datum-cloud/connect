@@ -28,8 +28,6 @@ const (
 	defaultBurst = 40
 )
 
-// A round starts when a watched object changes, after a short window that
-// gathers a burst of changes into one round.
 const (
 	defaultProbeAddress = ":8081"
 	defaultMetricsAddr  = ":8080"

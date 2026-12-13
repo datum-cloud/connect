@@ -62,6 +62,12 @@ type KubernetesDriver struct {
 	// it trusts its own cell's control plane, and no timer or watch could
 	// announce a timestamp growing old.
 	TrustReportedState bool
+	// Awaiting, when set, is told when evidence for a provider instance was
+	// rejected only because its heartbeat or renewal is not after the given
+	// time (the instance, its lease or an attachment it vouches for being
+	// newer). The cell agent uses it to let the heartbeat that ends the wait
+	// wake a round.
+	Awaiting func(instance string, after time.Time)
 }
 
 func object(gvk schema.GroupVersionKind, namespace, name string) *unstructured.Unstructured {

@@ -155,7 +155,7 @@ func startCellController(t *testing.T, cell client.Client, reader client.Reader,
 	if err := cellController.Watch(startup); err != nil {
 		t.Fatal(err)
 	}
-	for _, watch := range cellWatches() {
+	for _, watch := range reconciler.watches() {
 		if err := cellController.Watch(source.Kind(informers, watch.object, cellHandler(debounce), watch.predicate())); err != nil {
 			t.Fatal(err)
 		}
@@ -298,6 +298,11 @@ func TestSecretEventsMapToTheRequestThatNamesThem(t *testing.T) {
 	touched.ResourceVersion = "2"
 	if predicate.Update(event.UpdateEvent{ObjectOld: named, ObjectNew: touched}) {
 		t.Fatal("an update that left the certificate alone counted")
+	}
+	retagged := named.DeepCopy()
+	retagged.Annotations = map[string]string{certificateRevisionAnnotation: strings.Repeat("c", 64)}
+	if !predicate.Update(event.UpdateEvent{ObjectOld: named, ObjectNew: retagged}) {
+		t.Fatal("a changed revision annotation did not count")
 	}
 	changed := named.DeepCopy()
 	changed.Data = map[string][]byte{"tls.crt": []byte("b")}

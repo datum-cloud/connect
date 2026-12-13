@@ -135,6 +135,15 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 		ack, exists := acks[instance.GetName()]
 		// An acknowledgment older than the instance or its lease belongs to an
 		// earlier incarnation. Its age is judged only on the managed path.
+		if exists && d.Awaiting != nil {
+			boundary := instance.GetCreationTimestamp().Time
+			if lease.Spec.AcquireTime.After(boundary) {
+				boundary = lease.Spec.AcquireTime.Time
+			}
+			if !ack.LastHeartbeatTime.After(boundary) {
+				d.Awaiting(instance.GetName(), boundary)
+			}
+		}
 		if !exists || !ack.LastHeartbeatTime.After(instance.GetCreationTimestamp().Time) || !ack.LastHeartbeatTime.After(lease.Spec.AcquireTime.Time) || (!d.TrustReportedState && (ack.LastHeartbeatTime.After(now.Add(providerClockSkew)) || now.Sub(ack.LastHeartbeatTime.Time) > heartbeatFreshness)) {
 			return time.Time{}, fmt.Errorf("provider has not acknowledged current registration")
 		}

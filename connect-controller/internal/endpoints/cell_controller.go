@@ -69,6 +69,7 @@ type CellReconciler struct {
 	lastRound *time.Time
 	lastErr   error
 	failures  int              // rounds in a row that asked for a retry
+	waiting   cellWaiting      // what the last round waits for
 	clock     func() time.Time // tests only
 }
 
@@ -113,7 +114,8 @@ func (r *CellReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 	}
 	round, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	retry, err := r.round(round)
+	plan, err := r.round(round)
+	retry := plan.retry || err != nil
 	r.roundDone(err)
 	if err != nil {
 		// The error is not returned: the backoff is the agent's own, so it
@@ -125,26 +127,38 @@ func (r *CellReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !retry {
+	var wait time.Duration
+	if retry {
+		r.failures++
+		wait = roundRetryDelay(r.failures)
+	} else {
 		r.failures = 0
-		return reconcile.Result{}, nil
 	}
-	r.failures++
-	return reconcile.Result{RequeueAfter: roundRetryDelay(r.failures)}, nil
+	// A one-shot wake: a time a round computed from an object it read (a
+	// certificate that is not yet valid, a request created a moment ahead of
+	// this clock). It fires once and is planned again only if still needed.
+	if plan.wake > 0 && (wait == 0 || plan.wake < wait) {
+		wait = plan.wake
+	}
+	return reconcile.Result{RequeueAfter: wait}, nil
 }
 
 // round runs one round. A panic in it (a malformed object, say) becomes the
 // round's error, so the round is retried on the agent's own schedule: left to
 // the work queue, a panic would be retried with a backoff that doubles without
 // a useful cap.
-func (r *CellReconciler) round(ctx context.Context) (retry bool, err error) {
+func (r *CellReconciler) round(ctx context.Context) (plan *roundPlan, err error) {
+	plan = &roundPlan{}
+	r.waiting.begin()
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			log.Printf("cell agent round panicked: %v\n%s", recovered, debug.Stack())
-			retry, err = true, roundPanic{recovered}
+			plan.retry, err = true, roundPanic{recovered}
 		}
+		r.waiting.finish(plan)
 	}()
-	return reconcileCellPlanned(ctx, cellClient{Client: r.Client, reader: r.Reader}, r.Config, time.Now)
+	err = reconcileCellWithPlan(ctx, cellClient{Client: r.Client, reader: r.Reader}, r.Config, time.Now, plan)
+	return plan, err
 }
 
 // roundPanic is the error of a round that panicked. Readiness treats it as a
@@ -195,10 +209,18 @@ func (w cellWatch) predicate() predicate.Predicate {
 //
 // Everything a round reads is watched, so a request that is not serving waits
 // on an object whose change announces itself.
-func cellWatches() []cellWatch {
+func cellWatches() []cellWatch { return cellWatchesFor(nil) }
+
+// watches is cellWatches with the heartbeats and renewals this reconciler's
+// last round waits for let through.
+func (r *CellReconciler) watches() []cellWatch { return cellWatchesFor(&r.waiting) }
+
+func cellWatchesFor(waiting *cellWaiting) []cellWatch {
 	return []cellWatch{
 		{name: "GatewayProvisioningRequest", object: unstructuredOf(demandGVK), update: func(e event.UpdateEvent) bool { return demandChanged(e.ObjectOld, e.ObjectNew) }},
-		{name: "MASQUEEndpoint", object: unstructuredOf(registrationGVK), update: func(e event.UpdateEvent) bool { return endpointChanged(e.ObjectOld, e.ObjectNew) }},
+		{name: "MASQUEEndpoint", object: unstructuredOf(registrationGVK), update: func(e event.UpdateEvent) bool {
+			return endpointChanged(e.ObjectOld, e.ObjectNew) || (waiting != nil && waiting.endpointHeartbeat(e.ObjectNew))
+		}},
 		{name: "EdgeInstance", object: unstructuredOf(edgeInstanceGVK), update: func(e event.UpdateEvent) bool { return demandChanged(e.ObjectOld, e.ObjectNew) }},
 		{name: "Secret", object: &corev1.Secret{}, update: func(e event.UpdateEvent) bool { return secretChanged(e.ObjectOld, e.ObjectNew) }, accept: func(object client.Object) bool {
 			_, ok := secretRequest(object.GetName())
@@ -208,7 +230,9 @@ func cellWatches() []cellWatch {
 		{name: "EdgeProvider", object: unstructuredOf(galacticKind("EdgeProvider")), update: func(e event.UpdateEvent) bool { return stateChanged(e.ObjectOld, e.ObjectNew) }},
 		{name: "EdgeService", object: unstructuredOf(galacticKind("EdgeService")), update: func(e event.UpdateEvent) bool { return stateChanged(e.ObjectOld, e.ObjectNew) }},
 		{name: "EdgeListener", object: unstructuredOf(galacticKind("EdgeListener")), update: func(e event.UpdateEvent) bool { return stateChanged(e.ObjectOld, e.ObjectNew) }},
-		{name: "Lease", object: &coordinationv1.Lease{}, update: func(e event.UpdateEvent) bool { return leaseChanged(e.ObjectOld, e.ObjectNew) }, accept: func(object client.Object) bool {
+		{name: "Lease", object: &coordinationv1.Lease{}, update: func(e event.UpdateEvent) bool {
+			return leaseChanged(e.ObjectOld, e.ObjectNew) || (waiting != nil && waiting.leaseRenewal(e.ObjectNew))
+		}, accept: func(object client.Object) bool {
 			return object.GetLabels()[providerLeaseLabel] != ""
 		}},
 	}
@@ -221,7 +245,8 @@ const providerLeaseLabel = "galactic.datumapis.com/edge-provider"
 // leaseChanged reports whether an update changed what a round reads from a
 // provider lease other than when it was renewed: its holder, incarnation,
 // duration, release marker or deletion. Renewals, which also move the
-// edge-sequence and edge-renew-start annotations, do not count.
+// edge-sequence and edge-renew-start annotations, do not count. A renewal
+// the last round was waiting for does; see cellWaiting.
 func leaseChanged(previous, current client.Object) bool {
 	before, ok := previous.(*coordinationv1.Lease)
 	after, okAfter := current.(*coordinationv1.Lease)
@@ -229,7 +254,16 @@ func leaseChanged(previous, current client.Object) bool {
 		return true
 	}
 	same := func(a, b *string) bool { return ptr.Deref(a, "") == ptr.Deref(b, "") }
-	return !same(before.Spec.HolderIdentity, after.Spec.HolderIdentity) ||
+	// A lease becoming valid (its first renewal, its first sequence number)
+	// is a change; only later movement of those values is a renewal.
+	appeared := func(key string) bool {
+		_, was := before.Annotations[key]
+		_, is := after.Annotations[key]
+		return !was && is
+	}
+	return (before.Spec.RenewTime == nil && after.Spec.RenewTime != nil) ||
+		appeared("galactic.datumapis.com/edge-renew-start") || appeared("galactic.datumapis.com/edge-sequence") ||
+		!same(before.Spec.HolderIdentity, after.Spec.HolderIdentity) ||
 		!reflect.DeepEqual(before.Spec.AcquireTime, after.Spec.AcquireTime) ||
 		!reflect.DeepEqual(before.Spec.LeaseDurationSeconds, after.Spec.LeaseDurationSeconds) ||
 		before.Annotations["galactic.datumapis.com/edge-released"] != after.Annotations["galactic.datumapis.com/edge-released"] ||
@@ -368,7 +402,7 @@ func (r *CellReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	b := ctrl.NewControllerManagedBy(mgr).Named("cell-agent").
 		WithOptions(cellControllerOptions()).
 		WatchesRawSource(startup)
-	for _, watch := range cellWatches() {
+	for _, watch := range r.watches() {
 		b = b.Watches(watch.object, cellHandler(CellDebounce), builder.WithPredicates(watch.predicate()))
 	}
 	return b.Complete(r)

@@ -2,6 +2,8 @@ package endpoints
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log"
@@ -81,11 +83,13 @@ func DemandSecretName(request, certificateRevision string) string {
 	return request + "-" + certificateRevision
 }
 
+// localDemand reports whether the request is one this cell serves. A request
+// created a moment ahead of this clock (up to providerClockSkew) counts.
 func localDemand(request *unstructured.Unstructured, metro string, at time.Time) bool {
 	location, _, _ := unstructured.NestedString(request.Object, "spec", "location")
 	hostname, _, _ := unstructured.NestedString(request.Object, "spec", "hostname")
 	created := request.GetCreationTimestamp()
-	return !created.IsZero() && !created.After(at) && request.GetNamespace() == CellNamespace && request.GetUID() != "" && request.GetResourceVersion() != "" && request.GetGeneration() > 0 && request.GetDeletionTimestamp() == nil && cellRequestName.MatchString(request.GetName()) && location == metro && len(validation.IsDNS1123Subdomain(hostname)) == 0
+	return !created.IsZero() && !created.After(at.Add(providerClockSkew)) && request.GetNamespace() == CellNamespace && request.GetUID() != "" && request.GetResourceVersion() != "" && request.GetGeneration() > 0 && request.GetDeletionTimestamp() == nil && cellRequestName.MatchString(request.GetName()) && location == metro && len(validation.IsDNS1123Subdomain(hostname)) == 0
 }
 
 // ReconcileCell runs one agent round: it observes shared capacity, serves each
@@ -105,17 +109,56 @@ func reconcileCell(ctx context.Context, cell client.Client, config Capacity, now
 	return err
 }
 
-// roundPlan notes whether the round left something only a retry can fix:
-// a write or read that failed without failing the round.
-type roundPlan struct{ retry bool }
+// roundPlan collects what a round learned about when to run again.
+type roundPlan struct {
+	// retry is set by a failure only a retry can fix: a write or read that
+	// failed without failing the round.
+	retry bool
+	// wake is the delay until a one-shot wake the round computed from what it
+	// read, or zero.
+	wake time.Duration
+	// ack and renew are, per provider instance, the time an acknowledgment or
+	// a lease renewal must be after for evidence the round rejected on that
+	// ground alone; see cellWaiting.
+	ack, renew map[string]time.Time
+}
+
+// wakeIn asks for a single wake after delay, the earliest asked for.
+func (p *roundPlan) wakeIn(delay time.Duration) {
+	delay = max(delay, time.Millisecond)
+	if p.wake == 0 || delay < p.wake {
+		p.wake = delay
+	}
+}
+
+func awaitAfter(waits *map[string]time.Time, instance string, after time.Time) {
+	if *waits == nil {
+		*waits = map[string]time.Time{}
+	}
+	if current, ok := (*waits)[instance]; !ok || after.Before(current) {
+		(*waits)[instance] = after
+	}
+}
+
+func (p *roundPlan) awaitAck(instance string, after time.Time) { awaitAfter(&p.ack, instance, after) }
+func (p *roundPlan) awaitRenew(instance string, after time.Time) {
+	awaitAfter(&p.renew, instance, after)
+}
+
+// wakeSlack puts a one-shot wake just after the time it waits for.
+const wakeSlack = 100 * time.Millisecond
 
 // reconcileCellPlanned runs one round and reports whether the caller should
 // run another after a backoff, because the round failed or left a failed write
 // behind. A clean round never asks: only a watched change starts the next.
 func reconcileCellPlanned(ctx context.Context, cell client.Client, config Capacity, now func() time.Time) (bool, error) {
 	plan := &roundPlan{}
-	err := reconcileCellRound(ctx, cell, config, now, plan)
+	err := reconcileCellWithPlan(ctx, cell, config, now, plan)
 	return plan.retry || err != nil, err
+}
+
+func reconcileCellWithPlan(ctx context.Context, cell client.Client, config Capacity, now func() time.Time, plan *roundPlan) error {
+	return reconcileCellRound(ctx, cell, config, now, plan)
 }
 
 func reconcileCellRound(ctx context.Context, cell client.Client, config Capacity, now func() time.Time, plan *roundPlan) error {
@@ -133,6 +176,12 @@ func reconcileCellRound(ctx context.Context, cell client.Client, config Capacity
 	for index := range requests.Items {
 		request := &requests.Items[index]
 		if !localDemand(request, config.Metro, at) {
+			// Created further ahead of this clock than the skew allows: it
+			// counts once its creation time has come, and no object changes
+			// to say so.
+			if created := request.GetCreationTimestamp(); created.After(at.Add(providerClockSkew)) {
+				plan.wakeIn(created.Sub(at) - providerClockSkew + wakeSlack)
+			}
 			continue
 		}
 		valid = append(valid, request)
@@ -165,7 +214,7 @@ func serveRequests(ctx context.Context, cell client.Client, config Capacity, val
 	if len(valid) == 0 {
 		return nil
 	}
-	observation, observeErr := ObserveCellCapacity(ctx, cell, CellNamespace, config.Assignment, now)
+	observation, observeErr := observeCellCapacity(ctx, cell, CellNamespace, config.Assignment, now, plan.awaitRenew)
 	assignment, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&config.Assignment)
 	if err != nil {
 		return err
@@ -256,15 +305,26 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 	secret := &corev1.Secret{}
 	if err := cell.Get(ctx, client.ObjectKey{Namespace: CellNamespace, Name: ref.Name}, secret); err != nil {
 		if !apierrors.IsNotFound(err) {
+			// A timeout, a server error or a refusal says nothing about the
+			// Secret, and no watch will announce its recovery.
 			log.Printf("request %s: read certificate: %v", request.GetName(), err)
+			plan.retry = true
 		}
 		return reason(ReasonCertificateMissing)
 	}
 	if secret.Annotations[certificateRevisionAnnotation] != ref.Revision || secret.DeletionTimestamp != nil {
 		return reason(ReasonCertificateInvalid)
 	}
-	if _, err := ValidateCertificate(secret, spec.Hostname, ref.Revision, now()); err != nil {
+	// The certificate may be issued a moment ahead of this clock, so judge it
+	// providerClockSkew early.
+	if leaf, err := ValidateCertificate(secret, spec.Hostname, ref.Revision, now().Add(providerClockSkew)); err != nil {
 		log.Printf("request %s: %v", request.GetName(), err)
+		if leaf == nil {
+			leaf = certificateLeaf(secret)
+		}
+		if leaf != nil && now().Add(providerClockSkew).Before(leaf.NotBefore) {
+			plan.wakeIn(leaf.NotBefore.Sub(now()) - providerClockSkew + wakeSlack)
+		}
 		return reason(ReasonCertificateInvalid)
 	}
 	desired := masqueEndpointSpec(galactic.MASQUEEndpointSpec{Provider: assignment.Provider, Hostname: spec.Hostname, Enabled: true, Revision: spec.Revision, CertificateRef: galactic.MASQUEEndpointCertificateReference{Name: ref.Name, Revision: ref.Revision}})
@@ -316,6 +376,7 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 	}
 	view := endpointView(request.GetName(), spec.Hostname, assignment, spec.Revision, ref.Revision)
 	driver := cellDriver(cell, assignment, now)
+	driver.Awaiting = plan.awaitAck
 	if err := driver.applied(ctx, view, view, true); err != nil {
 		log.Printf("request %s: not serving: %v", request.GetName(), err)
 		var failed *ProviderError
@@ -399,4 +460,18 @@ func cellDriver(cell client.Client, assignment connect.EndpointAssignment, now f
 // path's readiness checks consume.
 func endpointView(name, hostname string, assignment connect.EndpointAssignment, revision int64, certificateRevision string) *connect.ConnectEndpoint {
 	return &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: connect.ConnectEndpointSpec{Hostname: hostname, Assignment: assignment}, Status: connect.ConnectEndpointStatus{Revision: revision, CertificateRevision: certificateRevision}}
+}
+
+// certificateLeaf parses the leaf of a Secret's key pair without judging it,
+// or returns nil.
+func certificateLeaf(secret *corev1.Secret) *x509.Certificate {
+	pair, err := tls.X509KeyPair(secret.Data[corev1.TLSCertKey], secret.Data[corev1.TLSPrivateKeyKey])
+	if err != nil || len(pair.Certificate) == 0 {
+		return nil
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return nil
+	}
+	return leaf
 }
