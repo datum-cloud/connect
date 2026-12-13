@@ -183,7 +183,33 @@ func (b kernelBackend) ApplyResolverRoute(name string, src, resolver netip.Addr)
 		return err
 	}
 	route := resolverRoute(link.Attrs().Index, src, resolver)
-	if err := netlink.RouteReplace(&route); err != nil {
+	// Like netconfig, refuse a destination another party already routes in
+	// the main table. Only this helper's own routes (protocol 252 on an
+	// interface it created) may be there.
+	existing, err := netlink.RouteListFiltered(netlink.FAMILY_V6, &netlink.Route{Table: unix.RT_TABLE_MAIN, Dst: route.Dst}, netlink.RT_FILTER_TABLE|netlink.RT_FILTER_DST)
+	if err != nil {
+		return fmt.Errorf("helper: list routes to %s: %w", resolver, err)
+	}
+	for _, r := range existing {
+		if r.Dst == nil || !r.Dst.IP.Equal(route.Dst.IP) || r.Protocol != resolverRouteProtocol {
+			return fmt.Errorf("helper: %s already has a route in the main table that this helper did not add; refusing to add another", resolver)
+		}
+		other, err := netlink.LinkByIndex(r.LinkIndex)
+		if err != nil || ownedLink(other, b.alias) != nil {
+			return fmt.Errorf("helper: %s is already routed by an interface this helper does not own; refusing to add another", resolver)
+		}
+		// Our own route on this interface with another source address is
+		// out of date; the add below puts the current one in its place.
+		if r.LinkIndex == route.LinkIndex && !r.Src.Equal(route.Src) {
+			stale := r
+			if err := netlink.RouteDel(&stale); err != nil && !errors.Is(err, unix.ESRCH) {
+				return fmt.Errorf("helper: replace the route to %s on %s: %w", resolver, name, err)
+			}
+		}
+	}
+	// RouteAdd, not replace: an identical route of ours is success, and
+	// anything else that collides is an error.
+	if err := netlink.RouteAdd(&route); err != nil && !errors.Is(err, unix.EEXIST) {
 		return fmt.Errorf("helper: route %s through %s: %w", resolver, name, err)
 	}
 	return nil

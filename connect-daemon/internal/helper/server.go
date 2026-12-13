@@ -611,23 +611,32 @@ func (s *Server) apply(sess *session, nw connect.Network) (warning string, rerr 
 	router, _ := s.Backend.(ResolverRouter)
 	host, sharing := resolverHostRoute(sess.approval.DNS, nw)
 	sharing = sharing && router != nil
+	shares := false
 	s.mu.Lock()
 	for other, o := range s.active {
 		if other == name || o == nil || o.applied == nil {
 			continue
 		}
 		// The resolver's host route may be on two interfaces only when
-		// both networks have it, for the same resolver, and the backend
-		// gives each its own.
+		// both networks have it, for the same resolver, the backend
+		// gives each its own, and each network's queries are bound to its
+		// own interface by per-link DNS. Queries that are not bound take
+		// the lowest metric, which is another network's resolver, so
+		// without per-link DNS on both sides the networks stay exclusive.
+		// Approval validation checks one approval at a time, so the
+		// domains of two approvals are compared here.
 		busy := overlaps(nw, *o.applied)
 		if busy && sharing {
 			if oHost, oSharing := resolverHostRoute(o.approval.DNS, *o.applied); oSharing && oHost == host {
-				busy = overlapsSharingResolver(nw, *o.applied, host.Addr())
+				busy = overlapsSharingResolver(nw, *o.applied, host.Addr()) ||
+					domainsOverlap(sess.approval.DNS.Domains, o.approval.DNS.Domains) ||
+					!o.dns
+				shares = !busy
 			}
 		}
 		if busy {
 			s.mu.Unlock()
-			return "", errorf(CodeBusy, "%s: the network overlaps the one applied to %s", name, other)
+			return "", errorf(CodeBusy, "%s: the network overlaps the one applied to %s; joining several networks at once on Linux needs systemd-resolved with distinct DNS domains", name, other)
 		}
 	}
 	// Record the network before the attempt, so that the end of the
@@ -655,7 +664,13 @@ func (s *Server) apply(sess *session, nw connect.Network) (warning string, rerr 
 	}
 	err = s.Backend.Apply(name, toApply, sess.approval.Policy())
 	if err == nil && sharing {
-		err = router.ApplyResolverRoute(name, nw.Address, host.Addr())
+		if err = router.ApplyResolverRoute(name, nw.Address, host.Addr()); err != nil {
+			// Leave nothing half applied: the network went in without the
+			// route that makes it usable.
+			if cerr := s.Backend.Clear(name, toApply); cerr != nil {
+				s.log().Error("clear network after a failed resolver route", "interface", name, "err", cerr)
+			}
+		}
 	}
 	if err != nil {
 		s.log().Error("apply network", "interface", name, "err", err)
@@ -676,6 +691,20 @@ func (s *Server) apply(sess *session, nw connect.Network) (warning string, rerr 
 	s.mu.Unlock()
 	s.log().Info("network applied", "interface", name, "address", nw.Address, "routes", nw.Routes, "mtu", nw.MTU)
 	warning = s.applyDNS(sess, nw)
+	if shares {
+		s.mu.Lock()
+		confirmed := sess.dns
+		s.mu.Unlock()
+		if !confirmed {
+			// Without per-link DNS this network's names would resolve
+			// through another network's resolver. Take the network out.
+			s.log().Warn("network refused: per-link DNS is not confirmed, so the resolver cannot be shared", "interface", name, "warning", warning)
+			if cerr := s.clear(sess); cerr != nil {
+				s.log().Error("clear refused network", "interface", name, "err", cerr)
+			}
+			return "", errorf(CodeBusy, "%s: the network overlaps another applied network's resolver and per-link DNS could not be set (%s); joining several networks at once on Linux needs systemd-resolved", name, warning)
+		}
+	}
 	if warning == "" {
 		warning = sess.withheld
 	}

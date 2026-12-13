@@ -3,6 +3,7 @@ package helper
 import (
 	"net/netip"
 	"slices"
+	"strings"
 
 	"go.datum.net/connect-go"
 )
@@ -13,12 +14,20 @@ import (
 // and a host holds one route to an address per metric, so the netconfig
 // route the first network installs would refuse the second.
 //
-// A backend that implements it also sets host DNS per interface, so each
-// network's queries for its own domains are bound to its own interface and
-// find its own route. The server hands such a backend the network without
+// Such a backend sets host DNS per interface where the host supports it (on
+// Linux, through systemd-resolved), so each network's queries for its own
+// domains are bound to its own interface and find its own route. A host
+// without that support reports it when DNS is applied. The server hands such a backend the network without
 // the resolver's host route and asks for that route here. A backend that
 // does not implement it keeps the old rule: networks that share the
 // resolver address overlap, and one applies at a time.
+//
+// Only lookups bound to an interface are supported while a resolver is
+// shared. A lookup that is not bound takes the route with the lowest metric,
+// which belongs to whichever network has the lowest interface index, and
+// would send one network's names to another's resolver. So the server shares
+// the resolver only when per-link DNS is confirmed for every network that
+// shares it, and refuses the network otherwise.
 type ResolverRouter interface {
 	// ApplyResolverRoute routes the resolver's host address out of the
 	// named interface, with a metric no other interface's route to it
@@ -63,6 +72,23 @@ func overlapsSharingResolver(a, b connect.Network, resolver netip.Addr) bool {
 		}
 	}
 	return overlaps(a, b)
+}
+
+// domainsOverlap reports whether any domain of a equals a domain of b or
+// lies below it, or the other way round. Names compare without case or a
+// trailing dot.
+func domainsOverlap(a, b []string) bool {
+	norm := func(d string) string { return strings.TrimSuffix(strings.ToLower(d), ".") }
+	for _, x := range a {
+		x = norm(x)
+		for _, y := range b {
+			y = norm(y)
+			if x == y || strings.HasSuffix(x, "."+y) || strings.HasSuffix(y, "."+x) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // resolverMetricBase is the kernel's default IPv6 route metric. Adding the

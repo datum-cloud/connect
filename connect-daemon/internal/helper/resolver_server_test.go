@@ -3,6 +3,7 @@
 package helper
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"go.datum.net/connect-daemon/internal/hostdns"
 	"go.datum.net/connect-go"
 	"go.datum.net/connect-go/netconfig"
 )
@@ -263,5 +265,116 @@ func TestResolverRouteDroppedWhenNetworkStopsCarryingIt(t *testing.T) {
 	}
 	if rb.holds(dnsApproval().Interface) {
 		t.Error("the resolver route stayed after the network stopped carrying it")
+	}
+}
+
+// noResolvedBackend is a routing backend on a host without systemd-resolved:
+// DNS for the named interfaces reports it is unsupported.
+type noResolvedBackend struct {
+	*routingBackend
+	unsupported map[string]bool
+}
+
+func (b *noResolvedBackend) ApplyDNS(ctx context.Context, name string, dns DNS) error {
+	if b.unsupported[name] {
+		return &hostdns.UnsupportedError{Reason: "systemd-resolved is not running", Resolver: dns.Resolver, Domains: dns.Domains}
+	}
+	return b.routingBackend.ApplyDNS(ctx, name, dns)
+}
+
+func startNoResolved(t *testing.T, unsupported []string, approvals ...Approval) (*harness, *noResolvedBackend) {
+	t.Helper()
+	b := &noResolvedBackend{routingBackend: newRoutingBackend(), unsupported: map[string]bool{}}
+	for _, n := range unsupported {
+		b.unsupported[n] = true
+	}
+	h := startHarnessWith(t, func(h *harness) {
+		h.backend = b.fakeBackend
+		h.server.Backend = b
+	}, approvals...)
+	return h, b
+}
+
+func TestSharedResolverNeedsPerLinkDNSOnEverySession(t *testing.T) {
+	first, second := dnsApproval(), secondApproval()
+	t.Run("second cannot set DNS", func(t *testing.T) {
+		h, b := startNoResolved(t, []string{second.Interface}, first, second)
+		sa, sb := h.open(first.Interface), h.open(second.Interface)
+		if err := sa.Apply(testNetwork()); err != nil {
+			t.Fatal(err)
+		}
+		err := sb.Apply(secondNetwork())
+		if !errors.Is(err, ErrBusy) {
+			t.Fatalf("Apply = %v, want ErrBusy", err)
+		}
+		if !strings.Contains(err.Error(), "systemd-resolved") {
+			t.Errorf("the error does not say what is needed: %v", err)
+		}
+		if b.holds(second.Interface) {
+			t.Error("the refused network kept its resolver route")
+		}
+		if !b.holds(first.Interface) {
+			t.Error("refusing the second network removed the first's resolver route")
+		}
+		if !slices.Contains(b.calls(), "clear "+second.Interface+" fd30:1::6:0:1") {
+			t.Errorf("the refused network was not cleared: %q", b.calls())
+		}
+	})
+	t.Run("first has no DNS", func(t *testing.T) {
+		h, b := startNoResolved(t, []string{first.Interface}, first, second)
+		sa, sb := h.open(first.Interface), h.open(second.Interface)
+		if err := sa.Apply(testNetwork()); err != nil {
+			t.Fatalf("a single network without systemd-resolved must still apply: %v", err)
+		}
+		if !b.holds(first.Interface) {
+			t.Error("the single network has no resolver route")
+		}
+		err := sb.Apply(secondNetwork())
+		if !errors.Is(err, ErrBusy) || !strings.Contains(err.Error(), "systemd-resolved") {
+			t.Fatalf("Apply = %v, want ErrBusy naming systemd-resolved", err)
+		}
+		if b.holds(second.Interface) {
+			t.Error("the refused network got a resolver route")
+		}
+	})
+}
+
+func TestSharedResolverRefusesOverlappingDomains(t *testing.T) {
+	for _, domain := range []string{"datum.internal", "sub.datum.internal"} {
+		t.Run(domain, func(t *testing.T) {
+			second := secondApproval()
+			second.DNS.Domains = []string{domain}
+			h, rb := startRouting(t, dnsApproval(), second)
+			sa, sb := h.open(dnsApproval().Interface), h.open(second.Interface)
+			if err := sa.Apply(testNetwork()); err != nil {
+				t.Fatal(err)
+			}
+			if err := sb.Apply(secondNetwork()); !errors.Is(err, ErrBusy) {
+				t.Fatalf("Apply = %v, want ErrBusy", err)
+			}
+			if rb.holds(second.Interface) {
+				t.Error("a refused network got a resolver route")
+			}
+		})
+	}
+}
+
+func TestDomainsOverlap(t *testing.T) {
+	tests := []struct {
+		a, b []string
+		want bool
+	}{
+		{[]string{"a.internal"}, []string{"b.internal"}, false},
+		{[]string{"a.internal"}, []string{"a.internal"}, true},
+		{[]string{"x.a.internal"}, []string{"a.internal"}, true},
+		{[]string{"a.internal"}, []string{"x.a.internal."}, true},
+		{[]string{"A.internal"}, []string{"a.INTERNAL"}, true},
+		{[]string{"xa.internal"}, []string{"a.internal"}, false},
+		{[]string{"a.internal", "b.internal"}, []string{"c.internal", "x.b.internal"}, true},
+	}
+	for _, tt := range tests {
+		if got := domainsOverlap(tt.a, tt.b); got != tt.want {
+			t.Errorf("domainsOverlap(%v, %v) = %v, want %v", tt.a, tt.b, got, tt.want)
+		}
 	}
 }
