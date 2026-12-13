@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -117,7 +118,12 @@ func main() {
 	if err = mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		log.Fatal(err)
 	}
-	if err = mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	synced := func() bool {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		return mgr.GetCache().WaitForCacheSync(ctx)
+	}
+	if err = mgr.AddReadyzCheck("readyz", reconciler.ReadyCheck(mgr.Elected(), synced)); err != nil {
 		log.Fatal(err)
 	}
 	if err = mgr.Start(ctrl.SetupSignalHandler()); err != nil {

@@ -13,10 +13,12 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
 	toolscache "k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
@@ -30,6 +32,14 @@ type clientInformers struct {
 	client   client.WithWatch
 	mu       sync.Mutex
 	informed []toolscache.SharedIndexInformer
+	names    []string
+}
+
+// kinds lists the kinds informers were started for.
+func (s *clientInformers) kinds() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.names...)
 }
 
 // WaitForCacheSync waits for every informer handed out so far.
@@ -69,6 +79,7 @@ func (s *clientInformers) GetInformer(ctx context.Context, obj client.Object, _ 
 		},
 	}}, obj, 0, toolscache.Indexers{})
 	s.mu.Lock()
+	s.names = append(s.names, gvk.Kind)
 	s.informed = append(s.informed, informer)
 	s.mu.Unlock()
 	go informer.RunWithContext(s.t.Context())
@@ -120,15 +131,14 @@ func (c *roundCounter) settle() {
 // SetupWithManager wires it, on informers over cell, and waits until its
 // startup round and the informers' first announcements have passed. Its
 // resync is far too long to matter.
-func startCellController(t *testing.T, cell client.Client, config Capacity, now func() time.Time, debounce, hold time.Duration) *roundCounter {
+func startCellController(t *testing.T, cell client.Client, reader client.Reader, config Capacity, informers *clientInformers, debounce, hold time.Duration) *roundCounter {
 	t.Helper()
-	reconciler := &CellReconciler{Client: cell, Reader: cell, Config: config, Resync: time.Hour}
+	reconciler := &CellReconciler{Client: cell, Reader: reader, Config: config, Resync: time.Hour}
 	counter := &roundCounter{Reconciler: reconciler, hold: hold, ran: make(chan struct{}, 1000)}
 	cellController, err := controller.NewUnmanaged("cell-agent", controller.Options{Reconciler: counter, MaxConcurrentReconciles: 1, SkipNameValidation: ptr.To(true)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	informers := &clientInformers{t: t, client: cell.(client.WithWatch)}
 	if err := cellController.Watch(startup); err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +166,11 @@ func startCellController(t *testing.T, cell client.Client, config Capacity, now 
 }
 
 func (f *agentFixture) startController(t *testing.T) *roundCounter {
-	return startCellController(t, f.cell, f.config, func() time.Time { return f.now }, 20*time.Millisecond, 0)
+	return startCellController(t, f.cell, f.cell, f.config, &clientInformers{t: t, client: f.cell.(client.WithWatch)}, 20*time.Millisecond, 0)
+}
+
+func (f *agentFixture) startControllerOn(t *testing.T, informers *clientInformers) *roundCounter {
+	return startCellController(t, f.cell, f.cell, f.config, informers, 20*time.Millisecond, 0)
 }
 
 func (f *agentFixture) waitStatus(t *testing.T, name string, ready func(map[string]any) bool) {
@@ -181,7 +195,7 @@ func TestNewRequestStartsARoundWithoutWaitingForResync(t *testing.T) {
 	f.waitStatus(t, request.GetName(), func(status map[string]any) bool { return status["observedRequestUID"] == "member-request-7" })
 }
 
-func TestPlacedCertificateSecretStartsARoundWithoutWaitingForResync(t *testing.T) {
+func TestCertificateSecretArrivingLaterIsServedWithinTheSecretRetry(t *testing.T) {
 	f := newAgentFixture(t, false)
 	secret, digest := tlsFixture(t, "placed.example.test", f.now)
 	request := object(demandGVK, CellNamespace, "ce-b123456789012345678901234567890123456789")
@@ -195,8 +209,10 @@ func TestPlacedCertificateSecretStartsARoundWithoutWaitingForResync(t *testing.T
 	f.startController(t)
 	f.waitStatus(t, request.GetName(), func(status map[string]any) bool { return status["reason"] == ReasonCertificateMissing })
 
+	// Nothing watches the Secret: only the retry can find it.
 	secret.Name, secret.Namespace = DemandSecretName(request.GetName(), digest), CellNamespace
 	secret.Annotations = map[string]string{certificateRevisionAnnotation: digest}
+	placed := time.Now()
 	if err := f.cell.Create(t.Context(), secret); err != nil {
 		t.Fatal(err)
 	}
@@ -204,11 +220,67 @@ func TestPlacedCertificateSecretStartsARoundWithoutWaitingForResync(t *testing.T
 		reason, _ := status["reason"].(string)
 		return reason != "" && reason != ReasonCertificateMissing
 	})
+	if waited := time.Since(placed); waited > secretRetry+time.Second {
+		t.Fatalf("the Secret was found after %s, want about %s", waited, secretRetry)
+	}
 }
+
+func TestNoSecretInformerIsStarted(t *testing.T) {
+	for _, watch := range cellWatches() {
+		if _, secret := watch.object.(*corev1.Secret); secret || watch.object.GetObjectKind().GroupVersionKind().Kind == "Secret" {
+			t.Fatal("the controller watches Secrets")
+		}
+	}
+	f := newAgentFixture(t, false)
+	informers := &clientInformers{t: t, client: f.cell.(client.WithWatch)}
+	f.startControllerOn(t, informers)
+	for _, informer := range informers.kinds() {
+		if informer == "Secret" {
+			t.Fatal("a Secret informer was started")
+		}
+	}
+	if len(informers.kinds()) != len(cellWatches()) {
+		t.Fatalf("informers = %v", informers.kinds())
+	}
+}
+
+func TestEdgeInstanceChangeStartsARound(t *testing.T) {
+	f := newAgentFixture(t, false)
+	counter := f.startController(t)
+	instance := object(edgeInstanceGVK, CellNamespace, "ei-pod-new")
+	instance.SetUID("instance-new")
+	instance.Object["spec"] = map[string]any{"providerRef": map[string]any{"name": "shared"}, "podUID": "pod-new"}
+	if err := f.cell.Create(t.Context(), instance); err != nil {
+		t.Fatal(err)
+	}
+	counter.waitRound(t, 2*time.Second)
+}
+
+func TestBurstIsHeldForTheDebounceWindow(t *testing.T) {
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+	defer queue.ShutDown()
+	events := cellHandler(100 * time.Millisecond)
+	for range 20 {
+		events.Create(t.Context(), event.CreateEvent{Object: f20()}, queue)
+	}
+	if queue.Len() != 0 {
+		t.Fatal("a change started a round before the debounce window passed")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for queue.Len() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if queue.Len() != 1 {
+		t.Fatalf("queue holds %d items after the window, want 1", queue.Len())
+	}
+}
+
+func f20() client.Object { return object(demandGVK, CellNamespace, "ce-x") }
 
 func TestBurstOfChangesRunsOneRound(t *testing.T) {
 	f := newAgentFixture(t, false)
-	counter := startCellController(t, f.cell, f.config, func() time.Time { return f.now }, 150*time.Millisecond, 0)
+	counter := startCellController(t, f.cell, f.cell, f.config, &clientInformers{t: t, client: f.cell.(client.WithWatch)}, 150*time.Millisecond, 0)
 	for index := range 20 {
 		f.addServedRequest(100+index, "burst.example.test")
 		time.Sleep(2 * time.Millisecond)
@@ -224,7 +296,7 @@ func TestBurstOfChangesRunsOneRound(t *testing.T) {
 
 func TestChangeDuringARoundRunsAnotherAfterIt(t *testing.T) {
 	f := newAgentFixture(t, false)
-	counter := startCellController(t, f.cell, f.config, func() time.Time { return f.now }, 10*time.Millisecond, 200*time.Millisecond)
+	counter := startCellController(t, f.cell, f.cell, f.config, &clientInformers{t: t, client: f.cell.(client.WithWatch)}, 10*time.Millisecond, 200*time.Millisecond)
 	f.addServedRequest(200, "late.example.test")
 	counter.waitRound(t, 3*time.Second)
 	f.addServedRequest(201, "later.example.test") // arrives while or after the round

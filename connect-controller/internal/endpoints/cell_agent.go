@@ -113,6 +113,21 @@ const statusRefresh = 30 * time.Second
 // watched object will announce: a request that is not Serving, or an error.
 const pendingRetry = 15 * time.Second
 
+// conflictRetry is how soon a round runs again after a write lost a race: the
+// object has already changed, so the next round starts from its new state.
+const conflictRetry = time.Second
+
+// secretRetry is how soon a round runs again while a request waits for its
+// certificate Secret. Certificate Secrets are not watched (that would need
+// list and watch on every Secret in the namespace); placing one bumps the
+// request's revision, which the request watch announces, and this retry
+// covers a Secret that lands after it.
+const secretRetry = 2 * time.Second
+
+// expirySlack makes a planned round start just after the evidence it
+// re-checks has gone stale, not at the instant it is still accepted.
+const expirySlack = 100 * time.Millisecond
+
 // roundPlan collects when the next round must run even if nothing changes.
 type roundPlan struct {
 	next time.Duration
@@ -132,6 +147,9 @@ func reconcileCellPlanned(ctx context.Context, cell client.Client, config Capaci
 	err := reconcileCellRound(ctx, cell, config, now, plan)
 	if err != nil {
 		plan.within(pendingRetry)
+		if apierrors.IsConflict(err) {
+			plan.within(conflictRetry)
+		}
 	}
 	return plan.next, err
 }
@@ -203,7 +221,10 @@ func serveRequests(ctx context.Context, cell client.Client, config Capacity, val
 		}
 		spec := specs[request.GetUID()]
 		if spec.CertificateRef != nil {
-			reason, message := serveDemand(ctx, cell, request, spec, config.Assignment, now)
+			reason, message := serveDemand(ctx, cell, request, spec, config.Assignment, now, plan)
+			if reason == ReasonCertificateMissing {
+				plan.within(secretRetry)
+			}
 			if reason == "" && observeErr != nil {
 				reason = ReasonCapacityUnavailable
 			}
@@ -227,11 +248,19 @@ func serveRequests(ctx context.Context, cell client.Client, config Capacity, val
 		request.Object["status"] = status
 		if err := cell.Status().Update(ctx, request); err != nil {
 			writeErr = errors.Join(writeErr, err)
+			planConflict(plan, err)
 			continue
 		}
 		plan.within(at.Add(statusRefresh).Sub(now()))
 	}
 	return errors.Join(observeErr, writeErr)
+}
+
+// planConflict plans a quick retry for a write that lost a race.
+func planConflict(plan *roundPlan, err error) {
+	if apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) {
+		plan.within(conflictRetry)
+	}
 }
 
 func nestedMap(object map[string]any, field string) map[string]any {
@@ -278,7 +307,7 @@ func truncateMessage(message string) string {
 // MASQUEEndpoint and returns no reason only when every live provider instance
 // has acknowledged the request's revision and certificate. With
 // ProviderPending or ProviderError it also returns the provider's message.
-func serveDemand(ctx context.Context, cell client.Client, request *unstructured.Unstructured, spec DemandSpec, assignment connect.EndpointAssignment, now func() time.Time) (string, string) {
+func serveDemand(ctx context.Context, cell client.Client, request *unstructured.Unstructured, spec DemandSpec, assignment connect.EndpointAssignment, now func() time.Time, plan *roundPlan) (string, string) {
 	reason := func(reason string) (string, string) { return reason, "" }
 	ref := spec.CertificateRef
 	if spec.Revision <= 0 || !certificateRevisionPattern.MatchString(ref.Revision) || ref.Name != DemandSecretName(request.GetName(), ref.Revision) {
@@ -308,6 +337,7 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 		endpoint.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: demandGVK.GroupVersion().String(), Kind: demandGVK.Kind, Name: request.GetName(), UID: request.GetUID(), Controller: new(true)}})
 		if err := cell.Create(ctx, endpoint); err != nil {
 			log.Printf("request %s: create endpoint: %v", request.GetName(), err)
+			planConflict(plan, err)
 			return reason(ReasonEndpointPending)
 		}
 	case err != nil:
@@ -338,12 +368,15 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 			}
 			if err := cell.Update(ctx, endpoint); err != nil {
 				log.Printf("request %s: update endpoint: %v", request.GetName(), err)
+				planConflict(plan, err)
 				return reason(ReasonEndpointPending)
 			}
 		}
 	}
 	view := endpointView(request.GetName(), spec.Hostname, assignment, spec.Revision, ref.Revision)
-	if err := cellDriver(cell, assignment, now).applied(ctx, view, view, true); err != nil {
+	driver := cellDriver(cell, assignment, now)
+	driver.Expiry = func(at time.Time) { plan.within(at.Add(expirySlack).Sub(now())) }
+	if err := driver.applied(ctx, view, view, true); err != nil {
 		log.Printf("request %s: not serving: %v", request.GetName(), err)
 		var failed *ProviderError
 		if errors.As(err, &failed) {

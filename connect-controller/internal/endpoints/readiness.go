@@ -133,7 +133,7 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 	}
 	evidence := func(instance *unstructured.Unstructured, lease *coordinationv1.Lease, now time.Time) (time.Time, error) {
 		ack, exists := acks[instance.GetName()]
-		if !exists || !ack.LastHeartbeatTime.After(instance.GetCreationTimestamp().Time) || !ack.LastHeartbeatTime.After(lease.Spec.AcquireTime.Time) || ack.LastHeartbeatTime.After(now.Add(providerClockSkew)) || now.Sub(ack.LastHeartbeatTime.Time) > 10*time.Second {
+		if !exists || !ack.LastHeartbeatTime.After(instance.GetCreationTimestamp().Time) || !ack.LastHeartbeatTime.After(lease.Spec.AcquireTime.Time) || ack.LastHeartbeatTime.After(now.Add(providerClockSkew)) || now.Sub(ack.LastHeartbeatTime.Time) > heartbeatFreshness {
 			return time.Time{}, fmt.Errorf("provider has not acknowledged current registration")
 		}
 		if !enabled {
@@ -176,6 +176,9 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 	}
 	return d.verifyBackends(ctx, endpoint, listener, true, evidence)
 }
+
+// heartbeatFreshness is how old a provider's acknowledgment may be.
+const heartbeatFreshness = 10 * time.Second
 
 // providerClockSkew bounds how far a provider's heartbeat and lease
 // timestamps may run ahead of this controller's clock. Providers stamp them
@@ -307,6 +310,10 @@ func (d *KubernetesDriver) providerInstances(ctx context.Context, endpoint *conn
 		stamp, err := evidence(&instance, lease, now)
 		if err != nil {
 			return nil, nil, err
+		}
+		if d.Expiry != nil {
+			d.Expiry(stamp.Add(heartbeatFreshness))
+			d.Expiry(lease.Spec.RenewTime.Add(time.Duration(*lease.Spec.LeaseDurationSeconds) * time.Second))
 		}
 		heartbeats[instance.GetName()] = stamp
 		fenced[instance.GetName()] = instance

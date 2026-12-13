@@ -2,15 +2,20 @@ package endpoints
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
+	"net/http"
 	"reflect"
+	"sync"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -18,6 +23,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
@@ -51,6 +57,45 @@ type CellReconciler struct {
 	Resync time.Duration
 	// Timeout bounds a round; zero means CellRoundTimeout.
 	Timeout time.Duration
+
+	mu        sync.Mutex
+	lastRound *time.Time
+	lastErr   error
+}
+
+// roundDone records that a round finished and how.
+func (r *CellReconciler) roundDone(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	at := time.Now()
+	r.lastRound, r.lastErr = &at, err
+}
+
+// ReadyCheck reports readiness. A replica that does not hold the leader Lease
+// is ready: it has nothing to do until it does. The leader is ready only when
+// its caches have synced and its latest round completed without being denied,
+// so a rollout whose RBAC or CRDs are missing stops at the first new replica
+// instead of replacing a working one.
+func (r *CellReconciler) ReadyCheck(elected <-chan struct{}, cachesSynced func() bool) healthz.Checker {
+	return func(*http.Request) error {
+		select {
+		case <-elected:
+		default:
+			return nil
+		}
+		if !cachesSynced() {
+			return errors.New("caches have not synced")
+		}
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		switch {
+		case r.lastRound == nil:
+			return errors.New("no round has completed")
+		case apierrors.IsForbidden(r.lastErr) || apierrors.IsUnauthorized(r.lastErr):
+			return fmt.Errorf("latest round was denied: %w", r.lastErr)
+		}
+		return nil
+	}
 }
 
 // Reconcile runs a round and asks to run again when the round needs it, and
@@ -63,6 +108,7 @@ func (r *CellReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 	round, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	next, err := reconcileCellPlanned(round, cellClient{Client: r.Client, reader: r.Reader}, r.Config, time.Now)
+	r.roundDone(err)
 	if err != nil {
 		// The error is not returned: the work queue would back off for far
 		// longer than a round may wait, and one failing request must not slow
@@ -87,10 +133,14 @@ type cellWatch struct {
 //
 //   - requests, when created, deleted, or when their spec or deletion changes;
 //     the agent's own status writes do not count;
-//   - certificate Secrets;
 //   - MASQUEEndpoints, so the provider's acknowledgements and the agent's own
 //     endpoint writes count, but not a heartbeat that only moves its timestamp;
 //   - EdgeInstances, when created, deleted or their spec changes.
+//
+// Certificate Secrets are not watched. Watching them needs list and watch on
+// every Secret in the namespace. Placing a certificate bumps the request's
+// revision and certificateRef, which the request watch announces, and a round
+// that finds the Secret missing runs again after secretRetry.
 //
 // Leases, and the provider, service, listener and attachment the round pins,
 // are not watched: leases renew every few seconds and would start a round
@@ -99,9 +149,6 @@ type cellWatch struct {
 func cellWatches() []cellWatch {
 	return []cellWatch{
 		{unstructuredOf(demandGVK), func(e event.UpdateEvent) bool { return demandChanged(e.ObjectOld, e.ObjectNew) }},
-		{&corev1.Secret{}, func(e event.UpdateEvent) bool {
-			return e.ObjectOld.GetResourceVersion() != e.ObjectNew.GetResourceVersion()
-		}},
 		{unstructuredOf(registrationGVK), func(e event.UpdateEvent) bool { return endpointChanged(e.ObjectOld, e.ObjectNew) }},
 		{unstructuredOf(edgeInstanceGVK), func(e event.UpdateEvent) bool { return demandChanged(e.ObjectOld, e.ObjectNew) }},
 	}
@@ -152,11 +199,28 @@ var startup = source.Func(func(_ context.Context, q workqueue.TypedRateLimitingI
 	return nil
 })
 
+// cellControllerOptions are the controller's settings.
+func cellControllerOptions() controller.Options {
+	return controller.Options{
+		// Rounds never overlap, and a burst of changes shares one round.
+		MaxConcurrentReconciles: 1,
+		// A panic in one round (a malformed object, say) is logged and the
+		// round retried, not allowed to restart the agent and lose the
+		// leader Lease.
+		RecoverPanic: ptr.To(true),
+		// A missing CRD or a Forbidden list keeps the sources retrying and
+		// logging every few seconds, as the polling loop did, instead of
+		// exiting when the default two minutes pass. Readiness reports the
+		// stall.
+		CacheSyncTimeout: 24 * time.Hour,
+	}
+}
+
 // SetupWithManager registers the agent's controller. MaxConcurrentReconciles
 // stays 1 so rounds never overlap.
 func (r *CellReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	b := ctrl.NewControllerManagedBy(mgr).Named("cell-agent").
-		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
+		WithOptions(cellControllerOptions()).
 		WatchesRawSource(startup)
 	for _, watch := range cellWatches() {
 		b = b.Watches(watch.object, cellHandler(CellDebounce), builder.WithPredicates(predicate.Funcs{UpdateFunc: watch.update}))
@@ -179,13 +243,13 @@ var cachedKinds = map[schema.GroupKind]bool{
 	demandGVK.GroupKind():       true,
 	registrationGVK.GroupKind(): true,
 	edgeInstanceGVK.GroupKind(): true,
-	{Kind: "Secret"}:            true,
 }
 
 // cellClient reads cached kinds from the cache and everything else from the
-// API server. That is the pinned provider, service, listener and attachment,
-// which live outside the cell namespace, and the leases, which renew every
-// few seconds and whose freshness the round judges.
+// API server. That is the certificate Secrets, which are never cached so no
+// Secret list or watch is needed; the pinned provider, service, listener and
+// attachment, which live outside the cell namespace; and the leases, which
+// renew every few seconds and whose freshness the round judges.
 type cellClient struct {
 	client.Client
 	reader client.Reader

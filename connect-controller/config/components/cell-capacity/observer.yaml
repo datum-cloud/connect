@@ -13,18 +13,16 @@ rules:
     resources: [gatewayprovisioningrequests/status]
     verbs: [update]
   # Certificate Secret names are content-addressed per request, so access
-  # cannot be pinned by resourceNames. The agent watches Secrets so a placed
-  # certificate starts a round at once; that needs list and watch, which the
-  # API server cannot limit to metadata. The agent caches only this namespace.
+  # cannot be pinned by resourceNames; get only, never list or watch.
   - apiGroups: [""]
     resources: [secrets]
-    verbs: [get, list, watch]
+    verbs: [get]
   - apiGroups: [galactic.datumapis.com]
     resources: [masqueendpoints]
     verbs: [get, list, watch, create, update, delete]
   - apiGroups: [galactic.datumapis.com]
     resources: [edgeinstances]
-    verbs: [get, list, watch]
+    verbs: [list, watch]
   - apiGroups: [galactic.datumapis.com]
     resources: [edgeattachments]
     verbs: [get]
@@ -32,8 +30,9 @@ rules:
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [get]
-  # Leader election: one Lease, named by --leader-elect's ID. Create cannot be
-  # pinned by name.
+  # Leader election: one Lease, named by --leader-elect's ID. The API server
+  # authorizes create before the object has a name in the request path, so
+  # resourceNames cannot pin it; update is pinned.
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [create]
@@ -90,6 +89,12 @@ kind: Deployment
 metadata: {name: connect-cell-capacity, namespace: masque-system}
 spec:
   replicas: 0
+  # A new replica must be ready for 10 seconds before it replaces a working
+  # one, and the working one is never taken down first.
+  minReadySeconds: 10
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
   selector: {matchLabels: {app: connect-cell-capacity}}
   template:
     metadata: {labels: {app: connect-cell-capacity}}
