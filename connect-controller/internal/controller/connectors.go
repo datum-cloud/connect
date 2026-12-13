@@ -317,10 +317,7 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 					return ctrl.Result{}, err
 				}
 				if r.Endpoints.Demand == nil {
-					// A legacy endpoint is Ready only while its last
-					// verification is under ten seconds old, which no write
-					// announces when it lapses.
-					return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+					return ctrl.Result{RequeueAfter: legacyGatewayRequeue}, nil
 				}
 				// The endpoint layer's writes and the hub's scheduling
 				// reach this gateway through watches; see

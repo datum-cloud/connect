@@ -760,6 +760,21 @@ func TestLocationWatchWakesManagedGateways(t *testing.T) {
 	sameNames(t, "a relabeled Location", events.names(), "gw-one", "gw-two", "gw-three")
 }
 
+// TestRequeueIntervals pins the intervals the watches lean on, so a change to
+// one is a deliberate change to how long a missed event can go unnoticed.
+func TestRequeueIntervals(t *testing.T) {
+	for name, test := range map[string]struct{ got, want time.Duration }{
+		"project resync":        {projectResync, 5 * time.Minute},
+		"demand binding resync": {demandBindingResync, 2 * time.Minute},
+		"not Ready requeue":     {notReadyRequeue, 15 * time.Second},
+		"legacy gateway":        {legacyGatewayRequeue, 5 * time.Second},
+	} {
+		if test.got != test.want {
+			t.Errorf("%s is %s, want %s", name, test.got, test.want)
+		}
+	}
+}
+
 func TestBindingRequeue(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	binding := func(status metav1.ConditionStatus, reason string, transitioned time.Time) *connectv1alpha1.ConnectNetworkBinding {

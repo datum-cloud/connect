@@ -48,6 +48,11 @@ const (
 	// before its status is written, so it checks more often than a Ready one
 	// that only needs to catch a missed event.
 	notReadyRequeue = 15 * time.Second
+
+	// legacyGatewayRequeue is how soon a legacy managed gateway looks again.
+	// Its endpoint is Ready only while its last verification is under ten
+	// seconds old, and no write announces when that lapses.
+	legacyGatewayRequeue = 5 * time.Second
 )
 
 // ExternalWatches are the informer caches for state a project-side reconciler
