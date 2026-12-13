@@ -135,7 +135,7 @@ func main() {
 		ctrl.Log.Error(err, "setup managed endpoints")
 		os.Exit(1)
 	}
-	if err := (&controller.ConnectReconciler{Endpoints: endpointService}).SetupWithManager(mgr); err != nil {
+	if err := (&controller.ConnectReconciler{Endpoints: endpointService, Watches: managedEndpoints.externalWatches(endpointService)}).SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "setup Connect controllers")
 		os.Exit(1)
 	}
@@ -267,6 +267,17 @@ func registerConsumerPlacement(placement controller.ConsumerPlacement, kubeconfi
 		placement.Hub, err = client.New(config, client.Options{Scheme: scheme})
 		if err != nil {
 			return fmt.Errorf("create placement hub client: %w", err)
+		}
+		if placement.Enabled {
+			// Only an enabled placement projects, and only it is given the
+			// hub rights to watch its children.
+			hubTypes, err := demandHubScheme()
+			if err != nil {
+				return err
+			}
+			if placement.HubCache, err = placement.NewHubCache(config, hubTypes); err != nil {
+				return fmt.Errorf("create placement hub cache: %w", err)
+			}
 		}
 	}
 	return register(placement)

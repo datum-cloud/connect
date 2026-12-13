@@ -7,17 +7,28 @@ import (
 	"reflect"
 	"time"
 
+	policyapi "github.com/karmada-io/api/policy/v1alpha1"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 	mcbuilder "sigs.k8s.io/multicluster-runtime/pkg/builder"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
+	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
 	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
 )
 
@@ -32,6 +43,10 @@ type ConsumerPlacement struct {
 	Enabled                                                     bool
 	Project, SourceNamespace, Gateway, Location, Member, Domain string
 	Hub                                                         client.Client
+	// HubCache caches the hub children this controller projects, so a change
+	// to one reaches the source placement at once. Nil leaves the placement
+	// on its resync.
+	HubCache cache.Cache
 }
 
 func (settings ConsumerPlacement) Validate() error {
@@ -43,14 +58,75 @@ func (settings ConsumerPlacement) Validate() error {
 	return nil
 }
 
+// NewHubCache caches the hub children the placement projects: those in the
+// projection namespace that carry the source label. scheme must know the
+// Connect and Karmada policy types.
+func (settings ConsumerPlacement) NewHubCache(config *rest.Config, scheme *runtime.Scheme) (cache.Cache, error) {
+	requirement, err := labels.NewRequirement(projectionUID, selection.Exists, nil)
+	if err != nil {
+		return nil, err
+	}
+	owned := cache.ByObject{Label: labels.NewSelector().Add(*requirement)}
+	return cache.New(config, cache.Options{
+		Scheme:            scheme,
+		DefaultNamespaces: map[string]cache.Config{projectionNamespace: {}},
+		ByObject:          map[client.Object]cache.ByObject{&connect.ConnectGatewayPlacement{}: owned, &policyapi.PropagationPolicy{}: owned},
+		DefaultTransform:  cache.TransformStripManagedFields(),
+	})
+}
+
 func (settings ConsumerPlacement) Setup(mgr mcmanager.Manager) error {
-	return mcbuilder.ControllerManagedBy(mgr).Named("consumer-gateway-placement").For(&connect.ConnectGatewayPlacement{}, mcbuilder.WithEngageWithLocalCluster(false)).Complete(mcreconcile.Func(func(ctx context.Context, req mcreconcile.Request) (ctrl.Result, error) {
+	bldr := mcbuilder.ControllerManagedBy(mgr).Named("consumer-gateway-placement").For(&connect.ConnectGatewayPlacement{}, mcbuilder.WithEngageWithLocalCluster(false))
+	if settings.HubCache != nil {
+		if err := mgr.GetLocalManager().Add(settings.HubCache); err != nil {
+			return fmt.Errorf("add hub placement cache: %w", err)
+		}
+		clusters := managerClusters(mgr)
+		bldr = bldr.
+			WatchesRawSource(settings.hubChildSource(settings.HubCache, &connect.ConnectGatewayPlacement{}, clusters)).
+			WatchesRawSource(settings.hubChildSource(settings.HubCache, &policyapi.PropagationPolicy{}, clusters))
+	}
+	return bldr.Complete(mcreconcile.Func(func(ctx context.Context, req mcreconcile.Request) (ctrl.Result, error) {
 		cluster, err := mgr.GetCluster(ctx, req.ClusterName)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		return settings.sync(ctx, cluster.GetClient(), string(req.ClusterName), req.NamespacedName)
 	}))
+}
+
+// hubChildSource watches one kind of hub child, leniently: a hub identity
+// without the right to watch it leaves the placement on its resync. A resync of a child that did
+// not change wakes nothing.
+func (settings ConsumerPlacement) hubChildSource(hub cache.Cache, child client.Object, clusters clusterReader) source.TypedSource[mcreconcile.Request] {
+	return lenientRaw(source.TypedKind[client.Object, mcreconcile.Request](hub, child, settings.hubChildHandler(clusters), predicate.TypedResourceVersionChangedPredicate[client.Object]{}))
+}
+
+// hubChildHandler enqueues the source placement of a changed hub child. The
+// child's label holds the source's UID, which no name can be derived from, so
+// the source is the placement in the enabled project that has that UID. A
+// child of another source is left to the resync.
+func (settings ConsumerPlacement) hubChildHandler(clusters clusterReader) handler.TypedEventHandler[client.Object, mcreconcile.Request] {
+	return handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, child client.Object) []mcreconcile.Request {
+		uid := child.GetLabels()[projectionUID]
+		if uid == "" || child.GetNamespace() != projectionNamespace {
+			return nil
+		}
+		reader, err := clusters(ctx, multicluster.ClusterName(settings.Project))
+		if err != nil {
+			return nil
+		}
+		var sources connect.ConnectGatewayPlacementList
+		if err := reader.List(ctx, &sources, client.InNamespace(settings.SourceNamespace)); err != nil {
+			return nil
+		}
+		for index := range sources.Items {
+			if candidate := &sources.Items[index]; string(candidate.UID) == uid && settings.selected(settings.Project, client.ObjectKeyFromObject(candidate)) {
+				return []mcreconcile.Request{{ClusterName: multicluster.ClusterName(settings.Project), Request: reconcile.Request{NamespacedName: client.ObjectKeyFromObject(candidate)}}}
+			}
+		}
+		return nil
+	})
 }
 
 func (settings ConsumerPlacement) selected(project string, key client.ObjectKey) bool {
@@ -163,7 +239,9 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 			}
 		}
 	}
-	return ctrl.Result{RequeueAfter: time.Minute}, nil
+	// The hub children are watched, so a repair or a loss reaches this
+	// placement at once and the resync only backs up a missed event.
+	return ctrl.Result{RequeueAfter: projectResync}, nil
 }
 
 func repairChild(current, desired *unstructured.Unstructured) bool {
