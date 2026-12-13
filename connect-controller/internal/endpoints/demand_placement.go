@@ -143,8 +143,12 @@ func (d *KubernetesDriver) retryUnscheduled(ctx context.Context, endpoint *conne
 		return false, nil
 	}
 	if !d.scheduleRetries.due(endpoint.Name, d.Now()) {
+		requeueIn(ctx, d.scheduleRetries.until(endpoint.Name, d.Now()))
 		return true, nil
 	}
+	// The attempt below raises the revision; if Karmada still finds no
+	// cluster, the next attempt is due when its backoff ends.
+	requeueIn(ctx, d.scheduleRetries.until(endpoint.Name, d.Now()))
 	endpoint.Status.Revision++
 	if err := d.Project.Status().Update(ctx, endpoint); err != nil {
 		return true, err
@@ -233,9 +237,11 @@ func (d *KubernetesDriver) deliverPlacedSecret(ctx context.Context, endpoint *co
 	// Re-delivery resends the private key and Karmada may choose the same
 	// cluster again, so each Secret is re-delivered on a capped backoff. Until
 	// then the misplaced Secret stays where it is, unused.
+	requeueIn(ctx, d.secretRetries.until(name, d.Now()))
 	if !d.secretRetries.due(name, d.Now()) {
 		return false, nil
 	}
+	requeueIn(ctx, d.secretRetries.until(name, d.Now()))
 	// The Secret has no finalizer, so the second pass normally confirms the
 	// delete and closes the receipt in this round.
 	for range 2 {
@@ -290,6 +296,14 @@ func (retries *retryBackoff) due(name string, now time.Time) bool {
 	}
 	retries.state[name] = retryAttempt{attempts: retry.attempts + 1, next: now.Add(delay)}
 	return true
+}
+
+// until returns how long until the named attempt may run, or zero when it may
+// run now or has no recorded attempt.
+func (retries *retryBackoff) until(name string, now time.Time) time.Duration {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	return max(retries.state[name].next.Sub(now), 0)
 }
 
 func (retries *retryBackoff) reset(name string) {

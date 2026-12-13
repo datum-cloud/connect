@@ -171,6 +171,10 @@ func authorizedKeyChildren(endpoint *connect.ConnectEndpoint, key AuthorizedKey,
 // from the request's cluster is deleted with its policy and created again
 // after a capped backoff.
 func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	// A gateway's endpoints, one per Location, share its Connector address
+	// claims, and the sync that creates and releases them assumes it is the
+	// only one reading them. Endpoints of other gateways run in parallel.
+	defer s.gatewayLocks.lock(endpoint.Spec.CustomerProject + "/" + endpoint.Spec.GatewayNamespace + "/" + endpoint.Spec.GatewayName)()
 	customer, err := s.Customer(ctx, endpoint.Spec.CustomerProject)
 	if err != nil {
 		return err
@@ -190,6 +194,7 @@ func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.Conn
 		name := AuthorizedKeyName(endpoint.Name, key)
 		keep[name] = true
 		if s.keyRetries.waiting(name, now) {
+			requeueIn(ctx, s.keyRetries.until(name, now))
 			continue
 		}
 		if err := s.Demand.ensureAuthorizedKey(ctx, endpoint, key); err != nil {
@@ -251,6 +256,7 @@ func (s *Service) healKeyPlacement(ctx context.Context, endpoint *connect.Connec
 			s.keyRetries.reset(name)
 		case placementMismatched:
 			s.keyRetries.fail(name, now)
+			requeueIn(ctx, s.keyRetries.until(name, now))
 			result = errors.Join(result, driver.removeAuthorizedKey(ctx, endpoint, name))
 		}
 	}
@@ -553,6 +559,16 @@ func (retries *keyRetries) waiting(name string, now time.Time) bool {
 	return entry != nil && now.Before(entry.notBefore)
 }
 
+// until returns how long the key waits before it may be delivered again.
+func (retries *keyRetries) until(name string, now time.Time) time.Duration {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	if entry := retries.entries[name]; entry != nil {
+		return max(entry.notBefore.Sub(now), 0)
+	}
+	return 0
+}
+
 func (retries *keyRetries) fail(name string, now time.Time) {
 	retries.mu.Lock()
 	defer retries.mu.Unlock()
@@ -725,6 +741,10 @@ func (s *Service) AuthorizedKeyState(ctx context.Context, endpoint *connect.Conn
 		s.keyPending.clear(name)
 		return state, nil
 	}
+	// A key still pending is delivered by the endpoint's reconcile. The
+	// customer project is not watched by it, so a binding that finds its key
+	// pending asks for one.
+	s.kick(endpoint.Name)
 	now := s.keyClock()
 	if now.Sub(s.keyPending.observe(name, now)) >= KeyPendingDeadline {
 		state.Reason = ReasonAuthorizationStalled

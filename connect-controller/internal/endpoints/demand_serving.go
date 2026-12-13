@@ -150,9 +150,7 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		if unscheduled, err = driver.retryUnscheduled(ctx, endpoint, bindings); err != nil {
 			return err
 		}
-		if unscheduled && s.sweepBindings != nil {
-			s.sweepBindings.unscheduled++
-		}
+		s.unscheduled.set(endpoint.Name, unscheduled)
 	}
 	if endpoint.Status.CertificateRef.Name == "" {
 		endpoint.Status.CertificateRef.Name = endpoint.Name
@@ -228,7 +226,9 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 			if track.notServingSince.IsZero() {
 				track.notServingSince = now
 			}
-			if now.Sub(track.notServingSince) >= demandWithdrawAfter {
+			if wait := demandWithdrawAfter - now.Sub(track.notServingSince); wait > 0 {
+				requeueIn(ctx, wait)
+			} else {
 				if err := driver.publishRoutes(ctx, endpoint, false); err != nil {
 					return s.demandNotReady(ctx, endpoint, "DNSWithdrawalPending", err)
 				}
@@ -449,6 +449,9 @@ func (s *Service) drainDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	state, _ := s.observeDemand(ctx, endpoint)
 	disabled := state != nil && state.Revision == endpoint.Status.Revision && state.CertificateRef == nil && state.Serving == nil
 	if !disabled && now.Sub(endpoint.Status.WithdrawnAt.Time) < demandDisableTimeout {
+		// The member's report arrives through its binding; this is the end
+		// of the wait for it.
+		requeueIn(ctx, demandDisableTimeout-now.Sub(endpoint.Status.WithdrawnAt.Time))
 		return false, fmt.Errorf("waiting for the member to report revision %d disabled", endpoint.Status.Revision)
 	}
 	return false, driver.publishRoutes(ctx, endpoint, false)

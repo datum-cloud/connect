@@ -18,9 +18,13 @@ import (
 	"go.datum.net/connect-controller/internal/endpointprobe"
 	"go.datum.net/connect-controller/internal/endpoints"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/cluster"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
 	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
 )
@@ -46,6 +50,8 @@ type endpointFlags struct {
 	ProbeCA              string
 	ProbeCertificate     string
 	ProbeKey             string
+	Workers              int
+	Resync               time.Duration
 }
 
 func (options *endpointFlags) register() {
@@ -67,6 +73,8 @@ func (options *endpointFlags) register() {
 	flag.BoolVar(&options.OrdinaryDNS01, "endpoint-ordinary-dns01", false, "request ordinary DNS01 certificates instead of writer-bound certificates; incompatible with certificate-writer-uid")
 	flag.StringVar(&options.CertificateNamespace, "certificate-namespace", "", "stored certificate namespace")
 	flag.StringVar(&options.RuntimeNamespace, "endpoint-runtime-namespace", "masque-system", "existing shared provider namespace")
+	flag.IntVar(&options.Workers, "endpoint-workers", endpoints.DefaultWorkers, "endpoints reconciled at once")
+	flag.DurationVar(&options.Resync, "endpoint-resync", endpoints.DefaultResync, "how often every endpoint is reconciled without a change; changes and timed waits wake an endpoint sooner")
 	flag.StringVar(&options.ConfigFile, "endpoint-config", "", "operator capacity, cell readers and external probe JSON configuration")
 }
 
@@ -103,7 +111,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		if err != nil {
 			return nil, err
 		}
-		hub, err := client.NewWithWatch(hubConfig, client.Options{Scheme: hubTypes})
+		hub, err := demandHubCluster(hubConfig, hubTypes, options.RuntimeNamespace)
 		if err != nil {
 			return nil, err
 		}
@@ -115,8 +123,8 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		if err != nil {
 			return nil, err
 		}
-		driver := &endpoints.KubernetesDriver{Project: project, Karmada: hub, Certificates: certificates, CertificateNamespace: options.CertificateNamespace, RuntimeNamespace: options.RuntimeNamespace, Zone: options.Zone, Domain: options.Domain, Now: time.Now}
-		service := &endpoints.Service{Demand: driver, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now, ExpiryMargin: 5 * time.Minute}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
+		driver := &endpoints.KubernetesDriver{Project: project, Karmada: hub.GetClient(), Certificates: certificates, CertificateNamespace: options.CertificateNamespace, RuntimeNamespace: options.RuntimeNamespace, Zone: options.Zone, Domain: options.Domain, Now: time.Now}
+		service := &endpoints.Service{Workers: options.Workers, ResyncPeriod: options.Resync, Demand: driver, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now, ExpiryMargin: 5 * time.Minute}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
 		service.PresenceNetworks = controller.GatewayPresenceNetworks
 		service.PrivateDNS = options.PrivateDNS
 		service.CheckReachability = demandReachabilityCheck(options.DemandReachability)
@@ -124,7 +132,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		service.AuthorizedKeys = func(ctx context.Context, customer client.Client, endpoint *connect.ConnectEndpoint) (endpoints.DesiredKeys, error) {
 			return controller.DemandAuthorizedKeys(ctx, customer, service, endpoint)
 		}
-		if err := registerEndpointService(mgr, service); err != nil {
+		if err := registerEndpointService(mgr, service, writerConfig, options.Namespace, hub); err != nil {
 			return nil, err
 		}
 		return service, nil
@@ -216,8 +224,8 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 			return nil, err
 		}
 	}
-	service := &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: project, Driver: driver, Now: time.Now, ExpiryMargin: 5 * time.Minute, DNSDrain: 2 * time.Minute, ObserveWithdrawal: options.observeWithdrawal}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Capacity: config.Capacity, Reachability: config.Reachability, Provision: options.Provision}
-	if err := registerEndpointService(mgr, service); err != nil {
+	service := &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: project, Driver: driver, Now: time.Now, ExpiryMargin: 5 * time.Minute, DNSDrain: 2 * time.Minute, ObserveWithdrawal: options.observeWithdrawal}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Capacity: config.Capacity, Reachability: config.Reachability, Provision: options.Provision, Workers: options.Workers, ResyncPeriod: options.Resync}
+	if err := registerEndpointService(mgr, service, writerConfig, options.Namespace, nil); err != nil {
 		return nil, err
 	}
 	return service, nil
@@ -251,13 +259,77 @@ func demandHubScheme() (*runtime.Scheme, error) {
 	return hub, nil
 }
 
-func registerEndpointService(mgr mcmanager.Manager, service *endpoints.Service) error {
-	service.Customer = func(ctx context.Context, project string) (client.Client, error) {
-		cluster, err := mgr.GetCluster(ctx, multicluster.ClusterName(project))
+// demandHubCluster is the Karmada hub as the demand identity sees it. Its
+// cache holds only what that identity may list and watch: everything in the
+// runtime namespace, plus the presence NetworkBindings the controller manages
+// in the mapped namespaces. Its client reads typed ResourceBindings from the
+// cache; other reads go to the API server. Unstructured objects are never
+// cached, and Secrets (which carry private keys) and Namespaces are read live
+// because the identity has no list or watch on them.
+func demandHubCluster(config *rest.Config, types *runtime.Scheme, runtimeNamespace string) (cluster.Cluster, error) {
+	presence := &metav1.PartialObjectMetadata{}
+	presence.SetGroupVersionKind(endpoints.PresenceBindingGVK())
+	return cluster.New(config, func(o *cluster.Options) {
+		o.Scheme = types
+		o.Cache.DefaultNamespaces = map[string]cache.Config{runtimeNamespace: {}}
+		o.Cache.DefaultTransform = cache.TransformStripManagedFields()
+		o.Cache.ByObject = map[client.Object]cache.ByObject{presence: {
+			Namespaces: map[string]cache.Config{cache.AllNamespaces: {}},
+			Label:      labels.SelectorFromSet(labels.Set(endpoints.PresenceLabels())),
+		}}
+		o.Client.Cache = &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}, &corev1.Namespace{}}}
+	})
+}
+
+// registerEndpointService adds the endpoint controller and the clusters it
+// watches to the manager, so their caches start and stop with it.
+func registerEndpointService(mgr mcmanager.Manager, service *endpoints.Service, projectConfig *rest.Config, namespace string, hub cluster.Cluster) error {
+	local := mgr.GetLocalManager()
+	// The service project is a different cluster from the manager's own. Its
+	// cache only feeds events; the reconciler writes, and reads what it is
+	// about to write, through its live client.
+	project, err := cluster.New(projectConfig, func(o *cluster.Options) {
+		o.Scheme = scheme
+		o.Cache.DefaultNamespaces = map[string]cache.Config{namespace: {}}
+		o.Cache.DefaultTransform = cache.TransformStripManagedFields()
+	})
+	if err != nil {
+		return err
+	}
+	if err := local.Add(project); err != nil {
+		return err
+	}
+	sources := endpoints.Sources{Project: project.GetCache()}
+	if hub != nil {
+		if err := local.Add(hub); err != nil {
+			return err
+		}
+		sources.Hub = hub.GetCache()
+	}
+	service.Customer = func(ctx context.Context, name string) (client.Client, error) {
+		cluster, err := mgr.GetCluster(ctx, multicluster.ClusterName(name))
 		if err != nil {
 			return nil, err
 		}
-		return client.New(cluster.GetConfig(), client.Options{Scheme: scheme})
+		// The cluster's client reads from its cache, which the Connect
+		// reconcilers already keep. Namespaces are the exception: the
+		// project identity reads them one at a time, and a cache would list
+		// and watch every Namespace of the project.
+		return liveNamespaces{Client: cluster.GetClient(), reader: cluster.GetAPIReader()}, nil
 	}
-	return mgr.GetLocalManager().Add(service)
+	return service.SetupWithManager(local, sources)
+}
+
+// liveNamespaces reads Namespaces from the API server and everything else
+// from the wrapped client.
+type liveNamespaces struct {
+	client.Client
+	reader client.Reader
+}
+
+func (c liveNamespaces) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Namespace); ok {
+		return c.reader.Get(ctx, key, obj, opts...)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
 }

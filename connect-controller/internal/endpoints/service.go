@@ -17,7 +17,9 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 func (s *Service) EndpointForGateway(ctx context.Context, gateway *connect.ConnectGateway, metro string) (*connect.ConnectEndpoint, error) {
@@ -115,13 +117,28 @@ type Service struct {
 	Domain           string
 	Capacity         []Capacity
 	Provision        bool
-	tracker          demandTracker
-	probes           demandProbes
-	keyRetries       keyRetries
-	keyPending       keyPending
-	// sweepBindings is set only while Sweep runs; Sweep is the only caller
-	// of serveDemand and runs on one goroutine.
-	sweepBindings *sweepBindings
+	// Workers is how many endpoints the controller reconciles at once;
+	// DefaultWorkers when zero.
+	Workers int
+	// ResyncPeriod is how often every endpoint is reconciled without a
+	// change; DefaultResync when zero.
+	ResyncPeriod time.Duration
+	tracker      demandTracker
+	probes       demandProbes
+	keyRetries   keyRetries
+	keyPending   keyPending
+	// unscheduled holds the endpoints whose request Karmada found no cluster
+	// for, as their last sync saw them. The gauge is its size, so any worker
+	// may update it.
+	unscheduled unscheduledSet
+	// failures paces the retry of endpoints whose last sync failed.
+	failures syncFailures
+	// gatewayLocks serializes the key sync of the endpoints of one gateway,
+	// which share its address claims.
+	gatewayLocks keyedMutex
+	// kicks carries wakeups from outside the controller's watches, such as a
+	// finished reachability check, to its queue. Nil outside the controller.
+	kicks chan event.GenericEvent
 
 	// AuthorizedKeys returns the Connector keys the customer project
 	// authorizes on a demand endpoint; nil disables key delivery.
@@ -160,6 +177,23 @@ type DesiredKeys struct {
 }
 
 func (s *Service) Sync(ctx context.Context, customer client.Client, projectName string, gateway *connect.ConnectGateway, locations map[string]string) error {
+	// The endpoint controller does not watch the customer project, so a
+	// change to the gateway wakes its endpoints from here, whatever the
+	// outcome.
+	defer func() {
+		if s.kicks == nil {
+			return
+		}
+		var endpoints connect.ConnectEndpointList
+		if err := s.Reconciler.Project.List(ctx, &endpoints, client.InNamespace(s.Namespace)); err != nil {
+			return
+		}
+		for index := range endpoints.Items {
+			if endpoint := &endpoints.Items[index]; endpoint.Spec.GatewayUID == string(gateway.UID) && endpoint.Spec.CustomerProject == projectName {
+				s.kick(endpoint.Name)
+			}
+		}
+	}()
 	scope := locationScope
 	if s.Demand != nil {
 		scope = demandScope
@@ -335,116 +369,154 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 	return nil
 }
 
-// sweepBindings holds the runtime namespace's ResourceBindings for one
-// Sweep, listed at most once, and counts the requests found unscheduled.
-type sweepBindings struct {
-	items       []bindingapi.ResourceBinding
-	read        bool
-	failed      bool
-	unscheduled int
-}
-
-// requestBindings lists the runtime namespace's ResourceBindings once per
-// Sweep, or on every call outside one. False means the list failed and
-// scheduling is not known.
+// requestBindings lists the runtime namespace's ResourceBindings from the hub
+// cache. False means the read failed and scheduling is not known.
 func (s *Service) requestBindings(ctx context.Context) ([]bindingapi.ResourceBinding, bool) {
-	cache := s.sweepBindings
-	if cache == nil {
-		cache = &sweepBindings{}
+	list := new(bindingapi.ResourceBindingList)
+	if err := s.Demand.Karmada.List(ctx, list, client.InNamespace(s.Demand.RuntimeNamespace)); err != nil {
+		log.FromContext(ctx).V(1).Info("gateway request scheduling unavailable", "reason", err.Error())
+		return nil, false
 	}
-	if !cache.read {
-		cache.read = true
-		list := new(bindingapi.ResourceBindingList)
-		if err := s.Demand.Karmada.List(ctx, list, client.InNamespace(s.Demand.RuntimeNamespace)); err != nil {
-			log.FromContext(ctx).V(1).Info("gateway request scheduling unavailable", "reason", err.Error())
-			cache.failed = true
-		} else {
-			cache.items = list.Items
-		}
-	}
-	return cache.items, !cache.failed
+	return list.Items, true
 }
 
+// Sweep reconciles every endpoint once, in name order, on the calling
+// goroutine. The controller does not use it: it reconciles each endpoint when
+// something the endpoint depends on changes. Sweep is for callers that need
+// one deterministic pass, and must not run while the controller does.
 func (s *Service) Sweep(ctx context.Context) error {
-	// The unscheduled gauge changes only after a Sweep visits every
-	// endpoint, so a failed list keeps the last count instead of clearing it.
-	complete := false
-	if s.Demand != nil {
-		s.sweepBindings = &sweepBindings{}
-		defer func() {
-			if complete && !s.sweepBindings.failed {
-				requestsUnscheduled.Set(float64(s.sweepBindings.unscheduled))
-			}
-			s.sweepBindings = nil
-		}()
-	}
 	var endpoints connect.ConnectEndpointList
 	if err := s.Reconciler.Project.List(ctx, &endpoints, client.InNamespace(s.Namespace)); err != nil {
 		return err
 	}
 	sort.Slice(endpoints.Items, func(left, right int) bool { return endpoints.Items[left].Name < endpoints.Items[right].Name })
+	names := map[string]bool{}
 	for index := range endpoints.Items {
-		endpoint := &endpoints.Items[index]
-		if (endpoint.Annotations[allocationScopeAnnotation] == demandScope) != (s.Demand != nil) {
-			continue
-		}
-		if endpoint.Spec.Lifecycle == "Retired" {
-			continue
-		}
-		if endpoint.Spec.Lifecycle == "Active" {
-			gone, err := s.ownerGone(ctx, endpoint)
-			if err != nil {
-				log.FromContext(ctx).Error(err, "check endpoint owner", "endpoint", endpoint.Name)
-				if s.Demand != nil {
-					continue
-				}
-			} else if gone {
-				endpoint.Spec.Lifecycle = "Deleting"
-				if err := s.Reconciler.Project.Update(ctx, endpoint); err != nil {
-					continue
-				}
-			}
-		}
-		if s.Demand != nil {
-			if endpoint.Spec.Lifecycle == "Deleting" {
-				// A withdrawn gateway Location revokes its keys at once,
-				// before the endpoint drains.
-				if _, err := s.Demand.removeAuthorizedKeys(ctx, endpoint, nil); err != nil {
-					log.FromContext(ctx).Error(err, "revoke authorized keys", "endpoint", endpoint.Name)
-				}
-			}
-			if s.PresenceNetworks != nil && endpoint.Spec.Lifecycle == "Deleting" {
-				if err := s.removePresence(ctx, endpoint); err != nil {
-					log.FromContext(ctx).Error(err, "withdraw network presence")
-				}
-			}
-			if err := s.syncDemandEndpoint(ctx, endpoint); err != nil {
-				log.FromContext(ctx).Error(err, "sync gateway demand", "endpoint", endpoint.Name)
-			}
-			if s.AuthorizedKeys != nil && endpoint.Spec.Lifecycle == "Active" {
-				if err := s.syncAuthorizedKeys(ctx, endpoint); err != nil {
-					log.FromContext(ctx).Error(err, "reconcile authorized keys", "endpoint", endpoint.Name)
-				}
-			}
-			if s.PresenceNetworks != nil && endpoint.Spec.Lifecycle == "Active" {
-				if err := s.syncPresence(ctx, endpoint); err != nil {
-					log.FromContext(ctx).Error(err, "reconcile network presence", "endpoint", endpoint.Name)
-					if statusErr := s.presenceCondition(ctx, endpoint, false, "PresenceUnverified"); statusErr != nil {
-						log.FromContext(ctx).Error(statusErr, "mark network presence unverified")
-					}
-				}
-			}
-			continue
-		}
-		if endpoint.Spec.Assignment.Cell == "" && endpoint.Spec.Lifecycle == "Active" {
-			continue
-		}
-		if err := s.Reconciler.Reconcile(ctx, client.ObjectKeyFromObject(endpoint)); err != nil {
-			log.FromContext(ctx).V(1).Info("managed endpoint pending", "endpoint", endpoint.Name, "reason", err.Error())
+		names[endpoints.Items[index].Name] = true
+	}
+	s.unscheduled.retain(names)
+	for index := range endpoints.Items {
+		if _, err := s.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&endpoints.Items[index])}); err != nil {
+			return err
 		}
 	}
-	complete = true
 	return nil
+}
+
+// Reconcile advances one endpoint. The controller calls it for an endpoint
+// at a time, so one endpoint is never reconciled by two workers at once. It
+// returns the earliest time the endpoint needs to run again for a wait it
+// knows the end of; any other change reaches it through a watch.
+func (s *Service) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+	ctx, wake := withWakeup(ctx)
+	failed, retry := s.reconcileEndpoint(ctx, req.NamespacedName)
+	after := wake.earliest()
+	if failed {
+		if backoff := s.failures.fail(req.Name); after == 0 || backoff < after {
+			after = backoff
+		}
+	} else {
+		s.failures.reset(req.Name)
+	}
+	if retry > 0 && (after == 0 || retry < after) {
+		after = retry
+	}
+	return reconcile.Result{RequeueAfter: after}, nil
+}
+
+// legacyRecheck is how often an endpoint of the legacy managed mode is
+// reconciled: its Ready needs a verification no older than ten seconds.
+const legacyRecheck = 2 * time.Second
+
+// reconcileEndpoint is the body Sweep ran for each endpoint. It reports
+// whether a step failed, which retries the endpoint with backoff, and a fixed
+// recheck interval.
+func (s *Service) reconcileEndpoint(ctx context.Context, key client.ObjectKey) (failed bool, retry time.Duration) {
+	// Read the endpoint from the API, not a cache: this reconcile writes it
+	// back, and a cached copy that has not seen the previous reconcile's
+	// writes would conflict.
+	endpoint := &connect.ConnectEndpoint{}
+	if err := s.Reconciler.Project.Get(ctx, key, endpoint); err != nil {
+		if apierrors.IsNotFound(err) {
+			s.unscheduled.set(key.Name, false)
+			return false, 0
+		}
+		log.FromContext(ctx).Error(err, "read endpoint", "endpoint", key.Name)
+		return true, 0
+	}
+	demand := s.Demand != nil
+	if (endpoint.Annotations[allocationScopeAnnotation] == demandScope) != demand {
+		return false, 0
+	}
+	if endpoint.Spec.Lifecycle != "Active" {
+		s.unscheduled.set(endpoint.Name, false)
+	}
+	if endpoint.Spec.Lifecycle == "Retired" {
+		return false, 0
+	}
+	if endpoint.Spec.Lifecycle == "Active" {
+		gone, err := s.ownerGone(ctx, endpoint)
+		if err != nil {
+			log.FromContext(ctx).Error(err, "check endpoint owner", "endpoint", endpoint.Name)
+			if demand {
+				return true, 0
+			}
+		} else if gone {
+			endpoint.Spec.Lifecycle = "Deleting"
+			if err := s.Reconciler.Project.Update(ctx, endpoint); err != nil {
+				return true, 0
+			}
+		}
+	}
+	if demand {
+		return s.reconcileDemand(ctx, endpoint), 0
+	}
+	if endpoint.Spec.Assignment.Cell == "" && endpoint.Spec.Lifecycle == "Active" {
+		return false, 0
+	}
+	if err := s.Reconciler.Reconcile(ctx, client.ObjectKeyFromObject(endpoint)); err != nil {
+		log.FromContext(ctx).V(1).Info("managed endpoint pending", "endpoint", endpoint.Name, "reason", err.Error())
+	}
+	return false, legacyRecheck
+}
+
+// reconcileDemand runs the demand-mode steps in order and reports whether any
+// failed. A failed step does not stop the later ones.
+func (s *Service) reconcileDemand(ctx context.Context, endpoint *connect.ConnectEndpoint) (failed bool) {
+	if endpoint.Spec.Lifecycle == "Deleting" {
+		// A withdrawn gateway Location revokes its keys at once, before the
+		// endpoint drains.
+		if _, err := s.Demand.removeAuthorizedKeys(ctx, endpoint, nil); err != nil {
+			log.FromContext(ctx).Error(err, "revoke authorized keys", "endpoint", endpoint.Name)
+			failed = true
+		}
+		if s.PresenceNetworks != nil {
+			if err := s.removePresence(ctx, endpoint); err != nil {
+				log.FromContext(ctx).Error(err, "withdraw network presence")
+				failed = true
+			}
+		}
+	}
+	if err := s.syncDemandEndpoint(ctx, endpoint); err != nil {
+		log.FromContext(ctx).Error(err, "sync gateway demand", "endpoint", endpoint.Name)
+		failed = true
+	}
+	if s.AuthorizedKeys != nil && endpoint.Spec.Lifecycle == "Active" {
+		if err := s.syncAuthorizedKeys(ctx, endpoint); err != nil {
+			log.FromContext(ctx).Error(err, "reconcile authorized keys", "endpoint", endpoint.Name)
+			failed = true
+		}
+	}
+	if s.PresenceNetworks != nil && endpoint.Spec.Lifecycle == "Active" {
+		if err := s.syncPresence(ctx, endpoint); err != nil {
+			log.FromContext(ctx).Error(err, "reconcile network presence", "endpoint", endpoint.Name)
+			failed = true
+			if statusErr := s.presenceCondition(ctx, endpoint, false, "PresenceUnverified"); statusErr != nil {
+				log.FromContext(ctx).Error(statusErr, "mark network presence unverified")
+			}
+		}
+	}
+	return failed
 }
 
 func (s *Service) syncDemandEndpoint(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
@@ -528,8 +600,12 @@ func (s *Service) locationReleased(ctx context.Context, endpoint *connect.Connec
 	now := s.now()
 	since, err := time.Parse(time.RFC3339, recorded)
 	if held && err == nil && !since.After(now) {
+		if now.Sub(since) < LocationHold {
+			requeueIn(ctx, LocationHold-now.Sub(since))
+		}
 		return now.Sub(since) >= LocationHold, nil
 	}
+	requeueIn(ctx, LocationHold)
 	if endpoint.Annotations == nil {
 		endpoint.Annotations = map[string]string{}
 	}
@@ -566,27 +642,3 @@ func demandLocationGone(ctx context.Context, customer client.Client, gateway *co
 	}
 	return location.GetDeletionTimestamp() != nil || !selector.Matches(labels.Set(topology)), nil
 }
-
-func (s *Service) Start(ctx context.Context) error {
-	changed := make(chan struct{}, 1)
-	if s.Demand != nil {
-		if hub, ok := s.Demand.Karmada.(client.WithWatch); ok {
-			go watchPresence(ctx, hub, changed)
-		}
-	}
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	for {
-		if err := s.Sweep(ctx); err != nil {
-			log.FromContext(ctx).Error(err, "managed endpoint sweep")
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-		case <-changed:
-		}
-	}
-}
-
-func (s *Service) NeedLeaderElection() bool { return true }

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
-	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	"go.miloapis.com/milo/pkg/downstreamclient"
@@ -17,39 +16,20 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 var placementGVK = connect.GroupVersion.WithKind("ConnectGatewayPlacement")
 var bindingGVK = schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "NetworkBinding"}
 
+// PresenceBindingGVK is the NSO NetworkBinding the gateway presence manages.
+func PresenceBindingGVK() schema.GroupVersionKind { return bindingGVK }
+
+// PresenceLabels select the NetworkBindings the gateway presence manages.
+func PresenceLabels() map[string]string { return map[string]string{presenceManagerLabel: "gateway"} }
+
 const networkUIDLabel = "networking.datumapis.com/network-uid"
 const claimNetworkUID = "connect.datumapis.com/presence-network-uid"
 const presenceManagerLabel = "connect.datumapis.com/presence-manager"
-
-func watchPresence(ctx context.Context, hub client.WithWatch, changed chan<- struct{}) {
-	for ctx.Err() == nil {
-		list := &unstructured.UnstructuredList{}
-		list.SetGroupVersionKind(bindingGVK.GroupVersion().WithKind("NetworkBindingList"))
-		stream, err := hub.Watch(ctx, list, client.MatchingLabels{presenceManagerLabel: "gateway"})
-		if err == nil {
-			for range stream.ResultChan() {
-				select {
-				case changed <- struct{}{}:
-				default:
-				}
-			}
-			stream.Stop()
-		} else {
-			log.FromContext(ctx).Error(err, "watch gateway network bindings")
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Second):
-		}
-	}
-}
 
 func (s *Service) mappedNamespace(ctx context.Context, project client.Client, endpoint *connect.ConnectEndpoint) (string, error) {
 	mapper := downstreamclient.NewMappedNamespaceResourceStrategy(endpoint.Spec.CustomerProject, project, s.Demand.Karmada)
