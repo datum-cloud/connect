@@ -5,10 +5,12 @@ import (
 	"testing"
 	"time"
 
+	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/endpoints"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -127,9 +129,16 @@ func TestDemandRestartDoesNotCarryStaleState(t *testing.T) {
 				t.Fatal(err)
 			}
 			world.restart()
-			// No report is fresh enough to count, so only Ready for the
+			// The member has no report that counts, so only Ready for the
 			// current generation, revision and certificate could be kept.
-			world.clock = world.clock.Add(2 * time.Minute)
+			binding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: world.name + "-binding"}}
+			if err := world.hubGet(binding); err != nil {
+				t.Fatal(err)
+			}
+			binding.Status.AggregatedStatus[0].Status = &runtime.RawExtension{Raw: []byte(`{"phase":"Pending"}`)}
+			if err := world.hubRaw.Update(world.ctx, binding); err != nil {
+				t.Fatal(err)
+			}
 			world.sweep(1)
 			if ready := endpoints.ServingReady(world.endpoint(), world.clock, 5*time.Minute); ready {
 				t.Fatal("stale Ready carried")

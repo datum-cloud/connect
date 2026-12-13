@@ -113,3 +113,22 @@ func TestDrainReadsRouteRecordsLive(t *testing.T) {
 		t.Fatalf("drained (%v) while a route record still exists", err)
 	}
 }
+
+// The certificate request is read live when it is removed: a cache that has
+// not seen it must not end the removal with the request still there.
+func TestCertificateRemovalReadsLive(t *testing.T) {
+	ctx := context.Background()
+	driver, live, endpoint := cachedFixture(t)
+	endpoint.Status.CertificateRef.Name = endpoint.Name
+	certificate := object(certificateGVK, "service", endpoint.Name)
+	certificate.SetLabels(map[string]string{OwnerLabel: string(endpoint.UID)})
+	if err := live.Create(ctx, certificate); err != nil {
+		t.Fatal(err)
+	}
+	if done, err := driver.RemoveCertificate(ctx, endpoint); err != nil || done {
+		t.Fatalf("removal finished (%v, %v) with the certificate request still there", done, err)
+	}
+	if err := live.Get(ctx, client.ObjectKeyFromObject(certificate), object(certificateGVK, "service", certificate.GetName())); !apierrors.IsNotFound(err) {
+		t.Fatalf("certificate request survived removal: %v", err)
+	}
+}

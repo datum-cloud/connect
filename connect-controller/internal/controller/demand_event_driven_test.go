@@ -153,3 +153,23 @@ func TestDemandExpiringCertificateStillFollowsTheMember(t *testing.T) {
 		}
 	})
 }
+
+// A report is judged by identity, not age: one that is ten minutes old and
+// names the request, binding and assignment still counts, and a cell that
+// writes status only when it changes is never aged out.
+func TestDemandOldReportWithMatchingIdentityCounts(t *testing.T) {
+	world := newDemandWorld(t)
+	world.serve()
+	world.sweep(2)
+	world.place()
+	world.sweep(1)
+	world.clock = world.clock.Add(time.Second)
+	world.report("Serving", "", nil)
+	world.clock = world.clock.Add(10 * time.Minute)
+	world.sweep(3)
+	world.requireReady(true, "a ten minute old report")
+	world.restart()
+	world.clock = world.clock.Add(time.Hour)
+	world.sweep(3)
+	world.requireReady(true, "an hour old report after a restart")
+}

@@ -29,11 +29,20 @@ const (
 	demandDisableTimeout = 10 * time.Minute
 )
 
-// reasonDNSWithdrawn is the Ready reason of an endpoint whose records were
-// withdrawn because its member stayed not serving. It is persisted, so a
-// restarted controller does not publish the records again before the member
-// serves.
-const reasonDNSWithdrawn = "DNSWithdrawn"
+// ConditionDNSWithdrawn is True on an endpoint whose records were withdrawn
+// because its member stayed not serving. It is kept apart from Ready, which
+// other steps rewrite, and persisted, so neither a later Ready write nor a
+// restart publishes the records again. Only the member reporting Serving
+// clears it.
+const ConditionDNSWithdrawn = "DNSWithdrawn"
+
+// markWithdrawn records that the endpoint's records were withdrawn.
+func (s *Service) markWithdrawn(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	if !meta.SetStatusCondition(&endpoint.Status.Conditions, metav1.Condition{Type: ConditionDNSWithdrawn, Status: metav1.ConditionTrue, Reason: "NotServing", Message: "the member stayed not serving; records stay withdrawn until it serves", ObservedGeneration: endpoint.Generation}) {
+		return nil
+	}
+	return s.Reconciler.Project.Status().Update(ctx, endpoint)
+}
 
 type demandTrack struct {
 	notServingSince time.Time
@@ -243,7 +252,7 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		}
 	}
 	assigned := endpoint.Spec.Assignment
-	withdrawn := readyReason(endpoint) == reasonDNSWithdrawn
+	withdrawn := meta.IsStatusConditionTrue(endpoint.Status.Conditions, ConditionDNSWithdrawn)
 	if !serving {
 		reason := "ServingEvidencePending"
 		withdraw := false
@@ -276,6 +285,9 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 			if err := driver.publishRoutes(ctx, endpoint, false); err != nil {
 				return s.demandNotReady(ctx, endpoint, "DNSWithdrawalPending", err)
 			}
+			if err := s.markWithdrawn(ctx, endpoint); err != nil {
+				return err
+			}
 			withdrawn = true
 		case withdrawn || hasServed(endpoint):
 			// Records withdrawn for a not-serving member stay withdrawn, across
@@ -289,11 +301,7 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 				return s.demandNotReady(ctx, endpoint, "DNSPending", err)
 			}
 		}
-		message := notServingMessage(reason, state)
-		if withdrawn {
-			reason = reasonDNSWithdrawn
-		}
-		return s.demandNotReadyMessage(ctx, endpoint, reason, message, nil)
+		return s.demandNotReadyMessage(ctx, endpoint, reason, notServingMessage(reason, state), nil)
 	}
 	track.notServingSince = time.Time{}
 	if err := driver.publishRoutes(ctx, endpoint, true); err != nil {
@@ -315,7 +323,8 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	// revision or certificate changes, never to refresh it.
 	condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready")
 	current := condition != nil && condition.Status == metav1.ConditionTrue && condition.Reason == "Serving" && condition.ObservedGeneration == endpoint.Generation && endpoint.Status.VerifiedAt != nil
-	if !current || record {
+	cleared := meta.RemoveStatusCondition(&endpoint.Status.Conditions, ConditionDNSWithdrawn)
+	if !current || record || cleared {
 		setReady(endpoint, true, "Serving")
 		verified := metav1.NewTime(now)
 		endpoint.Status.VerifiedAt = &verified
@@ -324,13 +333,6 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		}
 	}
 	return nil
-}
-
-func readyReason(endpoint *connect.ConnectEndpoint) string {
-	if condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready"); condition != nil && condition.Status == metav1.ConditionFalse {
-		return condition.Reason
-	}
-	return ""
 }
 
 // hasServed reports whether the member ever reported the endpoint Serving, so

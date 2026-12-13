@@ -4,9 +4,26 @@ import (
 	"testing"
 	"time"
 
+	bindingapi "github.com/karmada-io/api/work/v1alpha2"
+	"go.datum.net/connect-controller/internal/endpoints"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
+
+// clearReport leaves the member with no report, as before its first.
+func (world *demandWorld) clearReport() {
+	world.t.Helper()
+	binding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: world.name + "-binding"}}
+	if err := world.hubGet(binding); err != nil {
+		world.t.Fatal(err)
+	}
+	binding.Status.AggregatedStatus[0].Status = &runtime.RawExtension{Raw: []byte(`{"phase":"Pending"}`)}
+	if err := world.hubRaw.Update(world.ctx, binding); err != nil {
+		world.t.Fatal(err)
+	}
+}
 
 // An endpoint that is not Ready yet is judged by the report's identity, not by
 // when this process first saw the placement: a restart between the report and
@@ -85,8 +102,8 @@ func TestDemandWithdrawalSurvivesRestart(t *testing.T) {
 	if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
 		t.Fatalf("records kept after sustained not-serving reports: %v", records)
 	}
-	if condition := meta.FindStatusCondition(world.endpoint().Status.Conditions, "Ready"); condition == nil || condition.Reason != "DNSWithdrawn" {
-		t.Fatalf("Ready condition %+v, want reason DNSWithdrawn", condition)
+	if !meta.IsStatusConditionTrue(world.endpoint().Status.Conditions, "DNSWithdrawn") {
+		t.Fatalf("conditions %+v, want DNSWithdrawn", world.endpoint().Status.Conditions)
 	}
 	world.restart()
 	for range 5 {
@@ -99,7 +116,7 @@ func TestDemandWithdrawalSurvivesRestart(t *testing.T) {
 	}
 	// With the report expired there is no evidence at all.
 	world.restart()
-	world.clock = world.clock.Add(5 * time.Minute)
+	world.clearReport()
 	world.sweep(3)
 	if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
 		t.Fatalf("records published with no evidence: %v", records)
@@ -122,9 +139,80 @@ func TestDemandNoEarlyPublishWithoutEvidenceAfterRestart(t *testing.T) {
 		}
 	}
 	world.restart()
-	world.clock = world.clock.Add(5 * time.Minute)
+	world.clearReport()
 	world.sweep(5)
 	if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
 		t.Fatalf("records published with no evidence: %v", records)
+	}
+}
+
+// withdrawnWorld is a new endpoint whose records were published early and then
+// withdrawn because its member stayed not serving.
+func withdrawnWorld(t *testing.T) *demandWorld {
+	t.Helper()
+	world := newDemandWorld(t)
+	world.serve()
+	world.sweep(2)
+	world.observe("CapacityVerified", "ProviderPending", nil)
+	for range 130 {
+		world.clock = world.clock.Add(time.Second)
+		world.report("CapacityVerified", "ProviderPending", nil)
+		world.sweep(1)
+	}
+	if records := world.records(); records["route-a"] != "" || !meta.IsStatusConditionTrue(world.endpoint().Status.Conditions, "DNSWithdrawn") {
+		t.Fatalf("records %v and conditions %+v, want them withdrawn", records, world.endpoint().Status.Conditions)
+	}
+	return world
+}
+
+func (world *demandWorld) requireStillWithdrawn(context string) {
+	world.t.Helper()
+	for range 3 {
+		world.clock = world.clock.Add(time.Second)
+		world.report("CapacityVerified", "ProviderPending", nil)
+		world.sweep(1)
+	}
+	if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
+		world.t.Fatalf("%s: records published again for a member that is not serving: %v", context, records)
+	}
+	if !meta.IsStatusConditionTrue(world.endpoint().Status.Conditions, "DNSWithdrawn") {
+		world.t.Fatalf("%s: withdrawal forgotten: %+v", context, world.endpoint().Status.Conditions)
+	}
+}
+
+// The CertificatePlacementPending Ready write, made when the member reports the
+// current Secret missing, does not erase the withdrawal.
+func TestDemandWithdrawalSurvivesCertificatePlacementPending(t *testing.T) {
+	world := withdrawnWorld(t)
+	secret := world.name + "-" + world.endpoint().Status.CertificateRevision
+	world.reschedule(secret, "cell-b")
+	world.clock = world.clock.Add(time.Second)
+	world.report("CapacityVerified", "CertificateMissing", nil)
+	world.sweep(1)
+	if condition := meta.FindStatusCondition(world.endpoint().Status.Conditions, "Ready"); condition == nil || condition.Reason != "CertificatePlacementPending" {
+		t.Fatalf("Ready condition %+v, want CertificatePlacementPending", condition)
+	}
+	world.restart()
+	world.requireStillWithdrawn("after CertificatePlacementPending")
+}
+
+// The ServingPending Ready write, made when a renewed certificate is
+// delivered under a new revision, does not erase the withdrawal.
+func TestDemandWithdrawalSurvivesServingPending(t *testing.T) {
+	world := withdrawnWorld(t)
+	before := world.endpoint().Status.Revision
+	world.issue()
+	world.sweep(3)
+	if after := world.endpoint().Status.Revision; after <= before {
+		t.Fatalf("renewed certificate not delivered under a new revision: %d", after)
+	}
+	world.restart()
+	world.observe("CapacityVerified", "ProviderPending", nil)
+	world.requireStillWithdrawn("after ServingPending")
+	world.observe("Serving", "", nil)
+	world.requireReady(true, "serving again")
+	world.requireRoutes("serving again")
+	if meta.IsStatusConditionTrue(world.endpoint().Status.Conditions, "DNSWithdrawn") {
+		t.Fatal("withdrawal kept after the member served")
 	}
 }
