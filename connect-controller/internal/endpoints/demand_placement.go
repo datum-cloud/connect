@@ -160,16 +160,16 @@ func (d *KubernetesDriver) retryUnscheduled(ctx context.Context, endpoint *conne
 
 // secretPlacement compares the Secret's binding with the request's. Matched
 // means the Secret binding names exactly the request's single cluster.
-func (d *KubernetesDriver) secretPlacement(ctx context.Context, endpoint *connect.ConnectEndpoint, name string) (secretPlacement, error) {
+func (d *KubernetesDriver) secretPlacement(ctx context.Context, endpoint *connect.ConnectEndpoint, name string, live bool) (secretPlacement, error) {
 	receipt := deliveryReceipt(endpoint, hubSecret(d.RuntimeNamespace, name))
 	if receipt == nil || receipt.State != "Created" {
 		return placementPending, nil
 	}
-	bindings := new(bindingapi.ResourceBindingList)
-	if err := d.Karmada.List(ctx, bindings, client.InNamespace(d.RuntimeNamespace)); err != nil {
+	bindings, err := d.listBindings(ctx, live)
+	if err != nil {
 		return placementPending, err
 	}
-	placement, _, _ := d.placedWithRequest(endpoint, bindings.Items, "v1", "Secret", name, types.UID(receipt.UID))
+	placement, _, _ := d.placedWithRequest(endpoint, bindings, "v1", "Secret", name, types.UID(receipt.UID))
 	return placement, nil
 }
 
@@ -226,9 +226,16 @@ func (d *KubernetesDriver) deliverPlacedSecret(ctx context.Context, endpoint *co
 	if err := d.ensureDeliverySecret(ctx, endpoint, secret); err != nil {
 		return false, err
 	}
-	placement, err := d.secretPlacement(ctx, endpoint, name)
+	placement, err := d.secretPlacement(ctx, endpoint, name, false)
 	if err != nil || placement == placementPending {
 		return false, err
+	}
+	if placement == placementMismatched {
+		// The Secret is about to be deleted and sent again, so a cache that
+		// has not caught up with its binding must not be what says so.
+		if placement, err = d.secretPlacement(ctx, endpoint, name, true); err != nil || placement == placementPending {
+			return false, err
+		}
 	}
 	if placement == placementMatched {
 		d.secretRetries.reset(name)

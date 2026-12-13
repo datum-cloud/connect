@@ -21,6 +21,14 @@ var (
 	})
 )
 
+// endpointSyncFailures counts reconcile steps that failed for a reason other
+// than a known wait, by step. The reconciler retries them with backoff and
+// does not return them, so this is how an alert sees them.
+var endpointSyncFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "connect_endpoint_sync_failures_total",
+	Help: "Endpoint reconcile steps that failed, by step; known waits are not counted.",
+}, []string{"step"})
+
 func init() {
-	metrics.Registry.MustRegister(requestsUnscheduled, requestScheduleRetries)
+	metrics.Registry.MustRegister(requestsUnscheduled, requestScheduleRetries, endpointSyncFailures)
 }

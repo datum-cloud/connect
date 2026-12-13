@@ -15,10 +15,12 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/cluster"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 )
@@ -56,10 +58,11 @@ func withWakeup(ctx context.Context) (context.Context, *wakeup) {
 }
 
 // requeueIn asks for the endpoint being reconciled to run again after d. It
-// does nothing outside a reconcile, such as in a test calling a step directly.
+// does nothing outside a reconcile, such as in a test calling a step directly,
+// and nothing for a wait that is not ahead: a step that is due acts instead.
 func requeueIn(ctx context.Context, d time.Duration) {
 	wake, _ := ctx.Value(wakeupKey{}).(*wakeup)
-	if wake == nil {
+	if wake == nil || d <= 0 {
 		return
 	}
 	d = max(d, minRequeue)
@@ -81,7 +84,7 @@ func (w *wakeup) earliest() time.Duration {
 // gauge is the set's size whatever order the workers finish in.
 type unscheduledSet struct {
 	mu      sync.Mutex
-	members map[string]bool
+	members map[string]time.Time
 }
 
 func (u *unscheduledSet) set(name string, unscheduled bool) {
@@ -89,21 +92,23 @@ func (u *unscheduledSet) set(name string, unscheduled bool) {
 	defer u.mu.Unlock()
 	if unscheduled {
 		if u.members == nil {
-			u.members = map[string]bool{}
+			u.members = map[string]time.Time{}
 		}
-		u.members[name] = true
+		u.members[name] = time.Now()
 	} else {
 		delete(u.members, name)
 	}
 	requestsUnscheduled.Set(float64(len(u.members)))
 }
 
-// retain forgets endpoints that no longer exist.
-func (u *unscheduledSet) retain(names map[string]bool) {
+// retain forgets endpoints that no longer exist, given the names a list made
+// at listedAt returned. An endpoint recorded after the list was made is newer
+// than it and stays.
+func (u *unscheduledSet) retain(names map[string]bool, listedAt time.Time) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	for name := range u.members {
-		if !names[name] {
+	for name, at := range u.members {
+		if !names[name] && at.Before(listedAt) {
 			delete(u.members, name)
 		}
 	}
@@ -134,13 +139,89 @@ func (f *syncFailures) reset(name string) {
 	delete(f.attempts, name)
 }
 
-// keyedMutex is a mutex per key.
-type keyedMutex struct{ locks sync.Map }
+// keyedMutex is a mutex per key. A key's entry lives only while someone holds
+// or waits for it.
+type keyedMutex struct {
+	mu      sync.Mutex
+	entries map[string]*keyedEntry
+}
+
+type keyedEntry struct {
+	sync.Mutex
+	users int
+}
 
 func (k *keyedMutex) lock(key string) (unlock func()) {
-	mutex, _ := k.locks.LoadOrStore(key, &sync.Mutex{})
-	mutex.(*sync.Mutex).Lock()
-	return mutex.(*sync.Mutex).Unlock
+	k.mu.Lock()
+	if k.entries == nil {
+		k.entries = map[string]*keyedEntry{}
+	}
+	entry := k.entries[key]
+	if entry == nil {
+		entry = &keyedEntry{}
+		k.entries[key] = entry
+	}
+	entry.users++
+	k.mu.Unlock()
+	entry.Lock()
+	return func() {
+		entry.Unlock()
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		if entry.users--; entry.users == 0 {
+			delete(k.entries, key)
+		}
+	}
+}
+
+// waitRecheck is how soon an endpoint is reconciled again when it waits on
+// something no watch reports, such as a hub object finishing its deletion.
+const waitRecheck = 2 * time.Second
+
+// waitingError is a step that cannot go on until something outside the
+// controller finishes. It is not a failure: the endpoint is reconciled again
+// after waitRecheck, without backoff, and no failure is counted.
+type waitingError struct{ message string }
+
+func (w *waitingError) Error() string { return w.message }
+
+func waiting(format string, args ...any) error {
+	return &waitingError{message: fmt.Sprintf(format, args...)}
+}
+
+// isWaiting reports whether every error in err is a waitingError.
+func isWaiting(err error) bool {
+	switch e := err.(type) {
+	case nil:
+		return false
+	case *waitingError:
+		return true
+	case interface{ Unwrap() []error }:
+		for _, inner := range e.Unwrap() {
+			if inner != nil && !isWaiting(inner) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return isWaiting(e.Unwrap())
+	}
+	return false
+}
+
+// step records the outcome of one reconcile step. A wait asks for a recheck;
+// any other error is logged, counted and retried with backoff.
+func (s *Service) step(ctx context.Context, failed *bool, name string, err error, message string, keysAndValues ...any) {
+	switch {
+	case err == nil:
+	case isWaiting(err):
+		log.FromContext(ctx).V(1).Info(message, append(keysAndValues, "reason", err.Error())...)
+		requeueIn(ctx, waitRecheck)
+	default:
+		log.FromContext(ctx).Error(err, message, keysAndValues...)
+		endpointSyncFailures.WithLabelValues(name).Inc()
+		*failed = true
+	}
 }
 
 // kick asks the controller to reconcile the named endpoint. It never blocks:
@@ -204,38 +285,156 @@ func metadataOf(gvk schema.GroupVersionKind) *metav1.PartialObjectMetadata {
 	return obj
 }
 
-// Sources are the caches the endpoint controller watches.
+// Sources are the clusters and caches the endpoint controller watches. The
+// project reconcilers share them rather than building their own.
 type Sources struct {
-	// Project is the service project's cache, restricted to its namespace.
+	// Project is the service project's cluster-scoped-free cache, restricted
+	// to the endpoint namespace.
 	Project cache.Cache
-	// Hub is the Karmada hub's cache: the runtime namespace, plus presence
-	// NetworkBindings in every namespace. Nil without demand mode.
-	Hub cache.Cache
+	// Hub is the Karmada hub cluster, restricted to the runtime namespace.
+	// Nil without demand mode.
+	Hub cluster.Cluster
+	// Presence holds the gateway presence NetworkBindings of every hub
+	// namespace, as metadata. Nil without demand mode.
+	Presence cache.Cache
+	// Projects holds the Milo Projects, as metadata, to learn of a deleted
+	// one. Nil leaves that to the resync.
+	Projects cache.Cache
 }
 
-// watches returns what wakes an endpoint. Every source maps the object it
-// sees back to the endpoint it belongs to.
-func (s *Service) watches(sources Sources) ([]source.Source, error) {
-	var out []source.Source
-	named := func(c cache.Cache, gvk schema.GroupVersionKind) {
-		out = append(out, source.Kind(c, metadataOf(gvk), handler.TypedEnqueueRequestsFromMapFunc(s.byName)))
+// Sources returns what the controller was set up with.
+func (s *Service) Sources() Sources { return s.sources }
+
+const (
+	// Field indexes of the service project's endpoint cache.
+	indexGatewayUID = "connect.datum.net/gateway-uid"
+	indexGatewayKey = "connect.datum.net/gateway-key"
+	indexProject    = "connect.datum.net/customer-project"
+
+	kickListTimeout = 2 * time.Second
+)
+
+func gatewayKey(project, namespace, name string) string {
+	return project + "/" + namespace + "/" + name
+}
+
+// indexEndpoints registers the indexes the kicks look endpoints up by.
+func (s *Service) indexEndpoints(ctx context.Context, project cache.Cache) error {
+	for field, value := range map[string]func(*connect.ConnectEndpoint) string{
+		indexGatewayUID: func(e *connect.ConnectEndpoint) string { return e.Spec.GatewayUID },
+		indexGatewayKey: func(e *connect.ConnectEndpoint) string {
+			return gatewayKey(e.Spec.CustomerProject, e.Spec.GatewayNamespace, e.Spec.GatewayName)
+		},
+		indexProject: func(e *connect.ConnectEndpoint) string { return e.Spec.CustomerProject },
+	} {
+		if err := project.IndexField(ctx, &connect.ConnectEndpoint{}, field, func(obj client.Object) []string {
+			if v := value(obj.(*connect.ConnectEndpoint)); v != "" {
+				return []string{v}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+// endpointsWhere lists the endpoints an index holds under value, from the
+// project cache.
+func (s *Service) endpointsWhere(ctx context.Context, field, value string) []string {
+	if s.sources.Project == nil || value == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, kickListTimeout)
+	defer cancel()
+	var list connect.ConnectEndpointList
+	if err := s.sources.Project.List(ctx, &list, client.InNamespace(s.Namespace), client.MatchingFields{field: value}); err != nil {
+		log.FromContext(ctx).V(1).Info("could not list endpoints to wake", "reason", err.Error())
+		return nil
+	}
+	names := make([]string, 0, len(list.Items))
+	for index := range list.Items {
+		names = append(names, list.Items[index].Name)
+	}
+	return names
+}
+
+func (s *Service) kickWhere(ctx context.Context, field, value string) {
+	for _, name := range s.endpointsWhere(ctx, field, value) {
+		s.kick(name)
+	}
+}
+
+// KickGateway wakes the endpoints of a customer gateway, whatever the outcome
+// of reconciling the gateway: a deleted or failing gateway still has to end its
+// endpoints, and the controller does not watch the customer project.
+func (s *Service) KickGateway(ctx context.Context, project, namespace, name string) {
+	s.kickWhere(ctx, indexGatewayKey, gatewayKey(project, namespace, name))
+}
+
+// KickProject wakes the endpoints of a customer project.
+func (s *Service) KickProject(ctx context.Context, project string) {
+	s.kickWhere(ctx, indexProject, project)
+}
+
+// byProject maps a Project that is going away to the project's endpoints.
+func (s *Service) byProject(ctx context.Context, project *metav1.PartialObjectMetadata) []reconcile.Request {
+	var requests []reconcile.Request
+	for _, name := range s.endpointsWhere(ctx, indexProject, project.GetName()) {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKey{Namespace: s.Namespace, Name: name}})
+	}
+	return requests
+}
+
+// projectGoing selects the events that end a Project: its deletion starting
+// and its removal. Every other change leaves its endpoints alone.
+var projectGoing = predicate.TypedFuncs[*metav1.PartialObjectMetadata]{
+	CreateFunc:  func(event.TypedCreateEvent[*metav1.PartialObjectMetadata]) bool { return false },
+	GenericFunc: func(event.TypedGenericEvent[*metav1.PartialObjectMetadata]) bool { return false },
+	UpdateFunc: func(e event.TypedUpdateEvent[*metav1.PartialObjectMetadata]) bool {
+		return e.ObjectOld.GetDeletionTimestamp() == nil && e.ObjectNew.GetDeletionTimestamp() != nil
+	},
+}
+
+var projectGVK = schema.GroupVersionKind{Group: "resourcemanager.miloapis.com", Version: "v1alpha1", Kind: "Project"}
+
+// lenient starts a source without making the controller wait for it to sync.
+// The controller's manager exits when a source fails to sync, such as one
+// whose RBAC is missing or whose CRD is not installed yet. The endpoint
+// controller depends on clusters other than its own, so a problem with one
+// leaves its endpoints waiting (the source retries on its own) rather than
+// taking down every other controller in the process.
+type lenient struct{ source.Source }
+
+// Watches returns what wakes an endpoint. Every source maps the object it
+// sees back to the endpoint it belongs to.
+func (s *Service) Watches(sources Sources) ([]source.Source, error) {
 	if sources.Project == nil {
 		return nil, fmt.Errorf("endpoint controller needs the service project cache")
+	}
+	s.sources = sources
+	var out []source.Source
+	named := func(c cache.Cache, gvk schema.GroupVersionKind) {
+		out = append(out, lenient{source.Kind(c, metadataOf(gvk), handler.TypedEnqueueRequestsFromMapFunc(s.byName))})
 	}
 	// The endpoints, and the objects a reconcile creates in the project and
 	// waits on: the certificate request, whose status carries the challenge
 	// record and readiness, and the DNS records.
-	named(sources.Project, connect.GroupVersion.WithKind("ConnectEndpoint"))
+	out = append(out, lenient{source.Kind(sources.Project, &connect.ConnectEndpoint{}, handler.TypedEnqueueRequestsFromMapFunc(func(_ context.Context, e *connect.ConnectEndpoint) []reconcile.Request { return s.request(e.Name) }))})
 	named(sources.Project, certificateGVK)
 	named(sources.Project, recordGVK)
 	if sources.Hub != nil {
-		named(sources.Hub, demandGVK)
-		named(sources.Hub, policyGVK)
-		named(sources.Hub, authorizedKeyGVK)
-		out = append(out,
-			source.Kind(sources.Hub, &bindingapi.ResourceBinding{}, handler.TypedEnqueueRequestsFromMapFunc(s.byResource)),
-			source.Kind(sources.Hub, metadataOf(bindingGVK), handler.TypedEnqueueRequestsFromMapFunc(s.byPlacementOwner)))
+		hub := sources.Hub.GetCache()
+		named(hub, demandGVK)
+		named(hub, policyGVK)
+		named(hub, authorizedKeyGVK)
+		out = append(out, lenient{source.Kind(hub, &bindingapi.ResourceBinding{}, handler.TypedEnqueueRequestsFromMapFunc(s.byResource))})
+	}
+	if sources.Presence != nil {
+		out = append(out, lenient{source.Kind(sources.Presence, metadataOf(bindingGVK), handler.TypedEnqueueRequestsFromMapFunc(s.byPlacementOwner))})
+	}
+	if sources.Projects != nil {
+		out = append(out, lenient{source.Kind(sources.Projects, metadataOf(projectGVK), handler.TypedEnqueueRequestsFromMapFunc(s.byProject), projectGoing)})
 	}
 	if s.kicks == nil {
 		s.kicks = make(chan event.GenericEvent, 1024)
@@ -255,18 +454,7 @@ func (s *Service) resync(projects cache.Cache) source.Source {
 			ticker := time.NewTicker(period)
 			defer ticker.Stop()
 			for {
-				list := &metav1.PartialObjectMetadataList{}
-				list.SetGroupVersionKind(connect.GroupVersion.WithKind("ConnectEndpointList"))
-				if err := projects.List(ctx, list, client.InNamespace(s.Namespace)); err != nil {
-					log.FromContext(ctx).Error(err, "list endpoints to resync")
-				} else {
-					names := map[string]bool{}
-					for index := range list.Items {
-						names[list.Items[index].Name] = true
-						queue.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[index])})
-					}
-					s.unscheduled.retain(names)
-				}
+				s.resyncOnce(ctx, projects, queue)
 				select {
 				case <-ctx.Done():
 					return
@@ -278,12 +466,30 @@ func (s *Service) resync(projects cache.Cache) source.Source {
 	})
 }
 
+func (s *Service) resyncOnce(ctx context.Context, projects cache.Cache, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	listedAt := time.Now()
+	var list connect.ConnectEndpointList
+	if err := projects.List(ctx, &list, client.InNamespace(s.Namespace)); err != nil {
+		log.FromContext(ctx).Error(err, "list endpoints to resync")
+		return
+	}
+	names := map[string]bool{}
+	for index := range list.Items {
+		names[list.Items[index].Name] = true
+		queue.Add(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[index])})
+	}
+	s.unscheduled.retain(names, listedAt)
+}
+
 // SetupWithManager registers the endpoint controller. It runs only on the
 // leader, reconciles up to Workers endpoints at once, and never two workers on
 // one endpoint.
 func (s *Service) SetupWithManager(mgr ctrl.Manager, sources Sources) error {
-	watches, err := s.watches(sources)
+	watches, err := s.Watches(sources)
 	if err != nil {
+		return err
+	}
+	if err := s.indexEndpoints(context.Background(), sources.Project); err != nil {
 		return err
 	}
 	workers := s.Workers

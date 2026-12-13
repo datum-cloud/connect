@@ -130,7 +130,9 @@ func (s *Service) requeueForProbe(ctx context.Context, endpoint *connect.Connect
 	case probe.running:
 		requeueIn(ctx, 2*time.Second)
 	case probe.checkedAt.IsZero():
-		requeueIn(ctx, minRequeue)
+		// A check that has never finished and is not running was not
+		// started; look again shortly rather than at the resync.
+		requeueIn(ctx, waitRecheck)
 	case probe.err == nil:
 		requeueIn(ctx, demandReachableFor-now.Sub(probe.checkedAt))
 	default:

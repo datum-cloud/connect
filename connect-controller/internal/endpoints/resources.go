@@ -28,9 +28,13 @@ var registrationGVK = galactic.GroupVersion.WithKind("MASQUEEndpoint")
 var policyGVK = schema.GroupVersionKind{Group: "policy.karmada.io", Version: "v1alpha1", Kind: "PropagationPolicy"}
 
 type KubernetesDriver struct {
-	Project              client.Client
-	Certificates         client.Client
-	Karmada              client.Client
+	Project      client.Client
+	Certificates client.Client
+	Karmada      client.Client
+	// KarmadaReader reads the hub from the API server, bypassing the cache
+	// Karmada may read through. A delete decided from bindings is confirmed
+	// with it. Nil reads through Karmada.
+	KarmadaReader        client.Reader
 	Cells                map[string]client.Client
 	CertificateWriterUID string
 	CertificateNamespace string

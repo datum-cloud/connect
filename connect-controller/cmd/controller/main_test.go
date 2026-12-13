@@ -29,11 +29,11 @@ clusters: [{name: hub, cluster: {server: https://hub.invalid}}]
 
 func TestManagedEndpointStartupRequiresWithdrawalEvidence(t *testing.T) {
 	for _, options := range []endpointFlags{{Enabled: true, OrdinaryDNS01: true}, {Enabled: true, CertificateWriterUID: "writer-uid"}} {
-		if _, err := options.setup(nil, nil, nil); err == nil || err.Error() != "managed endpoints require an authoritative DNS withdrawal observer; none is configured" {
+		if _, err := options.setup(nil, nil, nil, nil); err == nil || err.Error() != "managed endpoints require an authoritative DNS withdrawal observer; none is configured" {
 			t.Fatalf("ordinary=%v: startup error: %v", options.OrdinaryDNS01, err)
 		}
 	}
-	if _, err := (endpointFlags{}).setup(nil, nil, nil); err != nil {
+	if _, err := (endpointFlags{}).setup(nil, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 }

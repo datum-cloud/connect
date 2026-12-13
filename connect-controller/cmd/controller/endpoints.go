@@ -18,7 +18,6 @@ import (
 	"go.datum.net/connect-controller/internal/endpointprobe"
 	"go.datum.net/connect-controller/internal/endpoints"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
@@ -78,7 +77,7 @@ func (options *endpointFlags) register() {
 	flag.StringVar(&options.ConfigFile, "endpoint-config", "", "operator capacity, cell readers and external probe JSON configuration")
 }
 
-func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, projectConfig *rest.Config) (*endpoints.Service, error) {
+func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, projectConfig *rest.Config, projects cache.Cache) (*endpoints.Service, error) {
 	if options.Demand {
 		if options.Enabled || options.ConfigFile != "" {
 			return nil, fmt.Errorf("gateway-demand cannot use legacy managed endpoints or endpoint-config")
@@ -123,7 +122,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		if err != nil {
 			return nil, err
 		}
-		driver := &endpoints.KubernetesDriver{Project: project, Karmada: hub.GetClient(), Certificates: certificates, CertificateNamespace: options.CertificateNamespace, RuntimeNamespace: options.RuntimeNamespace, Zone: options.Zone, Domain: options.Domain, Now: time.Now}
+		driver := &endpoints.KubernetesDriver{Project: project, Karmada: hub.GetClient(), KarmadaReader: hub.GetAPIReader(), Certificates: certificates, CertificateNamespace: options.CertificateNamespace, RuntimeNamespace: options.RuntimeNamespace, Zone: options.Zone, Domain: options.Domain, Now: time.Now}
 		service := &endpoints.Service{Workers: options.Workers, ResyncPeriod: options.Resync, Demand: driver, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now, ExpiryMargin: 5 * time.Minute}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
 		service.PresenceNetworks = controller.GatewayPresenceNetworks
 		service.PrivateDNS = options.PrivateDNS
@@ -132,7 +131,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		service.AuthorizedKeys = func(ctx context.Context, customer client.Client, endpoint *connect.ConnectEndpoint) (endpoints.DesiredKeys, error) {
 			return controller.DemandAuthorizedKeys(ctx, customer, service, endpoint)
 		}
-		if err := registerEndpointService(mgr, service, writerConfig, options.Namespace, hub); err != nil {
+		if err := registerEndpointService(mgr, service, writerConfig, options.Namespace, hub, hubConfig, projects); err != nil {
 			return nil, err
 		}
 		return service, nil
@@ -225,7 +224,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		}
 	}
 	service := &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: project, Driver: driver, Now: time.Now, ExpiryMargin: 5 * time.Minute, DNSDrain: 2 * time.Minute, ObserveWithdrawal: options.observeWithdrawal}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Capacity: config.Capacity, Reachability: config.Reachability, Provision: options.Provision, Workers: options.Workers, ResyncPeriod: options.Resync}
-	if err := registerEndpointService(mgr, service, writerConfig, options.Namespace, nil); err != nil {
+	if err := registerEndpointService(mgr, service, writerConfig, options.Namespace, nil, nil, projects); err != nil {
 		return nil, err
 	}
 	return service, nil
@@ -260,30 +259,39 @@ func demandHubScheme() (*runtime.Scheme, error) {
 }
 
 // demandHubCluster is the Karmada hub as the demand identity sees it. Its
-// cache holds only what that identity may list and watch: everything in the
-// runtime namespace, plus the presence NetworkBindings the controller manages
-// in the mapped namespaces. Its client reads typed ResourceBindings from the
-// cache; other reads go to the API server. Unstructured objects are never
-// cached, and Secrets (which carry private keys) and Namespaces are read live
-// because the identity has no list or watch on them.
+// cache holds only what that identity may list and watch: the runtime
+// namespace. Its client reads typed ResourceBindings from the cache; other
+// reads go to the API server. Unstructured objects are never cached, and
+// Secrets (which carry private keys) and Namespaces are read live because the
+// identity has no list or watch on them. Building it makes no request to the
+// hub, so an unreachable hub does not stop the controller from starting.
 func demandHubCluster(config *rest.Config, types *runtime.Scheme, runtimeNamespace string) (cluster.Cluster, error) {
-	presence := &metav1.PartialObjectMetadata{}
-	presence.SetGroupVersionKind(endpoints.PresenceBindingGVK())
 	return cluster.New(config, func(o *cluster.Options) {
 		o.Scheme = types
 		o.Cache.DefaultNamespaces = map[string]cache.Config{runtimeNamespace: {}}
 		o.Cache.DefaultTransform = cache.TransformStripManagedFields()
-		o.Cache.ByObject = map[client.Object]cache.ByObject{presence: {
-			Namespaces: map[string]cache.Config{cache.AllNamespaces: {}},
-			Label:      labels.SelectorFromSet(labels.Set(endpoints.PresenceLabels())),
-		}}
 		o.Client.Cache = &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}, &corev1.Namespace{}}}
 	})
 }
 
+// presenceCache watches the gateway presence NetworkBindings the controller
+// manages in the hub's mapped namespaces, as metadata, in every namespace. It
+// is separate from the hub cluster's cache, which is restricted to the runtime
+// namespace, so that building either needs no request to the hub.
+func presenceCache(config *rest.Config, types *runtime.Scheme) (cache.Cache, error) {
+	return cache.New(config, cache.Options{
+		Scheme:               types,
+		DefaultLabelSelector: labels.SelectorFromSet(labels.Set(endpoints.PresenceLabels())),
+		DefaultTransform:     cache.TransformStripManagedFields(),
+	})
+}
+
 // registerEndpointService adds the endpoint controller and the clusters it
-// watches to the manager, so their caches start and stop with it.
-func registerEndpointService(mgr mcmanager.Manager, service *endpoints.Service, projectConfig *rest.Config, namespace string, hub cluster.Cluster) error {
+// watches to the manager, so their caches start and stop with it. A source
+// that cannot sync, because its RBAC or CRD is missing or its cluster is
+// unreachable, retries and logs; it does not stop the manager. Roll out the
+// hub and service project permissions first (see the gateway-demand README).
+func registerEndpointService(mgr mcmanager.Manager, service *endpoints.Service, projectConfig *rest.Config, namespace string, hub cluster.Cluster, hubConfig *rest.Config, projects cache.Cache) error {
 	local := mgr.GetLocalManager()
 	// The service project is a different cluster from the manager's own. Its
 	// cache only feeds events; the reconciler writes, and reads what it is
@@ -299,12 +307,23 @@ func registerEndpointService(mgr mcmanager.Manager, service *endpoints.Service, 
 	if err := local.Add(project); err != nil {
 		return err
 	}
-	sources := endpoints.Sources{Project: project.GetCache()}
+	sources := endpoints.Sources{Project: project.GetCache(), Projects: projects}
 	if hub != nil {
+		hubTypes, err := demandHubScheme()
+		if err != nil {
+			return err
+		}
+		presence, err := presenceCache(hubConfig, hubTypes)
+		if err != nil {
+			return err
+		}
 		if err := local.Add(hub); err != nil {
 			return err
 		}
-		sources.Hub = hub.GetCache()
+		if err := local.Add(presence); err != nil {
+			return err
+		}
+		sources.Hub, sources.Presence = hub, presence
 	}
 	service.Customer = func(ctx context.Context, name string) (client.Client, error) {
 		cluster, err := mgr.GetCluster(ctx, multicluster.ClusterName(name))

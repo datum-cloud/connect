@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -80,7 +81,9 @@ func (s *Service) observeDemand(ctx context.Context, endpoint *connect.ConnectEn
 	if err != nil {
 		return reset(err)
 	}
-	readers := capacityReaders{reservations: s.Reconciler.Project, locations: customer, hub: s.Demand.Karmada, deleting: true}
+	readers := capacityReaders{reservations: s.Reconciler.Project, locations: customer, hub: s.Demand.Karmada, deleting: true, bindings: func(ctx context.Context) ([]bindingapi.ResourceBinding, error) {
+		return s.Demand.listBindings(ctx, false)
+	}}
 	snapshot, err := readers.read(ctx, client.ObjectKeyFromObject(endpoint))
 	if err != nil {
 		return reset(err)
@@ -295,7 +298,7 @@ func (s *Service) currentSecretPlaced(ctx context.Context, endpoint *connect.Con
 	if certificateErr == nil && certificate.Revision == endpoint.Status.CertificateRevision {
 		return s.Demand.deliverPlacedSecret(ctx, endpoint, certificate)
 	}
-	placement, err := s.Demand.secretPlacement(ctx, endpoint, DemandSecretName(endpoint.Name, endpoint.Status.CertificateRevision))
+	placement, err := s.Demand.secretPlacement(ctx, endpoint, DemandSecretName(endpoint.Name, endpoint.Status.CertificateRevision), false)
 	return placement == placementMatched, err
 }
 
@@ -449,10 +452,7 @@ func (s *Service) drainDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	state, _ := s.observeDemand(ctx, endpoint)
 	disabled := state != nil && state.Revision == endpoint.Status.Revision && state.CertificateRef == nil && state.Serving == nil
 	if !disabled && now.Sub(endpoint.Status.WithdrawnAt.Time) < demandDisableTimeout {
-		// The member's report arrives through its binding; this is the end
-		// of the wait for it.
-		requeueIn(ctx, demandDisableTimeout-now.Sub(endpoint.Status.WithdrawnAt.Time))
-		return false, fmt.Errorf("waiting for the member to report revision %d disabled", endpoint.Status.Revision)
+		return false, waiting("waiting for the member to report revision %d disabled", endpoint.Status.Revision)
 	}
 	return false, driver.publishRoutes(ctx, endpoint, false)
 }

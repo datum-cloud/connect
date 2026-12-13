@@ -139,6 +139,8 @@ type Service struct {
 	// kicks carries wakeups from outside the controller's watches, such as a
 	// finished reachability check, to its queue. Nil outside the controller.
 	kicks chan event.GenericEvent
+	// sources are what the controller watches; see SetupWithManager.
+	sources Sources
 
 	// AuthorizedKeys returns the Connector keys the customer project
 	// authorizes on a demand endpoint; nil disables key delivery.
@@ -180,20 +182,7 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 	// The endpoint controller does not watch the customer project, so a
 	// change to the gateway wakes its endpoints from here, whatever the
 	// outcome.
-	defer func() {
-		if s.kicks == nil {
-			return
-		}
-		var endpoints connect.ConnectEndpointList
-		if err := s.Reconciler.Project.List(ctx, &endpoints, client.InNamespace(s.Namespace)); err != nil {
-			return
-		}
-		for index := range endpoints.Items {
-			if endpoint := &endpoints.Items[index]; endpoint.Spec.GatewayUID == string(gateway.UID) && endpoint.Spec.CustomerProject == projectName {
-				s.kick(endpoint.Name)
-			}
-		}
-	}()
+	defer s.kickWhere(ctx, indexGatewayUID, string(gateway.UID))
 	scope := locationScope
 	if s.Demand != nil {
 		scope = demandScope
@@ -347,12 +336,7 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 				// placement stays pending and the loop goes on.
 				if !bindingsRead {
 					bindingsRead = true
-					list := new(bindingapi.ResourceBindingList)
-					if err := s.Demand.Karmada.List(ctx, list, client.InNamespace(s.Demand.RuntimeNamespace)); err != nil {
-						log.FromContext(ctx).V(1).Info("gateway request scheduling unavailable", "reason", err.Error())
-					} else {
-						bindings = list.Items
-					}
+					bindings, _ = s.requestBindings(ctx)
 				}
 				if s.Demand.requestUnscheduled(endpoint, bindings) {
 					condition.Reason = ReasonLocationNotServed
@@ -372,12 +356,12 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 // requestBindings lists the runtime namespace's ResourceBindings from the hub
 // cache. False means the read failed and scheduling is not known.
 func (s *Service) requestBindings(ctx context.Context) ([]bindingapi.ResourceBinding, bool) {
-	list := new(bindingapi.ResourceBindingList)
-	if err := s.Demand.Karmada.List(ctx, list, client.InNamespace(s.Demand.RuntimeNamespace)); err != nil {
+	items, err := s.Demand.listBindings(ctx, false)
+	if err != nil {
 		log.FromContext(ctx).V(1).Info("gateway request scheduling unavailable", "reason", err.Error())
 		return nil, false
 	}
-	return list.Items, true
+	return items, true
 }
 
 // Sweep reconciles every endpoint once, in name order, on the calling
@@ -385,6 +369,7 @@ func (s *Service) requestBindings(ctx context.Context) ([]bindingapi.ResourceBin
 // something the endpoint depends on changes. Sweep is for callers that need
 // one deterministic pass, and must not run while the controller does.
 func (s *Service) Sweep(ctx context.Context) error {
+	listedAt := time.Now()
 	var endpoints connect.ConnectEndpointList
 	if err := s.Reconciler.Project.List(ctx, &endpoints, client.InNamespace(s.Namespace)); err != nil {
 		return err
@@ -394,7 +379,7 @@ func (s *Service) Sweep(ctx context.Context) error {
 	for index := range endpoints.Items {
 		names[endpoints.Items[index].Name] = true
 	}
-	s.unscheduled.retain(names)
+	s.unscheduled.retain(names, listedAt)
 	for index := range endpoints.Items {
 		if _, err := s.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&endpoints.Items[index])}); err != nil {
 			return err
@@ -441,8 +426,8 @@ func (s *Service) reconcileEndpoint(ctx context.Context, key client.ObjectKey) (
 			s.unscheduled.set(key.Name, false)
 			return false, 0
 		}
-		log.FromContext(ctx).Error(err, "read endpoint", "endpoint", key.Name)
-		return true, 0
+		s.step(ctx, &failed, "read", err, "read endpoint", "endpoint", key.Name)
+		return failed, 0
 	}
 	demand := s.Demand != nil
 	if (endpoint.Annotations[allocationScopeAnnotation] == demandScope) != demand {
@@ -457,14 +442,15 @@ func (s *Service) reconcileEndpoint(ctx context.Context, key client.ObjectKey) (
 	if endpoint.Spec.Lifecycle == "Active" {
 		gone, err := s.ownerGone(ctx, endpoint)
 		if err != nil {
-			log.FromContext(ctx).Error(err, "check endpoint owner", "endpoint", endpoint.Name)
+			s.step(ctx, &failed, "owner", err, "check endpoint owner", "endpoint", endpoint.Name)
 			if demand {
-				return true, 0
+				return failed, 0
 			}
 		} else if gone {
 			endpoint.Spec.Lifecycle = "Deleting"
 			if err := s.Reconciler.Project.Update(ctx, endpoint); err != nil {
-				return true, 0
+				s.step(ctx, &failed, "owner", err, "end endpoint", "endpoint", endpoint.Name)
+				return failed, 0
 			}
 		}
 	}
@@ -486,31 +472,19 @@ func (s *Service) reconcileDemand(ctx context.Context, endpoint *connect.Connect
 	if endpoint.Spec.Lifecycle == "Deleting" {
 		// A withdrawn gateway Location revokes its keys at once, before the
 		// endpoint drains.
-		if _, err := s.Demand.removeAuthorizedKeys(ctx, endpoint, nil); err != nil {
-			log.FromContext(ctx).Error(err, "revoke authorized keys", "endpoint", endpoint.Name)
-			failed = true
-		}
+		_, err := s.Demand.removeAuthorizedKeys(ctx, endpoint, nil)
+		s.step(ctx, &failed, "revoke", err, "revoke authorized keys", "endpoint", endpoint.Name)
 		if s.PresenceNetworks != nil {
-			if err := s.removePresence(ctx, endpoint); err != nil {
-				log.FromContext(ctx).Error(err, "withdraw network presence")
-				failed = true
-			}
+			s.step(ctx, &failed, "presence", s.removePresence(ctx, endpoint), "withdraw network presence", "endpoint", endpoint.Name)
 		}
 	}
-	if err := s.syncDemandEndpoint(ctx, endpoint); err != nil {
-		log.FromContext(ctx).Error(err, "sync gateway demand", "endpoint", endpoint.Name)
-		failed = true
-	}
+	s.step(ctx, &failed, "sync", s.syncDemandEndpoint(ctx, endpoint), "sync gateway demand", "endpoint", endpoint.Name)
 	if s.AuthorizedKeys != nil && endpoint.Spec.Lifecycle == "Active" {
-		if err := s.syncAuthorizedKeys(ctx, endpoint); err != nil {
-			log.FromContext(ctx).Error(err, "reconcile authorized keys", "endpoint", endpoint.Name)
-			failed = true
-		}
+		s.step(ctx, &failed, "keys", s.syncAuthorizedKeys(ctx, endpoint), "reconcile authorized keys", "endpoint", endpoint.Name)
 	}
 	if s.PresenceNetworks != nil && endpoint.Spec.Lifecycle == "Active" {
 		if err := s.syncPresence(ctx, endpoint); err != nil {
-			log.FromContext(ctx).Error(err, "reconcile network presence", "endpoint", endpoint.Name)
-			failed = true
+			s.step(ctx, &failed, "presence", err, "reconcile network presence", "endpoint", endpoint.Name)
 			if statusErr := s.presenceCondition(ctx, endpoint, false, "PresenceUnverified"); statusErr != nil {
 				log.FromContext(ctx).Error(statusErr, "mark network presence unverified")
 			}
