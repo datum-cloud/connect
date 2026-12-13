@@ -317,7 +317,9 @@ const dnsRecordsPublishedAnnotation = "certificates.miloapis.com/dns-records-pub
 // is not written, so a repeat pass normally makes no API call; a cache that
 // lags the patch can send one identical no-op patch. The signal is an
 // optimisation: its errors are logged at V(1) and never returned, and a
-// Forbidden answer stops further attempts. The write is a merge
+// Forbidden answer stops further attempts for every certificate until the
+// process restarts, so a permission granted later takes effect only after a
+// restart. The write is a merge
 // patch of this one annotation. The DNSRecordSet and TLSCertificate watches
 // wake the endpoint; the patch's own event finds the token in place and stops.
 func (d *KubernetesDriver) signalChallengePublished(ctx context.Context, endpoint *connect.ConnectEndpoint, request *unstructured.Unstructured, name, content string) {
