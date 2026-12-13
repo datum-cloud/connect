@@ -14,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 	connectapi "go.datum.net/datumctl-plugins/connect/internal/api"
+	"go.miloapis.com/service-catalog/pkg/activation"
 )
 
 const setupRequiredBody = `{"code":"gateway_setup_required","error":"The project has no gateway.","details":{"network":"vpc","gateway":"vpc"}}`
@@ -473,5 +474,73 @@ func TestJoinCutOffMidRequestSaysHowToContinue(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestJoinWaitLimit(t *testing.T) {
+	tests := []struct {
+		name     string
+		terminal bool
+		args     []string
+		want     time.Duration
+	}{
+		{"not a terminal, no flag", false, nil, 15 * time.Minute},
+		{"not a terminal, flag", false, []string{"--wait-timeout", "3m"}, 3 * time.Minute},
+		{"not a terminal, flag 0", false, []string{"--wait-timeout", "0"}, 0},
+		{"terminal, no flag", true, nil, 0},
+		{"terminal, flag", true, []string{"--wait-timeout", "3m"}, 3 * time.Minute},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			previous := interactiveTerminal
+			t.Cleanup(func() { interactiveTerminal = previous })
+			interactiveTerminal = func(*cobra.Command) bool { return tt.terminal }
+			var got time.Duration
+			cmd := newJoin(&options{})
+			cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+				flag, _ := cmd.Flags().GetDuration("wait-timeout")
+				got = joinWaitLimit(cmd, flag)
+				return nil
+			}
+			cmd.SetArgs(append([]string{"vpc"}, tt.args...))
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Errorf("limit %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+// With no flag and no terminal the default limit ends the wait with the
+// message that names the wait, the chance the gateway still comes up and the
+// flag, and the exit status the plugin uses for every failure.
+func TestJoinDefaultLimitExpiryMessageAndExitCode(t *testing.T) {
+	previous := defaultScriptWaitLimit
+	t.Cleanup(func() { defaultScriptWaitLimit = previous })
+	defaultScriptWaitLimit = 50 * time.Millisecond
+	d := provisioningDaemon(t, 1<<30, nil)
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.join(t, false, failingReader{t}, "json", "--create-gateway")
+		done <- err
+	}()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("join without a terminal did not stop at the default limit")
+	}
+	if err == nil {
+		t.Fatal("the join succeeded")
+	}
+	for _, want := range []string{"stopped waiting after 50ms", "may still become ready", "--wait-timeout", "Run the same command again"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q:\n%v", want, err)
+		}
+	}
+	if code := activation.ExitCodeOf(err); code != 1 {
+		t.Errorf("exit code %d, want 1", code)
 	}
 }

@@ -135,6 +135,32 @@ func cutOff(ctx context.Context, err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &transport)
 }
 
+// defaultScriptWaitLimit is how long a join whose standard input is not a terminal
+// waits when --wait-timeout is not given, so a gateway that never becomes
+// ready cannot hang a script or CI job.
+var defaultScriptWaitLimit = 15 * time.Minute
+
+// joinWaitLimit is the longest the whole join may take; 0 means no limit. An
+// explicit --wait-timeout always wins. Without it a terminal has no limit,
+// because the user can press Ctrl-C, and anything else gets
+// defaultScriptWaitLimit.
+func joinWaitLimit(cmd *cobra.Command, flag time.Duration) time.Duration {
+	if cmd.Flags().Changed("wait-timeout") {
+		return flag
+	}
+	if interactiveTerminal(cmd) {
+		return 0
+	}
+	return defaultScriptWaitLimit
+}
+
+// waitLimitReason says why a join stopped when its limit passed. It names the
+// wait, that the gateway may still become ready, and the flag that sets the
+// limit.
+func waitLimitReason(waitTimeout time.Duration) string {
+	return fmt.Sprintf("stopped waiting after %s; the gateway may still become ready, and --wait-timeout sets how long join waits", waitTimeout)
+}
+
 // waitForGateway keeps a join going while the gateway it attaches through is
 // being set up. The daemon's join is idempotent and waits for the gateway
 // for as long as its own budget allows; when that runs out it answers
@@ -165,7 +191,7 @@ func waitForGateway(cmd *cobra.Command, ctx context.Context, join func(context.C
 	stopped := func() (json.RawMessage, error) {
 		reason := "interrupted"
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			reason = fmt.Sprintf("stopped waiting after %s", waitTimeout)
+			reason = waitLimitReason(waitTimeout)
 		}
 		return nil, &codedError{cause: provisioning, message: fmt.Sprintf(
 			"%s for network %q is still being set up (%s).\nRun the same command again to continue where it left off:\n  %s",
@@ -201,7 +227,7 @@ func waitForGateway(cmd *cobra.Command, ctx context.Context, join func(context.C
 func joinStopped(ctx context.Context, cause error, projectID, network string, waitTimeout time.Duration) error {
 	reason := "interrupted"
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		reason = fmt.Sprintf("stopped waiting after %s", waitTimeout)
+		reason = waitLimitReason(waitTimeout)
 	}
 	return &codedError{cause: cause, message: fmt.Sprintf(
 		"The join did not finish (%s).\nRun the same command again to continue where it left off:\n  %s",
