@@ -1,20 +1,21 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
 	"os"
-	"os/signal"
-	"syscall"
 	"time"
 
 	"go.datum.net/connect-controller/internal/endpoints"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/rest"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
 // The agent supports up to 50 serving requests per cell. A round then makes
@@ -26,9 +27,23 @@ const (
 	defaultBurst = 40
 )
 
+// A round starts when a watched object changes, after a short window that
+// gathers a burst of changes into one round. The resync is the safety net for
+// changes no watch announces.
+const (
+	defaultResync       = 60 * time.Second
+	defaultProbeAddress = ":8081"
+	defaultMetricsAddr  = ":8080"
+	leaderElectionID    = "connect-cell-capacity.connect.datumapis.com"
+)
+
 type options struct {
-	qps   float64
-	burst int
+	qps            float64
+	burst          int
+	resync         time.Duration
+	leaderElect    bool
+	probeAddress   string
+	metricsAddress string
 }
 
 func parseOptions(args []string) (options, error) {
@@ -36,6 +51,10 @@ func parseOptions(args []string) (options, error) {
 	flags := flag.NewFlagSet("cell-capacity", flag.ContinueOnError)
 	flags.Float64Var(&parsed.qps, "kube-api-qps", defaultQPS, "sustained requests per second to the cell API server")
 	flags.IntVar(&parsed.burst, "kube-api-burst", defaultBurst, "request burst allowed above --kube-api-qps")
+	flags.DurationVar(&parsed.resync, "resync-interval", defaultResync, "longest wait between rounds when no watched object changes")
+	flags.BoolVar(&parsed.leaderElect, "leader-elect", true, "hold a Lease in the cell namespace so only one replica runs rounds")
+	flags.StringVar(&parsed.probeAddress, "health-probe-bind-address", defaultProbeAddress, "address of the /healthz and /readyz endpoints; 0 disables them")
+	flags.StringVar(&parsed.metricsAddress, "metrics-bind-address", defaultMetricsAddr, "address of the metrics endpoint; 0 disables it")
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
 	}
@@ -44,6 +63,9 @@ func parseOptions(args []string) (options, error) {
 	}
 	if parsed.qps <= 0 || parsed.burst <= 0 {
 		return options{}, fmt.Errorf("--kube-api-qps and --kube-api-burst must be positive")
+	}
+	if parsed.resync <= 0 {
+		return options{}, fmt.Errorf("--resync-interval must be positive")
 	}
 	return parsed, nil
 }
@@ -72,23 +94,33 @@ func main() {
 		log.Fatal(err)
 	}
 	kube.QPS, kube.Burst = float32(opts.qps), opts.burst
-	cell, err := client.New(kube, client.Options{})
+	// The manager's cache holds only the cell namespace, and only the kinds
+	// the controller watches. Unstructured reads go through it too.
+	mgr, err := ctrl.NewManager(kube, ctrl.Options{
+		Cache:                   cache.Options{DefaultNamespaces: map[string]cache.Config{endpoints.CellNamespace: {}}},
+		Client:                  client.Options{Cache: &client.CacheOptions{Unstructured: true}},
+		Metrics:                 metricsserver.Options{BindAddress: opts.metricsAddress},
+		HealthProbeBindAddress:  opts.probeAddress,
+		LeaderElection:          opts.leaderElect,
+		LeaderElectionID:        leaderElectionID,
+		LeaderElectionNamespace: endpoints.CellNamespace,
+		// Hand the Lease over at shutdown so a replacement starts at once.
+		LeaderElectionReleaseOnCancel: true,
+	})
 	if err != nil {
 		log.Fatal(err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	for ctx.Err() == nil {
-		round, cancel := context.WithTimeout(ctx, 45*time.Second)
-		err := endpoints.ReconcileCell(round, cell, config)
-		cancel()
-		if err != nil {
-			log.Printf("cell agent round: %v", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(15 * time.Second):
-		}
+	reconciler := &endpoints.CellReconciler{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Config: config, Resync: opts.resync}
+	if err = reconciler.SetupWithManager(mgr); err != nil {
+		log.Fatal(err)
+	}
+	if err = mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
+		log.Fatal(err)
+	}
+	if err = mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+		log.Fatal(err)
+	}
+	if err = mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+		log.Fatal(err)
 	}
 }

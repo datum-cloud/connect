@@ -101,6 +101,42 @@ func ReconcileCell(ctx context.Context, cell client.Client, config Capacity) err
 const retirementShare = 3
 
 func reconcileCell(ctx context.Context, cell client.Client, config Capacity, now func() time.Time) error {
+	_, err := reconcileCellPlanned(ctx, cell, config, now)
+	return err
+}
+
+// statusRefresh is the age at which an unchanged request status is written
+// again, leaving margin before the consumer's 60-second expiry.
+const statusRefresh = 30 * time.Second
+
+// pendingRetry is how soon a round runs again when it left work that no
+// watched object will announce: a request that is not Serving, or an error.
+const pendingRetry = 15 * time.Second
+
+// roundPlan collects when the next round must run even if nothing changes.
+type roundPlan struct {
+	next time.Duration
+	set  bool
+}
+
+func (p *roundPlan) within(delay time.Duration) {
+	if !p.set || delay < p.next {
+		p.next, p.set = max(delay, time.Millisecond), true
+	}
+}
+
+// reconcileCellPlanned runs one round and returns how long the caller may
+// wait before the next one, zero when only a change should start it.
+func reconcileCellPlanned(ctx context.Context, cell client.Client, config Capacity, now func() time.Time) (time.Duration, error) {
+	plan := &roundPlan{}
+	err := reconcileCellRound(ctx, cell, config, now, plan)
+	if err != nil {
+		plan.within(pendingRetry)
+	}
+	return plan.next, err
+}
+
+func reconcileCellRound(ctx context.Context, cell client.Client, config Capacity, now func() time.Time, plan *roundPlan) error {
 	cell = newRoundReader(cell, now)
 	requests := &unstructured.UnstructuredList{}
 	requests.SetGroupVersionKind(demandGVK.GroupVersion().WithKind(demandGVK.Kind + "List"))
@@ -128,7 +164,7 @@ func reconcileCell(ctx context.Context, cell client.Client, config Capacity, now
 	}
 	serving, stop := servingBudget(ctx)
 	defer stop()
-	serveErr := serveRequests(serving, cell, config, valid, specs, at, now)
+	serveErr := serveRequests(serving, cell, config, valid, specs, at, now, plan)
 	return errors.Join(serveErr, retireDemandEndpoints(ctx, cell, wanted, revisions, config.Assignment, now))
 }
 
@@ -143,7 +179,7 @@ func servingBudget(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, remaining-remaining/retirementShare)
 }
 
-func serveRequests(ctx context.Context, cell client.Client, config Capacity, valid []*unstructured.Unstructured, specs map[types.UID]DemandSpec, at time.Time, now func() time.Time) error {
+func serveRequests(ctx context.Context, cell client.Client, config Capacity, valid []*unstructured.Unstructured, specs map[types.UID]DemandSpec, at time.Time, now func() time.Time, plan *roundPlan) error {
 	if len(valid) == 0 {
 		return nil
 	}
@@ -181,13 +217,19 @@ func serveRequests(ctx context.Context, cell client.Client, config Capacity, val
 				}
 			}
 		}
+		if _, failed := status["reason"]; failed || status["phase"] == "Pending" {
+			plan.within(pendingRetry)
+		}
 		if freshUnchanged(request, status, at, now()) {
+			plan.within(statusAge(request).Add(statusRefresh).Sub(now()))
 			continue
 		}
 		request.Object["status"] = status
 		if err := cell.Status().Update(ctx, request); err != nil {
 			writeErr = errors.Join(writeErr, err)
+			continue
 		}
+		plan.within(at.Add(statusRefresh).Sub(now()))
 	}
 	return errors.Join(observeErr, writeErr)
 }
@@ -197,11 +239,19 @@ func nestedMap(object map[string]any, field string) map[string]any {
 	return value
 }
 
+// statusAge returns when the request's current status was observed.
+func statusAge(request *unstructured.Unstructured) time.Time {
+	prior, _ := request.Object["status"].(map[string]any)
+	stamp, _ := prior["observedAt"].(string)
+	observed, _ := time.Parse(time.RFC3339Nano, stamp)
+	return observed
+}
+
 func freshUnchanged(request *unstructured.Unstructured, desired map[string]any, snapshot, now time.Time) bool {
 	prior, ok := request.Object["status"].(map[string]any)
 	stamp, _ := prior["observedAt"].(string)
 	observed, err := time.Parse(time.RFC3339Nano, stamp)
-	if !ok || err != nil || observed.Before(request.GetCreationTimestamp().Time) || observed.After(snapshot) || now.Sub(observed) >= 30*time.Second || len(prior) != len(desired) {
+	if !ok || err != nil || observed.Before(request.GetCreationTimestamp().Time) || observed.After(snapshot) || now.Sub(observed) >= statusRefresh || len(prior) != len(desired) {
 		return false
 	}
 	for key, value := range desired {

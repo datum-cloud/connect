@@ -8,27 +8,42 @@ metadata: {name: connect-cell-capacity, namespace: masque-system}
 rules:
   - apiGroups: [connect.datumapis.com]
     resources: [gatewayprovisioningrequests]
-    verbs: [list]
+    verbs: [list, watch]
   - apiGroups: [connect.datumapis.com]
     resources: [gatewayprovisioningrequests/status]
     verbs: [update]
   # Certificate Secret names are content-addressed per request, so access
-  # cannot be pinned by resourceNames; get only, never list or watch.
+  # cannot be pinned by resourceNames. The agent watches Secrets so a placed
+  # certificate starts a round at once; that needs list and watch, which the
+  # API server cannot limit to metadata. The agent caches only this namespace.
   - apiGroups: [""]
     resources: [secrets]
-    verbs: [get]
+    verbs: [get, list, watch]
   - apiGroups: [galactic.datumapis.com]
     resources: [masqueendpoints]
-    verbs: [get, list, create, update, delete]
+    verbs: [get, list, watch, create, update, delete]
   - apiGroups: [galactic.datumapis.com]
     resources: [edgeinstances]
-    verbs: [list]
+    verbs: [get, list, watch]
   - apiGroups: [galactic.datumapis.com]
     resources: [edgeattachments]
     verbs: [get]
+  # Provider instance leases, read live every round.
   - apiGroups: [coordination.k8s.io]
     resources: [leases]
     verbs: [get]
+  # Leader election: one Lease, named by --leader-elect's ID. Create cannot be
+  # pinned by name.
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [connect-cell-capacity.connect.datumapis.com]
+    verbs: [update]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -85,6 +100,12 @@ spec:
         - name: observer
           image: ghcr.io/datum-cloud/connect-controller:cell-capacity-build-required
           command: [/cell-capacity]
+          args: [--leader-elect=true, --resync-interval=60s, --health-probe-bind-address=:8081, --metrics-bind-address=:8080]
+          ports:
+            - {name: metrics, containerPort: 8080}
+            - {name: probes, containerPort: 8081}
+          livenessProbe: {httpGet: {path: /healthz, port: probes}, initialDelaySeconds: 15, periodSeconds: 20}
+          readinessProbe: {httpGet: {path: /readyz, port: probes}, initialDelaySeconds: 5, periodSeconds: 10}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           volumeMounts: [{name: config, mountPath: /etc/connect, readOnly: true}]
       volumes:
