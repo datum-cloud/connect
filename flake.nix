@@ -22,8 +22,9 @@
           version = "0.1.0";
           src = ./connect-daemon;
 
-          # Update when connect-daemon/go.sum changes: set it to
-          # pkgs.lib.fakeHash, build, and copy the hash nix reports.
+          # Hash of the vendored Go modules. Update it after changing
+          # connect-daemon/go.mod or go.sum with `task nix-update-hash`; CI
+          # does it on pushed branches.
           vendorHash = "sha256-nRqhDLj9LSakHm4hpMZyQzwVbKlrkFSjyIOkv3+vtSE=";
 
           subPackages = [ "cmd/connectd" "cmd/connect-network-helper" ];
