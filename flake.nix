@@ -24,7 +24,7 @@
 
           # Update when connect-daemon/go.sum changes: set it to
           # pkgs.lib.fakeHash, build, and copy the hash nix reports.
-          vendorHash = "sha256-M7SPQLwDva8MafGVIa2r/Ufl52Di5kQEiBVhsPMsoOY=";
+          vendorHash = "sha256-nRqhDLj9LSakHm4hpMZyQzwVbKlrkFSjyIOkv3+vtSE=";
 
           subPackages = [ "cmd/connectd" "cmd/connect-network-helper" ];
           env.CGO_ENABLED = 0;
