@@ -13,14 +13,23 @@ import (
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	dto "github.com/prometheus/client_model/go"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	toolscache "k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/cluster"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 // fakeCache gives each watched kind a fake informer the test can fire events
@@ -29,6 +38,9 @@ type fakeCache struct {
 	cache.Cache
 	mu        sync.Mutex
 	informers map[schema.GroupVersionKind]*fakeInformer
+	endpoints []*connect.ConnectEndpoint
+	// onList runs while an endpoint list is being served.
+	onList func()
 }
 
 // fakeInformer delivers the events a test fires to the handlers the
@@ -76,8 +88,11 @@ func (f *fakeInformer) Update(t *testing.T, obj client.Object) {
 }
 
 func (c *fakeCache) kind(obj client.Object) schema.GroupVersionKind {
-	if _, typed := obj.(*bindingapi.ResourceBinding); typed {
+	switch obj.(type) {
+	case *bindingapi.ResourceBinding:
 		return schema.GroupVersionKind{Group: "work.karmada.io", Version: "v1alpha2", Kind: "ResourceBinding"}
+	case *connect.ConnectEndpoint:
+		return endpointGVK
 	}
 	return obj.GetObjectKind().GroupVersionKind()
 }
@@ -100,7 +115,56 @@ func (c *fakeCache) informer(gvk schema.GroupVersionKind) *fakeInformer {
 
 func (c *fakeCache) WaitForCacheSync(context.Context) bool { return true }
 
-func (c *fakeCache) List(context.Context, client.ObjectList, ...client.ListOption) error { return nil }
+// List serves the endpoints the test put in the cache, narrowed by the field
+// index a kick looks them up by.
+func (c *fakeCache) List(_ context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	endpoints, ok := list.(*connect.ConnectEndpointList)
+	if !ok {
+		return nil
+	}
+	options := (&client.ListOptions{}).ApplyOptions(opts)
+	if c.onList != nil {
+		c.onList()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, endpoint := range c.endpoints {
+		if options.FieldSelector != nil {
+			matches := false
+			for field, value := range map[string]string{
+				indexGatewayUID: endpoint.Spec.GatewayUID,
+				indexGatewayKey: gatewayKey(endpoint.Spec.CustomerProject, endpoint.Spec.GatewayNamespace, endpoint.Spec.GatewayName),
+				indexProject:    endpoint.Spec.CustomerProject,
+			} {
+				if want, exact := options.FieldSelector.RequiresExactMatch(field); exact && want == value {
+					matches = true
+				}
+			}
+			if !matches {
+				continue
+			}
+		}
+		endpoints.Items = append(endpoints.Items, *endpoint.DeepCopy())
+	}
+	return nil
+}
+
+// fakeCluster is a hub whose only used part is its cache.
+type fakeCluster struct {
+	cluster.Cluster
+	cache cache.Cache
+}
+
+func (c fakeCluster) GetCache() cache.Cache { return c.cache }
+
+// fakes are the caches a started controller watches.
+type fakes struct{ project, hub, roots *fakeCache }
+
+var endpointGVK = connect.GroupVersion.WithKind("ConnectEndpoint")
+
+func endpointObject(name string) *connect.ConnectEndpoint {
+	return &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: name}}
+}
 
 // metadata is the object a metadata-only watch delivers.
 func metadata(gvk schema.GroupVersionKind, namespace, name string) *metav1.PartialObjectMetadata {
@@ -111,15 +175,27 @@ func metadata(gvk schema.GroupVersionKind, namespace, name string) *metav1.Parti
 
 // startController runs the service's watches with the given reconciler and
 // returns the fake caches.
-func startController(t *testing.T, svc *Service, workers int, reconciler reconcile.Reconciler) (project, hub *fakeCache) {
+func startController(t *testing.T, svc *Service, workers int, reconciler reconcile.Reconciler) fakes {
 	t.Helper()
-	project, hub = &fakeCache{}, &fakeCache{}
-	sources, err := svc.watches(Sources{Project: project, Hub: hub})
+	return startControllerWith(t, svc, nil, reconciler, workers)
+}
+
+func startControllerWith(t *testing.T, svc *Service, setup func(*fakes), reconciler reconcile.Reconciler, workers ...int) fakes {
+	t.Helper()
+	caches := fakes{project: &fakeCache{}, hub: &fakeCache{}, roots: &fakeCache{}}
+	if setup != nil {
+		setup(&caches)
+	}
+	concurrent := 1
+	if len(workers) > 0 {
+		concurrent = workers[0]
+	}
+	sources, err := svc.Watches(Sources{Project: caches.project, Hub: fakeCluster{cache: caches.hub}, Presence: caches.hub, Projects: caches.roots})
 	if err != nil {
 		t.Fatal(err)
 	}
 	skip := true
-	c, err := controller.NewUnmanaged(t.Name(), controller.Options{Reconciler: reconciler, MaxConcurrentReconciles: workers, SkipNameValidation: &skip})
+	c, err := controller.NewUnmanaged(t.Name(), controller.Options{Reconciler: reconciler, MaxConcurrentReconciles: concurrent, SkipNameValidation: &skip})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +208,7 @@ func startController(t *testing.T, svc *Service, workers int, reconciler reconci
 	done := make(chan struct{})
 	go func() { defer close(done); _ = c.Start(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
-	return project, hub
+	return caches
 }
 
 func eventually(t *testing.T, what string, condition func() bool) {
@@ -218,7 +294,7 @@ func TestControllerReconcilesEndpointOnWatchedChange(t *testing.T) {
 	}
 	name := Name("customer-uid", "gw-uid", "a")
 	var reconciled atomic.Int32
-	project, hub := startController(t, svc, 2, reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+	caches := startController(t, svc, 2, reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 		reconciled.Add(1)
 		return svc.Reconcile(ctx, req)
 	}))
@@ -232,20 +308,22 @@ func TestControllerReconcilesEndpointOnWatchedChange(t *testing.T) {
 	}
 	// Each kind of watched object, in turn, runs the endpoint's reconcile.
 	for label, fire := range map[string]func(){
-		"certificate request": func() { project.informer(certificateGVK).Add(t, metadata(certificateGVK, "service", name)) },
-		"DNS record":          func() { project.informer(recordGVK).Add(t, metadata(recordGVK, "service", name+"-route-a")) },
-		"hub request":         func() { hub.informer(demandGVK).Add(t, metadata(demandGVK, "runtime", name)) },
-		"hub policy":          func() { hub.informer(policyGVK).Add(t, metadata(policyGVK, "runtime", name)) },
-		"authorized key":      func() { hub.informer(authorizedKeyGVK).Add(t, metadata(authorizedKeyGVK, "runtime", name+"-0123")) },
+		"certificate request": func() { caches.project.informer(certificateGVK).Add(t, metadata(certificateGVK, "service", name)) },
+		"DNS record":          func() { caches.project.informer(recordGVK).Add(t, metadata(recordGVK, "service", name+"-route-a")) },
+		"hub request":         func() { caches.hub.informer(demandGVK).Add(t, metadata(demandGVK, "runtime", name)) },
+		"hub policy":          func() { caches.hub.informer(policyGVK).Add(t, metadata(policyGVK, "runtime", name)) },
+		"authorized key": func() {
+			caches.hub.informer(authorizedKeyGVK).Add(t, metadata(authorizedKeyGVK, "runtime", name+"-0123"))
+		},
 		"resource binding": func() {
 			binding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "runtime", Name: "binding"}}
 			binding.Spec.Resource.Name = name
-			hub.informer(schema.GroupVersionKind{Group: "work.karmada.io", Version: "v1alpha2", Kind: "ResourceBinding"}).Update(t, binding)
+			caches.hub.informer(schema.GroupVersionKind{Group: "work.karmada.io", Version: "v1alpha2", Kind: "ResourceBinding"}).Update(t, binding)
 		},
 		"presence binding": func() {
 			presence := metadata(bindingGVK, "mapped", "claim")
 			presence.OwnerReferences = []metav1.OwnerReference{{Kind: placementGVK.Kind, Name: name, Controller: new(true)}}
-			hub.informer(bindingGVK).Add(t, presence)
+			caches.hub.informer(bindingGVK).Add(t, presence)
 		},
 	} {
 		before := reconciled.Load()
@@ -265,7 +343,7 @@ func TestControllerReconcilesEndpointsInParallel(t *testing.T) {
 	var overlap atomic.Bool
 	both := make(chan struct{})
 	var entered atomic.Int32
-	project, _ := startController(t, svc, 4, reconcile.Func(func(_ context.Context, req reconcile.Request) (reconcile.Result, error) {
+	caches := startController(t, svc, 4, reconcile.Func(func(_ context.Context, req reconcile.Request) (reconcile.Result, error) {
 		mu.Lock()
 		running[req.Name]++
 		if running[req.Name] > 1 {
@@ -283,10 +361,10 @@ func TestControllerReconcilesEndpointsInParallel(t *testing.T) {
 		}
 		return reconcile.Result{}, nil
 	}))
-	informer := project.informer(connect.GroupVersion.WithKind("ConnectEndpoint"))
-	informer.Add(t, metadata(connect.GroupVersion.WithKind("ConnectEndpoint"), "service", first))
-	informer.Add(t, metadata(connect.GroupVersion.WithKind("ConnectEndpoint"), "service", second))
-	informer.Update(t, metadata(connect.GroupVersion.WithKind("ConnectEndpoint"), "service", first))
+	informer := caches.project.informer(endpointGVK)
+	informer.Add(t, endpointObject(first))
+	informer.Add(t, endpointObject(second))
+	informer.Update(t, endpointObject(first))
 	select {
 	case <-both:
 	case <-time.After(5 * time.Second):
@@ -309,9 +387,14 @@ func TestReconcileRequeuesAtEarliestDeadline(t *testing.T) {
 	if got := wake.earliest(); got != 7*time.Second {
 		t.Fatalf("earliest wait = %v, want 7s", got)
 	}
-	requeueIn(ctx, -time.Second)
+	requeueIn(ctx, -time.Second) // already due: the step acts, nothing to wait for
+	requeueIn(ctx, 0)
+	if got := wake.earliest(); got != 7*time.Second {
+		t.Fatalf("a due wait changed the deadline to %v", got)
+	}
+	requeueIn(ctx, time.Millisecond)
 	if got := wake.earliest(); got != minRequeue {
-		t.Fatalf("an overdue wait should run as soon as allowed, got %v", got)
+		t.Fatalf("a near wait should run as soon as allowed, got %v", got)
 	}
 	requeueIn(context.Background(), time.Millisecond) // outside a reconcile: ignored
 	for want, attempt := range map[time.Duration]int{time.Second: 0, 2 * time.Second: 1, 4 * time.Second: 2, failureBackoffMax: 12} {
@@ -352,13 +435,13 @@ func TestControllerRetriesFailedEndpointAfterBackoff(t *testing.T) {
 	name := Name("customer-uid", "gw-uid", "a")
 	var times []time.Time
 	var mu sync.Mutex
-	project, _ := startController(t, svc, 1, reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+	caches := startController(t, svc, 1, reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 		mu.Lock()
 		times = append(times, time.Now())
 		mu.Unlock()
 		return svc.Reconcile(ctx, req)
 	}))
-	project.informer(connect.GroupVersion.WithKind("ConnectEndpoint")).Add(t, metadata(connect.GroupVersion.WithKind("ConnectEndpoint"), "service", name))
+	caches.project.informer(endpointGVK).Add(t, endpointObject(name))
 	eventually(t, "two retries", func() bool { mu.Lock(); defer mu.Unlock(); return len(times) >= 3 })
 	mu.Lock()
 	defer mu.Unlock()
@@ -398,7 +481,7 @@ func TestUnscheduledGaugeUnderConcurrency(t *testing.T) {
 	if got := gauge(); got != want {
 		t.Fatalf("gauge = %v, set holds %v", got, want)
 	}
-	set.retain(map[string]bool{})
+	set.retain(map[string]bool{}, time.Now().Add(time.Second))
 	if got := gauge(); got != 0 {
 		t.Fatalf("gauge after every endpoint is gone = %v, want 0", got)
 	}
@@ -420,6 +503,11 @@ func TestTimedWaitsRequeueAtTheirDeadline(t *testing.T) {
 	svc.probes.next(endpoint.UID, key, time.Time{}, now)
 	if got := earliest(t, func(ctx context.Context) { svc.requeueForProbe(ctx, endpoint, now) }); got != 2*time.Second {
 		t.Fatalf("running check wakes after %v, want the 2s fallback", got)
+	}
+	// Never checked and not running: look again soon, not in a busy loop.
+	svc.probes.entries[endpoint.UID].running = false
+	if got := earliest(t, func(ctx context.Context) { svc.requeueForProbe(ctx, endpoint, now) }); got != waitRecheck {
+		t.Fatalf("unstarted check wakes after %v, want %v", got, waitRecheck)
 	}
 	svc.probes.record(endpoint.UID, key, now, nil)
 	if got := earliest(t, func(ctx context.Context) { svc.requeueForProbe(ctx, endpoint, now.Add(10*time.Second)) }); got != demandReachableFor-10*time.Second {
@@ -443,5 +531,296 @@ func TestTimedWaitsRequeueAtTheirDeadline(t *testing.T) {
 	keys.fail("key", now)
 	if got := keys.until("key", now.Add(2*time.Second)); got != keyRetryBase-2*time.Second {
 		t.Fatalf("key waits %v, want %v", got, keyRetryBase-2*time.Second)
+	}
+}
+
+// receiveKick returns the endpoint a kick woke, or "" if none came.
+func receiveKick(svc *Service, wait time.Duration) string {
+	select {
+	case kick := <-svc.kicks:
+		return kick.Object.GetName()
+	case <-time.After(wait):
+		return ""
+	}
+}
+
+// Two endpoints of one gateway share its address claims, so their key syncs
+// never overlap; endpoints of different gateways still run together. Nothing is
+// left in the lock table afterwards.
+func TestGatewayLockSerializesKeySync(t *testing.T) {
+	var mu sync.Mutex
+	running, overlapSameGateway, overlapAny := map[string]int{}, false, false
+	svc := &Service{Reconciler: &Reconciler{}, Demand: &KubernetesDriver{}, Customer: func(context.Context, string) (client.Client, error) { return nil, nil }}
+	svc.AuthorizedKeys = func(_ context.Context, _ client.Client, endpoint *connect.ConnectEndpoint) (DesiredKeys, error) {
+		mu.Lock()
+		running[endpoint.Spec.GatewayName]++
+		total := 0
+		for _, n := range running {
+			total += n
+		}
+		overlapSameGateway = overlapSameGateway || running[endpoint.Spec.GatewayName] > 1
+		overlapAny = overlapAny || total > 1
+		mu.Unlock()
+		time.Sleep(100 * time.Millisecond)
+		mu.Lock()
+		running[endpoint.Spec.GatewayName]--
+		mu.Unlock()
+		return DesiredKeys{}, nil
+	}
+	endpoint := func(name, gateway string) *connect.ConnectEndpoint {
+		return &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: connect.ConnectEndpointSpec{CustomerProject: "customer", GatewayNamespace: "default", GatewayName: gateway}}
+	}
+	var wg sync.WaitGroup
+	for _, e := range []*connect.ConnectEndpoint{endpoint("a", "one"), endpoint("b", "one"), endpoint("c", "two")} {
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = svc.syncAuthorizedKeys(context.Background(), e) }()
+	}
+	wg.Wait()
+	if overlapSameGateway {
+		t.Fatal("two endpoints of one gateway synced their keys at once")
+	}
+	if !overlapAny {
+		t.Fatal("endpoints of different gateways were serialized")
+	}
+	if len(svc.gatewayLocks.entries) != 0 {
+		t.Fatalf("lock table keeps %d entries", len(svc.gatewayLocks.entries))
+	}
+}
+
+// The three things that wake an endpoint from outside its watches: a finished
+// reachability check, a key a binding finds pending, and a gateway change.
+func TestKicksWakeEndpoints(t *testing.T) {
+	ctx := context.Background()
+	t.Run("finished reachability check", func(t *testing.T) {
+		svc := &Service{Namespace: "service", kicks: make(chan event.GenericEvent, 4), CheckReachability: func(context.Context, string, string, connect.EndpointAddresses) error { return nil }}
+		endpoint := endpointFixture()
+		key := demandProbeKey{hostname: endpoint.Spec.Hostname}
+		svc.probes.next(endpoint.UID, key, time.Time{}, time.Now())
+		svc.startReachabilityCheck(ctx, endpoint, key, time.Now())
+		if got := receiveKick(svc, 5*time.Second); got != endpoint.Name {
+			t.Fatalf("finished check woke %q, want %q", got, endpoint.Name)
+		}
+		svc.WaitReachabilityChecks()
+	})
+	t.Run("pending authorized key", func(t *testing.T) {
+		svc := &Service{Namespace: "service", kicks: make(chan event.GenericEvent, 4), Demand: &KubernetesDriver{Karmada: resourceClient(t), RuntimeNamespace: "runtime"}, Reconciler: &Reconciler{}}
+		endpoint := endpointFixture()
+		state, err := svc.AuthorizedKeyState(ctx, endpoint, AuthorizedKey{PublicKey: "key", VPC: VPCRef{Namespace: "ns", Name: "vpc"}})
+		if err != nil || state.Reason != ReasonAuthorizationPending {
+			t.Fatalf("key state %+v %v", state, err)
+		}
+		if got := receiveKick(svc, 5*time.Second); got != endpoint.Name {
+			t.Fatalf("pending key woke %q, want %q", got, endpoint.Name)
+		}
+	})
+	t.Run("gateway sync", func(t *testing.T) {
+		project := object(schema.GroupVersionKind{Group: "resourcemanager.miloapis.com", Version: "v1alpha1", Kind: "Project"}, "", "customer")
+		project.SetUID("customer-uid")
+		gateway := &connect.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gw", UID: "gw-uid"}, Spec: connect.ConnectGatewaySpec{ContractVersion: "managed-network-v1", Placement: &connect.ConnectGatewayPlacementPolicy{LocationSelector: metav1.LabelSelector{MatchLabels: map[string]string{"region": "a"}}}}}
+		location := object(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", "a")
+		location.Object["spec"] = map[string]interface{}{"topology": map[string]interface{}{"region": "a"}}
+		customer := resourceClient(t, gateway, location)
+		store := resourceClient(t)
+		svc := &Service{Namespace: "service", Domain: "example.test", Provision: true, kicks: make(chan event.GenericEvent, 4), Demand: &KubernetesDriver{Project: store, Karmada: resourceClient(t), RuntimeNamespace: "runtime"}, Reconciler: &Reconciler{Project: store, Now: time.Now}, Root: resourceClient(t, project)}
+		mine := &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: Name("customer-uid", "gw-uid", "a")}, Spec: connect.ConnectEndpointSpec{GatewayUID: "gw-uid", CustomerProject: "customer"}}
+		other := &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: Name("customer-uid", "other", "a")}, Spec: connect.ConnectEndpointSpec{GatewayUID: "other", CustomerProject: "customer"}}
+		svc.sources = Sources{Project: &fakeCache{endpoints: []*connect.ConnectEndpoint{mine, other}}}
+		if err := svc.Sync(ctx, customer, "customer", gateway, map[string]string{"a": "a"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := receiveKick(svc, 5*time.Second); got != mine.Name {
+			t.Fatalf("Sync woke %q, want %q", got, mine.Name)
+		}
+		if got := receiveKick(svc, 100*time.Millisecond); got != "" {
+			t.Fatalf("Sync also woke %q, an endpoint of another gateway", got)
+		}
+	})
+	t.Run("gateway and project lookups", func(t *testing.T) {
+		svc := &Service{Namespace: "service", kicks: make(chan event.GenericEvent, 8)}
+		member := func(name, project, gateway string) *connect.ConnectEndpoint {
+			return &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: name}, Spec: connect.ConnectEndpointSpec{CustomerProject: project, GatewayNamespace: "default", GatewayName: gateway, GatewayUID: gateway + "-uid"}}
+		}
+		svc.sources = Sources{Project: &fakeCache{endpoints: []*connect.ConnectEndpoint{member("one-a", "p1", "gw1"), member("one-b", "p1", "gw1"), member("two", "p1", "gw2"), member("elsewhere", "p2", "gw1")}}}
+		svc.KickGateway(ctx, "p1", "default", "gw1")
+		var woken []string
+		for name := receiveKick(svc, 100*time.Millisecond); name != ""; name = receiveKick(svc, 100*time.Millisecond) {
+			woken = append(woken, name)
+		}
+		slices.Sort(woken)
+		if !slices.Equal(woken, []string{"one-a", "one-b"}) {
+			t.Fatalf("gateway kick woke %v", woken)
+		}
+		svc.KickProject(ctx, "p1")
+		woken = nil
+		for name := receiveKick(svc, 100*time.Millisecond); name != ""; name = receiveKick(svc, 100*time.Millisecond) {
+			woken = append(woken, name)
+		}
+		slices.Sort(woken)
+		if !slices.Equal(woken, []string{"one-a", "one-b", "two"}) {
+			t.Fatalf("project kick woke %v", woken)
+		}
+	})
+}
+
+// The resync enqueues every endpoint in the cache and forgets the unscheduled
+// state of one that is gone, but not of one that appeared after the list.
+func TestResyncEnqueuesEveryEndpoint(t *testing.T) {
+	cached := &fakeCache{endpoints: []*connect.ConnectEndpoint{endpointObject("one"), endpointObject("two")}}
+	svc := &Service{Namespace: "service"}
+	svc.unscheduled.set("gone", true)
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+	defer queue.ShutDown()
+	// An endpoint that turns up unscheduled while the list is being made is
+	// newer than the list.
+	cached.onList = func() { svc.unscheduled.set("newer", true) }
+	svc.resyncOnce(context.Background(), cached, queue)
+	if queue.Len() != 2 {
+		t.Fatalf("resync queued %d endpoints, want 2", queue.Len())
+	}
+	svc.unscheduled.mu.Lock()
+	defer svc.unscheduled.mu.Unlock()
+	if _, kept := svc.unscheduled.members["gone"]; kept {
+		t.Fatal("resync kept an endpoint that no longer exists")
+	}
+	if _, kept := svc.unscheduled.members["newer"]; !kept {
+		t.Fatal("resync dropped an endpoint recorded after its list")
+	}
+}
+
+// Only a deleted Project, or one that starts deleting, wakes its endpoints.
+func TestProjectDeletionWakesItsEndpoints(t *testing.T) {
+	svc := &Service{Namespace: "service", ResyncPeriod: time.Hour}
+	member := func(name, project string) *connect.ConnectEndpoint {
+		return &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: name}, Spec: connect.ConnectEndpointSpec{CustomerProject: project}}
+	}
+	var reconciled sync.Map
+	caches := startControllerWith(t, svc, func(c *fakes) {
+		c.project.endpoints = []*connect.ConnectEndpoint{member("ce-one", "going"), member("ce-two", "staying")}
+	}, reconcile.Func(func(_ context.Context, req reconcile.Request) (reconcile.Result, error) {
+		reconciled.Store(req.Name, true)
+		return reconcile.Result{}, nil
+	}))
+	waited := func(name string) bool { _, ok := reconciled.Load(name); return ok }
+	// The resync's first pass queues both; let it settle, then forget it.
+	eventually(t, "the first resync", func() bool { return waited("ce-one") && waited("ce-two") })
+	reconciled.Clear()
+	roots := caches.roots.informer(projectGVK)
+	live := metadata(projectGVK, "", "going")
+	roots.Update(t, live)
+	time.Sleep(200 * time.Millisecond)
+	if waited("ce-one") {
+		t.Fatal("an ordinary Project update woke its endpoints")
+	}
+	deleting := live.DeepCopy()
+	now := metav1.Now()
+	deleting.DeletionTimestamp = &now
+	roots.fire(t, func(h toolscache.ResourceEventHandler) { h.OnUpdate(live, deleting) })
+	eventually(t, "the deleting Project's endpoint", func() bool { return waited("ce-one") })
+	if waited("ce-two") {
+		t.Fatal("another project's endpoint was woken")
+	}
+}
+
+// A wait on something outside the controller rechecks soon and is not a
+// failure; any other error is counted and backs off.
+func TestStepSeparatesWaitsFromFailures(t *testing.T) {
+	counted := func() float64 {
+		var metric dto.Metric
+		if err := endpointSyncFailures.WithLabelValues("test").Write(&metric); err != nil {
+			t.Fatal(err)
+		}
+		return metric.GetCounter().GetValue()
+	}
+	svc := &Service{}
+	for name, test := range map[string]struct {
+		err    error
+		failed bool
+		wait   time.Duration
+	}{
+		"nothing":              {},
+		"known wait":           {err: waiting("hub placement to terminate"), wait: waitRecheck},
+		"wait inside a wrap":   {err: fmt.Errorf("sync: %w", waiting("owned bindings")), wait: waitRecheck},
+		"several waits":        {err: errors.Join(waiting("one"), waiting("two")), wait: waitRecheck},
+		"real failure":         {err: errors.New("hub refused"), failed: true},
+		"failure among waits":  {err: errors.Join(waiting("one"), errors.New("hub refused")), failed: true},
+		"failure in a wrapper": {err: fmt.Errorf("sync: %w", errors.New("hub refused")), failed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := counted()
+			ctx, wake := withWakeup(context.Background())
+			failed := false
+			svc.step(ctx, &failed, "test", test.err, "step")
+			if failed != test.failed || wake.earliest() != test.wait {
+				t.Fatalf("failed %v, recheck %v; want %v, %v", failed, wake.earliest(), test.failed, test.wait)
+			}
+			if got := counted() - before; (got == 1) != test.failed || got > 1 {
+				t.Fatalf("counted %v failures", got)
+			}
+		})
+	}
+}
+
+// Two endpoints of a gateway race to create its mapped namespace; the one that
+// loses reads the winner's and carries on.
+func TestMappedNamespaceCreatedByAnotherEndpoint(t *testing.T) {
+	ctx := context.Background()
+	project := resourceClient(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "tenant-ns"}})
+	raw := resourceClient(t)
+	hub := interceptor.NewClient(raw.(client.WithWatch), interceptor.Funcs{Create: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if err := target.Create(ctx, obj, opts...); err != nil {
+			return err
+		}
+		return apierrors.NewAlreadyExists(schema.GroupResource{Resource: "namespaces"}, obj.GetName())
+	}})
+	svc := &Service{Demand: &KubernetesDriver{Karmada: hub, RuntimeNamespace: "runtime"}}
+	endpoint := &connect.ConnectEndpoint{Spec: connect.ConnectEndpointSpec{CustomerProject: "tenant", GatewayNamespace: "default"}}
+	namespace, err := svc.mappedNamespace(ctx, project, endpoint)
+	if err != nil || namespace != "ns-tenant-ns" {
+		t.Fatalf("mapped namespace %q: %v", namespace, err)
+	}
+}
+
+// A key is deleted only when the API server agrees that no cell can still
+// accept it. A cache that has not yet seen the key's binding reads as "never
+// propagated".
+func TestKeyRevocationNeedsLiveBindings(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	if err := bindingapi.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	key := object(authorizedKeyGVK, "runtime", "ce-key")
+	key.SetUID("key-uid")
+	key.Object["spec"] = map[string]interface{}{"enabled": true}
+	binding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "runtime", Name: "ce-key-binding"}}
+	binding.Spec.Resource = bindingapi.ObjectReference{APIVersion: authorizedKeyGVK.GroupVersion().String(), Kind: authorizedKeyGVK.Kind, Namespace: "runtime", Name: "ce-key", UID: "key-uid"}
+	stale := fake.NewClientBuilder().WithScheme(scheme).Build()
+	live := fake.NewClientBuilder().WithScheme(scheme).WithObjects(binding).Build()
+	driver := &KubernetesDriver{Karmada: stale, KarmadaReader: live, RuntimeNamespace: "runtime"}
+	if driver.keyRevoked(ctx, nil, key) {
+		t.Fatal("deleted an enabled key because the cache had no binding for it")
+	}
+	driver.KarmadaReader = stale
+	if !driver.keyRevoked(ctx, nil, key) {
+		t.Fatal("kept a key no binding names")
+	}
+}
+
+// The controller must not wait for its sources to sync: the manager exits when
+// one cannot, such as one whose RBAC is missing or whose CRD is absent, and a
+// demand-mode problem must not take every other controller down with it.
+func TestSourcesDoNotBlockTheManager(t *testing.T) {
+	svc := &Service{Namespace: "service"}
+	sources, err := svc.Watches(Sources{Project: &fakeCache{}, Hub: fakeCluster{cache: &fakeCache{}}, Presence: &fakeCache{}, Projects: &fakeCache{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) < 8 {
+		t.Fatalf("only %d sources", len(sources))
+	}
+	for _, s := range sources {
+		if _, syncing := s.(source.TypedSyncingSource[reconcile.Request]); syncing {
+			t.Errorf("%T makes the manager wait for it to sync", s)
+		}
 	}
 }
