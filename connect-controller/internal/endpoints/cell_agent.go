@@ -145,6 +145,11 @@ func (p *roundPlan) awaitRenew(instance string, after time.Time) {
 	awaitAfter(&p.renew, instance, after)
 }
 
+// wakeAtFunc turns a time the round should run again at into a one-shot wake.
+func (p *roundPlan) wakeAtFunc(now func() time.Time) func(time.Time) {
+	return func(at time.Time) { p.wakeIn(at.Sub(now()) + wakeSlack) }
+}
+
 // wakeSlack puts a one-shot wake just after the time it waits for.
 const wakeSlack = 100 * time.Millisecond
 
@@ -214,7 +219,7 @@ func serveRequests(ctx context.Context, cell client.Client, config Capacity, val
 	if len(valid) == 0 {
 		return nil
 	}
-	observation, observeErr := observeCellCapacity(ctx, cell, CellNamespace, config.Assignment, now, plan.awaitRenew)
+	observation, observeErr := observeCellCapacity(ctx, cell, CellNamespace, config.Assignment, now, plan.awaitRenew, plan.wakeAtFunc(now))
 	assignment, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&config.Assignment)
 	if err != nil {
 		return err
@@ -377,6 +382,7 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 	view := endpointView(request.GetName(), spec.Hostname, assignment, spec.Revision, ref.Revision)
 	driver := cellDriver(cell, assignment, now)
 	driver.Awaiting = plan.awaitAck
+	driver.WakeAt = plan.wakeAtFunc(now)
 	if err := driver.applied(ctx, view, view, true); err != nil {
 		log.Printf("request %s: not serving: %v", request.GetName(), err)
 		var failed *ProviderError

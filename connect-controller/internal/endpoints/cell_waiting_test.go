@@ -296,3 +296,33 @@ func TestRequestCreatedAheadOfTheClockWakesOnceWhenItIsNot(t *testing.T) {
 		}
 	}
 }
+
+// TestLeaseAcquiredAheadOfTheClockWakesOnce: a lease acquired further ahead
+// than the clock skew is not established yet, and nothing changes when it is.
+func TestLeaseAcquiredAheadOfTheClockWakesOnce(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ahead time.Duration
+		wakes bool
+	}{"within the skew": {time.Second, false}, "further ahead": {20 * time.Second, true}} {
+		f := newAgentFixture(t, false)
+		instance := object(edgeInstanceGVK, CellNamespace, "ei-pod-a")
+		lease := &coordinationv1.Lease{}
+		if err := f.cell.Get(t.Context(), client.ObjectKeyFromObject(instance), lease); err != nil {
+			t.Fatal(err)
+		}
+		acquired, renewed := metav1.NewMicroTime(f.now.Add(tc.ahead)), metav1.NewMicroTime(f.now.Add(tc.ahead))
+		lease.Spec.AcquireTime, lease.Spec.RenewTime = &acquired, &renewed
+		if err := f.cell.Update(t.Context(), lease); err != nil {
+			t.Fatal(err)
+		}
+		plan := &roundPlan{}
+		_ = reconcileCellWithPlan(t.Context(), f.cell, f.config, func() time.Time { return f.now }, plan)
+		want := tc.ahead - providerClockSkew
+		if tc.wakes && (plan.wake < want || plan.wake > want+time.Second) {
+			t.Errorf("%s: wake = %s, want about %s", name, plan.wake, want)
+		}
+		if !tc.wakes && plan.wake != 0 {
+			t.Errorf("%s: wake = %s, want none", name, plan.wake)
+		}
+	}
+}

@@ -65,7 +65,7 @@ Certificate Secrets are watched, through a cache that holds only the Secrets in 
 
 The `EdgeAttachment`s in `masque-system` and the pinned `EdgeProvider`, `EdgeService` and `EdgeListener` are watched too, and start a round when their spec or status changes; a heartbeat or probe time that only moves does not. The cache selects the three pinned objects by `metadata.name`, in the namespaces `capacity.json` names, so the Role can grant them by `resourceNames`. Every object a round reads is watched, so a request that is not serving always waits on an object whose change announces itself. A heartbeat or renewal is let through in one case: the agent rejects an acknowledgment or renewal that is not newer than the instance, its lease or a backend attachment (it belongs to an earlier incarnation), and then only a newer heartbeat can change the answer. The round records the time it needs one after, and the first heartbeat or renewal past it starts a round. A round also retries after a failure, with backoff.
 
-Two checks compare an object's time with the clock and nothing changes when the time passes: a certificate that is not valid yet, and a request stamped a little ahead of the agent's clock. Each is accepted up to 2 seconds early (the provider clock skew), and a round that still finds one waiting plans a single wake for the moment it will pass. That wake is not a repeating timer and not a retry; it is planned again only if the next round still needs it. A Secret that cannot be read (a timeout, a server error, a refusal) is a failure and retries with backoff; one that is not there waits for its watch.
+Three checks compare an object's time with the clock and nothing changes when the time passes: a certificate that is not valid yet, a request stamped a little ahead of the agent's clock, and a provider lease acquired a little ahead of it. Each is accepted up to 2 seconds early (the provider clock skew), and a round that still finds one waiting plans a single wake for the moment it will pass. That wake is not a repeating timer and not a retry; it is planned again only if the next round still needs it. A Secret that cannot be read (a timeout, a server error, a refusal) is a failure and retries with backoff; one that is not there waits for its watch.
 
 ## Readiness
 
@@ -86,7 +86,7 @@ The agent supports up to **50 serving requests per cell**. Such a round makes ab
 
 ## Deploy order
 
-The hub controller no longer treats a cell's report as expired by age, and the agent no longer rewrites an unchanged status. The controller change must be running before an agent that stops refreshing status. An older controller expires a report 60 seconds after its `observedAt`, so it would withdraw every serving request from an agent that no longer refreshes. The controller image follows main; the agent image is pinned, so bump the agent only after the controller change has been deployed.
+The agent no longer rewrites an unchanged status. For gateway demand (identity-only placements), the hub controller does not treat a report as expired by age: it judges a report by identity alone. Managed (legacy) endpoints keep their freshness rules, and they never read this agent's reports. An older controller expires a demand report 60 seconds after its `observedAt`, so it would withdraw every serving request from an agent that no longer refreshes. That controller change is merged and the controller image follows main, so the order is already met; the agent image is pinned, so bump it only to a build that includes the controller change.
 
 ## Status contract
 
@@ -101,7 +101,7 @@ JSON), `capacity.listenerGeneration` (integer) and `capacity.listenerResourceVer
 (opaque string). It means the pinned listener was programmed with at least one
 serving backend backed by an instance whose lease has a holder, **not** that the requested
 hostname works. On failed local evidence `Pending` drops the entire capacity
-record. Consumers do not expire a report by age; the cell's control plane is
+record. In gateway demand, the hub does not expire a report by age; the cell's control plane is
 trusted to be running, and a report that says the cell cannot serve withdraws
 it. A deleted
 capacity-only request leaves no child; a served request leaves only its
@@ -110,7 +110,7 @@ endpoint until the provider confirms it is disabled.
 Before using a positive observation the hub must authenticate the selected
 member independently, match the current source delivery receipt, bind the member
 incarnation and its spec to that exact source incarnation, match generation,
-and reject future or pre-incarnation observations. Never use
+and, for managed endpoints, reject future or stale observations; gateway demand judges identity alone. Never use
 reflected status by name alone. This component implements no status reflection.
 Without a verified binding/transport the hub must leave provisioning pending.
 Private-key sourcing and Secret delivery remain with the hub controller.

@@ -306,6 +306,9 @@ func (d *KubernetesDriver) providerInstances(ctx context.Context, endpoint *conn
 			}
 		}
 		now := d.Now()
+		if lease.Spec.AcquireTime != nil && lease.Spec.AcquireTime.After(now.Add(providerClockSkew)) && d.WakeAt != nil {
+			d.WakeAt(lease.Spec.AcquireTime.Add(-providerClockSkew))
+		}
 		if lease.Spec.AcquireTime == nil || lease.Spec.AcquireTime.IsZero() || lease.Spec.AcquireTime.After(now.Add(providerClockSkew)) || lease.DeletionTimestamp != nil {
 			return nil, nil, fmt.Errorf("provider lease incarnation is not established")
 		}
