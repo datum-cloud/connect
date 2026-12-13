@@ -77,12 +77,14 @@ func TestReflectedCapacityLifecycle(t *testing.T) {
 	verify := func(raw json.RawMessage, at time.Time) *reflectedCapacity {
 		return verifyReflectedCapacity(endpoint, source, placement, raw, at)
 	}
-	// A report is not judged by its age or by when this controller began
-	// watching the placement, so what rejects one from an earlier placement
-	// epoch is identity: the binding and work it was written under, the member
-	// UID and generation it observed, and the source delivery.
+	// An identity-only placement (demand mode) judges a report by neither its
+	// age nor when this controller began watching the placement, so what
+	// rejects one from an earlier placement epoch is identity: the binding and
+	// work it was written under, the member UID and generation it observed,
+	// and the source delivery.
 	t.Run("earlier placement epoch", func(t *testing.T) {
 		later := placement
+		later.IdentityOnly = true
 		later.CurrentSince = now.Add(time.Hour) // the report predates this epoch
 		for _, tc := range []struct {
 			name, change string
