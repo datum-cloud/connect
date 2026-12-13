@@ -3,6 +3,7 @@ package endpoints
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -312,7 +313,8 @@ func TestSecretEventsMapToTheRequestThatNamesThem(t *testing.T) {
 }
 
 func TestSecretCacheHoldsOnlyDeliveredSecrets(t *testing.T) {
-	options := CellCacheOptions()
+	assignment := newAgentFixture(t, false).config.Assignment
+	options := CellCacheOptions(assignment)
 	if len(options.DefaultNamespaces) != 1 {
 		t.Fatalf("namespaces: %v", options.DefaultNamespaces)
 	}
@@ -331,6 +333,28 @@ func TestSecretCacheHoldsOnlyDeliveredSecrets(t *testing.T) {
 	}
 	if selector == nil {
 		t.Fatal("Secrets are cached without a label selector")
+	}
+	// The pinned objects are cached by name, so the Role can name them.
+	ref := assignment.ListenerRef
+	pinned := map[string]string{}
+	for object, by := range options.ByObject {
+		kind := object.GetObjectKind().GroupVersionKind().Kind
+		switch kind {
+		case "EdgeProvider":
+			pinned[kind] = by.Field.String()
+		case "EdgeService":
+			pinned[kind] = by.Namespaces[ref.ServiceRef.Namespace].FieldSelector.String() + "@" + ref.ServiceRef.Namespace
+		case "EdgeListener":
+			pinned[kind] = by.Namespaces[ref.Namespace].FieldSelector.String() + "@" + ref.Namespace
+		}
+	}
+	want := map[string]string{
+		"EdgeProvider": "metadata.name=" + assignment.Provider,
+		"EdgeService":  "metadata.name=" + ref.ServiceRef.Name + "@" + ref.ServiceRef.Namespace,
+		"EdgeListener": "metadata.name=" + ref.Name + "@" + ref.Namespace,
+	}
+	if !reflect.DeepEqual(pinned, want) {
+		t.Fatalf("pinned objects are cached as %v, want %v", pinned, want)
 	}
 	if !selector.Matches(labels.Set{DeliveredSecretLabel: "work-id"}) || selector.Matches(labels.Set{"app": "other"}) || selector.Matches(labels.Set{}) {
 		t.Fatalf("selector %s", selector)
@@ -574,6 +598,55 @@ func TestProviderLeaseStateChangesStartARound(t *testing.T) {
 	} {
 		if !update(change) {
 			t.Errorf("%s did not start a round", name)
+		}
+	}
+}
+
+// TestStateChangesOfWatchedGalacticObjects: attachments, the listener, its
+// service and the provider announce spec and status changes, not the times a
+// controller rewrites.
+func TestStateChangesOfWatchedGalacticObjects(t *testing.T) {
+	attachment := object(galacticKind("EdgeAttachment"), CellNamespace, "att")
+	attachment.SetResourceVersion("1")
+	attachment.Object["spec"] = map[string]any{"podUID": "pod-a"}
+	attachment.Object["status"] = map[string]any{
+		"address":        "fd00::1",
+		"conditions":     []any{map[string]any{"type": "Ready", "status": "True", "lastTransitionTime": "2026-01-01T00:00:00Z"}},
+		"probes":         []any{map[string]any{"name": "a", "lastProbeTime": "2026-01-01T00:00:00Z"}},
+		"lastUpdateTime": "2026-01-01T00:00:00Z",
+	}
+	touched := attachment.DeepCopy()
+	touched.SetResourceVersion("2")
+	_ = unstructured.SetNestedField(touched.Object, "2026-01-01T00:00:09Z", "status", "lastUpdateTime")
+	_ = unstructured.SetNestedSlice(touched.Object, []any{map[string]any{"name": "a", "lastProbeTime": "2026-01-01T00:00:09Z"}}, "status", "probes")
+	if stateChanged(attachment, touched) {
+		t.Fatal("a timestamp-only update counted")
+	}
+	for name, change := range map[string]func(*unstructured.Unstructured){
+		"spec": func(o *unstructured.Unstructured) {
+			_ = unstructured.SetNestedField(o.Object, "pod-b", "spec", "podUID")
+		},
+		"address": func(o *unstructured.Unstructured) {
+			_ = unstructured.SetNestedField(o.Object, "fd00::2", "status", "address")
+		},
+		"condition": func(o *unstructured.Unstructured) {
+			_ = unstructured.SetNestedSlice(o.Object, []any{map[string]any{"type": "Ready", "status": "False", "lastTransitionTime": "2026-01-02T00:00:00Z"}}, "status", "conditions")
+		},
+		"deletion": func(o *unstructured.Unstructured) { now := metav1.Now(); o.SetDeletionTimestamp(&now) },
+	} {
+		changed := attachment.DeepCopy()
+		change(changed)
+		if !stateChanged(attachment, changed) {
+			t.Errorf("a %s change did not count", name)
+		}
+	}
+	var kinds []string
+	for _, watch := range cellWatches() {
+		kinds = append(kinds, watch.name)
+	}
+	for _, kind := range []string{"EdgeAttachment", "EdgeProvider", "EdgeService", "EdgeListener"} {
+		if !slices.Contains(kinds, kind) {
+			t.Errorf("%s is not watched", kind)
 		}
 	}
 }

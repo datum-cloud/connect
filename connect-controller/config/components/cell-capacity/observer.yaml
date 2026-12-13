@@ -26,9 +26,10 @@ rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [edgeinstances]
     verbs: [list, watch]
+  # The cache lists and watches attachments to start a round when one changes.
   - apiGroups: [galactic.datumapis.com]
     resources: [edgeattachments]
-    verbs: [get]
+    verbs: [get, list, watch]
   # Provider instance leases: the cache lists and watches them, so a released
   # or replaced lease starts a round; get is also used by leader election.
   - apiGroups: [coordination.k8s.io]
@@ -61,7 +62,7 @@ rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [edgeproviders]
     resourceNames: [masque]
-    verbs: [get]
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -76,11 +77,11 @@ rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [edgeservices]
     resourceNames: [masque-ingress]
-    verbs: [get]
+    verbs: [get, list, watch]
   - apiGroups: [galactic.datumapis.com]
     resources: [edgelisteners]
     resourceNames: [masque-public]
-    verbs: [get]
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

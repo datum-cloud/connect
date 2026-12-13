@@ -95,10 +95,11 @@ func main() {
 	}
 	kube.QPS, kube.Burst = float32(opts.qps), opts.burst
 	// The manager's cache holds only the cell namespace, only the kinds the
-	// controller watches, and of the Secrets only the delivered ones.
+	// controller watches, of the Secrets only the delivered ones, and of the
+	// provider, service and listener only the pinned objects.
 	// Unstructured reads go through it too.
 	mgr, err := ctrl.NewManager(kube, ctrl.Options{
-		Cache:                   endpoints.CellCacheOptions(),
+		Cache:                   endpoints.CellCacheOptions(config.Assignment),
 		Client:                  client.Options{Cache: &client.CacheOptions{Unstructured: true}},
 		Metrics:                 metricsserver.Options{BindAddress: opts.metricsAddress},
 		HealthProbeBindAddress:  opts.probeAddress,

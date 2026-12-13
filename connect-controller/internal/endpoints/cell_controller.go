@@ -10,10 +10,12 @@ import (
 	"sync"
 	"time"
 
+	connect "go.datum.net/connect-controller/api/v1alpha1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -183,12 +185,16 @@ func (w cellWatch) predicate() predicate.Predicate {
 //     the request that names them. The cache holds only Secrets that carry
 //     DeliveredSecretLabel (see CellCacheOptions), and only those named like a
 //     request's certificate Secret start a round;
+//   - EdgeAttachments in the cell namespace, and the pinned EdgeProvider,
+//     EdgeService and EdgeListener, when created, deleted, or changed in spec
+//     or status (conditions, backends, addresses) but not in a heartbeat or
+//     probe time;
 //   - provider Leases, when created, deleted or changed in anything but the
 //     renewal time, so a released or replaced lease starts a round and the
 //     renewals every few seconds do not.
 //
-// The provider, service, listener and attachment the round pins are not
-// watched.
+// Everything a round reads is watched, so a request that is not serving waits
+// on an object whose change announces itself.
 func cellWatches() []cellWatch {
 	return []cellWatch{
 		{name: "GatewayProvisioningRequest", object: unstructuredOf(demandGVK), update: func(e event.UpdateEvent) bool { return demandChanged(e.ObjectOld, e.ObjectNew) }},
@@ -198,6 +204,10 @@ func cellWatches() []cellWatch {
 			_, ok := secretRequest(object.GetName())
 			return ok
 		}},
+		{name: "EdgeAttachment", object: unstructuredOf(galacticKind("EdgeAttachment")), update: func(e event.UpdateEvent) bool { return stateChanged(e.ObjectOld, e.ObjectNew) }},
+		{name: "EdgeProvider", object: unstructuredOf(galacticKind("EdgeProvider")), update: func(e event.UpdateEvent) bool { return stateChanged(e.ObjectOld, e.ObjectNew) }},
+		{name: "EdgeService", object: unstructuredOf(galacticKind("EdgeService")), update: func(e event.UpdateEvent) bool { return stateChanged(e.ObjectOld, e.ObjectNew) }},
+		{name: "EdgeListener", object: unstructuredOf(galacticKind("EdgeListener")), update: func(e event.UpdateEvent) bool { return stateChanged(e.ObjectOld, e.ObjectNew) }},
 		{name: "Lease", object: &coordinationv1.Lease{}, update: func(e event.UpdateEvent) bool { return leaseChanged(e.ObjectOld, e.ObjectNew) }, accept: func(object client.Object) bool {
 			return object.GetLabels()[providerLeaseLabel] != ""
 		}},
@@ -236,21 +246,32 @@ func leaseChanged(previous, current client.Object) bool {
 // do not.
 const DeliveredSecretLabel = "work.karmada.io/permanent-id"
 
-// CellCacheOptions is the agent's cache: only the cell namespace, and of the
+// CellCacheOptions is the agent's cache: the cell namespace, and of the
 // Secrets in it only those Karmada delivered, so the agent never lists or
-// holds every Secret.
-func CellCacheOptions() cache.Options {
+// holds every Secret. The pinned provider, service and listener are cached by
+// name, in the namespaces the assignment names, so the Role can grant list
+// and watch on exactly those objects (the cache sends a metadata.name field
+// selector, which the API server authorizes against resourceNames).
+func CellCacheOptions(assignment connect.EndpointAssignment) cache.Options {
 	delivered, err := labels.NewRequirement(DeliveredSecretLabel, selection.Exists, nil)
 	if err != nil {
 		panic(err) // the key is a constant
 	}
-	namespaces := map[string]cache.Config{CellNamespace: {}}
+	named := func(name string) fields.Selector { return fields.OneTermEqualSelector("metadata.name", name) }
+	ref := assignment.ListenerRef
 	return cache.Options{
-		DefaultNamespaces: namespaces,
+		DefaultNamespaces: map[string]cache.Config{CellNamespace: {}},
 		ByObject: map[client.Object]cache.ByObject{
 			&corev1.Secret{}: {Namespaces: map[string]cache.Config{CellNamespace: {LabelSelector: labels.NewSelector().Add(*delivered)}}},
+			unstructuredOf(galacticKind("EdgeProvider")): {Field: named(assignment.Provider)},
+			unstructuredOf(galacticKind("EdgeService")):  {Namespaces: map[string]cache.Config{ref.ServiceRef.Namespace: {FieldSelector: named(ref.ServiceRef.Name)}}},
+			unstructuredOf(galacticKind("EdgeListener")): {Namespaces: map[string]cache.Config{ref.Namespace: {FieldSelector: named(ref.Name)}}},
 		},
 	}
+}
+
+func galacticKind(kind string) schema.GroupVersionKind {
+	return schema.GroupVersionKind{Group: registrationGVK.Group, Version: registrationGVK.Version, Kind: kind}
 }
 
 // secretRequest names the request a certificate Secret belongs to, from the
@@ -370,11 +391,15 @@ var cachedKinds = map[schema.GroupKind]bool{
 	edgeInstanceGVK.GroupKind():                   true,
 	{Kind: "Secret"}:                              true,
 	{Group: "coordination.k8s.io", Kind: "Lease"}: true,
+	galacticKind("EdgeProvider").GroupKind():      true,
+	galacticKind("EdgeService").GroupKind():       true,
+	galacticKind("EdgeListener").GroupKind():      true,
+	galacticKind("EdgeAttachment").GroupKind():    true,
 }
 
 // cellClient reads cached kinds from the cache and everything else from the
-// API server. That is the pinned provider, service, listener and attachment,
-// which live outside the cell namespace, and the attachments. A Secret the cache does
+// API server. That is nothing a round reads today, so a read the cache
+// cannot serve fails loudly in tests rather than going live. A Secret the cache does
 // not hold (one without DeliveredSecretLabel, or not yet delivered to the
 // cache) is read live once before it counts as missing.
 type cellClient struct {
@@ -403,6 +428,47 @@ func (c cellClient) List(ctx context.Context, list client.ObjectList, opts ...cl
 func (c cellClient) cached(obj runtime.Object) bool {
 	gvk, err := apiutil.GVKForObject(obj, c.Scheme())
 	return err == nil && cachedKinds[schema.GroupKind{Group: gvk.Group, Kind: trimList(gvk.Kind)}]
+}
+
+// stateChanged reports whether an update changed an object's spec, status or
+// identity, ignoring resourceVersion, managed fields and the heartbeat and
+// probe times a controller rewrites without a state change.
+func stateChanged(previous, current client.Object) bool {
+	before, ok := previous.(*unstructured.Unstructured)
+	after, okAfter := current.(*unstructured.Unstructured)
+	if !ok || !okAfter {
+		return true
+	}
+	return !reflect.DeepEqual(withoutTimestamps(before), withoutTimestamps(after))
+}
+
+func withoutTimestamps(object *unstructured.Unstructured) map[string]any {
+	copied := object.DeepCopy().Object
+	if metadata, ok := copied["metadata"].(map[string]any); ok {
+		delete(metadata, "resourceVersion")
+		delete(metadata, "managedFields")
+	}
+	dropHeartbeats(copied)
+	return copied
+}
+
+// dropHeartbeats removes every field that only records when something was
+// last observed, at any depth.
+func dropHeartbeats(value any) {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, nested := range typed {
+			if key == "lastHeartbeatTime" || key == "lastProbeTime" || key == "lastUpdateTime" {
+				delete(typed, key)
+				continue
+			}
+			dropHeartbeats(nested)
+		}
+	case []any:
+		for _, nested := range typed {
+			dropHeartbeats(nested)
+		}
+	}
 }
 
 // demandChanged reports whether an update touched the object's spec (its

@@ -115,10 +115,11 @@ func CachesSynced(ctx context.Context, informers cache.Cache) error {
 //     (serveDemand, from the cache, live when the cache lacks the Secret);
 //   - Leases: list and watch (the cache; providerInstances reads each
 //     instance's lease from it), and get for leader election;
-//   - EdgeAttachments in the cell namespace: get (listenerBackends and
-//     forwardingStopped);
+//   - EdgeAttachments in the cell namespace: list and watch (the cache;
+//     listenerBackends and forwardingStopped read them from it);
 //   - the assignment's EdgeProvider (cluster-scoped), its EdgeService and its
-//     EdgeListener, each by name: get (KubernetesDriver.listener, applied);
+//     EdgeListener, each by name: list and watch (the cache, which selects
+//     them by metadata.name; KubernetesDriver.listener reads them from it);
 //   - with leader election, create on Leases and update on the election Lease.
 //
 // TestRequiredAccessCoversEveryCallOfARound checks this list against the calls
@@ -138,10 +139,6 @@ func RequiredAccess(assignment connect.EndpointAssignment, leaseName string) []a
 		at(CellNamespace, "update", galactic, "masqueendpoints", "", ""),
 		at(CellNamespace, "delete", galactic, "masqueendpoints", "", ""),
 		at(CellNamespace, "get", "coordination.k8s.io", "leases", "", ""),
-		at(CellNamespace, "get", galactic, "edgeattachments", "", ""),
-		at("", "get", galactic, "edgeproviders", "", assignment.Provider),
-		at(listener.ServiceRef.Namespace, "get", galactic, "edgeservices", "", listener.ServiceRef.Name),
-		at(listener.Namespace, "get", galactic, "edgelisteners", "", listener.Name),
 	}
 	for _, verb := range []string{"list", "watch"} {
 		required = append(required,
@@ -149,7 +146,11 @@ func RequiredAccess(assignment connect.EndpointAssignment, leaseName string) []a
 			at(CellNamespace, verb, galactic, "masqueendpoints", "", ""),
 			at(CellNamespace, verb, galactic, "edgeinstances", "", ""),
 			at(CellNamespace, verb, "", "secrets", "", ""),
-			at(CellNamespace, verb, "coordination.k8s.io", "leases", "", ""))
+			at(CellNamespace, verb, "coordination.k8s.io", "leases", "", ""),
+			at(CellNamespace, verb, galactic, "edgeattachments", "", ""),
+			at("", verb, galactic, "edgeproviders", "", assignment.Provider),
+			at(listener.ServiceRef.Namespace, verb, galactic, "edgeservices", "", listener.ServiceRef.Name),
+			at(listener.Namespace, verb, galactic, "edgelisteners", "", listener.Name))
 	}
 	if leaseName != "" {
 		required = append(required, at(CellNamespace, "create", "coordination.k8s.io", "leases", "", ""), at(CellNamespace, "update", "coordination.k8s.io", "leases", "", leaseName))

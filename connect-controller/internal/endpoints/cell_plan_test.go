@@ -458,7 +458,7 @@ func (c apiCall) needs() []string {
 }
 
 func kindOf(resource string) string {
-	for kind := range map[string]bool{"GatewayProvisioningRequest": true, "MASQUEEndpoint": true, "EdgeInstance": true, "Secret": true, "Lease": true} {
+	for kind := range map[string]bool{"GatewayProvisioningRequest": true, "MASQUEEndpoint": true, "EdgeInstance": true, "Secret": true, "Lease": true, "EdgeProvider": true, "EdgeService": true, "EdgeListener": true, "EdgeAttachment": true} {
 		if strings.ToLower(kind)+"s" == resource {
 			return kind
 		}
