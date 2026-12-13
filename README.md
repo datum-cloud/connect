@@ -137,8 +137,9 @@ gateway for the network exists. A gateway serves a network only when its
 counts against the project's gateway quota, and every device connected to the
 project can use it. `leave` does not delete it;
 delete it with `datumctl delete connectgateway NAME`. A new gateway can take a
-few minutes, and a join that stops meanwhile says to run the same command
-again. See [the guide](docs/guides/project-network-access.md).
+few minutes, and join waits for it, with a note that it is still being set up,
+until it is ready, reports a failure, or you press Ctrl-C. `--wait-timeout`
+sets an optional limit; when the wait stops early, run the same command again. See [the guide](docs/guides/project-network-access.md).
 
 The first join asks an administrator to approve a root-owned, client-only
 networking policy for your user. Later joins of networks inside that policy do

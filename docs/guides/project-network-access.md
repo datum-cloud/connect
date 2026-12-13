@@ -50,9 +50,11 @@ already exists, and `--gateway` still chooses among existing gateways. Running
 the same command again, or from another device, uses the same gateway.
 
 A first gateway can take a few minutes, for example while its certificate and
-DNS come up. When join stops before it is ready it says so; run the same
-command again to continue. If the platform has no location available for the
-gateway yet, join says that instead of waiting.
+DNS come up. Join waits for it and says that it is still being set up; it
+stops when the gateway is ready, when you press Ctrl-C, or when the optional
+`--wait-timeout` (for example `--wait-timeout 10m`) passes. After Ctrl-C or the
+timeout, run the same command again to continue. If the platform has no
+location available for the gateway yet, join says that instead of waiting.
 
 `leave` does not delete the gateway, and nothing deletes it later. Other
 devices may use it. To delete a gateway nobody needs, run:

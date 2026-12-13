@@ -2,6 +2,7 @@ package commands
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -167,36 +168,6 @@ func TestGuidedJoinAsksOnceAndRetries(t *testing.T) {
 	}
 }
 
-func TestJoinThatIsStillSettingUpTheGatewayTellsHowToContinue(t *testing.T) {
-	d := newGatewayDaemon(t, setupRequiredBody)
-	d.afterJoin = func(w http.ResponseWriter) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		io.WriteString(w, provisioningBody)
-	}
-	_, err := d.join(t, false, failingReader{t}, "table", "--create-gateway")
-	if err == nil {
-		t.Fatal("the join succeeded")
-	}
-	for _, want := range []string{"being set up", "few minutes", "datumctl connect join vpc"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error lacks %q:\n%v", want, err)
-		}
-	}
-	var response *connectapi.HTTPError
-	if !errors.As(err, &response) || response.Code != "gateway_provisioning" {
-		t.Errorf("the code is lost: %v", err)
-	}
-	// The guided retry can end the same way.
-	d = newGatewayDaemon(t, setupRequiredBody)
-	d.afterJoin = func(w http.ResponseWriter) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		io.WriteString(w, provisioningBody)
-	}
-	if _, err := d.join(t, true, strings.NewReader("y\n"), "table"); err == nil || !strings.Contains(err.Error(), "being set up") {
-		t.Errorf("guided: %v", err)
-	}
-}
-
 func TestFriendlyErrorForTheGatewayCodes(t *testing.T) {
 	cmd := &cobra.Command{}
 	opts := &options{}
@@ -235,6 +206,102 @@ func TestQuotaResourceNamesTheKindNotThePath(t *testing.T) {
 	} {
 		if got := quotaResource(message); got != want {
 			t.Errorf("quotaResource(%q) = %q, want %q", message, got, want)
+		}
+	}
+}
+
+// provisioningDaemon answers the first answers joins with gateway_provisioning
+// and then the final answer.
+func provisioningDaemon(t *testing.T, answers int, final func(w http.ResponseWriter)) *gatewayDaemon {
+	t.Helper()
+	previous := gatewayWaitRetry
+	gatewayWaitRetry = time.Millisecond
+	t.Cleanup(func() { gatewayWaitRetry = previous })
+	d := newGatewayDaemon(t, setupRequiredBody)
+	calls := 0
+	d.afterJoin = func(w http.ResponseWriter) {
+		calls++
+		if calls <= answers {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			io.WriteString(w, provisioningBody)
+			return
+		}
+		final(w)
+	}
+	return d
+}
+
+func TestJoinWaitsThroughProvisioningUntilReady(t *testing.T) {
+	d := provisioningDaemon(t, 3, func(w http.ResponseWriter) {
+		io.WriteString(w, `{"network":"vpc","running":true,"connected":true}`)
+	})
+	stderr, err := d.join(t, false, failingReader{t}, "json", "--create-gateway")
+	if err != nil {
+		t.Fatalf("the join failed: %v", err)
+	}
+	if len(d.bodies) != 4 {
+		t.Errorf("%d requests, want 4", len(d.bodies))
+	}
+	if n := strings.Count(stderr, "is being set up"); n != 1 {
+		t.Errorf("progress printed %d times, want once:\n%s", n, stderr)
+	}
+}
+
+func TestJoinStopsOnGatewayFailureWithTheReason(t *testing.T) {
+	d := provisioningDaemon(t, 2, func(w http.ResponseWriter) {
+		w.WriteHeader(http.StatusNotImplemented)
+		io.WriteString(w, `{"error":"ConnectGateway vpc has no location available yet (Degraded, NoMatchingLocations)."}`)
+	})
+	_, err := d.join(t, false, failingReader{t}, "json", "--create-gateway")
+	if err == nil || !strings.Contains(err.Error(), "NoMatchingLocations") {
+		t.Fatalf("the reason is lost: %v", err)
+	}
+	if len(d.bodies) != 3 {
+		t.Errorf("%d requests, want 3", len(d.bodies))
+	}
+}
+
+func TestJoinWaitTimeoutStopsWithTheHint(t *testing.T) {
+	d := provisioningDaemon(t, 1<<30, nil)
+	_, err := d.join(t, false, failingReader{t}, "json", "--create-gateway", "--wait-timeout", "50ms")
+	if err == nil {
+		t.Fatal("the join succeeded")
+	}
+	for _, want := range []string{"still being set up", "stopped waiting after 50ms", "Run the same command again", "datumctl connect join vpc"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q:\n%v", want, err)
+		}
+	}
+}
+
+func TestJoinInterruptStopsWithTheHint(t *testing.T) {
+	d := provisioningDaemon(t, 1<<30, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first := d.afterJoin
+	calls := 0
+	d.afterJoin = func(w http.ResponseWriter) {
+		if calls++; calls == 3 {
+			cancel()
+		}
+		first(w)
+	}
+	previous := guidedSetupEnabled
+	t.Cleanup(func() { guidedSetupEnabled = previous })
+	guidedSetupEnabled = func(*cobra.Command, *options) bool { return false }
+	cmd := newJoin(&options{baseURL: d.server.URL, timeout: time.Second})
+	cmd.Flags().String("project", "demo", "")
+	cmd.Flags().String("output", "json", "")
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"vpc", "--create-gateway"})
+	err := cmd.ExecuteContext(ctx)
+	if err == nil {
+		t.Fatal("the join succeeded")
+	}
+	for _, want := range []string{"interrupted", "Run the same command again", "datumctl connect join vpc"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error lacks %q:\n%v", want, err)
 		}
 	}
 }
