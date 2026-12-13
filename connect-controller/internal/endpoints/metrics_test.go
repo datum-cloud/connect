@@ -89,3 +89,41 @@ func TestCellAgentRoundsAreCountedByCause(t *testing.T) {
 	now = now.Add(result.RequeueAfter)
 	run(roundCauseRetry)
 }
+
+// A change that starts a round before a planned timer is due does not cancel
+// the timer: the queue keeps the earlier deadline, and the round it starts
+// counts as a wake.
+func TestEarlyChangeKeepsThePendingWakeCounted(t *testing.T) {
+	f := newAgentFixture(t, false)
+	f.deliver(1, f.request.Object["spec"].(map[string]any)["hostname"].(string))
+	now := time.Now()
+	reconciler := &CellReconciler{Client: f.cell, Reader: f.cell, Config: f.config, clock: func() time.Time { return now }}
+	started := func(cause string) float64 { return roundsStarted(t, cause) }
+
+	first, err := reconciler.Reconcile(t.Context(), cellKey)
+	if err != nil || first.RequeueAfter == 0 {
+		t.Fatalf("the first round planned no wake: %v, %v", first, err)
+	}
+	due := now.Add(first.RequeueAfter)
+	// A change runs a round a little before the wake is due. It plans a wake
+	// that is later than the pending one.
+	now = now.Add(first.RequeueAfter / 2)
+	events, wakes := started(roundCauseEvent), started(roundCauseWake)
+	if _, err := reconciler.Reconcile(t.Context(), cellKey); err != nil {
+		t.Fatal(err)
+	}
+	if started(roundCauseEvent)-events != 1 || started(roundCauseWake) != wakes {
+		t.Fatal("the early round did not count as an event")
+	}
+	if !reconciler.requeueAt.Equal(due) {
+		t.Fatalf("pending wake moved to %s, want the earlier %s", reconciler.requeueAt, due)
+	}
+	// The queue fires at the old time; that round is the wake.
+	now = due
+	if _, err := reconciler.Reconcile(t.Context(), cellKey); err != nil {
+		t.Fatal(err)
+	}
+	if got := started(roundCauseWake) - wakes; got != 1 {
+		t.Fatalf("the round at the old due time moved wake by %v, want 1", got)
+	}
+}
