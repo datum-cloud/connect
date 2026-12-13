@@ -116,6 +116,25 @@ type interruptedError struct{ error }
 
 func (e *interruptedError) Unwrap() error { return e.error }
 
+// cutOff reports whether err is a request that ended because ctx did. A
+// request cut off by a context ends in the HTTP client with the context's
+// cause, which for a signal is "interrupt signal received" and is not
+// context.Canceled, so the error alone does not tell. A transport error
+// while ctx is done is ours; so is one the request wrapped as interrupted.
+func cutOff(ctx context.Context, err error) bool {
+	var interrupted *interruptedError
+	var transport *connectapi.TransportError
+	switch {
+	case err == nil:
+		return false
+	case errors.As(err, &interrupted):
+		return true
+	case ctx.Err() == nil:
+		return false
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &transport)
+}
+
 // waitForGateway keeps a join going while the gateway it attaches through is
 // being set up. The daemon's join is idempotent and waits for the gateway
 // for as long as its own budget allows; when that runs out it answers
@@ -169,9 +188,7 @@ func waitForGateway(cmd *cobra.Command, ctx context.Context, join func(context.C
 			}
 			continue
 		}
-		var interrupted *interruptedError
-		cancelled := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-		if err != nil && (errors.As(err, &interrupted) || cancelled && ctx.Err() != nil) {
+		if cutOff(ctx, err) {
 			return stopped()
 		}
 		return result, err

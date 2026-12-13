@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -377,5 +378,98 @@ func TestJoinWaitTimeoutCountsFromTheFirstRequest(t *testing.T) {
 	}
 	if took := time.Since(started); took > time.Second {
 		t.Errorf("the join took %s, the timeout is 100ms", took)
+	}
+}
+
+// A request cut off by the user's interrupt or by --wait-timeout fails in
+// net/http with a transport error, not a context error of its own. The join
+// must still say that it stopped and how to continue, never that the daemon
+// cannot be reached. The daemon here holds every join after the first
+// provisioning answers open until the client goes away, as the real one does
+// while a gateway comes up.
+func TestJoinCutOffMidRequestSaysHowToContinue(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		holdFrom int // the join, counting from one, that is held open
+		timeout  string
+		cancel   bool
+		signal   bool // a real SIGINT instead of cancelling the parent context
+		want     string
+	}{
+		{"SIGINT in the first request", 1, "", false, true, "interrupted"},
+		{"SIGINT in a retry", 2, "", false, true, "interrupted"},
+		{"interrupt in the first request", 1, "", true, false, "interrupted"},
+		{"interrupt in a retry", 2, "", true, false, "interrupted"},
+		{"timeout in the first request", 1, "150ms", false, false, "stopped waiting after 150ms"},
+		{"timeout in a retry", 2, "150ms", false, false, "stopped waiting after 150ms"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			previous := gatewayWaitRetry
+			gatewayWaitRetry = time.Millisecond
+			t.Cleanup(func() { gatewayWaitRetry = previous })
+			held := make(chan struct{}, 1)
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v1/health":
+					io.WriteString(w, `{"status":"ok"}`)
+				case "/v1/status":
+					io.WriteString(w, `{"running":true}`)
+				case "/v1/networks":
+					// The server notices a client that left only once the
+					// body is read.
+					io.Copy(io.Discard, r.Body)
+					calls++
+					if calls >= tt.holdFrom {
+						held <- struct{}{}
+						<-r.Context().Done()
+						return
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+					io.WriteString(w, provisioningBody)
+				}
+			}))
+			t.Cleanup(server.Close)
+			t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
+			previousGuided := guidedSetupEnabled
+			t.Cleanup(func() { guidedSetupEnabled = previousGuided })
+			guidedSetupEnabled = func(*cobra.Command, *options) bool { return false }
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() {
+				<-held
+				if tt.cancel {
+					time.Sleep(50 * time.Millisecond)
+					cancel()
+				}
+				if tt.signal {
+					time.Sleep(50 * time.Millisecond)
+					syscall.Kill(syscall.Getpid(), syscall.SIGINT)
+				}
+			}()
+			cmd := newJoin(&options{baseURL: server.URL, timeout: time.Minute})
+			cmd.Flags().String("project", "demo", "")
+			cmd.Flags().String("output", "json", "")
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			args := []string{"vpc", "--create-gateway"}
+			if tt.timeout != "" {
+				args = append(args, "--wait-timeout", tt.timeout)
+			}
+			cmd.SetArgs(args)
+			err := cmd.ExecuteContext(ctx)
+			if err == nil {
+				t.Fatal("the join succeeded")
+			}
+			if strings.Contains(err.Error(), "cannot reach") {
+				t.Fatalf("reported as unreachable:\n%v", err)
+			}
+			for _, want := range []string{tt.want, "Run the same command again", "datumctl connect join vpc"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error lacks %q:\n%v", want, err)
+				}
+			}
+		})
 	}
 }

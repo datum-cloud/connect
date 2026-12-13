@@ -287,9 +287,7 @@ func newJoin(opts *options) *cobra.Command {
 		}
 		join := func() (json.RawMessage, error) { return joinWith(joinCtx) }
 		wait := func(result json.RawMessage, err error) (json.RawMessage, error) {
-			var answered *connectapi.HTTPError
-			var interrupted *interruptedError
-			if err != nil && (joinCtx.Err() != nil || errors.As(err, &interrupted)) && !errors.As(err, &answered) {
+			if cutOff(joinCtx, err) {
 				return nil, joinStopped(joinCtx, err, project, args[0], waitTimeout)
 			}
 			return waitForGateway(cmd, joinCtx, joinWith, result, err, project, args[0], waitTimeout)
