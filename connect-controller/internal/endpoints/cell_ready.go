@@ -18,13 +18,8 @@ import (
 )
 
 const (
-	// accessCacheTTL is how often confirmed permissions are confirmed again.
-	accessCacheTTL = 60 * time.Second
 	// readyTimeout bounds the work of one readiness probe.
 	readyTimeout = 3 * time.Second
-	// staleRounds is how many resync intervals may pass without a completed
-	// round before the leader reports itself wedged.
-	staleRounds = 3
 )
 
 // ReadyConfig is what a replica needs to know about itself to report ready.
@@ -42,8 +37,9 @@ type ReadyConfig struct {
 // only when its caches have synced and its permissions are confirmed: the
 // caches run on all replicas, and a standby that cannot sync or lacks a
 // permission would fail the moment it became leader. The leader must also have
-// completed a round within staleRounds resync intervals, and that round must
-// not have been refused or hit a missing CRD. A rollout on missing RBAC or
+// completed a round, and its latest round must not have been refused,
+// panicked or hit a missing CRD. Rounds run when something changes, so how
+// long ago the last one ran says nothing about health. A rollout on missing RBAC or
 // CRDs therefore stops at its first new replica and the working one stays.
 func (r *CellReconciler) ReadyCheck(config ReadyConfig) healthz.Checker {
 	return func(request *http.Request) error {
@@ -69,8 +65,6 @@ func (r *CellReconciler) ReadyCheck(config ReadyConfig) healthz.Checker {
 		switch {
 		case r.lastRound == nil:
 			return errors.New("no round has completed")
-		case r.now().Sub(*r.lastRound) > staleRounds*r.Resync:
-			return fmt.Errorf("no round has completed for %s, over %d resync intervals", r.now().Sub(*r.lastRound).Round(time.Second), staleRounds)
 		case apierrors.IsUnauthorized(r.lastErr):
 			// Missing permissions are caught by Access above; a Forbidden
 			// round error can also be admission refusing one request, which
@@ -95,7 +89,7 @@ func isNoMatch(err error) bool {
 // watched kind. It does not wait: a probe asks and gets an answer.
 func CachesSynced(ctx context.Context, informers cache.Cache) error {
 	for _, watch := range cellWatches() {
-		kind := watch.object.GetObjectKind().GroupVersionKind().Kind
+		kind := watch.name
 		informer, err := informers.GetInformer(ctx, watch.object, cache.BlockUntilSynced(false))
 		switch {
 		case isNoMatch(err):
@@ -117,12 +111,15 @@ func CachesSynced(ctx context.Context, informers cache.Cache) error {
 //   - MASQUEEndpoints: list and watch (the cache), create (serveDemand), update
 //     (serveDemand, retireDemandEndpoints) and delete (retireDemandEndpoints);
 //   - EdgeInstances: list and watch (the cache; providerInstances lists them);
-//   - Secrets: get (serveDemand), live, never cached;
-//   - Leases: get (providerInstances reads each instance's lease live);
-//   - EdgeAttachments in the cell namespace: get (listenerBackends and
-//     forwardingStopped);
+//   - Secrets: list and watch (the cache, held to DeliveredSecretLabel), get
+//     (serveDemand, from the cache, live when the cache lacks the Secret);
+//   - Leases: list and watch (the cache; providerInstances reads each
+//     instance's lease from it), and get for leader election;
+//   - EdgeAttachments in the cell namespace: list and watch (the cache;
+//     listenerBackends and forwardingStopped read them from it);
 //   - the assignment's EdgeProvider (cluster-scoped), its EdgeService and its
-//     EdgeListener, each by name: get (KubernetesDriver.listener, applied);
+//     EdgeListener, each by name: list and watch (the cache, which selects
+//     them by metadata.name; KubernetesDriver.listener reads them from it);
 //   - with leader election, create on Leases and update on the election Lease.
 //
 // TestRequiredAccessCoversEveryCallOfARound checks this list against the calls
@@ -142,16 +139,18 @@ func RequiredAccess(assignment connect.EndpointAssignment, leaseName string) []a
 		at(CellNamespace, "update", galactic, "masqueendpoints", "", ""),
 		at(CellNamespace, "delete", galactic, "masqueendpoints", "", ""),
 		at(CellNamespace, "get", "coordination.k8s.io", "leases", "", ""),
-		at(CellNamespace, "get", galactic, "edgeattachments", "", ""),
-		at("", "get", galactic, "edgeproviders", "", assignment.Provider),
-		at(listener.ServiceRef.Namespace, "get", galactic, "edgeservices", "", listener.ServiceRef.Name),
-		at(listener.Namespace, "get", galactic, "edgelisteners", "", listener.Name),
 	}
 	for _, verb := range []string{"list", "watch"} {
 		required = append(required,
 			at(CellNamespace, verb, demand, "gatewayprovisioningrequests", "", ""),
 			at(CellNamespace, verb, galactic, "masqueendpoints", "", ""),
-			at(CellNamespace, verb, galactic, "edgeinstances", "", ""))
+			at(CellNamespace, verb, galactic, "edgeinstances", "", ""),
+			at(CellNamespace, verb, "", "secrets", "", ""),
+			at(CellNamespace, verb, "coordination.k8s.io", "leases", "", ""),
+			at(CellNamespace, verb, galactic, "edgeattachments", "", ""),
+			at("", verb, galactic, "edgeproviders", "", assignment.Provider),
+			at(listener.ServiceRef.Namespace, verb, galactic, "edgeservices", "", listener.ServiceRef.Name),
+			at(listener.Namespace, verb, galactic, "edgelisteners", "", listener.Name))
 	}
 	if leaseName != "" {
 		required = append(required, at(CellNamespace, "create", "coordination.k8s.io", "leases", "", ""), at(CellNamespace, "update", "coordination.k8s.io", "leases", "", leaseName))
@@ -160,23 +159,25 @@ func RequiredAccess(assignment connect.EndpointAssignment, leaseName string) []a
 }
 
 // AccessCheck confirms with SelfSubjectAccessReviews that the replica holds
-// every permission in Required. Run does it in the background, at start and
-// then every OKEvery, or every DeniedEvery while something is refused, and
-// Result only reads the latest answer, so a readiness probe never waits on the
-// API server. Creating a SelfSubjectAccessReview needs no grant of its own:
-// the system:basic-user ClusterRole gives it to every authenticated identity.
+// every permission in Required. Run does it in the background once at start,
+// again when Recheck is called (a round was refused), and while something is
+// refused with exponential backoff until it is granted. A confirmed answer is
+// never re-confirmed on a timer. Result only reads the latest answer, so a
+// readiness probe never waits on the API server. Creating a
+// SelfSubjectAccessReview needs no grant of its own: the system:basic-user
+// ClusterRole gives it to every authenticated identity.
 type AccessCheck struct {
 	Client   client.Client
 	Required []authorizationv1.ResourceAttributes
-	// OKEvery and DeniedEvery default to accessCacheTTL and accessRetry.
-	OKEvery, DeniedEvery time.Duration
+	// Backoff is the wait before asking again after the streak'th refusal in a
+	// row; it defaults to the rounds' backoff.
+	Backoff func(streak int) time.Duration
 
 	mu      sync.Mutex
 	result  error
 	checked bool
+	recheck chan struct{}
 }
-
-const accessRetry = 10 * time.Second
 
 // Result returns the latest answer, or an error before the first one.
 func (a *AccessCheck) Result() error {
@@ -188,30 +189,46 @@ func (a *AccessCheck) Result() error {
 	return a.result
 }
 
-// Run checks until ctx ends.
-func (a *AccessCheck) Run(ctx context.Context) error {
-	for {
-		wait := a.interval(a.refresh(ctx))
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(wait):
-		}
+func (a *AccessCheck) trigger() chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.recheck == nil {
+		a.recheck = make(chan struct{}, 1)
+	}
+	return a.recheck
+}
+
+// Recheck asks Run to confirm the permissions again. It never blocks, and
+// calls made while a check is already pending count once.
+func (a *AccessCheck) Recheck() {
+	select {
+	case a.trigger() <- struct{}{}:
+	default:
 	}
 }
 
-func (a *AccessCheck) interval(denied error) time.Duration {
-	every, retry := a.OKEvery, a.DeniedEvery
-	if every == 0 {
-		every = accessCacheTTL
+// Run checks until ctx ends.
+func (a *AccessCheck) Run(ctx context.Context) error {
+	backoff := a.Backoff
+	if backoff == nil {
+		backoff = roundRetryDelay
 	}
-	if retry == 0 {
-		retry = accessRetry
+	trigger := a.trigger()
+	for streak := 1; ; {
+		var retry <-chan time.Time
+		if a.refresh(ctx) != nil {
+			retry = time.After(backoff(streak))
+			streak++
+		} else {
+			streak = 1
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-trigger:
+		case <-retry:
+		}
 	}
-	if denied != nil {
-		return retry
-	}
-	return every
 }
 
 // refresh asks about every permission once and records the answer.

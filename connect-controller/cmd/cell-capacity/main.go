@@ -7,15 +7,14 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"time"
 
 	"go.datum.net/connect-controller/internal/endpoints"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
@@ -23,17 +22,13 @@ import (
 // The agent supports up to 50 serving requests per cell. A round then makes
 // about 4 calls per request (status, certificate, endpoint and registration)
 // plus the shared reads, about 220 calls in all: 11 seconds at 20 QPS, inside
-// the 45-second round and the 30-second status refresh.
+// the 45-second round.
 const (
 	defaultQPS   = 20
 	defaultBurst = 40
 )
 
-// A round starts when a watched object changes, after a short window that
-// gathers a burst of changes into one round. The resync is the safety net for
-// changes no watch announces.
 const (
-	defaultResync       = 60 * time.Second
 	defaultProbeAddress = ":8081"
 	defaultMetricsAddr  = ":8080"
 	leaderElectionID    = "connect-cell-capacity.connect.datumapis.com"
@@ -42,7 +37,6 @@ const (
 type options struct {
 	qps            float64
 	burst          int
-	resync         time.Duration
 	leaderElect    bool
 	probeAddress   string
 	metricsAddress string
@@ -53,7 +47,9 @@ func parseOptions(args []string) (options, error) {
 	flags := flag.NewFlagSet("cell-capacity", flag.ContinueOnError)
 	flags.Float64Var(&parsed.qps, "kube-api-qps", defaultQPS, "sustained requests per second to the cell API server")
 	flags.IntVar(&parsed.burst, "kube-api-burst", defaultBurst, "request burst allowed above --kube-api-qps")
-	flags.DurationVar(&parsed.resync, "resync-interval", defaultResync, "longest wait between rounds when no watched object changes")
+	// Rounds no longer repeat on a timer. The flag is still accepted so a
+	// Deployment that sets it keeps starting.
+	flags.Duration("resync-interval", 0, "deprecated and ignored: rounds start only when a watched object changes")
 	flags.BoolVar(&parsed.leaderElect, "leader-elect", true, "hold a Lease in the cell namespace so only one replica runs rounds")
 	flags.StringVar(&parsed.probeAddress, "health-probe-bind-address", defaultProbeAddress, "address of the /healthz and /readyz endpoints; 0 disables them")
 	flags.StringVar(&parsed.metricsAddress, "metrics-bind-address", defaultMetricsAddr, "address of the metrics endpoint; 0 disables it")
@@ -66,13 +62,13 @@ func parseOptions(args []string) (options, error) {
 	if parsed.qps <= 0 || parsed.burst <= 0 {
 		return options{}, fmt.Errorf("--kube-api-qps and --kube-api-burst must be positive")
 	}
-	if parsed.resync <= 0 {
-		return options{}, fmt.Errorf("--resync-interval must be positive")
-	}
 	return parsed, nil
 }
 
 func main() {
+	// Without a logger controller-runtime drops what it logs, including why a
+	// source cannot sync.
+	ctrl.SetLogger(zap.New(zap.UseDevMode(false)))
 	opts, err := parseOptions(os.Args[1:])
 	if err != nil {
 		log.Fatal(err)
@@ -96,10 +92,12 @@ func main() {
 		log.Fatal(err)
 	}
 	kube.QPS, kube.Burst = float32(opts.qps), opts.burst
-	// The manager's cache holds only the cell namespace, and only the kinds
-	// the controller watches. Unstructured reads go through it too.
+	// The manager's cache holds only the cell namespace, only the kinds the
+	// controller watches, of the Secrets only the delivered ones, and of the
+	// provider, service and listener only the pinned objects.
+	// Unstructured reads go through it too.
 	mgr, err := ctrl.NewManager(kube, ctrl.Options{
-		Cache:                   cache.Options{DefaultNamespaces: map[string]cache.Config{endpoints.CellNamespace: {}}},
+		Cache:                   endpoints.CellCacheOptions(config.Assignment),
 		Client:                  client.Options{Cache: &client.CacheOptions{Unstructured: true}},
 		Metrics:                 metricsserver.Options{BindAddress: opts.metricsAddress},
 		HealthProbeBindAddress:  opts.probeAddress,
@@ -112,10 +110,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	reconciler := &endpoints.CellReconciler{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Config: config, Resync: opts.resync}
-	if err = reconciler.SetupWithManager(mgr); err != nil {
-		log.Fatal(err)
-	}
+	reconciler := &endpoints.CellReconciler{Client: mgr.GetClient(), Reader: mgr.GetAPIReader(), Config: config}
 	if err = mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		log.Fatal(err)
 	}
@@ -124,6 +119,12 @@ func main() {
 		leaseName = leaderElectionID
 	}
 	access := &endpoints.AccessCheck{Client: mgr.GetClient(), Required: endpoints.RequiredAccess(config.Assignment, leaseName)}
+	// Permissions are confirmed at start, and again only when a round is
+	// refused.
+	reconciler.AccessRecheck = access.Recheck
+	if err = reconciler.SetupWithManager(mgr); err != nil {
+		log.Fatal(err)
+	}
 	// The check runs on every replica, leader or not, and the probe only reads
 	// its answer.
 	if err = mgr.Add(nonLeaderElection{manager.RunnableFunc(access.Run)}); err != nil {

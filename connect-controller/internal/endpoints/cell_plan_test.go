@@ -19,7 +19,6 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -27,9 +26,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
-func (f *agentFixture) plan() time.Duration {
+// plan runs a round and reports whether it asked to be retried.
+func (f *agentFixture) plan() bool {
 	f.t.Helper()
-	next, err := reconcileCellPlanned(f.t.Context(), f.cell, f.config, func() time.Time { return f.now }, nil)
+	next, err := reconcileCellPlanned(f.t.Context(), f.cell, f.config, func() time.Time { return f.now })
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -50,47 +50,47 @@ func (f *agentFixture) serve() {
 	f.expectPhase("Serving", "")
 }
 
-func TestStatusRefreshIsPlannedForWhenItGoesStale(t *testing.T) {
+// TestUnchangedStatusIsNeverRewritten: the agent publishes status when its
+// content changes, not to show it is alive, so time passing alone writes
+// nothing and plans no round.
+func TestUnchangedStatusIsNeverRewritten(t *testing.T) {
 	f := newAgentFixture(t, false)
-	if next := f.plan(); next != statusRefresh {
-		t.Fatalf("after writing a status, next round in %s, want %s", next, statusRefresh)
+	if f.plan() {
+		t.Fatal("a clean round asked to run again")
 	}
-	// The status is fresh and unchanged: no write, and the deadline counts
-	// from when it was written.
-	f.now = f.now.Add(12 * time.Second)
-	if next := f.plan(); next != statusRefresh-12*time.Second {
-		t.Fatalf("with a fresh status, next round in %s, want %s", next, statusRefresh-12*time.Second)
+	written := object(demandGVK, CellNamespace, f.request.GetName())
+	f.get(written)
+	for _, age := range []time.Duration{3 * time.Second, 3 * time.Second, 3 * time.Second} {
+		f.now = f.now.Add(age)
+		if f.plan() {
+			t.Fatal("a clean round asked to run again")
+		}
+		again := object(demandGVK, CellNamespace, f.request.GetName())
+		f.get(again)
+		if again.GetResourceVersion() != written.GetResourceVersion() {
+			t.Fatalf("an unchanged status was written again after %s", age)
+		}
 	}
 }
 
-func TestServingRequestIsRecheckedWhenItsHeartbeatGoesStale(t *testing.T) {
+// TestServingIsJudgedFromReportedStateNotTimestampAge: the cell's control
+// plane is trusted, so an old heartbeat neither stops a request serving nor
+// plans a round. The lease has to be within its duration: see
+// TestLeaseThatStopsRenewingTurnsCapacityUnreadyAtItsDeadline.
+func TestServingIsJudgedFromReportedStateNotTimestampAge(t *testing.T) {
 	f := newAgentFixture(t, false)
 	f.serve()
-	if next := f.plan(); next != heartbeatFreshness+expirySlack {
-		t.Fatalf("next round in %s, want just after the heartbeat's %s freshness", next, heartbeatFreshness)
+	f.now = f.now.Add(10 * time.Minute)
+	f.renewLease(f.now)
+	if f.plan() {
+		t.Fatal("serving with an old heartbeat planned a retry")
 	}
-	f.now = f.now.Add(4 * time.Second)
-	f.acknowledge(1, f.endpointCertificate(), "Applied", f.now)
-	if next := f.plan(); next != heartbeatFreshness+expirySlack {
-		t.Fatalf("after a newer heartbeat, next round in %s", next)
-	}
-}
-
-func TestServingRequestIsRecheckedWhenItsLeaseExpires(t *testing.T) {
-	f := newAgentFixture(t, false)
-	f.serve()
-	lease := &coordinationv1.Lease{}
-	if err := f.cell.Get(t.Context(), client.ObjectKey{Namespace: CellNamespace, Name: "ei-pod-a"}, lease); err != nil {
-		t.Fatal(err)
-	}
-	seconds := int32(4)
-	lease.Spec.LeaseDurationSeconds = &seconds
-	if err := f.cell.Update(t.Context(), lease); err != nil {
-		t.Fatal(err)
-	}
-	if next := f.plan(); next != 4*time.Second+expirySlack {
-		t.Fatalf("next round in %s, want just after the lease's 4s", next)
-	}
+	f.expectPhase("Serving", "")
+	// The report itself still decides: a provider that stops acknowledging the
+	// revision withdraws serving.
+	f.acknowledge(1, f.endpointCertificate(), "Error", f.now)
+	f.plan()
+	f.expectPhase("CapacityVerified", ReasonProviderError)
 }
 
 func (f *agentFixture) endpointCertificate() string {
@@ -98,24 +98,27 @@ func (f *agentFixture) endpointCertificate() string {
 	return digest
 }
 
-func TestMissingCertificateSecretIsRetriedSoon(t *testing.T) {
+// TestMissingCertificateSecretPlansNoRetry: the Secret is watched, so its
+// arrival starts the round that finds it.
+func TestMissingCertificateSecretPlansNoRetry(t *testing.T) {
 	f := newAgentFixture(t, false)
 	f.point(1, "b0000000000000000000000000000000000000000000000000000000000000ab")
-	if next := f.plan(); next != secretRetry {
-		t.Fatalf("next round in %s, want %s", next, secretRetry)
+	if f.plan() {
+		t.Fatal("a missing Secret asked for a retry")
 	}
+	f.expectPhase("CapacityVerified", ReasonCertificateMissing)
 }
 
-func TestLostWriteIsRetriedAfterOneSecond(t *testing.T) {
+func TestLostWriteAsksForARetry(t *testing.T) {
 	f := newAgentFixture(t, false)
 	conflicting := interceptor.NewClient(f.cell.(client.WithWatch), interceptor.Funcs{
 		SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
 			return apierrors.NewConflict(schema.GroupResource{Group: "connect.datumapis.com", Resource: "gatewayprovisioningrequests"}, "ce", errors.New("changed"))
 		},
 	})
-	next, err := reconcileCellPlanned(t.Context(), conflicting, f.config, func() time.Time { return f.now }, nil)
-	if err == nil || next != time.Second {
-		t.Fatalf("next round in %s (err %v), want 1s", next, err)
+	retry, err := reconcileCellPlanned(t.Context(), conflicting, f.config, func() time.Time { return f.now })
+	if err == nil || !retry {
+		t.Fatalf("retry = %t (err %v), want a retry", retry, err)
 	}
 }
 
@@ -134,9 +137,14 @@ func TestCellClientReadsCachedKindsFromTheCacheAndTheRestLive(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	unlabelled := &corev1.Secret{Data: map[string][]byte{"from": []byte("live")}}
+	unlabelled.Name, unlabelled.Namespace = "only-live", CellNamespace
+	if err := live.cell.Create(ctx, unlabelled); err != nil { // the cache's label selector does not hold it
+		t.Fatal(err)
+	}
 	lease := &coordinationv1.Lease{}
 	lease.Name, lease.Namespace = "ei-pod-a", CellNamespace
-	if err := cache.cell.Delete(ctx, lease); err != nil { // only the live store keeps the lease
+	if err := live.cell.Delete(ctx, lease); err != nil { // only the cache keeps the lease
 		t.Fatal(err)
 	}
 	if err := cache.cell.Delete(ctx, cache.request); err != nil { // only the live store keeps the request
@@ -149,11 +157,18 @@ func TestCellClientReadsCachedKindsFromTheCacheAndTheRestLive(t *testing.T) {
 	c := cellClient{Client: cache.cell, reader: live.cell}
 
 	secret := &corev1.Secret{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: CellNamespace, Name: "shared"}, secret); err != nil || string(secret.Data["from"]) != "live" {
-		t.Fatalf("Secret came from %q (%v), want live", secret.Data["from"], err)
+	if err := c.Get(ctx, client.ObjectKey{Namespace: CellNamespace, Name: "shared"}, secret); err != nil || string(secret.Data["from"]) != "cache" {
+		t.Fatalf("Secret came from %q (%v), want the cache", secret.Data["from"], err)
+	}
+	secret = &corev1.Secret{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: CellNamespace, Name: "only-live"}, secret); err != nil || string(secret.Data["from"]) != "live" {
+		t.Fatalf("a Secret missing from the cache was not read live: %q (%v)", secret.Data["from"], err)
+	}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: CellNamespace, Name: "nowhere"}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("a Secret in neither store: %v", err)
 	}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(lease), lease); err != nil {
-		t.Fatalf("Lease not read live: %v", err)
+		t.Fatalf("Lease not read from the cache: %v", err)
 	}
 	requests := &unstructured.UnstructuredList{}
 	requests.SetGroupVersionKind(demandGVK.GroupVersion().WithKind(demandGVK.Kind + "List"))
@@ -188,7 +203,7 @@ func newReadyFixture(t *testing.T, leader bool) *readyFixture {
 	if leader {
 		close(r.elected)
 	}
-	r.reconciler = &CellReconciler{Client: r.f.cell, Reader: r.f.cell, Config: r.f.config, Resync: time.Minute, clock: func() time.Time { return r.now }}
+	r.reconciler = &CellReconciler{Client: r.f.cell, Reader: r.f.cell, Config: r.f.config, clock: func() time.Time { return r.now }}
 	reviewer := interceptor.NewClient(r.f.cell.(client.WithWatch), interceptor.Funcs{
 		Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
 			review := obj.(*authorizationv1.SelfSubjectAccessReview)
@@ -264,10 +279,7 @@ func TestProbeMakesNoAPICalls(t *testing.T) {
 
 func TestAccessCheckRetriesWhileDeniedAndRecovers(t *testing.T) {
 	r := newReadyFixture(t, false)
-	if r.access.interval(nil) != time.Minute || r.access.interval(errors.New("denied")) != 10*time.Second {
-		t.Fatalf("intervals: ok %s, denied %s", r.access.interval(nil), r.access.interval(errors.New("denied")))
-	}
-	r.access.OKEvery, r.access.DeniedEvery = 20*time.Millisecond, 20*time.Millisecond
+	r.access.Backoff = func(int) time.Duration { return 20 * time.Millisecond }
 	r.deny(&authorizationv1.ResourceAttributes{Namespace: CellNamespace, Verb: "get", Resource: "secrets"})
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -288,7 +300,39 @@ func TestAccessCheckRetriesWhileDeniedAndRecovers(t *testing.T) {
 	}
 }
 
-func TestLeaderReadinessNeedsARecentAdmittedRound(t *testing.T) {
+// TestAccessCheckRunsOncePerTriggerNotOnATimer: a confirmed answer is only
+// confirmed again when a round was refused.
+func TestAccessCheckRunsOncePerTriggerNotOnATimer(t *testing.T) {
+	r := newReadyFixture(t, false)
+	r.access.Backoff = func(int) time.Duration { return time.Millisecond }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _ = r.access.Run(ctx) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for r.access.Result() != nil && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if err := r.access.Result(); err != nil {
+		t.Fatal(err)
+	}
+	perCheck := int32(len(r.access.Required))
+	time.Sleep(300 * time.Millisecond)
+	if got := r.reviews.Load(); got != perCheck {
+		t.Fatalf("%d reviews with nothing refused, want one check of %d", got, perCheck)
+	}
+	r.access.Recheck()
+	for r.reviews.Load() < 2*perCheck && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := r.reviews.Load(); got != 2*perCheck {
+		t.Fatalf("%d reviews after a recheck, want %d", got, 2*perCheck)
+	}
+}
+
+// TestLeaderReadinessDoesNotDependOnRoundAge: rounds start when something
+// changes, so a quiet cell has long gaps between them.
+func TestLeaderReadinessNeedsAnAdmittedRound(t *testing.T) {
 	r := newReadyFixture(t, true)
 	_ = r.access.refresh(t.Context())
 	if r.check() == nil {
@@ -300,9 +344,9 @@ func TestLeaderReadinessNeedsARecentAdmittedRound(t *testing.T) {
 	if err := r.check(); err != nil {
 		t.Fatalf("the leader is not ready after a round: %v", err)
 	}
-	r.now = r.now.Add(3*time.Minute + time.Second)
-	if r.check() == nil {
-		t.Fatal("a leader whose last round is over three resync intervals old is ready")
+	r.now = r.now.Add(7 * 24 * time.Hour)
+	if err := r.check(); err != nil {
+		t.Fatalf("a leader whose last round was long ago and fine is not ready: %v", err)
 	}
 }
 
@@ -406,12 +450,17 @@ func (c apiCall) needs() []string {
 	verbs := []string{c.verb}
 	if (c.verb == "get" || c.verb == "list") && cachedKinds[schema.GroupKind{Group: c.group, Kind: kindOf(c.resource)}] {
 		verbs = []string{"list", "watch"}
+		if c.resource == "secrets" || c.resource == "leases" {
+			// A Secret missing from the cache is read live before it counts
+			// as missing, and leader election gets its Lease.
+			verbs = append(verbs, "get")
+		}
 	}
 	return verbs
 }
 
 func kindOf(resource string) string {
-	for kind := range map[string]bool{"GatewayProvisioningRequest": true, "MASQUEEndpoint": true, "EdgeInstance": true} {
+	for kind := range map[string]bool{"GatewayProvisioningRequest": true, "MASQUEEndpoint": true, "EdgeInstance": true, "Secret": true, "Lease": true, "EdgeProvider": true, "EdgeService": true, "EdgeListener": true, "EdgeAttachment": true} {
 		if strings.ToLower(kind)+"s" == resource {
 			return kind
 		}
@@ -430,7 +479,7 @@ func TestRequiredAccessCoversEveryCallOfARound(t *testing.T) {
 		assignment = f.config.Assignment
 		recorded, calls := recordCalls(t, f.cell)
 		round := func() {
-			if _, err := reconcileCellPlanned(t.Context(), recorded, f.config, func() time.Time { return f.now }, nil); err != nil {
+			if _, err := reconcileCellPlanned(t.Context(), recorded, f.config, func() time.Time { return f.now }); err != nil {
 				t.Log(err) // rounds that wait on the provider report it
 			}
 		}
@@ -508,7 +557,7 @@ func TestForbiddenRoundKeepsTheLeaderReady(t *testing.T) {
 }
 
 // TestPanickingRoundRetriesOnTheAgentsSchedule: a panic is the round's error,
-// so the next round runs within pendingRetry instead of on the work queue's
+// so the next round runs on the agent's own backoff instead of on the work queue's
 // doubling backoff, and readiness sees the round.
 func TestPanickingRoundRetriesOnTheAgentsSchedule(t *testing.T) {
 	r := newReadyFixture(t, true)
@@ -522,8 +571,8 @@ func TestPanickingRoundRetriesOnTheAgentsSchedule(t *testing.T) {
 		if err != nil {
 			t.Fatalf("a panicking round returned %v to the work queue", err)
 		}
-		if result.RequeueAfter <= 0 || result.RequeueAfter > pendingRetry {
-			t.Fatalf("RequeueAfter = %s, want within %s", result.RequeueAfter, pendingRetry)
+		if result.RequeueAfter <= 0 || result.RequeueAfter > roundRetryCap {
+			t.Fatalf("RequeueAfter = %s, want within %s", result.RequeueAfter, roundRetryCap)
 		}
 	}
 	r.reconciler.mu.Lock()
@@ -535,104 +584,5 @@ func TestPanickingRoundRetriesOnTheAgentsSchedule(t *testing.T) {
 	_ = r.access.refresh(t.Context())
 	if r.check() == nil {
 		t.Fatal("the leader is ready though every round panics")
-	}
-}
-
-// TestMissingSecretRoundBacksOff drives real rounds: a request whose Secret is
-// missing is retried every secretRetry, and once the wait outlasts
-// secretPatience only at pendingRetry.
-func TestMissingSecretRoundBacksOff(t *testing.T) {
-	f := newAgentFixture(t, false)
-	_, digest := tlsFixture(t, "missing.example.test", f.now)
-	request := object(demandGVK, CellNamespace, "ce-c123456789012345678901234567890123456789")
-	request.SetUID("missing-request")
-	request.SetGeneration(1)
-	request.SetCreationTimestamp(metav1.NewTime(f.now.Add(-time.Minute)))
-	request.Object["spec"] = map[string]any{"location": f.config.Metro, "hostname": "missing.example.test", "revision": int64(1), "certificateRef": map[string]any{"name": DemandSecretName(request.GetName(), digest), "revision": digest}}
-	if err := f.cell.Create(t.Context(), request); err != nil {
-		t.Fatal(err)
-	}
-	waits := newCertificateWaits()
-	round := func() time.Duration {
-		next, _ := reconcileCellPlanned(t.Context(), f.cell, f.config, func() time.Time { return f.now }, waits)
-		return next
-	}
-	if got := round(); got != secretRetry {
-		t.Fatalf("a fresh wait for a missing Secret runs again after %s, want %s", got, secretRetry)
-	}
-	key := string(request.GetUID()) + "/" + digest
-	if _, ok := waits.since[key]; !ok {
-		t.Fatalf("the round did not record the wait for %s", key)
-	}
-	waits.since[key] = f.now.Add(-secretPatience)
-	if got := round(); got <= secretRetry {
-		t.Fatalf("a wait past the patience runs again after %s, want longer than %s", got, secretRetry)
-	}
-}
-
-// TestFailedRoundKeepsCertificateWaits: a round that fails may not have
-// reached every waiting request, so it must not forget their waits and
-// restart the patience.
-func TestFailedRoundKeepsCertificateWaits(t *testing.T) {
-	f := newAgentFixture(t, false)
-	_, digest := tlsFixture(t, "kept.example.test", f.now)
-	request := object(demandGVK, CellNamespace, "ce-d123456789012345678901234567890123456789")
-	request.SetUID("kept-request")
-	request.SetGeneration(1)
-	request.SetCreationTimestamp(metav1.NewTime(f.now.Add(-time.Minute)))
-	request.Object["spec"] = map[string]any{"location": f.config.Metro, "hostname": "kept.example.test", "revision": int64(1), "certificateRef": map[string]any{"name": DemandSecretName(request.GetName(), digest), "revision": digest}}
-	if err := f.cell.Create(t.Context(), request); err != nil {
-		t.Fatal(err)
-	}
-	key := string(request.GetUID()) + "/" + digest
-	waits := newCertificateWaits()
-	waits.since[key] = f.now.Add(-secretPatience)
-	failing := interceptor.NewClient(f.cell.(client.WithWatch), interceptor.Funcs{
-		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
-			return errors.New("list failed")
-		},
-	})
-	if _, err := reconcileCellPlanned(t.Context(), failing, f.config, func() time.Time { return f.now }, waits); err == nil {
-		t.Fatal("the round did not fail")
-	}
-	if _, ok := waits.since[key]; !ok {
-		t.Fatal("a failed round forgot a wait it never reached")
-	}
-	next, _ := reconcileCellPlanned(t.Context(), f.cell, f.config, func() time.Time { return f.now }, waits)
-	if next <= secretRetry {
-		t.Fatalf("after a failed round the wait restarted: runs again after %s, want longer than %s", next, secretRetry)
-	}
-}
-
-func TestCertificateWaitsBackOffAndForget(t *testing.T) {
-	start := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	waits := newCertificateWaits()
-	round := func(at time.Time, revision string) time.Duration {
-		waits.begin()
-		defer waits.end()
-		if revision == "" {
-			return 0
-		}
-		return waits.retry("request", revision, at)
-	}
-	if got := round(start, "a"); got != secretRetry {
-		t.Fatalf("first wait retries after %s, want %s", got, secretRetry)
-	}
-	if got := round(start.Add(secretPatience-time.Second), "a"); got != secretRetry {
-		t.Fatalf("a wait inside the patience retries after %s, want %s", got, secretRetry)
-	}
-	if got := round(start.Add(secretPatience), "a"); got != pendingRetry {
-		t.Fatalf("a wait past the patience retries after %s, want %s", got, pendingRetry)
-	}
-	if got := round(start.Add(time.Hour), "b"); got != secretRetry {
-		t.Fatalf("a new certificate revision retries after %s, want %s", got, secretRetry)
-	}
-	round(start.Add(time.Hour), "")
-	if got := round(start.Add(2*time.Hour), "b"); got != secretRetry {
-		t.Fatalf("a wait the agent stopped seeing was not forgotten: retries after %s", got)
-	}
-	var none *certificateWaits
-	if got := none.retry("request", "a", start); got != secretRetry {
-		t.Fatalf("without memory the wait retries after %s, want %s", got, secretRetry)
 	}
 }

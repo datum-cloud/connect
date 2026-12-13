@@ -56,10 +56,27 @@ type KubernetesDriver struct {
 	scheduleRetries      retryBackoff
 	ProbeEndpoint        func(context.Context, *connect.ConnectEndpoint, ListenerObservation, bool) error
 
-	// Expiry, when set, is told each time a provider instance's evidence
-	// stops being accepted: heartbeat freshness or lease expiry. The cell
-	// agent plans its next round from it.
-	Expiry func(time.Time)
+	// TrustReportedState makes readiness depend on what providers report
+	// (instance state, applied revisions, forwardingStopped, a lease holder),
+	// never on how old a heartbeat or lease renewal is. The cell agent sets it:
+	// it trusts its own cell's control plane, and no timer or watch could
+	// announce a timestamp growing old.
+	TrustReportedState bool
+	// Awaiting, when set, is told when evidence for a provider instance was
+	// rejected only because its heartbeat or renewal is not after the given
+	// time (the instance, its lease or an attachment it vouches for being
+	// newer). The cell agent uses it to let the heartbeat that ends the wait
+	// wake a round.
+	Awaiting func(instance string, after time.Time)
+	// AwaitingRenewal, when set, is told when a provider instance was
+	// rejected only because its lease ran out: the first renewal after the
+	// given time makes it serving again, and the cell agent lets that
+	// renewal wake a round.
+	AwaitingRenewal func(instance string, after time.Time)
+	// WakeAt, when set, is told the time at which evidence rejected for being
+	// dated ahead of this clock would pass. Nothing changes when that time
+	// arrives, so the cell agent plans one wake for it.
+	WakeAt func(time.Time)
 }
 
 func object(gvk schema.GroupVersionKind, namespace, name string) *unstructured.Unstructured {

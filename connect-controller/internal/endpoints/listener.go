@@ -337,6 +337,9 @@ func (d *KubernetesDriver) listenerBackends(ctx context.Context, endpoint *conne
 			return fmt.Errorf("invalid private backend address")
 		}
 		created := attachment.GetCreationTimestamp()
+		if !created.IsZero() && !heartbeats[instanceName].After(created.Time) && d.Awaiting != nil {
+			d.Awaiting(instanceName, created.Time)
+		}
 		if created.IsZero() || !heartbeats[instanceName].After(created.Time) {
 			return fmt.Errorf("backend has not acknowledged attachment incarnation")
 		}

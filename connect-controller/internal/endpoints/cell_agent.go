@@ -2,6 +2,8 @@ package endpoints
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log"
@@ -81,11 +83,13 @@ func DemandSecretName(request, certificateRevision string) string {
 	return request + "-" + certificateRevision
 }
 
+// localDemand reports whether the request is one this cell serves. A request
+// created a moment ahead of this clock (up to providerClockSkew) counts.
 func localDemand(request *unstructured.Unstructured, metro string, at time.Time) bool {
 	location, _, _ := unstructured.NestedString(request.Object, "spec", "location")
 	hostname, _, _ := unstructured.NestedString(request.Object, "spec", "hostname")
 	created := request.GetCreationTimestamp()
-	return !created.IsZero() && !created.After(at) && request.GetNamespace() == CellNamespace && request.GetUID() != "" && request.GetResourceVersion() != "" && request.GetGeneration() > 0 && request.GetDeletionTimestamp() == nil && cellRequestName.MatchString(request.GetName()) && location == metro && len(validation.IsDNS1123Subdomain(hostname)) == 0
+	return !created.IsZero() && !created.After(at.Add(providerClockSkew)) && request.GetNamespace() == CellNamespace && request.GetUID() != "" && request.GetResourceVersion() != "" && request.GetGeneration() > 0 && request.GetDeletionTimestamp() == nil && cellRequestName.MatchString(request.GetName()) && location == metro && len(validation.IsDNS1123Subdomain(hostname)) == 0
 }
 
 // ReconcileCell runs one agent round: it observes shared capacity, serves each
@@ -101,118 +105,65 @@ func ReconcileCell(ctx context.Context, cell client.Client, config Capacity) err
 const retirementShare = 3
 
 func reconcileCell(ctx context.Context, cell client.Client, config Capacity, now func() time.Time) error {
-	_, err := reconcileCellPlanned(ctx, cell, config, now, nil)
+	_, err := reconcileCellPlanned(ctx, cell, config, now)
 	return err
 }
 
-// statusRefresh is the age at which an unchanged request status is written
-// again, leaving margin before the consumer's 60-second expiry.
-const statusRefresh = 30 * time.Second
-
-// pendingRetry is how soon a round runs again when it left work that no
-// watched object will announce: a request that is not Serving, or an error.
-const pendingRetry = 15 * time.Second
-
-// conflictRetry is how soon a round runs again after a write lost a race: the
-// object has already changed, so the next round starts from its new state.
-const conflictRetry = time.Second
-
-// secretRetry is how soon a round runs again while a request waits for its
-// certificate Secret. Certificate Secrets are not watched (that would need
-// list and watch on every Secret in the namespace); placing one bumps the
-// request's revision, which the request watch announces, and this retry
-// covers a Secret that lands after it.
-const secretRetry = 2 * time.Second
-
-// secretPatience is how long a request's certificate Secret is retried every
-// secretRetry. A Secret still missing after that was not merely late, so the
-// round falls back to pendingRetry rather than reading it every two seconds
-// for as long as delivery stays broken.
-const secretPatience = 30 * time.Second
-
-// certificateWaits remembers since when each request has waited for a given
-// certificate Secret, across rounds. A nil *certificateWaits always retries
-// at secretRetry.
-type certificateWaits struct {
-	since map[string]time.Time
-	seen  map[string]bool
-}
-
-func newCertificateWaits() *certificateWaits {
-	return &certificateWaits{since: map[string]time.Time{}, seen: map[string]bool{}}
-}
-
-// retry reports how soon to look again for the Secret of request at revision.
-func (w *certificateWaits) retry(request types.UID, revision string, now time.Time) time.Duration {
-	if w == nil {
-		return secretRetry
-	}
-	key := string(request) + "/" + revision
-	w.seen[key] = true
-	first, ok := w.since[key]
-	if !ok {
-		w.since[key], first = now, now
-	}
-	if now.Sub(first) < secretPatience {
-		return secretRetry
-	}
-	return pendingRetry
-}
-
-// begin starts a round's bookkeeping, and end forgets the waits the round no
-// longer saw, so a Secret that arrived or a request that left does not linger.
-func (w *certificateWaits) begin() {
-	if w != nil {
-		w.seen = map[string]bool{}
-	}
-}
-
-func (w *certificateWaits) end() {
-	if w == nil {
-		return
-	}
-	for key := range w.since {
-		if !w.seen[key] {
-			delete(w.since, key)
-		}
-	}
-}
-
-// expirySlack makes a planned round start just after the evidence it
-// re-checks has gone stale, not at the instant it is still accepted.
-const expirySlack = 100 * time.Millisecond
-
-// roundPlan collects when the next round must run even if nothing changes.
+// roundPlan collects what a round learned about when to run again.
 type roundPlan struct {
-	next  time.Duration
-	set   bool
-	waits *certificateWaits
+	// retry is set by a failure only a retry can fix: a write or read that
+	// failed without failing the round.
+	retry bool
+	// wake is the delay until a one-shot wake the round computed from what it
+	// read, or zero.
+	wake time.Duration
+	// ack and renew are, per provider instance, the time an acknowledgment or
+	// a lease renewal must be after for evidence the round rejected on that
+	// ground alone; see cellWaiting.
+	ack, renew map[string]time.Time
 }
 
-func (p *roundPlan) within(delay time.Duration) {
-	if !p.set || delay < p.next {
-		p.next, p.set = max(delay, time.Millisecond), true
+// wakeIn asks for a single wake after delay, the earliest asked for.
+func (p *roundPlan) wakeIn(delay time.Duration) {
+	delay = max(delay, time.Millisecond)
+	if p.wake == 0 || delay < p.wake {
+		p.wake = delay
 	}
 }
 
-// reconcileCellPlanned runs one round and returns how long the caller may
-// wait before the next one, zero when only a change should start it.
-func reconcileCellPlanned(ctx context.Context, cell client.Client, config Capacity, now func() time.Time, waits *certificateWaits) (time.Duration, error) {
-	plan := &roundPlan{waits: waits}
-	waits.begin()
-	err := reconcileCellRound(ctx, cell, config, now, plan)
-	if err == nil {
-		// A round that failed may not have reached every waiting request,
-		// so only a clean round forgets the waits it did not see.
-		waits.end()
+func awaitAfter(waits *map[string]time.Time, instance string, after time.Time) {
+	if *waits == nil {
+		*waits = map[string]time.Time{}
 	}
-	if err != nil {
-		plan.within(pendingRetry)
-		if apierrors.IsConflict(err) {
-			plan.within(conflictRetry)
-		}
+	if current, ok := (*waits)[instance]; !ok || after.Before(current) {
+		(*waits)[instance] = after
 	}
-	return plan.next, err
+}
+
+func (p *roundPlan) awaitAck(instance string, after time.Time) { awaitAfter(&p.ack, instance, after) }
+func (p *roundPlan) awaitRenew(instance string, after time.Time) {
+	awaitAfter(&p.renew, instance, after)
+}
+
+// wakeAtFunc turns a time the round should run again at into a one-shot wake.
+func (p *roundPlan) wakeAtFunc(now func() time.Time) func(time.Time) {
+	return func(at time.Time) { p.wakeIn(at.Sub(now()) + wakeSlack) }
+}
+
+// wakeSlack puts a one-shot wake just after the time it waits for.
+const wakeSlack = 100 * time.Millisecond
+
+// reconcileCellPlanned runs one round and reports whether the caller should
+// run another after a backoff, because the round failed or left a failed write
+// behind. A clean round never asks: only a watched change starts the next.
+func reconcileCellPlanned(ctx context.Context, cell client.Client, config Capacity, now func() time.Time) (bool, error) {
+	plan := &roundPlan{}
+	err := reconcileCellWithPlan(ctx, cell, config, now, plan)
+	return plan.retry || err != nil, err
+}
+
+func reconcileCellWithPlan(ctx context.Context, cell client.Client, config Capacity, now func() time.Time, plan *roundPlan) error {
+	return reconcileCellRound(ctx, cell, config, now, plan)
 }
 
 func reconcileCellRound(ctx context.Context, cell client.Client, config Capacity, now func() time.Time, plan *roundPlan) error {
@@ -230,6 +181,12 @@ func reconcileCellRound(ctx context.Context, cell client.Client, config Capacity
 	for index := range requests.Items {
 		request := &requests.Items[index]
 		if !localDemand(request, config.Metro, at) {
+			// Created further ahead of this clock than the skew allows: it
+			// counts once its creation time has come, and no object changes
+			// to say so.
+			if created := request.GetCreationTimestamp(); created.After(at.Add(providerClockSkew)) {
+				plan.wakeIn(created.Sub(at) - providerClockSkew + wakeSlack)
+			}
 			continue
 		}
 		valid = append(valid, request)
@@ -262,16 +219,13 @@ func serveRequests(ctx context.Context, cell client.Client, config Capacity, val
 	if len(valid) == 0 {
 		return nil
 	}
-	observation, observeErr := ObserveCellCapacity(ctx, cell, CellNamespace, config.Assignment, now)
+	observation, observeErr := observeCellCapacity(ctx, cell, CellNamespace, config.Assignment, now, plan.awaitRenew, plan.wakeAtFunc(now))
 	assignment, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&config.Assignment)
 	if err != nil {
 		return err
 	}
 	var writeErr error
 	for served, request := range valid {
-		if now().Sub(at) >= time.Minute {
-			return errors.Join(observeErr, writeErr, fmt.Errorf("capacity snapshot expired with %d of %d requests not served", len(valid)-served, len(valid)))
-		}
 		if ctx.Err() != nil {
 			return errors.Join(observeErr, writeErr, fmt.Errorf("serving budget exhausted with %d of %d requests not served: %w", len(valid)-served, len(valid), ctx.Err()))
 		}
@@ -283,9 +237,6 @@ func serveRequests(ctx context.Context, cell client.Client, config Capacity, val
 		spec := specs[request.GetUID()]
 		if spec.CertificateRef != nil {
 			reason, message := serveDemand(ctx, cell, request, spec, config.Assignment, now, plan)
-			if reason == ReasonCertificateMissing {
-				plan.within(plan.waits.retry(request.GetUID(), spec.CertificateRef.Revision, now()))
-			}
 			if reason == "" && observeErr != nil {
 				reason = ReasonCapacityUnavailable
 			}
@@ -299,29 +250,18 @@ func serveRequests(ctx context.Context, cell client.Client, config Capacity, val
 				}
 			}
 		}
-		if _, failed := status["reason"]; failed || status["phase"] == "Pending" {
-			plan.within(pendingRetry)
-		}
-		if freshUnchanged(request, status, at, now()) {
-			plan.within(statusAge(request).Add(statusRefresh).Sub(now()))
+		// A status is written when its content changes, never to say the agent
+		// is alive: observedAt records when the content was produced.
+		if statusUnchanged(request, status) {
 			continue
 		}
 		request.Object["status"] = status
 		if err := cell.Status().Update(ctx, request); err != nil {
 			writeErr = errors.Join(writeErr, err)
-			planConflict(plan, err)
 			continue
 		}
-		plan.within(at.Add(statusRefresh).Sub(now()))
 	}
 	return errors.Join(observeErr, writeErr)
-}
-
-// planConflict plans a quick retry for a write that lost a race.
-func planConflict(plan *roundPlan, err error) {
-	if apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) {
-		plan.within(conflictRetry)
-	}
 }
 
 func nestedMap(object map[string]any, field string) map[string]any {
@@ -329,19 +269,11 @@ func nestedMap(object map[string]any, field string) map[string]any {
 	return value
 }
 
-// statusAge returns when the request's current status was observed.
-func statusAge(request *unstructured.Unstructured) time.Time {
-	prior, _ := request.Object["status"].(map[string]any)
-	stamp, _ := prior["observedAt"].(string)
-	observed, _ := time.Parse(time.RFC3339Nano, stamp)
-	return observed
-}
-
-func freshUnchanged(request *unstructured.Unstructured, desired map[string]any, snapshot, now time.Time) bool {
+// statusUnchanged reports whether the request already carries the desired
+// status, ignoring when it was observed.
+func statusUnchanged(request *unstructured.Unstructured, desired map[string]any) bool {
 	prior, ok := request.Object["status"].(map[string]any)
-	stamp, _ := prior["observedAt"].(string)
-	observed, err := time.Parse(time.RFC3339Nano, stamp)
-	if !ok || err != nil || observed.Before(request.GetCreationTimestamp().Time) || observed.After(snapshot) || now.Sub(observed) >= statusRefresh || len(prior) != len(desired) {
+	if !ok || len(prior) != len(desired) {
 		return false
 	}
 	for key, value := range desired {
@@ -349,7 +281,8 @@ func freshUnchanged(request *unstructured.Unstructured, desired map[string]any, 
 			return false
 		}
 	}
-	return true
+	_, observed := prior["observedAt"]
+	return observed
 }
 
 // truncateMessage keeps a provider message within the request status bound.
@@ -377,16 +310,32 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 	secret := &corev1.Secret{}
 	if err := cell.Get(ctx, client.ObjectKey{Namespace: CellNamespace, Name: ref.Name}, secret); err != nil {
 		if !apierrors.IsNotFound(err) {
+			// A timeout, a server error or a refusal says nothing about the
+			// Secret, and no watch will announce its recovery.
 			log.Printf("request %s: read certificate: %v", request.GetName(), err)
+			plan.retry = true
 		}
 		return reason(ReasonCertificateMissing)
 	}
 	if secret.Annotations[certificateRevisionAnnotation] != ref.Revision || secret.DeletionTimestamp != nil {
 		return reason(ReasonCertificateInvalid)
 	}
-	if _, err := ValidateCertificate(secret, spec.Hostname, ref.Revision, now()); err != nil {
+	// The certificate may be issued a moment ahead of this clock, so judge it
+	// providerClockSkew early.
+	if leaf, err := ValidateCertificate(secret, spec.Hostname, ref.Revision, now().Add(providerClockSkew)); err != nil {
 		log.Printf("request %s: %v", request.GetName(), err)
+		if leaf == nil {
+			leaf = certificateLeaf(secret)
+		}
+		if leaf != nil && now().Add(providerClockSkew).Before(leaf.NotBefore) {
+			plan.wakeIn(leaf.NotBefore.Sub(now()) - providerClockSkew + wakeSlack)
+		}
 		return reason(ReasonCertificateInvalid)
+	}
+	// Nothing changes when the certificate expires, so wake once for it. The
+	// check above judges providerClockSkew early, so wake that much early.
+	if leaf := certificateLeaf(secret); leaf != nil {
+		plan.wakeIn(leaf.NotAfter.Sub(now()) - providerClockSkew + wakeSlack)
 	}
 	desired := masqueEndpointSpec(galactic.MASQUEEndpointSpec{Provider: assignment.Provider, Hostname: spec.Hostname, Enabled: true, Revision: spec.Revision, CertificateRef: galactic.MASQUEEndpointCertificateReference{Name: ref.Name, Revision: ref.Revision}})
 	endpoint := object(registrationGVK, CellNamespace, request.GetName())
@@ -398,11 +347,12 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 		endpoint.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: demandGVK.GroupVersion().String(), Kind: demandGVK.Kind, Name: request.GetName(), UID: request.GetUID(), Controller: new(true)}})
 		if err := cell.Create(ctx, endpoint); err != nil {
 			log.Printf("request %s: create endpoint: %v", request.GetName(), err)
-			planConflict(plan, err)
+			plan.retry = true
 			return reason(ReasonEndpointPending)
 		}
 	case err != nil:
 		log.Printf("request %s: read endpoint: %v", request.GetName(), err)
+		plan.retry = true
 		return reason(ReasonEndpointPending)
 	default:
 		if owner := metav1.GetControllerOf(endpoint); owner == nil || owner.UID != request.GetUID() || owner.Kind != demandGVK.Kind || owner.APIVersion != demandGVK.GroupVersion().String() {
@@ -429,14 +379,16 @@ func serveDemand(ctx context.Context, cell client.Client, request *unstructured.
 			}
 			if err := cell.Update(ctx, endpoint); err != nil {
 				log.Printf("request %s: update endpoint: %v", request.GetName(), err)
-				planConflict(plan, err)
+				plan.retry = true
 				return reason(ReasonEndpointPending)
 			}
 		}
 	}
 	view := endpointView(request.GetName(), spec.Hostname, assignment, spec.Revision, ref.Revision)
 	driver := cellDriver(cell, assignment, now)
-	driver.Expiry = func(at time.Time) { plan.within(at.Add(expirySlack).Sub(now())) }
+	driver.Awaiting = plan.awaitAck
+	driver.AwaitingRenewal = plan.awaitRenew
+	driver.WakeAt = plan.wakeAtFunc(now)
 	if err := driver.applied(ctx, view, view, true); err != nil {
 		log.Printf("request %s: not serving: %v", request.GetName(), err)
 		var failed *ProviderError
@@ -513,11 +465,25 @@ func ownedSpecMatches(current, desired map[string]any) bool {
 }
 
 func cellDriver(cell client.Client, assignment connect.EndpointAssignment, now func() time.Time) *KubernetesDriver {
-	return &KubernetesDriver{Cells: map[string]client.Client{assignment.Cell: cell}, RuntimeNamespace: CellNamespace, Now: now}
+	return &KubernetesDriver{Cells: map[string]client.Client{assignment.Cell: cell}, RuntimeNamespace: CellNamespace, Now: now, TrustReportedState: true}
 }
 
 // endpointView adapts a request to the ConnectEndpoint shape the managed
 // path's readiness checks consume.
 func endpointView(name, hostname string, assignment connect.EndpointAssignment, revision int64, certificateRevision string) *connect.ConnectEndpoint {
 	return &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: connect.ConnectEndpointSpec{Hostname: hostname, Assignment: assignment}, Status: connect.ConnectEndpointStatus{Revision: revision, CertificateRevision: certificateRevision}}
+}
+
+// certificateLeaf parses the leaf of a Secret's key pair without judging it,
+// or returns nil.
+func certificateLeaf(secret *corev1.Secret) *x509.Certificate {
+	pair, err := tls.X509KeyPair(secret.Data[corev1.TLSCertKey], secret.Data[corev1.TLSPrivateKeyKey])
+	if err != nil || len(pair.Certificate) == 0 {
+		return nil
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return nil
+	}
+	return leaf
 }

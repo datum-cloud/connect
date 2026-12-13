@@ -42,7 +42,7 @@ not delete the namespace to drain a request.
 
 ## Serving requests
 
-For a request with `certificateRef` the agent also needs `get` on Secrets and
+For a request with `certificateRef` the agent also needs `get`, `list` and `watch` on Secrets and
 create/update/delete on `MASQUEEndpoint`s in `masque-system`. It refuses a
 Secret that is missing, not `kubernetes.io/tls`, lacks the revision annotation,
 or whose leaf digest or single DNS name differs from the request. It never
@@ -52,51 +52,66 @@ adopts an endpoint it does not control. Its endpoints carry the
 every live instance reports `Disabled` with forwarding stopped. If the provider
 never acknowledges, the endpoint stays until an operator intervenes.
 `Serving` follows the managed path's acknowledgement rules: state `Applied`
-at the request revision and certificate revision, heartbeat at most 10 seconds
-old, and programmed listener backends.
+at the request revision and certificate revision, a provider lease with a holder,
+and programmed listener backends. The agent trusts its cell's control plane, so
+it never judges how old a provider heartbeat is: only the reported state counts.
+A provider lease past its duration (renewal time plus `leaseDurationSeconds`)
+is the exception: the provider is not serving.
 
 ## Rounds and API rate limit
 
-A round starts when a request, a `MASQUEEndpoint` or an `EdgeInstance` in `masque-system` changes, about 200 milliseconds after the first change of a burst, and has 45 seconds to finish. Rounds never overlap, and changes that arrive during a round start one more after it. A `MASQUEEndpoint` update that only moves a provider heartbeat time does not start a round, and neither do the agent's own status writes or lease renewals. Certificate Secrets are not watched: placing one changes the request, which is. A round also runs again when it needs to: 2 seconds after it found a request's Secret missing, for the first 30 seconds of that wait and every 15 seconds after, 1 second after a write lost a race, 10 seconds after the provider heartbeat it accepted (and at lease expiry), 30 seconds after a request's status was written, and 15 seconds after it left a request not serving, failed or panicked. While requests are serving, following the provider heartbeat means a round about every 5 to 10 seconds, more often than the old 15-second loop. With nothing to wait for it runs every `--resync-interval` (default 60 seconds), the safety net for changes no watch announces, such as the pinned provider, service, listener and attachment, which sit outside the namespace the agent watches.
+A round starts when a request, a `MASQUEEndpoint`, an `EdgeInstance` or a certificate Secret in `masque-system` changes, about 200 milliseconds after the first change of a burst, and has 45 seconds to finish. Rounds never overlap, and changes that arrive during a round start one more after it. A `MASQUEEndpoint` update that only moves a provider heartbeat time does not start a round, and neither do the agent's own status writes. Provider `Lease`s are watched too: one created, deleted, released, taken by another holder or reacquired starts a round, and so does one that becomes valid (its first renewal or sequence number). Later renewals, which only move times, do not, except the renewal that ends a lease the last round found expired. Nothing repeats on a timer. A round runs again by itself in two cases. It retries after a failure (an API error, a failed write, a lost race or a panic), after 1 second, then 2, 4 and so on up to 5 minutes while failures continue, starting over after a clean round. It also wakes once at the next known deadline: a serving lease's renewal time plus its duration, a certificate's `NotBefore` or `NotAfter`, or an object dated ahead of the clock. That wake reads only the cache and writes status only if the answer changed. A request that is not serving waits for the object it needs to change: its Secret, its `MASQUEEndpoint`, the provider instances or their leases.
+
+Certificate Secrets are watched, through a cache that holds only the Secrets in `masque-system` that carry the `work.karmada.io/permanent-id` label. Karmada puts that label on every object it applies to a member, so the delivered certificate Secrets have it and no other Secret is listed or cached. Only a Secret named `<request>-<certificate revision>` can start a round, and so can a change of its revision annotation. The label selector limits only what the agent caches. RBAC cannot restrict list and watch by label, so the Role grants `list` and `watch` on all Secrets in `masque-system`, not only the delivered ones. This is accepted: the namespace holds the delivered certificates and the agent's own credentials. A Secret that is not in the cache is read live once before the request is reported `CertificateMissing`.
+
+The `EdgeAttachment`s in `masque-system` and the pinned `EdgeProvider`, `EdgeService` and `EdgeListener` are watched too, and start a round when their spec or status changes; a heartbeat or probe time that only moves does not. The cache selects the three pinned objects by `metadata.name`, in the namespaces `capacity.json` names, so the Role can grant them by `resourceNames`. Every object a round reads is watched, so a request that is not serving always waits on an object whose change announces itself. A heartbeat or renewal is let through in two cases. The agent rejects an acknowledgment or renewal that is not newer than the instance, its lease or a backend attachment (it belongs to an earlier incarnation), and then only a newer heartbeat can change the answer. It also rejects a lease that has expired, and then only a newer renewal can change the answer. The round records the time it needs one after, and the first heartbeat or renewal past it starts a round. A round also retries after a failure, with backoff.
+
+Five checks compare an object's time with the clock and nothing changes when the time passes: a certificate that is not valid yet, a certificate that expires, a request stamped a little ahead of the agent's clock, a provider lease acquired a little ahead of it, and a provider lease that reaches the end of its duration (a provider that hangs or loses its node stops renewing and writes nothing). The last two waits come from the lease's own times: the round plans one wake at the renewal time plus the lease duration (plus the skew), and the wake only re-reads the cache. A renewal that landed meanwhile just moves the next wake and writes no status. The clock-ahead checks accept up to 2 seconds early (the provider clock skew), and a round that still finds one waiting plans a single wake for the moment it will pass. That wake is not a repeating timer and not a retry; it is planned again only if the next round still needs it. A Secret that cannot be read (a timeout, a server error, a refusal) is a failure and retries with backoff; one that is not there waits for its watch.
 
 ## Readiness
 
-The agent is a controller-runtime manager. Its cache holds only `masque-system`. Requests, `MASQUEEndpoint`s and `EdgeInstance`s are read from the cache; Secrets, the pinned objects and leases are always read live. `/readyz` does not depend on holding the Lease. Every replica, leader or standby, is ready only when its cache has synced every watched kind and SelfSubjectAccessReviews confirm it holds every permission a round or the election uses:
+The agent is a controller-runtime manager. Its cache holds `masque-system` (of the Secrets only the delivered ones, see above) and the three pinned objects. Everything a round reads comes from the cache: requests, `MASQUEEndpoint`s, `EdgeInstance`s, provider leases, certificate Secrets, attachments and the pinned provider, service and listener. `/readyz` does not depend on holding the Lease. Every replica, leader or standby, is ready only when its cache has synced every watched kind and SelfSubjectAccessReviews confirm it holds every permission a round or the election uses:
 
-- in `masque-system`: list and watch `gatewayprovisioningrequests`, `masqueendpoints` and `edgeinstances` (the cache); update `gatewayprovisioningrequests/status`; get `secrets`; create, update and delete `masqueendpoints`; get `leases` (provider instance leases, read live) and `edgeattachments`;
-- cluster-wide: get the `EdgeProvider` named in `capacity.json`;
-- in the namespace `capacity.json` names for them: get that `EdgeService` and that `EdgeListener`;
+- in `masque-system`: list and watch `gatewayprovisioningrequests`, `masqueendpoints`, `edgeinstances`, `secrets` and `leases` (the cache); update `gatewayprovisioningrequests/status`; get `secrets`; create, update and delete `masqueendpoints`; get `leases` (leader election), and list and watch `edgeattachments`;
+- cluster-wide: list and watch the `EdgeProvider` named in `capacity.json`;
+- in the namespace `capacity.json` names for them: list and watch that `EdgeService` and that `EdgeListener`;
 - with `--leader-elect`: create `leases` and update the election Lease in `masque-system`.
 
-The list is built from `capacity.json`, and a test checks it against every call a round makes. The Role also grants `get` on `masqueendpoints` and `create` and `patch` on events; no round needs them (reads come from the cache, and the election's event recorder is best effort), so readiness does not ask. The confirmation runs in the background on every replica, at start and then every 60 seconds, or every 10 seconds while something is refused; the probe only reads the latest answer and never calls the API server. Creating a SelfSubjectAccessReview needs no grant (the `system:basic-user` ClusterRole gives it to every authenticated identity). The leader must also have completed a round within three resync intervals, and its latest round must not have failed authentication, panicked or hit a missing CRD, so an image that panics on every round stops its own rollout. A Forbidden round error does not count: missing permissions are the access check's job, and admission refusing one request must not take the agent out of service. A missing CRD or a missing permission keeps the controller's sources retrying and logging, and the replica not ready. With `maxUnavailable: 0`, a rollout on missing RBAC or CRDs therefore stops at the new replica and the working one keeps running. If the working replica is already gone, for example after a node loss, the new one waits not ready and the cell has no agent: no rounds run, so no request status is refreshed or acknowledged, and the consumer's 60-second status expiry applies. Install the RBAC and CRDs first, and the replica recovers on its own, within a probe period of the fix.
+The list is built from `capacity.json`, and a test checks it against every call a round makes. The Role also grants `get` on `masqueendpoints` and `create` and `patch` on events; no round needs them (reads come from the cache, and the election's event recorder is best effort), so readiness does not ask. The confirmation runs in the background on every replica, once at start; it runs again only when a round fails with Forbidden or Unauthorized, and, with 1 second doubling to 5 minutes, while something is refused. A confirmed answer is never re-confirmed on a timer. The probe only reads the latest answer and never calls the API server. Creating a SelfSubjectAccessReview needs no grant (the `system:basic-user` ClusterRole gives it to every authenticated identity). The leader must also have completed a round, and its latest round must not have failed authentication, panicked or hit a missing CRD, so an image that panics on every round stops its own rollout. How long ago the last round ran does not count: rounds start when something changes, so a quiet cell has long gaps between them. A Forbidden round error does not count either, beyond triggering a new permission check: missing permissions are the access check's job, and admission refusing one request must not take the agent out of service. A missing CRD or a missing permission keeps the controller's sources retrying and logging, and the replica not ready. With `maxUnavailable: 0`, a rollout on missing RBAC or CRDs therefore stops at the new replica and the working one keeps running. If the working replica is already gone, for example after a node loss, the new one waits not ready and the cell has no agent: no rounds run, so no request is served or acknowledged. Install the RBAC and CRDs first, and the replica recovers on its own, within a probe period of the fix.
 
-In a round, the agent reads the pinned provider, service, listener, provider instances, their leases and the listener's backend attachments once. Every request then reuses those reads for up to 5 seconds. Each request still reads its own Secret live and its `MASQUEEndpoint` from the cache, and writes its status; the cached read can lag, and a write made from a stale read is refused by its resourceVersion and redone in the next round.
+In a round, the agent reads the pinned provider, service, listener, provider instances, their leases and the listener's backend attachments once (all from the cache). Every request then reuses those reads for up to 5 seconds. Each request still reads its own Secret and `MASQUEEndpoint` from the cache, and writes its status; the cached read can lag, and a write made from a stale read is refused by its resourceVersion and redone in the next round.
 
 Serving gets two thirds of the round. Retirement always runs in the last third, so withdrawn endpoints are disabled and removed even when serving runs out of time. Requests that serving did not reach keep their endpoints and are served in the next round.
 
 The agent supports up to **50 serving requests per cell**. Such a round makes about 220 API calls. The default client rate limit, `--kube-api-qps=20` and `--kube-api-burst=40`, finishes those calls in about 11 seconds. To serve more requests, raise both flags in the Deployment's `args` and confirm the cell API server can take the load.
 
+## Deploy order
+
+The agent no longer rewrites an unchanged status. For gateway demand (identity-only placements), the hub controller does not treat a report as expired by age: it judges a report by identity alone. Managed (legacy) endpoints keep their freshness rules, and they never read this agent's reports. An older controller expires a demand report 60 seconds after its `observedAt`, so it would withdraw every serving request from an agent that no longer refreshes. That controller change is merged and the controller image follows main, so the order is already met; the agent image is pinned, so bump it only to a build that includes the controller change.
+
 ## Status contract
 
 The observer rechecks local evidence every round. Changed evidence replaces
 `/status` immediately using the member object's resourceVersion. Identical
-status is refreshed once its timestamp reaches 30 seconds, leaving margin
-before the consumer's 60-second expiry; a stalled observer cannot extend it.
+status is never written again: the status is not a heartbeat, and `observedAt`
+records when its content was produced.
 Status carries `observedRequestUID` (member UID), `observedGeneration` (integer),
 `observedAt` (UTC RFC3339) and `phase` (`Pending` or `CapacityVerified`). Only
 `CapacityVerified` includes `capacity.assignment` (the existing EndpointAssignment
 JSON), `capacity.listenerGeneration` (integer) and `capacity.listenerResourceVersion`
 (opaque string). It means the pinned listener was programmed with at least one
-serving backend backed by a fresh instance lease, **not** that the requested
+serving backend backed by an instance whose lease has a holder, **not** that the requested
 hostname works. On failed local evidence `Pending` drops the entire capacity
-record. On API/observer outage, consumers must expire it. A deleted
+record. In gateway demand, the hub does not expire a report by age; the cell's control plane is
+trusted to be running, and a report that says the cell cannot serve withdraws
+it. A deleted
 capacity-only request leaves no child; a served request leaves only its
 endpoint until the provider confirms it is disabled.
 
 Before using a positive observation the hub must authenticate the selected
 member independently, match the current source delivery receipt, bind the member
 incarnation and its spec to that exact source incarnation, match generation,
-and reject future, pre-incarnation or >=60-second-old observations. Never use
+and, for managed endpoints, reject future or stale observations; gateway demand judges identity alone. Never use
 reflected status by name alone. This component implements no status reflection.
 Without a verified binding/transport the hub must leave provisioning pending.
 Private-key sourcing and Secret delivery remain with the hub controller.
