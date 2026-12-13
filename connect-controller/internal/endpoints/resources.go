@@ -74,14 +74,19 @@ func owned(endpoint *connect.ConnectEndpoint, resource client.Object) bool {
 	return endpoint.UID != "" && resource.GetLabels()[OwnerLabel] == string(endpoint.UID)
 }
 
-// projectReader is where the driver reads the service project's requests: the
-// cache when one is set, the API otherwise.
+// projectReader is where the driver reads the service project's requests to
+// create or update them: the cache when one is set, the API otherwise.
 func (d *KubernetesDriver) projectReader() client.Reader {
 	if d.ProjectReader != nil {
 		return d.ProjectReader
 	}
 	return d.Project
 }
+
+// liveReader is where the driver reads what it is about to withdraw or
+// remove. A cache that has not yet seen an object created a moment ago says
+// NotFound, and withdrawal must never treat that as done.
+func (d *KubernetesDriver) liveReader() client.Reader { return d.Project }
 
 // ensureRead converges desired in the target cluster, reading what exists from
 // reader and writing to target. A cache can miss an object created a moment
@@ -301,8 +306,12 @@ func (d *KubernetesDriver) Route(ctx context.Context, endpoint *connect.ConnectE
 // publishRoutes converges the hostname's A/AAAA records on the endpoint's
 // assignment addresses, or removes them. Callers supply the serving evidence.
 func (d *KubernetesDriver) publishRoutes(ctx context.Context, endpoint *connect.ConnectEndpoint, enabled bool) error {
+	reader := d.projectReader()
+	if !enabled {
+		reader = d.liveReader()
+	}
 	removeRoute := func(suffix string) error {
-		done, err := removeRead(ctx, d.projectReader(), d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix))
+		done, err := removeRead(ctx, reader, d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix))
 		if err == nil && !done {
 			return fmt.Errorf("%s record deletion pending", suffix)
 		}
@@ -500,7 +509,7 @@ func (d *KubernetesDriver) RemoveDelivery(ctx context.Context, endpoint *connect
 
 func (d *KubernetesDriver) RemoveCertificate(ctx context.Context, endpoint *connect.ConnectEndpoint) (bool, error) {
 	if endpoint.Status.CertificateRef.Name != "" {
-		done, err := removeRead(ctx, d.projectReader(), d.Project, endpoint, object(certificateGVK, endpoint.Namespace, endpoint.Status.CertificateRef.Name))
+		done, err := removeRead(ctx, d.liveReader(), d.Project, endpoint, object(certificateGVK, endpoint.Namespace, endpoint.Status.CertificateRef.Name))
 		if err != nil || !done {
 			return false, err
 		}
@@ -513,5 +522,5 @@ func (d *KubernetesDriver) RemoveCertificate(ctx context.Context, endpoint *conn
 			return false, err
 		}
 	}
-	return removeRead(ctx, d.projectReader(), d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-challenge"))
+	return removeRead(ctx, d.liveReader(), d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-challenge"))
 }

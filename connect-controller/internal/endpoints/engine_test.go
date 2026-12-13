@@ -38,6 +38,8 @@ type fakeCache struct {
 	cache.Cache
 	mu        sync.Mutex
 	informers map[schema.GroupVersionKind]*fakeInformer
+	// watched records the Go type each kind was watched as.
+	watched   map[schema.GroupVersionKind]string
 	endpoints []*connect.ConnectEndpoint
 	// onList runs while an endpoint list is being served.
 	onList func()
@@ -102,6 +104,12 @@ func (c *fakeCache) kind(obj client.Object) schema.GroupVersionKind {
 }
 
 func (c *fakeCache) GetInformer(_ context.Context, obj client.Object, _ ...cache.InformerGetOption) (cache.Informer, error) {
+	c.mu.Lock()
+	if c.watched == nil {
+		c.watched = map[schema.GroupVersionKind]string{}
+	}
+	c.watched[c.kind(obj)] = fmt.Sprintf("%T", obj)
+	c.mu.Unlock()
 	return c.informer(c.kind(obj)), nil
 }
 
@@ -264,8 +272,8 @@ func TestWatchesMapToEndpoint(t *testing.T) {
 	same("request", svc.byName(ctx, metadata(demandGVK, "runtime", name)))
 	same("policy", svc.byName(ctx, metadata(policyGVK, "runtime", name)))
 	same("authorized key", svc.byName(ctx, metadata(authorizedKeyGVK, "runtime", name+"-0123")))
-	same("certificate", svc.byName(ctx, metadata(certificateGVK, "service", name)))
-	same("DNS record", svc.byName(ctx, metadata(recordGVK, "service", name+"-route-a")))
+	same("certificate", svc.byFullName(ctx, object(certificateGVK, "service", name)))
+	same("DNS record", svc.byFullName(ctx, object(recordGVK, "service", name+"-route-a")))
 	binding := &bindingapi.ResourceBinding{}
 	binding.Spec.Resource.Name = name + "-0123abcd"
 	same("secret binding", svc.byResource(ctx, binding))
@@ -312,8 +320,8 @@ func TestControllerReconcilesEndpointOnWatchedChange(t *testing.T) {
 	}
 	// Each kind of watched object, in turn, runs the endpoint's reconcile.
 	for label, fire := range map[string]func(){
-		"certificate request": func() { caches.project.informer(certificateGVK).Add(t, metadata(certificateGVK, "service", name)) },
-		"DNS record":          func() { caches.project.informer(recordGVK).Add(t, metadata(recordGVK, "service", name+"-route-a")) },
+		"certificate request": func() { caches.project.informer(certificateGVK).Add(t, object(certificateGVK, "service", name)) },
+		"DNS record":          func() { caches.project.informer(recordGVK).Add(t, object(recordGVK, "service", name+"-route-a")) },
 		"hub request":         func() { caches.hub.informer(demandGVK).Add(t, metadata(demandGVK, "runtime", name)) },
 		"hub policy":          func() { caches.hub.informer(policyGVK).Add(t, metadata(policyGVK, "runtime", name)) },
 		"authorized key": func() {
@@ -884,5 +892,65 @@ func TestUnwatchedWaitsBackOff(t *testing.T) {
 	waits.reset("endpoint")
 	if got := waits.next("endpoint"); got != waitRecheck {
 		t.Fatalf("first recheck after a reset = %v, want %v", got, waitRecheck)
+	}
+}
+
+// The reconcile reads certificate and DNS record requests from the project
+// cache, so those kinds must be watched as the type the reads use: a separate
+// metadata informer can lag the one that serves the read, and an event could
+// then be followed by a read of an older copy with no later wake.
+func TestProjectKindsAreWatchedAsTheTypeTheyAreReadAs(t *testing.T) {
+	svc := &Service{Namespace: "service"}
+	project := &fakeCache{}
+	sources, err := svc.Watches(Sources{Project: project})
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+	defer queue.ShutDown()
+	for _, s := range sources {
+		_ = s.Start(context.Background(), queue)
+	}
+	eventually(t, "the sources to start", func() bool {
+		project.mu.Lock()
+		defer project.mu.Unlock()
+		return len(project.watched) >= 3
+	})
+	project.mu.Lock()
+	defer project.mu.Unlock()
+	for _, gvk := range []schema.GroupVersionKind{certificateGVK, recordGVK} {
+		if got := project.watched[gvk]; got != "*unstructured.Unstructured" {
+			t.Errorf("%s watched as %s, want the unstructured type the reads use", gvk.Kind, got)
+		}
+	}
+}
+
+// A wake that finds the channel full is not dropped: it waits, once per name,
+// and reaches the channel as it empties. The drain ends with its context.
+func TestKickOverflowIsKeptAndCoalesced(t *testing.T) {
+	svc := &Service{Namespace: "service", kicks: make(chan event.GenericEvent, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); svc.drainKicks(ctx) }()
+	for _, name := range []string{"one", "two", "three", "two", "three", "one", "four"} {
+		svc.kick(name)
+	}
+	got := map[string]int{}
+	for name := receiveKick(svc, time.Second); name != ""; name = receiveKick(svc, 200*time.Millisecond) {
+		got[name]++
+	}
+	for _, name := range []string{"one", "two", "three", "four"} {
+		if got[name] == 0 {
+			t.Errorf("wake for %q was dropped: %v", name, got)
+		}
+	}
+	if len(got) != 4 {
+		t.Errorf("woke %v, want exactly the four endpoints kicked", got)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the drain outlived its context")
 	}
 }

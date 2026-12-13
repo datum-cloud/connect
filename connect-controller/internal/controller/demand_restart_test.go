@@ -54,8 +54,8 @@ func TestDemandRestartKeepsServingPlacementReady(t *testing.T) {
 	world.sweep(1)
 	world.restart()
 
-	// The member's last report predates the new process, so the controller
-	// has no evidence it may count yet. It has no contrary evidence either.
+	// The report the member made before the restart still names the request,
+	// its binding and the assignment, so it is evidence in the new process.
 	for second := range 40 {
 		world.sweep(1)
 		world.requireReady(true, "after restart, before the first report")
@@ -127,6 +127,9 @@ func TestDemandRestartDoesNotCarryStaleState(t *testing.T) {
 				t.Fatal(err)
 			}
 			world.restart()
+			// No report is fresh enough to count, so only Ready for the
+			// current generation, revision and certificate could be kept.
+			world.clock = world.clock.Add(2 * time.Minute)
 			world.sweep(1)
 			if ready := endpoints.ServingReady(world.endpoint(), world.clock, 5*time.Minute); ready {
 				t.Fatal("stale Ready carried")

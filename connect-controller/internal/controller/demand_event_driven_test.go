@@ -120,3 +120,36 @@ func TestDemandRetryAfterTheAssignmentNeedsNoNewReport(t *testing.T) {
 	world.sweep(1)
 	world.requireReady(true, "retry with no new report")
 }
+
+// Inside the certificate's expiry margin the endpoint is not Ready, but the
+// member's reports still decide its records: a changed listener is reassigned
+// and sustained not-serving reports withdraw them.
+func TestDemandExpiringCertificateStillFollowsTheMember(t *testing.T) {
+	t.Run("reassignment", func(t *testing.T) {
+		world, _ := servedWorld(t)
+		world.clock = world.endpoint().Status.NotAfter.Add(-5 * time.Minute).Add(time.Second)
+		world.assignment.ListenerRef.UID = "listener-replacement"
+		world.assignment.Addresses.IPv4 = "192.0.2.20"
+		world.observe("CapacityVerified", "ProviderPending", nil)
+		world.sweep(2)
+		if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
+			t.Fatalf("records kept the old addresses inside the expiry margin: %v", records)
+		}
+		if endpoint := world.endpoint(); endpoint.Status.Revision < 2 {
+			t.Fatalf("stale assignment not reassigned inside the expiry margin: revision %d", endpoint.Status.Revision)
+		}
+	})
+	t.Run("withdrawal", func(t *testing.T) {
+		world, _ := servedWorld(t)
+		world.clock = world.endpoint().Status.NotAfter.Add(-5 * time.Minute).Add(time.Second)
+		world.observe("CapacityVerified", "ProviderPending", nil)
+		for range 130 {
+			world.clock = world.clock.Add(time.Second)
+			world.report("CapacityVerified", "ProviderPending", nil)
+			world.sweep(1)
+		}
+		if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
+			t.Fatalf("records kept after sustained not-serving reports inside the expiry margin: %v", records)
+		}
+	})
+}

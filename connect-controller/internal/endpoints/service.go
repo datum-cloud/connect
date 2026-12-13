@@ -138,6 +138,8 @@ type Service struct {
 	// kicks carries wakeups from outside the controller's watches, such as a
 	// change to a customer gateway, to its queue. Nil outside the controller.
 	kicks chan event.GenericEvent
+	// kickBacklog holds the wakes the kicks channel had no room for.
+	kickBacklog kickPending
 	// sources are what the controller watches; see SetupWithManager.
 	sources Sources
 

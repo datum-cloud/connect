@@ -12,6 +12,7 @@ import (
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -305,28 +306,79 @@ func (s *Service) step(ctx context.Context, failed *bool, name string, err error
 	}
 }
 
-// kickBacklogWait bounds how long a wake waits for room in a full channel.
-const kickBacklogWait = time.Minute
+// kickPending holds the wakes the channel had no room for, one per endpoint
+// name, until the drain moves them into the channel.
+type kickPending struct {
+	mu     sync.Mutex
+	names  map[string]struct{}
+	signal chan struct{}
+}
+
+func (p *kickPending) add(name string) {
+	p.mu.Lock()
+	if p.names == nil {
+		p.names = map[string]struct{}{}
+		p.signal = make(chan struct{}, 1)
+	}
+	p.names[name] = struct{}{}
+	signal := p.signal
+	p.mu.Unlock()
+	select {
+	case signal <- struct{}{}:
+	default:
+	}
+}
+
+func (p *kickPending) take() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	names := make([]string, 0, len(p.names))
+	for name := range p.names {
+		names = append(names, name)
+	}
+	clear(p.names)
+	return names
+}
 
 // kick asks the controller to reconcile the named endpoint. It never blocks
 // the caller. Nothing else repeats a wake, so one that finds the channel full
-// is handed on from its own goroutine rather than dropped.
+// waits in a set, once per name, for the drain that runs with the controller.
 func (s *Service) kick(name string) {
 	if s.kicks == nil || name == "" {
 		return
 	}
-	wake := event.GenericEvent{Object: &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: s.Namespace, Name: name}}}
+	wake := s.kickEvent(name)
 	select {
 	case s.kicks <- wake:
 	default:
-		go func() {
-			timer := time.NewTimer(kickBacklogWait)
-			defer timer.Stop()
-			select {
-			case s.kicks <- wake:
-			case <-timer.C:
+		s.kickBacklog.add(name)
+	}
+}
+
+func (s *Service) kickEvent(name string) event.GenericEvent {
+	return event.GenericEvent{Object: &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: s.Namespace, Name: name}}}
+}
+
+// drainKicks moves the wakes that did not fit into the channel as it empties.
+// It ends with the controller's context.
+func (s *Service) drainKicks(ctx context.Context) {
+	s.kickBacklog.add("") // makes the signal channel; the empty name is dropped below
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.kickBacklog.signal:
+		}
+		for _, name := range s.kickBacklog.take() {
+			if name == "" {
+				continue
 			}
-		}()
+			select {
+			case s.kicks <- s.kickEvent(name):
+			case <-ctx.Done():
+				return
+			}
+		}
 	}
 }
 
@@ -355,6 +407,12 @@ func (s *Service) request(name string) []reconcile.Request {
 
 // byName maps an object to the endpoint its name carries.
 func (s *Service) byName(_ context.Context, obj *metav1.PartialObjectMetadata) []reconcile.Request {
+	return s.request(obj.GetName())
+}
+
+// byFullName maps a full object, as the service project's cache holds it, to
+// the endpoint its name carries.
+func (s *Service) byFullName(_ context.Context, obj *unstructured.Unstructured) []reconcile.Request {
 	return s.request(obj.GetName())
 }
 
@@ -536,8 +594,13 @@ func (s *Service) Watches(sources Sources) ([]source.Source, error) {
 	// waits on: the certificate request, whose status carries the challenge
 	// record and readiness, and the DNS records.
 	out = append(out, lenient{source.Kind(sources.Project, &connect.ConnectEndpoint{}, handler.TypedEnqueueRequestsFromMapFunc(func(_ context.Context, e *connect.ConnectEndpoint) []reconcile.Request { return s.request(e.Name) }), endpointWoken)})
-	named(sources.Project, certificateGVK)
-	named(sources.Project, recordGVK)
+	// The reconcile reads these two kinds from the same cache. They are
+	// watched as full objects, the type the reads use, so one informer both
+	// wakes the endpoint and serves its reads, and a read after a wake never
+	// sees an older copy than the event announced.
+	for _, gvk := range []schema.GroupVersionKind{certificateGVK, recordGVK} {
+		out = append(out, lenient{source.Kind(sources.Project, object(gvk, "", ""), handler.TypedEnqueueRequestsFromMapFunc(s.byFullName))})
+	}
 	if sources.Hub != nil {
 		hub := sources.Hub.GetCache()
 		named(hub, demandGVK)
@@ -580,6 +643,7 @@ var endpointWoken = predicate.TypedFuncs[*connect.ConnectEndpoint]{
 // replay. It runs once and never repeats.
 func (s *Service) enqueueAtStart(projects cache.Cache) source.Source {
 	return source.Func(func(ctx context.Context, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
+		go s.drainKicks(ctx)
 		go s.enqueueAll(ctx, projects, queue)
 		return nil
 	})

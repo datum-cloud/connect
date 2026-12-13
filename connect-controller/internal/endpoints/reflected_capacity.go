@@ -12,6 +12,9 @@ import (
 type capacityPlacement struct {
 	Cell, Location, BindingID, WorkID string
 	CurrentSince                      time.Time
+	// IdentityOnly accepts a report whatever its age relative to when the
+	// placement was first seen: the report's identity is what is checked.
+	IdentityOnly bool
 }
 
 type reflectedCapacity struct {
@@ -99,7 +102,7 @@ func verifyReflectedState(endpoint *connect.ConnectEndpoint, source *unstructure
 		return nil
 	}
 	created := source.GetCreationTimestamp()
-	if created.IsZero() || evidence.MemberCreated.Before(created.Time) || selected.CurrentSince.IsZero() || evidence.ObservedAt.Before(selected.CurrentSince) || evidence.ObservedAt.Before(evidence.MemberCreated) || evidence.ObservedAt.After(now) || now.Sub(evidence.ObservedAt) >= time.Minute {
+	if created.IsZero() || evidence.MemberCreated.Before(created.Time) || (!selected.IdentityOnly && (selected.CurrentSince.IsZero() || evidence.ObservedAt.Before(selected.CurrentSince))) || evidence.ObservedAt.Before(evidence.MemberCreated) || evidence.ObservedAt.After(now) || now.Sub(evidence.ObservedAt) >= time.Minute {
 		return nil
 	}
 	if evidence.Capacity.ListenerGeneration <= 0 || evidence.Capacity.ListenerResourceVersion == "" || ValidateAssignment(evidence.Capacity.Assignment) != nil {

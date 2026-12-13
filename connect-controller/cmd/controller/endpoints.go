@@ -293,7 +293,7 @@ func registerEndpointService(mgr mcmanager.Manager, service *endpoints.Service, 
 	}
 	sources := endpoints.Sources{Project: project.GetCache(), Projects: projects}
 	if hub != nil && service.Demand != nil {
-		service.Demand.ProjectReader = cachedReads{cache: project.GetCache(), live: service.Demand.Project}
+		service.Demand.ProjectReader = cachedReads{cache: project.GetCache()}
 	}
 	if hub != nil {
 		hubTypes, err := demandHubScheme()
@@ -342,33 +342,21 @@ func (c liveNamespaces) Get(ctx context.Context, key client.ObjectKey, obj clien
 
 // cachedReadTimeout bounds a read from the project cache. A cache read waits
 // for its informer to sync, and one whose RBAC or CRD is missing never does;
-// after the timeout the read goes to the API server instead of holding a
-// worker.
-const cachedReadTimeout = 5 * time.Second
+// after the timeout the read fails and the endpoint retries with backoff
+// instead of holding a worker. The same informer wakes the endpoint, so a read
+// that follows a wake sees at least what the wake announced.
+const cachedReadTimeout = 10 * time.Second
 
-// cachedReads reads from the cache and falls back to the API server when the
-// cache cannot answer in time. A missing object is an answer, not a failure.
-type cachedReads struct {
-	cache cache.Cache
-	live  client.Reader
-}
+type cachedReads struct{ cache cache.Cache }
 
 func (r cachedReads) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	cached, cancel := context.WithTimeout(ctx, cachedReadTimeout)
+	ctx, cancel := context.WithTimeout(ctx, cachedReadTimeout)
 	defer cancel()
-	err := r.cache.Get(cached, key, obj, opts...)
-	if err != nil && ctx.Err() == nil && cached.Err() != nil {
-		return r.live.Get(ctx, key, obj, opts...)
-	}
-	return err
+	return r.cache.Get(ctx, key, obj, opts...)
 }
 
 func (r cachedReads) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-	cached, cancel := context.WithTimeout(ctx, cachedReadTimeout)
+	ctx, cancel := context.WithTimeout(ctx, cachedReadTimeout)
 	defer cancel()
-	err := r.cache.List(cached, list, opts...)
-	if err != nil && ctx.Err() == nil && cached.Err() != nil {
-		return r.live.List(ctx, list, opts...)
-	}
-	return err
+	return r.cache.List(ctx, list, opts...)
 }

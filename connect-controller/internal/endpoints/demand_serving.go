@@ -29,19 +29,19 @@ const (
 	demandDisableTimeout = 10 * time.Minute
 )
 
+// reasonDNSWithdrawn is the Ready reason of an endpoint whose records were
+// withdrawn because its member stayed not serving. It is persisted, so a
+// restarted controller does not publish the records again before the member
+// serves.
+const reasonDNSWithdrawn = "DNSWithdrawn"
+
 type demandTrack struct {
-	epoch           placementEpoch
-	since           time.Time
 	notServingSince time.Time
-	// withdrawn is set when this process withdrew the records for a member
-	// that stayed not serving, and cleared once the member serves again. It
-	// keeps the early publish from putting the records back in between.
-	withdrawn bool
 }
 
-// demandTracker is the sweep's process-local form of the capacity monitor
-// (monitorCandidates): evidence counts only when observed after the current
-// placement epoch was first seen.
+// demandTracker holds the one piece of process-local state the demand path
+// keeps: when an endpoint's member was first seen not serving. A restart
+// starts that window again, which only delays a withdrawal.
 type demandTracker struct {
 	mu      sync.Mutex
 	entries map[types.UID]*demandTrack
@@ -65,30 +65,22 @@ func (tracker *demandTracker) forget(uid types.UID) {
 	delete(tracker.entries, uid)
 }
 
-// adoptGeneration keeps the report that carried an assignment as evidence for
-// it. Persisting the assignment is this controller's own write: it raised the
-// reservation generation by one from the generation the evidence was verified
-// at, and the Update's resourceVersion check means nothing else changed the
-// reservation in between. The epoch moves to the new generation and keeps its
-// start, so that report still postdates the epoch. Every other part of the
-// epoch (request, policy, binding, cluster, Work and member identity) is
-// unchanged, and a report naming a different assignment is rejected as stale.
-func (track *demandTrack) adoptGeneration(endpoint *connect.ConnectEndpoint, observed int64) {
-	if track.epoch.reservation == endpoint.UID && track.epoch.reservationGeneration == observed {
-		track.epoch.reservationGeneration = endpoint.Generation
-	}
-}
-
 // observeDemand resolves the request's single hub placement and returns the
-// member's authenticated, fresh report, or nil during any gap. It also
-// returns the cell Karmada placed the request on once that placement held
-// since the previous sweep, and "" otherwise; the report is nil when that
-// cell is not the assigned one.
+// member's authenticated report, or nil during any gap. It also returns the
+// cell Karmada placed the request on, and "" when the placement is unknown;
+// the report is nil when that cell is not the assigned one.
+//
+// A report counts by identity, not by when it was observed: it must name the
+// request's UID, location, hostname, binding, and the cell and assignment the
+// reservation holds, and the hub request's current revision and certificate
+// decide whether it shows Serving. The cell writes a report only for the
+// request generation it observed, so a report cannot outlive a change to the
+// request. What identity does not distinguish is a report left by an earlier
+// member object of the same Work; the member's creation time must postdate the
+// request's, and a new member replaces the Work's reflected status.
 func (s *Service) observeDemand(ctx context.Context, endpoint *connect.ConnectEndpoint) (*reflectedState, string) {
-	track := s.tracker.get(endpoint.UID)
 	reset := func(err error) (*reflectedState, string) {
 		log.FromContext(ctx).V(1).Info("gateway demand evidence unavailable", "endpoint", endpoint.Name, "reason", err.Error())
-		track.epoch = placementEpoch{}
 		return nil, ""
 	}
 	customer, err := s.Customer(ctx, endpoint.Spec.CustomerProject)
@@ -105,13 +97,8 @@ func (s *Service) observeDemand(ctx context.Context, endpoint *connect.ConnectEn
 	if snapshot.endpoint.Generation != endpoint.Generation {
 		return reset(fmt.Errorf("reservation changed during observation"))
 	}
-	now := s.now()
-	if !track.epoch.continues(snapshot.epoch) {
-		track.epoch, track.since = snapshot.epoch, now
-		return nil, ""
-	}
-	snapshot.selected.CurrentSince = track.since.Add(time.Nanosecond)
-	return verifyReflectedState(snapshot.endpoint, snapshot.source, snapshot.selected, snapshot.reflection, now), snapshot.selected.Cell
+	snapshot.selected.IdentityOnly = true
+	return verifyReflectedState(snapshot.endpoint, snapshot.source, snapshot.selected, snapshot.reflection, s.now()), snapshot.selected.Cell
 }
 
 // staleAssignment names why the persisted assignment no longer describes
@@ -213,12 +200,14 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	}
 	// The certificate's expiry margin is a known deadline, so the endpoint
 	// wakes once when it arrives. Inside the margin the endpoint is not Ready
-	// until a renewed certificate is delivered; DNS is left alone.
+	// until a renewed certificate is delivered; DNS, reassignment and
+	// withdrawal follow the member's reports as before.
+	expiring := false
 	if endpoint.Status.NotAfter != nil {
 		if until := endpoint.Status.NotAfter.Sub(now) - s.Reconciler.ExpiryMargin; until > 0 {
 			requeueIn(ctx, until)
 		} else {
-			return s.demandNotReady(ctx, endpoint, "CertificateExpiring", certificateErr)
+			expiring = true
 		}
 	}
 	state, cell := s.observeDemand(ctx, endpoint)
@@ -236,6 +225,9 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		// generation, withdrawal or certificate expiry end it. DNS is never
 		// touched here.
 		track.notServingSince = time.Time{}
+		if expiring {
+			return s.demandNotReady(ctx, endpoint, "CertificateExpiring", certificateErr)
+		}
 		return nil
 	}
 	if endpoint.Spec.Assignment.Cell == "" && state != nil && state.Capacity != nil {
@@ -243,15 +235,15 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		// addresses whether or not it serves yet, so the hostname can be
 		// published without waiting for Serving. The assignment changes only
 		// through reassignDemand, which clears it. Persisting it changes the
-		// reservation generation, and so the placement epoch.
-		observed := endpoint.Generation
+		// reservation generation; the report that carried the assignment
+		// still names it, so it stays evidence for it.
 		endpoint.Spec.Assignment = state.Capacity.Assignment
 		if err := s.Reconciler.Project.Update(ctx, endpoint); err != nil {
 			return err
 		}
-		track.adoptGeneration(endpoint, observed)
 	}
 	assigned := endpoint.Spec.Assignment
+	withdrawn := readyReason(endpoint) == reasonDNSWithdrawn
 	if !serving {
 		reason := "ServingEvidencePending"
 		withdraw := false
@@ -284,19 +276,26 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 			if err := driver.publishRoutes(ctx, endpoint, false); err != nil {
 				return s.demandNotReady(ctx, endpoint, "DNSWithdrawalPending", err)
 			}
-			track.withdrawn = true
-		case assigned.Cell != "" && !track.withdrawn && !hasServed(endpoint):
-			// A new endpoint's records name the addresses its cell reported.
-			// An endpoint that served before waits for Serving: its records
-			// are not moved to new addresses until the member serves them.
+			withdrawn = true
+		case withdrawn || hasServed(endpoint):
+			// Records withdrawn for a not-serving member stay withdrawn, across
+			// a restart too, until it serves again. An endpoint that served
+			// before is not moved to new addresses until the member serves
+			// them.
+		case state != nil && state.Capacity != nil && assigned.Cell != "" && state.Capacity.Assignment == assigned:
+			// A new endpoint's records name the addresses its cell reported,
+			// and only an authentic report that names them publishes them.
 			if err := driver.publishRoutes(ctx, endpoint, true); err != nil {
 				return s.demandNotReady(ctx, endpoint, "DNSPending", err)
 			}
 		}
-		return s.demandNotReadyMessage(ctx, endpoint, reason, notServingMessage(reason, state), nil)
+		message := notServingMessage(reason, state)
+		if withdrawn {
+			reason = reasonDNSWithdrawn
+		}
+		return s.demandNotReadyMessage(ctx, endpoint, reason, message, nil)
 	}
 	track.notServingSince = time.Time{}
-	track.withdrawn = false
 	if err := driver.publishRoutes(ctx, endpoint, true); err != nil {
 		return s.demandNotReady(ctx, endpoint, "DNSPending", err)
 	}
@@ -307,6 +306,9 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	record := endpoint.Status.NotAfter != nil && (served == nil || served.Revision != endpoint.Status.Revision || served.CertificateRevision != endpoint.Status.CertificateRevision)
 	if record {
 		endpoint.Status.PreviousServing = &connect.ServingCertificate{Generation: endpoint.Generation, Revision: endpoint.Status.Revision, CertificateRevision: endpoint.Status.CertificateRevision, NotAfter: *endpoint.Status.NotAfter}
+	}
+	if expiring {
+		return s.demandNotReady(ctx, endpoint, "CertificateExpiring", certificateErr)
 	}
 	// VerifiedAt marks when the endpoint began serving this revision and
 	// certificate. It is written when Ready turns True or the serving
@@ -322,6 +324,13 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		}
 	}
 	return nil
+}
+
+func readyReason(endpoint *connect.ConnectEndpoint) string {
+	if condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready"); condition != nil && condition.Status == metav1.ConditionFalse {
+		return condition.Reason
+	}
+	return ""
 }
 
 // hasServed reports whether the member ever reported the endpoint Serving, so
@@ -479,7 +488,7 @@ func (s *Service) drainDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	routed := false
 	for _, suffix := range []string{"route", "route-a", "route-aaaa"} {
 		record := object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix)
-		err := driver.projectReader().Get(ctx, client.ObjectKeyFromObject(record), record)
+		err := driver.liveReader().Get(ctx, client.ObjectKeyFromObject(record), record)
 		if err == nil && owned(endpoint, record) {
 			routed = true
 		} else if err != nil && !apierrors.IsNotFound(err) {
