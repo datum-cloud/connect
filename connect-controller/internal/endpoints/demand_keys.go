@@ -171,6 +171,10 @@ func authorizedKeyChildren(endpoint *connect.ConnectEndpoint, key AuthorizedKey,
 // from the request's cluster is deleted with its policy and created again
 // after a capped backoff.
 func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	// A gateway's endpoints, one per Location, share its Connector address
+	// claims, and the sync that creates and releases them assumes it is the
+	// only one reading them. Endpoints of other gateways run in parallel.
+	defer s.gatewayLocks.lock(endpoint.Spec.CustomerProject + "/" + endpoint.Spec.GatewayNamespace + "/" + endpoint.Spec.GatewayName)()
 	customer, err := s.Customer(ctx, endpoint.Spec.CustomerProject)
 	if err != nil {
 		return err
@@ -190,6 +194,7 @@ func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.Conn
 		name := AuthorizedKeyName(endpoint.Name, key)
 		keep[name] = true
 		if s.keyRetries.waiting(name, now) {
+			requeueIn(ctx, s.keyRetries.until(name, now))
 			continue
 		}
 		if err := s.Demand.ensureAuthorizedKey(ctx, endpoint, key); err != nil {
@@ -235,22 +240,35 @@ func (s *Service) healKeyPlacement(ctx context.Context, endpoint *connect.Connec
 		return nil
 	}
 	driver := s.Demand
-	bindings := new(bindingapi.ResourceBindingList)
-	if err := driver.Karmada.List(ctx, bindings, client.InNamespace(driver.RuntimeNamespace)); err != nil {
+	bindings, err := driver.listBindings(ctx, false)
+	if err != nil {
 		return err
 	}
 	var result error
+	var live []bindingapi.ResourceBinding
 	for _, name := range names {
 		receipt := deliveryReceipt(endpoint, object(authorizedKeyGVK, driver.RuntimeNamespace, name))
 		if receipt == nil || receipt.State != "Created" || receipt.UID == "" {
 			continue
 		}
-		placement, _, _ := driver.placedWithRequest(endpoint, bindings.Items, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, name, types.UID(receipt.UID))
+		placement, _, _ := driver.placedWithRequest(endpoint, bindings, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, name, types.UID(receipt.UID))
+		if placement == placementMismatched {
+			// The key is about to be deleted and delivered again, so the
+			// API server, not a cache that may lag, has to agree.
+			if live == nil {
+				if live, err = driver.listBindings(ctx, true); err != nil {
+					result = errors.Join(result, err)
+					continue
+				}
+			}
+			placement, _, _ = driver.placedWithRequest(endpoint, live, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, name, types.UID(receipt.UID))
+		}
 		switch placement {
 		case placementMatched:
 			s.keyRetries.reset(name)
 		case placementMismatched:
 			s.keyRetries.fail(name, now)
+			requeueIn(ctx, s.keyRetries.until(name, now))
 			result = errors.Join(result, driver.removeAuthorizedKey(ctx, endpoint, name))
 		}
 	}
@@ -371,8 +389,8 @@ func (d *KubernetesDriver) revokeAuthorizedKeys(ctx context.Context, endpoint *c
 	if len(names) == 0 {
 		return nil, nil
 	}
-	bindings := new(bindingapi.ResourceBindingList)
-	if err := d.Karmada.List(ctx, bindings, client.InNamespace(d.RuntimeNamespace)); err != nil {
+	bindings, err := d.listBindings(ctx, false)
+	if err != nil {
 		return names, err
 	}
 	var revoking []string
@@ -387,7 +405,7 @@ func (d *KubernetesDriver) revokeAuthorizedKeys(ctx context.Context, endpoint *c
 			revoking = append(revoking, name)
 			result = errors.Join(result, err)
 			continue
-		case key.GetDeletionTimestamp() == nil && !cellRevokedKey(bindings.Items, d.RuntimeNamespace, key):
+		case key.GetDeletionTimestamp() == nil && !d.keyRevoked(ctx, bindings, key):
 			if err := d.disableAuthorizedKey(ctx, endpoint, key); err != nil {
 				result = errors.Join(result, err)
 			}
@@ -405,6 +423,17 @@ func (d *KubernetesDriver) revokeAuthorizedKeys(ctx context.Context, endpoint *c
 		result = errors.Join(result, err)
 	}
 	return revoking, result
+}
+
+// keyRevoked is cellRevokedKey, with the answer that lets the key be deleted
+// confirmed against the API server. A binding the cache has not seen yet reads
+// as "Karmada never propagated the key", which must not delete an enabled key.
+func (d *KubernetesDriver) keyRevoked(ctx context.Context, cached []bindingapi.ResourceBinding, key *unstructured.Unstructured) bool {
+	if !cellRevokedKey(cached, d.RuntimeNamespace, key) {
+		return false
+	}
+	live, err := d.listBindings(ctx, true)
+	return err == nil && cellRevokedKey(live, d.RuntimeNamespace, key)
 }
 
 // disableAuthorizedKey sets enabled to false on the recorded incarnation of a
@@ -551,6 +580,16 @@ func (retries *keyRetries) waiting(name string, now time.Time) bool {
 	defer retries.mu.Unlock()
 	entry := retries.entries[name]
 	return entry != nil && now.Before(entry.notBefore)
+}
+
+// until returns how long the key waits before it may be delivered again.
+func (retries *keyRetries) until(name string, now time.Time) time.Duration {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	if entry := retries.entries[name]; entry != nil {
+		return max(entry.notBefore.Sub(now), 0)
+	}
+	return 0
 }
 
 func (retries *keyRetries) fail(name string, now time.Time) {
@@ -725,6 +764,10 @@ func (s *Service) AuthorizedKeyState(ctx context.Context, endpoint *connect.Conn
 		s.keyPending.clear(name)
 		return state, nil
 	}
+	// A key still pending is delivered by the endpoint's reconcile. The
+	// customer project is not watched by it, so a binding that finds its key
+	// pending asks for one.
+	s.kick(endpoint.Name)
 	now := s.keyClock()
 	if now.Sub(s.keyPending.observe(name, now)) >= KeyPendingDeadline {
 		state.Reason = ReasonAuthorizationStalled
@@ -757,11 +800,11 @@ func (s *Service) authorizedKeyState(ctx context.Context, endpoint *connect.Conn
 	if cell == "" {
 		return pending("the gateway has not reported its serving cell")
 	}
-	bindings := new(bindingapi.ResourceBindingList)
-	if err := hub.List(ctx, bindings, client.InNamespace(namespace)); err != nil {
+	bindings, err := s.Demand.listBindings(ctx, false)
+	if err != nil {
 		return KeyState{}, err
 	}
-	placement, binding, requestCell := s.Demand.placedWithRequest(endpoint, bindings.Items, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, name, current.GetUID())
+	placement, binding, requestCell := s.Demand.placedWithRequest(endpoint, bindings, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, name, current.GetUID())
 	switch {
 	case placement == placementMismatched:
 		return KeyState{Reason: ReasonPlacementMismatch, Message: fmt.Sprintf("the authorized key was placed away from the gateway's cell %s and is being re-delivered", requestCell)}, nil

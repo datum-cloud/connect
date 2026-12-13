@@ -27,7 +27,7 @@ func TestEndpointCertificateModeSelection(t *testing.T) {
 			options.observeWithdrawal = func(context.Context, *connect.ConnectEndpoint) (endpoints.WithdrawalObservation, error) {
 				panic("startup validation must not call the observer")
 			}
-			_, err := options.setup(nil, nil, nil)
+			_, err := options.setup(nil, nil, nil, nil)
 			if err == nil || err.Error() != test.want {
 				t.Fatalf("setup error = %v, want %q", err, test.want)
 			}

@@ -22,6 +22,8 @@ type capacityReaders struct {
 	// deleting also resolves reservations that are draining, so cleanup can
 	// read the member's report on the disabled revision.
 	deleting bool
+	// bindings lists the hub's ResourceBindings; nil lists them from hub.
+	bindings func(context.Context) ([]bindingapi.ResourceBinding, error)
 }
 
 type placementEpoch struct {
@@ -112,13 +114,22 @@ func (readers capacityReaders) read(ctx context.Context, key client.ObjectKey) (
 	if !claimed(source) {
 		return nil, fmt.Errorf("source policy claim mismatch")
 	}
-	bindings := new(bindingapi.ResourceBindingList)
-	if err := readers.hub.List(ctx, bindings, client.InNamespace(source.GetNamespace())); err != nil {
-		return nil, err
+	var bindings []bindingapi.ResourceBinding
+	if readers.bindings != nil {
+		var err error
+		if bindings, err = readers.bindings(ctx); err != nil {
+			return nil, err
+		}
+	} else {
+		list := new(bindingapi.ResourceBindingList)
+		if err := readers.hub.List(ctx, list, client.InNamespace(source.GetNamespace())); err != nil {
+			return nil, err
+		}
+		bindings = list.Items
 	}
 	var binding *bindingapi.ResourceBinding
-	for index := range bindings.Items {
-		item := &bindings.Items[index]
+	for index := range bindings {
+		item := &bindings[index]
 		ref := item.Spec.Resource
 		if ref.APIVersion != source.GetAPIVersion() || ref.Kind != source.GetKind() || ref.Namespace != source.GetNamespace() || ref.Name != source.GetName() {
 			continue

@@ -130,7 +130,7 @@ func main() {
 		ctrl.Log.Error(err, "create Milo root client")
 		os.Exit(1)
 	}
-	endpointService, err := managedEndpoints.setup(mgr, rootClient, projectConfig)
+	endpointService, err := managedEndpoints.setup(mgr, rootClient, projectConfig, discoveryMgr.GetCache())
 	if err != nil {
 		ctrl.Log.Error(err, "setup managed endpoints")
 		os.Exit(1)

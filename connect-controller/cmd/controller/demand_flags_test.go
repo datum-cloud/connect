@@ -31,7 +31,7 @@ func TestGatewayDemandFlags(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			options := complete()
 			test.change(&options)
-			if _, err := options.setup(nil, nil, nil); err == nil || !strings.Contains(err.Error(), test.want) {
+			if _, err := options.setup(nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("setup error = %v, want %q", err, test.want)
 			}
 		})

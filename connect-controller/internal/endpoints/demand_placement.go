@@ -143,8 +143,12 @@ func (d *KubernetesDriver) retryUnscheduled(ctx context.Context, endpoint *conne
 		return false, nil
 	}
 	if !d.scheduleRetries.due(endpoint.Name, d.Now()) {
+		requeueIn(ctx, d.scheduleRetries.until(endpoint.Name, d.Now()))
 		return true, nil
 	}
+	// The attempt below raises the revision; if Karmada still finds no
+	// cluster, the next attempt is due when its backoff ends.
+	requeueIn(ctx, d.scheduleRetries.until(endpoint.Name, d.Now()))
 	endpoint.Status.Revision++
 	if err := d.Project.Status().Update(ctx, endpoint); err != nil {
 		return true, err
@@ -156,16 +160,16 @@ func (d *KubernetesDriver) retryUnscheduled(ctx context.Context, endpoint *conne
 
 // secretPlacement compares the Secret's binding with the request's. Matched
 // means the Secret binding names exactly the request's single cluster.
-func (d *KubernetesDriver) secretPlacement(ctx context.Context, endpoint *connect.ConnectEndpoint, name string) (secretPlacement, error) {
+func (d *KubernetesDriver) secretPlacement(ctx context.Context, endpoint *connect.ConnectEndpoint, name string, live bool) (secretPlacement, error) {
 	receipt := deliveryReceipt(endpoint, hubSecret(d.RuntimeNamespace, name))
 	if receipt == nil || receipt.State != "Created" {
 		return placementPending, nil
 	}
-	bindings := new(bindingapi.ResourceBindingList)
-	if err := d.Karmada.List(ctx, bindings, client.InNamespace(d.RuntimeNamespace)); err != nil {
+	bindings, err := d.listBindings(ctx, live)
+	if err != nil {
 		return placementPending, err
 	}
-	placement, _, _ := d.placedWithRequest(endpoint, bindings.Items, "v1", "Secret", name, types.UID(receipt.UID))
+	placement, _, _ := d.placedWithRequest(endpoint, bindings, "v1", "Secret", name, types.UID(receipt.UID))
 	return placement, nil
 }
 
@@ -222,9 +226,16 @@ func (d *KubernetesDriver) deliverPlacedSecret(ctx context.Context, endpoint *co
 	if err := d.ensureDeliverySecret(ctx, endpoint, secret); err != nil {
 		return false, err
 	}
-	placement, err := d.secretPlacement(ctx, endpoint, name)
+	placement, err := d.secretPlacement(ctx, endpoint, name, false)
 	if err != nil || placement == placementPending {
 		return false, err
+	}
+	if placement == placementMismatched {
+		// The Secret is about to be deleted and sent again, so a cache that
+		// has not caught up with its binding must not be what says so.
+		if placement, err = d.secretPlacement(ctx, endpoint, name, true); err != nil || placement == placementPending {
+			return false, err
+		}
 	}
 	if placement == placementMatched {
 		d.secretRetries.reset(name)
@@ -233,9 +244,11 @@ func (d *KubernetesDriver) deliverPlacedSecret(ctx context.Context, endpoint *co
 	// Re-delivery resends the private key and Karmada may choose the same
 	// cluster again, so each Secret is re-delivered on a capped backoff. Until
 	// then the misplaced Secret stays where it is, unused.
+	requeueIn(ctx, d.secretRetries.until(name, d.Now()))
 	if !d.secretRetries.due(name, d.Now()) {
 		return false, nil
 	}
+	requeueIn(ctx, d.secretRetries.until(name, d.Now()))
 	// The Secret has no finalizer, so the second pass normally confirms the
 	// delete and closes the receipt in this round.
 	for range 2 {
@@ -290,6 +303,14 @@ func (retries *retryBackoff) due(name string, now time.Time) bool {
 	}
 	retries.state[name] = retryAttempt{attempts: retry.attempts + 1, next: now.Add(delay)}
 	return true
+}
+
+// until returns how long until the named attempt may run, or zero when it may
+// run now or has no recorded attempt.
+func (retries *retryBackoff) until(name string, now time.Time) time.Duration {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	return max(retries.state[name].next.Sub(now), 0)
 }
 
 func (retries *retryBackoff) reset(name string) {

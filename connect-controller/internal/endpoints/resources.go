@@ -28,9 +28,13 @@ var registrationGVK = galactic.GroupVersion.WithKind("MASQUEEndpoint")
 var policyGVK = schema.GroupVersionKind{Group: "policy.karmada.io", Version: "v1alpha1", Kind: "PropagationPolicy"}
 
 type KubernetesDriver struct {
-	Project              client.Client
-	Certificates         client.Client
-	Karmada              client.Client
+	Project      client.Client
+	Certificates client.Client
+	Karmada      client.Client
+	// KarmadaReader reads the hub from the API server, bypassing the cache
+	// Karmada may read through. A delete decided from bindings is confirmed
+	// with it. Nil reads through Karmada.
+	KarmadaReader        client.Reader
 	Cells                map[string]client.Client
 	CertificateWriterUID string
 	CertificateNamespace string
@@ -138,7 +142,7 @@ func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.Co
 		return Certificate{}, err
 	}
 	if len(records) != 1 {
-		return Certificate{}, fmt.Errorf("waiting for exact challenge CNAME")
+		return Certificate{}, waiting("waiting for exact challenge CNAME")
 	}
 	record, ok := records[0].(map[string]interface{})
 	if !ok || record["type"] != "CNAME" || strings.TrimSuffix(fmt.Sprint(record["name"]), ".") != "_acme-challenge."+endpoint.Spec.Hostname {
@@ -160,7 +164,7 @@ func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.Co
 		}
 	}
 	if !ready || !request.GetDeletionTimestamp().IsZero() {
-		return Certificate{}, fmt.Errorf("certificate readiness pending")
+		return Certificate{}, waiting("certificate readiness pending")
 	}
 	revision, _, _ := unstructured.NestedString(request.Object, "status", "certificateRevision")
 	if revision == "" {

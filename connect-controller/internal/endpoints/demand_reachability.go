@@ -114,6 +114,33 @@ func (probes *demandProbes) get(uid types.UID) demandProbe {
 // its current revision, certificate and addresses, starting a check when one
 // is due. It never waits for a check.
 func (s *Service) demandReachable(ctx context.Context, endpoint *connect.ConnectEndpoint, now time.Time) error {
+	err := s.checkReachable(ctx, endpoint, now)
+	if !s.ReachabilityDisabled && s.CheckReachability != nil {
+		s.requeueForProbe(ctx, endpoint, now)
+	}
+	return err
+}
+
+// requeueForProbe asks for the endpoint to be reconciled when its next check
+// is due. A running check wakes the endpoint when it finishes; the short wait
+// covers a check that finishes without being able to say so.
+func (s *Service) requeueForProbe(ctx context.Context, endpoint *connect.ConnectEndpoint, now time.Time) {
+	probe := s.probes.get(endpoint.UID)
+	switch {
+	case probe.running:
+		requeueIn(ctx, 2*time.Second)
+	case probe.checkedAt.IsZero():
+		// A check that has never finished and is not running was not
+		// started; look again shortly rather than at the resync.
+		requeueIn(ctx, waitRecheck)
+	case probe.err == nil:
+		requeueIn(ctx, demandReachableFor-now.Sub(probe.checkedAt))
+	default:
+		requeueIn(ctx, demandUnreachableRetry-now.Sub(probe.checkedAt))
+	}
+}
+
+func (s *Service) checkReachable(ctx context.Context, endpoint *connect.ConnectEndpoint, now time.Time) error {
 	if s.ReachabilityDisabled {
 		return nil
 	}
@@ -122,7 +149,7 @@ func (s *Service) demandReachable(ctx context.Context, endpoint *connect.Connect
 	}
 	key := demandProbeKey{hostname: endpoint.Spec.Hostname, revision: endpoint.Status.Revision, certificateRevision: endpoint.Status.CertificateRevision, addresses: endpoint.Spec.Assignment.Addresses}
 	if _, due := s.probes.next(endpoint.UID, key, servingSince(endpoint, now), now); due {
-		s.startReachabilityCheck(ctx, endpoint.UID, key, now)
+		s.startReachabilityCheck(ctx, endpoint, key, now)
 	}
 	probe := s.probes.get(endpoint.UID)
 	if probe.key != key {
@@ -146,7 +173,8 @@ func (s *Service) demandReachable(ctx context.Context, endpoint *connect.Connect
 	return fmt.Errorf("no external reachability check passed in %s", demandUnreachableGrace)
 }
 
-func (s *Service) startReachabilityCheck(ctx context.Context, uid types.UID, key demandProbeKey, started time.Time) {
+func (s *Service) startReachabilityCheck(ctx context.Context, endpoint *connect.ConnectEndpoint, key demandProbeKey, started time.Time) {
+	uid, name := endpoint.UID, endpoint.Name
 	check := s.CheckReachability
 	run := s.RunReachabilityCheck
 	if run == nil {
@@ -156,6 +184,7 @@ func (s *Service) startReachabilityCheck(ctx context.Context, uid types.UID, key
 	run(func() {
 		defer s.probes.inflight.Done()
 		s.probes.record(uid, key, started, check(ctx, key.hostname, key.certificateRevision, key.addresses))
+		s.kick(name)
 	})
 }
 

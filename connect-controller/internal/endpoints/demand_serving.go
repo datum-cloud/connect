@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -80,7 +81,9 @@ func (s *Service) observeDemand(ctx context.Context, endpoint *connect.ConnectEn
 	if err != nil {
 		return reset(err)
 	}
-	readers := capacityReaders{reservations: s.Reconciler.Project, locations: customer, hub: s.Demand.Karmada, deleting: true}
+	readers := capacityReaders{reservations: s.Reconciler.Project, locations: customer, hub: s.Demand.Karmada, deleting: true, bindings: func(ctx context.Context) ([]bindingapi.ResourceBinding, error) {
+		return s.Demand.listBindings(ctx, false)
+	}}
 	snapshot, err := readers.read(ctx, client.ObjectKeyFromObject(endpoint))
 	if err != nil {
 		return reset(err)
@@ -150,9 +153,7 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		if unscheduled, err = driver.retryUnscheduled(ctx, endpoint, bindings); err != nil {
 			return err
 		}
-		if unscheduled && s.sweepBindings != nil {
-			s.sweepBindings.unscheduled++
-		}
+		s.unscheduled.set(endpoint.Name, unscheduled)
 	}
 	if endpoint.Status.CertificateRef.Name == "" {
 		endpoint.Status.CertificateRef.Name = endpoint.Name
@@ -175,9 +176,9 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 			if advanced, err := s.deliverDemandCertificate(ctx, endpoint, certificate); err != nil || advanced {
 				return err
 			}
-			certificateErr = fmt.Errorf("issued certificate is not yet placed with the request")
+			certificateErr = waiting("issued certificate is not yet placed with the request")
 			if unscheduled {
-				certificateErr = fmt.Errorf("issued certificate waits for the request, which Karmada scheduled to no cluster")
+				certificateErr = waiting("issued certificate waits for the request, which Karmada scheduled to no cluster")
 			}
 		}
 	}
@@ -228,7 +229,9 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 			if track.notServingSince.IsZero() {
 				track.notServingSince = now
 			}
-			if now.Sub(track.notServingSince) >= demandWithdrawAfter {
+			if wait := demandWithdrawAfter - now.Sub(track.notServingSince); wait > 0 {
+				requeueIn(ctx, wait)
+			} else {
 				if err := driver.publishRoutes(ctx, endpoint, false); err != nil {
 					return s.demandNotReady(ctx, endpoint, "DNSWithdrawalPending", err)
 				}
@@ -295,7 +298,7 @@ func (s *Service) currentSecretPlaced(ctx context.Context, endpoint *connect.Con
 	if certificateErr == nil && certificate.Revision == endpoint.Status.CertificateRevision {
 		return s.Demand.deliverPlacedSecret(ctx, endpoint, certificate)
 	}
-	placement, err := s.Demand.secretPlacement(ctx, endpoint, DemandSecretName(endpoint.Name, endpoint.Status.CertificateRevision))
+	placement, err := s.Demand.secretPlacement(ctx, endpoint, DemandSecretName(endpoint.Name, endpoint.Status.CertificateRevision), false)
 	return placement == placementMatched, err
 }
 
@@ -449,7 +452,7 @@ func (s *Service) drainDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	state, _ := s.observeDemand(ctx, endpoint)
 	disabled := state != nil && state.Revision == endpoint.Status.Revision && state.CertificateRef == nil && state.Serving == nil
 	if !disabled && now.Sub(endpoint.Status.WithdrawnAt.Time) < demandDisableTimeout {
-		return false, fmt.Errorf("waiting for the member to report revision %d disabled", endpoint.Status.Revision)
+		return false, waiting("waiting for the member to report revision %d disabled", endpoint.Status.Revision)
 	}
 	return false, driver.publishRoutes(ctx, endpoint, false)
 }

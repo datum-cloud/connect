@@ -200,7 +200,7 @@ func (driver *KubernetesDriver) syncDemand(ctx context.Context, endpoint *connec
 		}
 		for _, receipt := range endpoint.Status.DeliveryReceipts {
 			if receipt.Kind == placementGVK.Kind && receipt.State != "Removed" {
-				return fmt.Errorf("hub placement cleanup pending")
+				return waiting("hub placement cleanup pending")
 			}
 		}
 		if endpoint.Status.CertificateRef.Name != "" {
@@ -212,7 +212,7 @@ func (driver *KubernetesDriver) syncDemand(ctx context.Context, endpoint *connec
 				return err
 			}
 			if !done {
-				return fmt.Errorf("certificate removal pending")
+				return waiting("certificate removal pending")
 			}
 		}
 		if endpoint.Status.CleanupStep != "Retired" {

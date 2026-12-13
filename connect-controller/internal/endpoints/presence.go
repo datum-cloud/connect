@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
-	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	"go.miloapis.com/milo/pkg/downstreamclient"
@@ -17,39 +16,17 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 var placementGVK = connect.GroupVersion.WithKind("ConnectGatewayPlacement")
 var bindingGVK = schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "NetworkBinding"}
 
+// PresenceLabels select the NetworkBindings the gateway presence manages.
+func PresenceLabels() map[string]string { return map[string]string{presenceManagerLabel: "gateway"} }
+
 const networkUIDLabel = "networking.datumapis.com/network-uid"
 const claimNetworkUID = "connect.datumapis.com/presence-network-uid"
 const presenceManagerLabel = "connect.datumapis.com/presence-manager"
-
-func watchPresence(ctx context.Context, hub client.WithWatch, changed chan<- struct{}) {
-	for ctx.Err() == nil {
-		list := &unstructured.UnstructuredList{}
-		list.SetGroupVersionKind(bindingGVK.GroupVersion().WithKind("NetworkBindingList"))
-		stream, err := hub.Watch(ctx, list, client.MatchingLabels{presenceManagerLabel: "gateway"})
-		if err == nil {
-			for range stream.ResultChan() {
-				select {
-				case changed <- struct{}{}:
-				default:
-				}
-			}
-			stream.Stop()
-		} else {
-			log.FromContext(ctx).Error(err, "watch gateway network bindings")
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Second):
-		}
-	}
-}
 
 func (s *Service) mappedNamespace(ctx context.Context, project client.Client, endpoint *connect.ConnectEndpoint) (string, error) {
 	mapper := downstreamclient.NewMappedNamespaceResourceStrategy(endpoint.Spec.CustomerProject, project, s.Demand.Karmada)
@@ -65,7 +42,13 @@ func (s *Service) mappedNamespace(ctx context.Context, project client.Client, en
 	if err := s.Demand.Karmada.Get(ctx, client.ObjectKey{Name: mapped}, namespace); apierrors.IsNotFound(err) {
 		namespace.Name = mapped
 		namespace.Labels = expected
-		if err := s.Demand.Karmada.Create(ctx, namespace); err != nil {
+		// Another endpoint of the gateway may create the namespace first;
+		// what is there is checked below either way.
+		if err := s.Demand.Karmada.Create(ctx, namespace); apierrors.IsAlreadyExists(err) {
+			if err := s.Demand.Karmada.Get(ctx, client.ObjectKey{Name: mapped}, namespace); err != nil {
+				return "", err
+			}
+		} else if err != nil {
 			return "", err
 		}
 	} else if err != nil {
@@ -180,14 +163,14 @@ func (s *Service) removePresence(ctx context.Context, endpoint *connect.ConnectE
 			return err
 		}
 		if !empty {
-			return fmt.Errorf("waiting for owned network bindings to terminate")
+			return waiting("waiting for owned network bindings to terminate")
 		}
 		gone, err := s.Demand.deleteRecordedDelivery(ctx, deliveryReceipt(endpoint, owner), owner)
 		if err != nil {
 			return err
 		}
 		if !gone {
-			return fmt.Errorf("waiting for hub placement to terminate")
+			return waiting("waiting for hub placement to terminate")
 		}
 		if err := s.Demand.markRemoved(ctx, endpoint, owner); err != nil {
 			return err
