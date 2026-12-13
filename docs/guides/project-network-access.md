@@ -54,8 +54,8 @@ DNS come up. Join waits for it and says that it is still being set up; it
 stops when the join succeeds, on any other error, when you press Ctrl-C, or
 when the optional `--wait-timeout` (for example `--wait-timeout 10m`, counted
 from the first request, approval prompts included) passes. Without it, a
-join that is not attached to a terminal, such as a script or CI job, stops
-after 15 minutes; one on a terminal has no limit. `--wait-timeout 0` removes
+join whose standard input is not a terminal, such as a script or CI job,
+stops after 15 minutes; one reading from a terminal has no limit. `--wait-timeout 0` removes
 the limit. Ctrl-C and the
 timeout exit with status 1; run the same command again to continue. If the platform has no
 location available for the gateway yet, join says that instead of waiting.

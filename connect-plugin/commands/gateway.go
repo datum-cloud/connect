@@ -135,7 +135,7 @@ func cutOff(ctx context.Context, err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.As(err, &transport)
 }
 
-// defaultScriptWaitLimit is how long a join that is not attached to a terminal
+// defaultScriptWaitLimit is how long a join whose standard input is not a terminal
 // waits when --wait-timeout is not given, so a gateway that never becomes
 // ready cannot hang a script or CI job.
 var defaultScriptWaitLimit = 15 * time.Minute

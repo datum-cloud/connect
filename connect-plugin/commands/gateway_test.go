@@ -521,7 +521,17 @@ func TestJoinDefaultLimitExpiryMessageAndExitCode(t *testing.T) {
 	t.Cleanup(func() { defaultScriptWaitLimit = previous })
 	defaultScriptWaitLimit = 50 * time.Millisecond
 	d := provisioningDaemon(t, 1<<30, nil)
-	_, err := d.join(t, false, failingReader{t}, "json", "--create-gateway")
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.join(t, false, failingReader{t}, "json", "--create-gateway")
+		done <- err
+	}()
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("join without a terminal did not stop at the default limit")
+	}
 	if err == nil {
 		t.Fatal("the join succeeded")
 	}

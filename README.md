@@ -140,8 +140,8 @@ delete it with `datumctl delete connectgateway NAME`. A new gateway can take a
 few minutes, and join waits for it, with a note that it is still being set up. It stops
 when the join succeeds, on any other error, on Ctrl-C, or when the optional
 `--wait-timeout` (from the first request, prompts included) passes. Without
-it, a join that is not attached to a terminal stops after 15 minutes and one on
-a terminal has no limit; `--wait-timeout 0` removes the limit. Ctrl-C and
+it, a join whose standard input is not a terminal stops after 15 minutes and one
+reading from a terminal has no limit; `--wait-timeout 0` removes the limit. Ctrl-C and
 the timeout exit with status 1, and running the same command again continues. See [the guide](docs/guides/project-network-access.md).
 
 The first join asks an administrator to approve a root-owned, client-only
