@@ -146,6 +146,11 @@ type session struct {
 	// dns is set while the host's resolver may hold settings for the
 	// interface: from before ApplyDNS is called until ClearDNS succeeds.
 	dns bool
+	// dnsConfirmed is set only once the backend has applied per-link DNS
+	// for the interface, and drops as soon as that DNS is being changed or
+	// removed. A network may share the resolver only with sessions that
+	// have it, which dns, set before the backend is asked, cannot tell.
+	dnsConfirmed bool
 	// resolverRoute is the resolver's host route the backend installed for
 	// the session, or invalid. It is set from before the backend is asked
 	// until the backend has removed it.
@@ -611,6 +616,9 @@ func (s *Server) apply(sess *session, nw connect.Network) (warning string, rerr 
 	router, _ := s.Backend.(ResolverRouter)
 	host, sharing := resolverHostRoute(sess.approval.DNS, nw)
 	sharing = sharing && router != nil
+	// shares is set when this network takes the resolver together with
+	// another applied one. It holds on a re-apply too, so a session whose
+	// per-link DNS fails later is refused, not left sharing without it.
 	shares := false
 	s.mu.Lock()
 	for other, o := range s.active {
@@ -630,7 +638,7 @@ func (s *Server) apply(sess *session, nw connect.Network) (warning string, rerr 
 			if oHost, oSharing := resolverHostRoute(o.approval.DNS, *o.applied); oSharing && oHost == host {
 				busy = overlapsSharingResolver(nw, *o.applied, host.Addr()) ||
 					domainsOverlap(sess.approval.DNS.Domains, o.approval.DNS.Domains) ||
-					!o.dns
+					!o.dnsConfirmed
 				shares = !busy
 			}
 		}
@@ -693,7 +701,7 @@ func (s *Server) apply(sess *session, nw connect.Network) (warning string, rerr 
 	warning = s.applyDNS(sess, nw)
 	if shares {
 		s.mu.Lock()
-		confirmed := sess.dns
+		confirmed := sess.dnsConfirmed
 		s.mu.Unlock()
 		if !confirmed {
 			// Without per-link DNS this network's names would resolve
@@ -753,10 +761,14 @@ func (s *Server) applyDNS(sess *session, nw connect.Network) string {
 	}
 	s.mu.Lock()
 	sess.dns = true
+	sess.dnsConfirmed = false
 	s.mu.Unlock()
 	err := s.Backend.ApplyDNS(ctx, name, DNS{Resolver: dns.Resolver, Domains: slices.Clone(dns.Domains)})
 	switch {
 	case err == nil:
+		s.mu.Lock()
+		sess.dnsConfirmed = true
+		s.mu.Unlock()
 		s.log().Info("private DNS applied", "interface", name, "resolver", dns.Resolver, "domains", dns.Domains)
 		return ""
 	case errors.Is(err, hostdns.ErrUnsupported):
@@ -778,6 +790,7 @@ func (s *Server) applyDNS(sess *session, nw connect.Network) string {
 func (s *Server) clearDNS(ctx context.Context, sess *session) {
 	s.mu.Lock()
 	held := sess.dns
+	sess.dnsConfirmed = false
 	s.mu.Unlock()
 	if !held {
 		return

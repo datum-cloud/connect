@@ -17,10 +17,11 @@ import (
 // Such a backend sets host DNS per interface where the host supports it (on
 // Linux, through systemd-resolved), so each network's queries for its own
 // domains are bound to its own interface and find its own route. A host
-// without that support reports it when DNS is applied. The server hands such a backend the network without
-// the resolver's host route and asks for that route here. A backend that
-// does not implement it keeps the old rule: networks that share the
-// resolver address overlap, and one applies at a time.
+// without that support reports it when DNS is applied. The server hands
+// such a backend the network without the resolver's host route and asks
+// for that route here. A backend that does not implement it keeps the old
+// rule: networks that share the resolver address overlap, and one applies
+// at a time.
 //
 // Only lookups bound to an interface are supported while a resolver is
 // shared. A lookup that is not bound takes the route with the lowest metric,

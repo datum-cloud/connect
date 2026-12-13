@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"go.datum.net/connect-daemon/internal/hostdns"
@@ -272,11 +273,42 @@ func TestResolverRouteDroppedWhenNetworkStopsCarryingIt(t *testing.T) {
 // DNS for the named interfaces reports it is unsupported.
 type noResolvedBackend struct {
 	*routingBackend
+	dmu         sync.Mutex
 	unsupported map[string]bool
+	// block, when set for an interface, holds its ApplyDNS: entered is
+	// closed when the call starts and it returns once release is closed.
+	block map[string]*dnsGate
+	// routeErr fails ApplyResolverRoute for the interface.
+	routeErr map[string]error
+}
+
+type dnsGate struct{ entered, release chan struct{} }
+
+func (b *noResolvedBackend) setUnsupported(name string, v bool) {
+	b.dmu.Lock()
+	b.unsupported[name] = v
+	b.dmu.Unlock()
+}
+
+func (b *noResolvedBackend) ApplyResolverRoute(name string, src, resolver netip.Addr) error {
+	b.dmu.Lock()
+	err := b.routeErr[name]
+	b.dmu.Unlock()
+	if err != nil {
+		return err
+	}
+	return b.routingBackend.ApplyResolverRoute(name, src, resolver)
 }
 
 func (b *noResolvedBackend) ApplyDNS(ctx context.Context, name string, dns DNS) error {
-	if b.unsupported[name] {
+	b.dmu.Lock()
+	gate, unsupported := b.block[name], b.unsupported[name]
+	b.dmu.Unlock()
+	if gate != nil {
+		close(gate.entered)
+		<-gate.release
+	}
+	if unsupported {
 		return &hostdns.UnsupportedError{Reason: "systemd-resolved is not running", Resolver: dns.Resolver, Domains: dns.Domains}
 	}
 	return b.routingBackend.ApplyDNS(ctx, name, dns)
@@ -284,7 +316,7 @@ func (b *noResolvedBackend) ApplyDNS(ctx context.Context, name string, dns DNS) 
 
 func startNoResolved(t *testing.T, unsupported []string, approvals ...Approval) (*harness, *noResolvedBackend) {
 	t.Helper()
-	b := &noResolvedBackend{routingBackend: newRoutingBackend(), unsupported: map[string]bool{}}
+	b := &noResolvedBackend{routingBackend: newRoutingBackend(), unsupported: map[string]bool{}, block: map[string]*dnsGate{}, routeErr: map[string]error{}}
 	for _, n := range unsupported {
 		b.unsupported[n] = true
 	}
@@ -376,5 +408,66 @@ func TestDomainsOverlap(t *testing.T) {
 		if got := domainsOverlap(tt.a, tt.b); got != tt.want {
 			t.Errorf("domainsOverlap(%v, %v) = %v, want %v", tt.a, tt.b, got, tt.want)
 		}
+	}
+}
+
+// A second network that arrives while the first one's DNS is still being
+// set is refused, and when that DNS then fails, only one route remains.
+func TestSharedResolverRefusedWhileFirstDNSInFlight(t *testing.T) {
+	first, second := dnsApproval(), secondApproval()
+	h, b := startNoResolved(t, []string{first.Interface}, first, second)
+	gate := &dnsGate{entered: make(chan struct{}), release: make(chan struct{})}
+	b.block[first.Interface] = gate
+	sa, sb := h.open(first.Interface), h.open(second.Interface)
+
+	done := make(chan error, 1)
+	go func() { done <- sa.Apply(testNetwork()) }()
+	<-gate.entered
+	err := sb.Apply(secondNetwork())
+	close(gate.release)
+	if !errors.Is(err, ErrBusy) {
+		t.Fatalf("Apply while the first network's DNS is in flight = %v, want ErrBusy", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("first Apply: %v", err)
+	}
+	if !b.holds(first.Interface) || b.holds(second.Interface) {
+		t.Errorf("resolver routes: first %v, second %v; want only the first", b.holds(first.Interface), b.holds(second.Interface))
+	}
+}
+
+// When the first network's DNS fails on a later apply while another network
+// shares the resolver, the apply is refused and the other keeps its route.
+func TestSharedResolverRefusesReapplyWhenDNSFails(t *testing.T) {
+	first, second := dnsApproval(), secondApproval()
+	h, b := startNoResolved(t, nil, first, second)
+	sa, sb := h.open(first.Interface), h.open(second.Interface)
+	if err := sa.Apply(testNetwork()); err != nil {
+		t.Fatal(err)
+	}
+	if err := sb.Apply(secondNetwork()); err != nil {
+		t.Fatal(err)
+	}
+	b.setUnsupported(first.Interface, true)
+	if err := sa.Apply(testNetwork()); !errors.Is(err, ErrBusy) {
+		t.Fatalf("re-apply without DNS = %v, want ErrBusy", err)
+	}
+	if b.holds(first.Interface) || !b.holds(second.Interface) {
+		t.Errorf("resolver routes: first %v, second %v; want only the second", b.holds(first.Interface), b.holds(second.Interface))
+	}
+}
+
+// A network whose resolver route cannot be installed is cleared again, not
+// left applied without the route.
+func TestFailedResolverRouteClearsTheNetwork(t *testing.T) {
+	first := dnsApproval()
+	h, b := startNoResolved(t, nil, first)
+	b.routeErr[first.Interface] = errors.New("netlink refused")
+	s := h.open(first.Interface)
+	if err := s.Apply(testNetwork()); err == nil {
+		t.Fatal("Apply succeeded without its resolver route")
+	}
+	if want := "clear " + first.Interface + " " + testNetwork().Address.String(); !slices.Contains(b.calls(), want) {
+		t.Errorf("missing %q in %q", want, b.calls())
 	}
 }
