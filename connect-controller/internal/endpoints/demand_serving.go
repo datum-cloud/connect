@@ -27,16 +27,16 @@ const (
 	// report the disabled revision before removing the hostname's records
 	// anyway, so a vanished member cannot pin cleanup forever.
 	demandDisableTimeout = 10 * time.Minute
-	// demandVerifyRefresh limits how often the sweep rewrites VerifiedAt for
-	// an endpoint that keeps serving. VerifiedAt is informational in demand
-	// mode: readiness never depends on its age (see ServingReady).
-	demandVerifyRefresh = 4 * time.Second
 )
 
 type demandTrack struct {
 	epoch           placementEpoch
 	since           time.Time
 	notServingSince time.Time
+	// withdrawn is set when this process withdrew the records for a member
+	// that stayed not serving, and cleared once the member serves again. It
+	// keeps the early publish from putting the records back in between.
+	withdrawn bool
 }
 
 // demandTracker is the sweep's process-local form of the capacity monitor
@@ -158,7 +158,11 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	if endpoint.Status.CertificateRef.Name == "" {
 		endpoint.Status.CertificateRef.Name = endpoint.Name
 		setReady(endpoint, false, "CertificatePending")
-		return s.Reconciler.Project.Status().Update(ctx, endpoint)
+		// The certificate request is created below in this pass; nothing
+		// else wakes the endpoint for the status write.
+		if err := s.Reconciler.Project.Status().Update(ctx, endpoint); err != nil {
+			return err
+		}
 	}
 	now := s.now()
 	certificate, certificateErr := driver.Certificate(ctx, endpoint)
@@ -195,11 +199,10 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	}
 	state, cell := s.observeDemand(ctx, endpoint)
 	track := s.tracker.get(endpoint.UID)
-	assigned := endpoint.Spec.Assignment
-	if reason := staleAssignment(assigned, cell, state); reason != "" {
+	if reason := staleAssignment(endpoint.Spec.Assignment, cell, state); reason != "" {
 		return s.reassignDemand(ctx, endpoint, reason)
 	}
-	serving := state != nil && state.Serving != nil && state.Serving.Revision == endpoint.Status.Revision && state.Serving.CertificateRevision == endpoint.Status.CertificateRevision && (assigned.Cell == "" || assigned == state.Capacity.Assignment)
+	serving := state != nil && state.Serving != nil && state.Serving.Revision == endpoint.Status.Revision && state.Serving.CertificateRevision == endpoint.Status.CertificateRevision && (endpoint.Spec.Assignment.Cell == "" || endpoint.Spec.Assignment == state.Capacity.Assignment)
 	if !serving && (state == nil || state.Revision != endpoint.Status.Revision) && programmed(endpoint) {
 		// Once the endpoint has been programmed (a report showed it Serving
 		// this generation and revision) a missing or stale report is not
@@ -211,8 +214,24 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		track.notServingSince = time.Time{}
 		return nil
 	}
+	persisted := false
+	if endpoint.Spec.Assignment.Cell == "" && state != nil && state.Capacity != nil {
+		// The cell's authenticated capacity report carries the listener
+		// addresses whether or not it serves yet, so the hostname can be
+		// published without waiting for Serving. The assignment changes only
+		// through reassignDemand, which clears it. Persisting it changes the
+		// reservation generation and so the placement epoch: Ready waits for
+		// the next report observed after that.
+		endpoint.Spec.Assignment = state.Capacity.Assignment
+		if err := s.Reconciler.Project.Update(ctx, endpoint); err != nil {
+			return err
+		}
+		persisted = true
+	}
+	assigned := endpoint.Spec.Assignment
 	if !serving {
 		reason := "ServingEvidencePending"
+		withdraw := false
 		if state != nil && state.Revision == endpoint.Status.Revision {
 			reason = "NotServing"
 			if state.Reason == ReasonCertificateMissing {
@@ -232,35 +251,34 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 			if wait := demandWithdrawAfter - now.Sub(track.notServingSince); wait > 0 {
 				requeueIn(ctx, wait)
 			} else {
-				if err := driver.publishRoutes(ctx, endpoint, false); err != nil {
-					return s.demandNotReady(ctx, endpoint, "DNSWithdrawalPending", err)
-				}
+				withdraw = true
 			}
 		} else {
 			track.notServingSince = time.Time{}
 		}
+		switch {
+		case withdraw:
+			if err := driver.publishRoutes(ctx, endpoint, false); err != nil {
+				return s.demandNotReady(ctx, endpoint, "DNSWithdrawalPending", err)
+			}
+			track.withdrawn = true
+		case assigned.Cell != "" && !track.withdrawn && !hasServed(endpoint):
+			// A new endpoint's records name the addresses its cell reported.
+			// An endpoint that served before waits for Serving: its records
+			// are not moved to new addresses until the member serves them.
+			if err := driver.publishRoutes(ctx, endpoint, true); err != nil {
+				return s.demandNotReady(ctx, endpoint, "DNSPending", err)
+			}
+		}
 		return s.demandNotReadyMessage(ctx, endpoint, reason, notServingMessage(reason, state), nil)
 	}
 	track.notServingSince = time.Time{}
-	if assigned.Cell == "" {
-		// The assignment changes only through reassignDemand, which clears
-		// it. Persisting it changes the reservation generation and so the
-		// placement epoch: Ready waits for the next report observed after that.
-		endpoint.Spec.Assignment = state.Capacity.Assignment
-		return s.Reconciler.Project.Update(ctx, endpoint)
-	}
-	// Provider acknowledgments do not show that the public path works: a
-	// filtered UDP or TCP 443, or a certificate the public trust store
-	// rejects, still reports Serving. DNS is published, and Serving reported,
-	// only after an external check over both transports has passed. Once it
-	// has, Ready lapses only after no check passed for two minutes, and a
-	// failed check never withdraws records already published; that stays
-	// with the member's not-serving reports.
-	if err := s.demandReachable(ctx, endpoint, now); err != nil {
-		return s.demandNotReady(ctx, endpoint, "Unreachable", err)
-	}
+	track.withdrawn = false
 	if err := driver.publishRoutes(ctx, endpoint, true); err != nil {
 		return s.demandNotReady(ctx, endpoint, "DNSPending", err)
+	}
+	if persisted {
+		return s.demandNotReady(ctx, endpoint, "ServingEvidencePending", nil)
 	}
 	// In demand mode PreviousServing records the last revision the member
 	// reported Serving; its Secret is kept through later rotations until a
@@ -270,9 +288,12 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	if record {
 		endpoint.Status.PreviousServing = &connect.ServingCertificate{Generation: endpoint.Generation, Revision: endpoint.Status.Revision, CertificateRevision: endpoint.Status.CertificateRevision, NotAfter: *endpoint.Status.NotAfter}
 	}
+	// VerifiedAt marks when the endpoint began serving this revision and
+	// certificate. It is written when Ready turns True or the serving
+	// revision or certificate changes, never to refresh it.
 	condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready")
-	fresh := condition != nil && condition.Status == metav1.ConditionTrue && condition.Reason == "Serving" && condition.ObservedGeneration == endpoint.Generation && endpoint.Status.VerifiedAt != nil && !endpoint.Status.VerifiedAt.After(now) && now.Sub(endpoint.Status.VerifiedAt.Time) < demandVerifyRefresh
-	if !fresh || record {
+	current := condition != nil && condition.Status == metav1.ConditionTrue && condition.Reason == "Serving" && condition.ObservedGeneration == endpoint.Generation && endpoint.Status.VerifiedAt != nil
+	if !current || record {
 		setReady(endpoint, true, "Serving")
 		verified := metav1.NewTime(now)
 		endpoint.Status.VerifiedAt = &verified
@@ -281,6 +302,12 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		}
 	}
 	return nil
+}
+
+// hasServed reports whether the member ever reported the endpoint Serving, so
+// its records may have named other addresses before.
+func hasServed(endpoint *connect.ConnectEndpoint) bool {
+	return endpoint.Status.PreviousServing != nil || programmed(endpoint)
 }
 
 // programmed reports whether the endpoint's persisted Ready=True/Serving
@@ -432,7 +459,7 @@ func (s *Service) drainDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	routed := false
 	for _, suffix := range []string{"route", "route-a", "route-aaaa"} {
 		record := object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix)
-		err := s.Reconciler.Project.Get(ctx, client.ObjectKeyFromObject(record), record)
+		err := driver.projectReader().Get(ctx, client.ObjectKeyFromObject(record), record)
 		if err == nil && owned(endpoint, record) {
 			routed = true
 		} else if err != nil && !apierrors.IsNotFound(err) {
@@ -452,6 +479,9 @@ func (s *Service) drainDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	state, _ := s.observeDemand(ctx, endpoint)
 	disabled := state != nil && state.Revision == endpoint.Status.Revision && state.CertificateRef == nil && state.Serving == nil
 	if !disabled && now.Sub(endpoint.Status.WithdrawnAt.Time) < demandDisableTimeout {
+		// The member's report arrives through the request's binding; the
+		// deadline is the one wake that report does not cover.
+		requeueIn(ctx, demandDisableTimeout-now.Sub(endpoint.Status.WithdrawnAt.Time))
 		return false, waiting("waiting for the member to report revision %d disabled", endpoint.Status.Revision)
 	}
 	return false, driver.publishRoutes(ctx, endpoint, false)

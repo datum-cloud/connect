@@ -3,6 +3,8 @@ package endpoints
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,11 +30,6 @@ import (
 const (
 	// DefaultWorkers is how many endpoints the controller reconciles at once.
 	DefaultWorkers = 6
-	// DefaultResync is how often every endpoint is reconciled even if nothing
-	// it watches changed. Watches and timed requeues drive the endpoint
-	// lifecycle; the resync repairs what they cannot see, such as a change in
-	// the customer project.
-	DefaultResync = time.Minute
 
 	// failureBackoffBase and failureBackoffMax bound how soon an endpoint
 	// whose last reconcile failed is tried again if no event arrives first.
@@ -175,18 +172,31 @@ func (k *keyedMutex) lock(key string) (unlock func()) {
 }
 
 // waitRecheck is how soon an endpoint is reconciled again when it waits on
-// something no watch reports, such as a hub object finishing its deletion.
+// something no watch reports. Only waits made with waitingUnwatched use it.
 const waitRecheck = 2 * time.Second
 
 // waitingError is a step that cannot go on until something outside the
-// controller finishes. It is not a failure: the endpoint is reconciled again
-// after waitRecheck, without backoff, and no failure is counted.
-type waitingError struct{ message string }
+// controller finishes. It is not a failure: no failure is counted and no
+// backoff applies. The endpoint runs again when a watch reports the change; a
+// wait on something no watch covers sets unwatched and is rechecked after
+// waitRecheck instead.
+type waitingError struct {
+	message   string
+	unwatched bool
+}
 
 func (w *waitingError) Error() string { return w.message }
 
+// waiting is a wait that a watched object will announce the end of.
 func waiting(format string, args ...any) error {
 	return &waitingError{message: fmt.Sprintf(format, args...)}
+}
+
+// waitingUnwatched is a wait on something the controller has no watch on, so
+// it asks to be rechecked. Use it only for teardown steps; a wait on a watched
+// object must use waiting.
+func waitingUnwatched(format string, args ...any) error {
+	return &waitingError{message: fmt.Sprintf(format, args...), unwatched: true}
 }
 
 // isWaiting reports whether every error in err is a waitingError.
@@ -209,14 +219,37 @@ func isWaiting(err error) bool {
 	return false
 }
 
-// step records the outcome of one reconcile step. A wait asks for a recheck;
-// any other error is logged, counted and retried with backoff.
+// waitsUnwatched reports whether any wait in err is on something no watch
+// covers.
+func waitsUnwatched(err error) bool {
+	switch e := err.(type) {
+	case nil:
+		return false
+	case *waitingError:
+		return e.unwatched
+	case interface{ Unwrap() []error }:
+		for _, inner := range e.Unwrap() {
+			if waitsUnwatched(inner) {
+				return true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return waitsUnwatched(e.Unwrap())
+	}
+	return false
+}
+
+// step records the outcome of one reconcile step. A wait is logged and left to
+// the watch that ends it, or rechecked when nothing watches it; any other
+// error is logged, counted and retried with backoff.
 func (s *Service) step(ctx context.Context, failed *bool, name string, err error, message string, keysAndValues ...any) {
 	switch {
 	case err == nil:
 	case isWaiting(err):
 		log.FromContext(ctx).V(1).Info(message, append(keysAndValues, "reason", err.Error())...)
-		requeueIn(ctx, waitRecheck)
+		if waitsUnwatched(err) {
+			requeueIn(ctx, waitRecheck)
+		}
 	default:
 		log.FromContext(ctx).Error(err, message, keysAndValues...)
 		endpointSyncFailures.WithLabelValues(name).Inc()
@@ -224,15 +257,28 @@ func (s *Service) step(ctx context.Context, failed *bool, name string, err error
 	}
 }
 
-// kick asks the controller to reconcile the named endpoint. It never blocks:
-// a full channel already holds a pending wake, and the resync covers a drop.
+// kickBacklogWait bounds how long a wake waits for room in a full channel.
+const kickBacklogWait = time.Minute
+
+// kick asks the controller to reconcile the named endpoint. It never blocks
+// the caller. Nothing else repeats a wake, so one that finds the channel full
+// is handed on from its own goroutine rather than dropped.
 func (s *Service) kick(name string) {
 	if s.kicks == nil || name == "" {
 		return
 	}
+	wake := event.GenericEvent{Object: &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: s.Namespace, Name: name}}}
 	select {
-	case s.kicks <- event.GenericEvent{Object: &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: s.Namespace, Name: name}}}:
+	case s.kicks <- wake:
 	default:
+		go func() {
+			timer := time.NewTimer(kickBacklogWait)
+			defer timer.Stop()
+			select {
+			case s.kicks <- wake:
+			case <-timer.C:
+			}
+		}()
 	}
 }
 
@@ -441,7 +487,7 @@ func (s *Service) Watches(sources Sources) ([]source.Source, error) {
 	// The endpoints, and the objects a reconcile creates in the project and
 	// waits on: the certificate request, whose status carries the challenge
 	// record and readiness, and the DNS records.
-	out = append(out, lenient{source.Kind(sources.Project, &connect.ConnectEndpoint{}, handler.TypedEnqueueRequestsFromMapFunc(func(_ context.Context, e *connect.ConnectEndpoint) []reconcile.Request { return s.request(e.Name) }))})
+	out = append(out, lenient{source.Kind(sources.Project, &connect.ConnectEndpoint{}, handler.TypedEnqueueRequestsFromMapFunc(func(_ context.Context, e *connect.ConnectEndpoint) []reconcile.Request { return s.request(e.Name) }), endpointWoken)})
 	named(sources.Project, certificateGVK)
 	named(sources.Project, recordGVK)
 	if sources.Hub != nil {
@@ -460,38 +506,42 @@ func (s *Service) Watches(sources Sources) ([]source.Source, error) {
 	if s.kicks == nil {
 		s.kicks = make(chan event.GenericEvent, 1024)
 	}
-	out = append(out, source.Channel(s.kicks, &handler.EnqueueRequestForObject{}), s.resync(sources.Project))
+	out = append(out, source.Channel(s.kicks, &handler.EnqueueRequestForObject{}), s.enqueueAtStart(sources.Project))
 	return out, nil
 }
 
-// resync enqueues every endpoint each ResyncPeriod.
-func (s *Service) resync(projects cache.Cache) source.Source {
+// endpointWoken selects the endpoint changes that wake its reconcile. The
+// reconcile writes the endpoint's status itself, and no later step depends on
+// seeing that write again, so an update that changes only status,
+// resourceVersion or managedFields is dropped. Spec changes bump the
+// generation; labels, annotations, finalizers and deletion are checked
+// directly because they leave it alone.
+var endpointWoken = predicate.TypedFuncs[*connect.ConnectEndpoint]{
+	UpdateFunc: func(e event.TypedUpdateEvent[*connect.ConnectEndpoint]) bool {
+		old, updated := e.ObjectOld, e.ObjectNew
+		return old.Generation != updated.Generation ||
+			!maps.Equal(old.Labels, updated.Labels) ||
+			!maps.Equal(old.Annotations, updated.Annotations) ||
+			!slices.Equal(old.Finalizers, updated.Finalizers) ||
+			!old.DeletionTimestamp.Equal(updated.DeletionTimestamp)
+	},
+}
+
+// enqueueAtStart enqueues every endpoint once when the controller starts, so
+// work left over from before the start is picked up whatever the watches
+// replay. It runs once and never repeats.
+func (s *Service) enqueueAtStart(projects cache.Cache) source.Source {
 	return source.Func(func(ctx context.Context, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
-		period := s.ResyncPeriod
-		if period <= 0 {
-			period = DefaultResync
-		}
-		go func() {
-			ticker := time.NewTicker(period)
-			defer ticker.Stop()
-			for {
-				s.resyncOnce(ctx, projects, queue)
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-				}
-			}
-		}()
+		go s.enqueueAll(ctx, projects, queue)
 		return nil
 	})
 }
 
-func (s *Service) resyncOnce(ctx context.Context, projects cache.Cache, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+func (s *Service) enqueueAll(ctx context.Context, projects cache.Cache, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 	listedAt := time.Now()
 	var list connect.ConnectEndpointList
 	if err := projects.List(ctx, &list, client.InNamespace(s.Namespace)); err != nil {
-		log.FromContext(ctx).Error(err, "list endpoints to resync")
+		log.FromContext(ctx).Error(err, "list endpoints to enqueue at start")
 		return
 	}
 	names := map[string]bool{}

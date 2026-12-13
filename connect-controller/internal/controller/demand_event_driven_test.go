@@ -1,0 +1,80 @@
+package controller
+
+import (
+	"testing"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+)
+
+// A new endpoint's records name the addresses its cell reports as soon as it
+// has them, before the member reports Serving.
+func TestDemandPublishesRecordsBeforeServing(t *testing.T) {
+	world := newDemandWorld(t)
+	world.serve()
+	world.sweep(2)
+	if records := world.records(); records["route-a"] != "" {
+		t.Fatalf("records published before the cell reported: %v", records)
+	}
+	world.observe("CapacityVerified", "ProviderPending", nil)
+	world.sweep(1)
+	if endpoint := world.endpoint(); endpoint.Spec.Assignment != world.assignment {
+		t.Fatalf("assignment not persisted from the capacity report: %+v", endpoint.Spec.Assignment)
+	}
+	if records := world.records(); records["route-a"] != "A 192.0.2.10" || records["route-aaaa"] != "AAAA 2001:db8::10" {
+		t.Fatalf("records before Serving: %v", records)
+	}
+	world.requireReady(false, "published but not serving")
+	world.observe("Serving", "", nil)
+	world.requireReady(true, "serving")
+}
+
+// An endpoint that already served does not have its records switched to new
+// addresses until the member serves them: the old records are withdrawn when
+// the addresses change, and the new ones wait for Serving.
+func TestDemandDoesNotMoveRecordsBeforeServing(t *testing.T) {
+	world, _ := servedWorld(t)
+	world.requireRoutes("before the move")
+	world.assignment.ListenerRef.UID = "listener-replacement"
+	world.assignment.Addresses.IPv4 = "192.0.2.20"
+	world.assignment.Addresses.IPv6 = "2001:db8::20"
+	for range 4 {
+		world.observe("CapacityVerified", "ProviderPending", nil)
+		world.sweep(1)
+		if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
+			t.Fatalf("records follow the new addresses before the member serves them: %v", records)
+		}
+	}
+	world.requireReady(false, "moved but not serving")
+	world.observe("Serving", "", nil)
+	world.sweep(1)
+	if records := world.records(); records["route-a"] != "A 192.0.2.20" || records["route-aaaa"] != "AAAA 2001:db8::20" {
+		t.Fatalf("records after the new addresses served: %v", records)
+	}
+	world.requireReady(true, "serving the new addresses")
+}
+
+// VerifiedAt marks when the endpoint began to serve. A pass over an endpoint
+// that keeps serving leaves it, and the whole status, alone.
+func TestDemandVerifiedAtIsNotRefreshed(t *testing.T) {
+	world, _ := servedWorld(t)
+	before := world.endpoint()
+	if before.Status.VerifiedAt == nil {
+		t.Fatal("Serving did not set VerifiedAt")
+	}
+	for range 5 {
+		world.clock = world.clock.Add(time.Minute)
+		world.report("Serving", "", nil)
+		world.sweep(1)
+	}
+	after := world.endpoint()
+	if !after.Status.VerifiedAt.Equal(before.Status.VerifiedAt) {
+		t.Fatalf("VerifiedAt moved from %v to %v on unchanged serving passes", before.Status.VerifiedAt, after.Status.VerifiedAt)
+	}
+	if after.ResourceVersion != before.ResourceVersion {
+		t.Fatalf("serving passes wrote the endpoint: resourceVersion %s to %s", before.ResourceVersion, after.ResourceVersion)
+	}
+	if !meta.IsStatusConditionTrue(after.Status.Conditions, "Ready") {
+		t.Fatalf("endpoint not Ready: %+v", after.Status.Conditions)
+	}
+}

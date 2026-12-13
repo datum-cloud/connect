@@ -119,14 +119,10 @@ type Service struct {
 	Provision        bool
 	// Workers is how many endpoints the controller reconciles at once;
 	// DefaultWorkers when zero.
-	Workers int
-	// ResyncPeriod is how often every endpoint is reconciled without a
-	// change; DefaultResync when zero.
-	ResyncPeriod time.Duration
-	tracker      demandTracker
-	probes       demandProbes
-	keyRetries   keyRetries
-	keyPending   keyPending
+	Workers    int
+	tracker    demandTracker
+	keyRetries keyRetries
+	keyPending keyPending
 	// unscheduled holds the endpoints whose request Karmada found no cluster
 	// for, as their last sync saw them. The gauge is its size, so any worker
 	// may update it.
@@ -137,7 +133,7 @@ type Service struct {
 	// which share its address claims.
 	gatewayLocks keyedMutex
 	// kicks carries wakeups from outside the controller's watches, such as a
-	// finished reachability check, to its queue. Nil outside the controller.
+	// change to a customer gateway, to its queue. Nil outside the controller.
 	kicks chan event.GenericEvent
 	// sources are what the controller watches; see SetupWithManager.
 	sources Sources
@@ -145,23 +141,6 @@ type Service struct {
 	// AuthorizedKeys returns the Connector keys the customer project
 	// authorizes on a demand endpoint; nil disables key delivery.
 	AuthorizedKeys func(context.Context, client.Client, *connect.ConnectEndpoint) (DesiredKeys, error)
-
-	// CheckReachability verifies, from outside the cell, that a demand
-	// endpoint's public addresses answer for its hostname over HTTP/3 and
-	// HTTP/2 with the given certificate revision and a publicly trusted chain.
-	// Demand mode publishes DNS and reports Serving only after it passes; nil
-	// keeps every demand endpoint from Serving. Checks run off the sweep, at
-	// most one at a time per endpoint, and must bound their own duration.
-	CheckReachability func(ctx context.Context, hostname, certificateRevision string, addresses connect.EndpointAddresses) error
-
-	// RunReachabilityCheck runs one reachability check; nil starts it on its
-	// own goroutine. Tests run checks inline to make results deterministic.
-	RunReachabilityCheck func(check func())
-
-	// ReachabilityDisabled skips the external reachability gate, so provider
-	// acknowledgments alone establish Serving and a programmed endpoint stays
-	// Ready across a controller restart.
-	ReachabilityDisabled bool
 }
 
 // DesiredKeys is the set of keys a demand endpoint should carry. An error
@@ -507,7 +486,6 @@ func (s *Service) syncDemandEndpoint(ctx context.Context, endpoint *connect.Conn
 		}
 		if endpoint.Spec.Lifecycle == "Retired" {
 			s.tracker.forget(endpoint.UID)
-			s.probes.forget(endpoint.UID)
 			s.Demand.scheduleRetries.reset(endpoint.Name)
 		}
 		return nil

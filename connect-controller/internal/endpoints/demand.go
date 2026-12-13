@@ -212,7 +212,7 @@ func (driver *KubernetesDriver) syncDemand(ctx context.Context, endpoint *connec
 				return err
 			}
 			if !done {
-				return waiting("certificate removal pending")
+				return waitingUnwatched("certificate removal pending")
 			}
 		}
 		if endpoint.Status.CleanupStep != "Retired" {

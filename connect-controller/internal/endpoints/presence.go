@@ -170,7 +170,7 @@ func (s *Service) removePresence(ctx context.Context, endpoint *connect.ConnectE
 			return err
 		}
 		if !gone {
-			return waiting("waiting for hub placement to terminate")
+			return waitingUnwatched("waiting for hub placement to terminate")
 		}
 		if err := s.Demand.markRemoved(ctx, endpoint, owner); err != nil {
 			return err

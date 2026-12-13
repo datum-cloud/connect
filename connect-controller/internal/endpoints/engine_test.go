@@ -84,7 +84,11 @@ func (f *fakeInformer) Add(t *testing.T, obj client.Object) {
 }
 
 func (f *fakeInformer) Update(t *testing.T, obj client.Object) {
-	f.fire(t, func(h toolscache.ResourceEventHandler) { h.OnUpdate(obj, obj) })
+	f.UpdateFrom(t, obj, obj)
+}
+
+func (f *fakeInformer) UpdateFrom(t *testing.T, old, updated client.Object) {
+	f.fire(t, func(h toolscache.ResourceEventHandler) { h.OnUpdate(old, updated) })
 }
 
 func (c *fakeCache) kind(obj client.Object) schema.GroupVersionKind {
@@ -288,7 +292,7 @@ func TestControllerReconcilesEndpointOnWatchedChange(t *testing.T) {
 	customer := resourceClient(t, gateway, location)
 	store := resourceClient(t)
 	driver := &KubernetesDriver{Project: store, Karmada: resourceClient(t), Certificates: resourceClient(t), CertificateNamespace: "certificates", RuntimeNamespace: "runtime"}
-	svc := &Service{Demand: driver, ResyncPeriod: time.Hour, Reconciler: &Reconciler{Project: store, Now: time.Now}, Root: resourceClient(t, customerProject), Customer: func(context.Context, string) (client.Client, error) { return customer, nil }, Namespace: "service", Domain: "example.test", Provision: true}
+	svc := &Service{Demand: driver, Reconciler: &Reconciler{Project: store, Now: time.Now}, Root: resourceClient(t, customerProject), Customer: func(context.Context, string) (client.Client, error) { return customer, nil }, Namespace: "service", Domain: "example.test", Provision: true}
 	if err := svc.Sync(ctx, customer, "customer", gateway, map[string]string{"a": "a"}); err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +340,7 @@ func TestControllerReconcilesEndpointOnWatchedChange(t *testing.T) {
 // Different endpoints reconcile at the same time, and one endpoint never runs
 // on two workers.
 func TestControllerReconcilesEndpointsInParallel(t *testing.T) {
-	svc := &Service{Namespace: "service", ResyncPeriod: time.Hour}
+	svc := &Service{Namespace: "service"}
 	first, second := Name("p", "g1", "a"), Name("p", "g2", "a")
 	var mu sync.Mutex
 	running := map[string]int{}
@@ -364,7 +368,9 @@ func TestControllerReconcilesEndpointsInParallel(t *testing.T) {
 	informer := caches.project.informer(endpointGVK)
 	informer.Add(t, endpointObject(first))
 	informer.Add(t, endpointObject(second))
-	informer.Update(t, endpointObject(first))
+	renewed := endpointObject(first)
+	renewed.Generation = 2
+	informer.UpdateFrom(t, endpointObject(first), renewed)
 	select {
 	case <-both:
 	case <-time.After(5 * time.Second):
@@ -421,7 +427,7 @@ func TestControllerRetriesFailedEndpointAfterBackoff(t *testing.T) {
 	customer := resourceClient(t, gateway, location)
 	store := resourceClient(t)
 	var calls atomic.Int32
-	svc := &Service{Demand: &KubernetesDriver{Project: store, Karmada: resourceClient(t), RuntimeNamespace: "runtime"}, ResyncPeriod: time.Hour, Reconciler: &Reconciler{Project: store, Now: time.Now}, Root: resourceClient(t, customerProject), Namespace: "service", Domain: "example.test", Provision: true,
+	svc := &Service{Demand: &KubernetesDriver{Project: store, Karmada: resourceClient(t), RuntimeNamespace: "runtime"}, Reconciler: &Reconciler{Project: store, Now: time.Now}, Root: resourceClient(t, customerProject), Namespace: "service", Domain: "example.test", Provision: true,
 		Customer: func(context.Context, string) (client.Client, error) {
 			if calls.Add(1) <= 2 {
 				return nil, errors.New("project unavailable")
@@ -487,38 +493,10 @@ func TestUnscheduledGaugeUnderConcurrency(t *testing.T) {
 	}
 }
 
-// A sync asks to run again when its next timed step is due: the reachability
-// recheck, a retry backoff, or the end of a key's wait.
+// A sync asks to run again when its next timed step is due: a retry backoff or
+// the end of a key's wait.
 func TestTimedWaitsRequeueAtTheirDeadline(t *testing.T) {
 	now := time.Now()
-	endpoint := &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{UID: "uid", Name: "ce"}}
-	key := demandProbeKey{hostname: "gateway.example.test", revision: 1}
-	earliest := func(t *testing.T, wait func(context.Context)) time.Duration {
-		t.Helper()
-		ctx, wake := withWakeup(context.Background())
-		wait(ctx)
-		return wake.earliest()
-	}
-	svc := &Service{}
-	svc.probes.next(endpoint.UID, key, time.Time{}, now)
-	if got := earliest(t, func(ctx context.Context) { svc.requeueForProbe(ctx, endpoint, now) }); got != 2*time.Second {
-		t.Fatalf("running check wakes after %v, want the 2s fallback", got)
-	}
-	// Never checked and not running: look again soon, not in a busy loop.
-	svc.probes.entries[endpoint.UID].running = false
-	if got := earliest(t, func(ctx context.Context) { svc.requeueForProbe(ctx, endpoint, now) }); got != waitRecheck {
-		t.Fatalf("unstarted check wakes after %v, want %v", got, waitRecheck)
-	}
-	svc.probes.record(endpoint.UID, key, now, nil)
-	if got := earliest(t, func(ctx context.Context) { svc.requeueForProbe(ctx, endpoint, now.Add(10*time.Second)) }); got != demandReachableFor-10*time.Second {
-		t.Fatalf("passed check rechecks after %v, want %v", got, demandReachableFor-10*time.Second)
-	}
-	svc.probes.next(endpoint.UID, key, time.Time{}, now.Add(time.Minute))
-	svc.probes.record(endpoint.UID, key, now.Add(time.Minute), errors.New("unreachable"))
-	if got := earliest(t, func(ctx context.Context) { svc.requeueForProbe(ctx, endpoint, now.Add(time.Minute+4*time.Second)) }); got != demandUnreachableRetry-4*time.Second {
-		t.Fatalf("failed check retries after %v, want %v", got, demandUnreachableRetry-4*time.Second)
-	}
-
 	var retries retryBackoff
 	retries.due("request", now)
 	if got := retries.until("request", now.Add(time.Second)); got != retryBase-time.Second {
@@ -587,21 +565,10 @@ func TestGatewayLockSerializesKeySync(t *testing.T) {
 	}
 }
 
-// The three things that wake an endpoint from outside its watches: a finished
-// reachability check, a key a binding finds pending, and a gateway change.
+// The things that wake an endpoint from outside its watches: a key a binding
+// finds pending, and a gateway change.
 func TestKicksWakeEndpoints(t *testing.T) {
 	ctx := context.Background()
-	t.Run("finished reachability check", func(t *testing.T) {
-		svc := &Service{Namespace: "service", kicks: make(chan event.GenericEvent, 4), CheckReachability: func(context.Context, string, string, connect.EndpointAddresses) error { return nil }}
-		endpoint := endpointFixture()
-		key := demandProbeKey{hostname: endpoint.Spec.Hostname}
-		svc.probes.next(endpoint.UID, key, time.Time{}, time.Now())
-		svc.startReachabilityCheck(ctx, endpoint, key, time.Now())
-		if got := receiveKick(svc, 5*time.Second); got != endpoint.Name {
-			t.Fatalf("finished check woke %q, want %q", got, endpoint.Name)
-		}
-		svc.WaitReachabilityChecks()
-	})
 	t.Run("pending authorized key", func(t *testing.T) {
 		svc := &Service{Namespace: "service", kicks: make(chan event.GenericEvent, 4), Demand: &KubernetesDriver{Karmada: resourceClient(t), RuntimeNamespace: "runtime"}, Reconciler: &Reconciler{}}
 		endpoint := endpointFixture()
@@ -662,9 +629,10 @@ func TestKicksWakeEndpoints(t *testing.T) {
 	})
 }
 
-// The resync enqueues every endpoint in the cache and forgets the unscheduled
-// state of one that is gone, but not of one that appeared after the list.
-func TestResyncEnqueuesEveryEndpoint(t *testing.T) {
+// The start-up enqueue puts every endpoint in the cache on the queue and
+// forgets the unscheduled state of one that is gone, but not of one that
+// appeared after the list.
+func TestStartupEnqueuesEveryEndpoint(t *testing.T) {
 	cached := &fakeCache{endpoints: []*connect.ConnectEndpoint{endpointObject("one"), endpointObject("two")}}
 	svc := &Service{Namespace: "service"}
 	svc.unscheduled.set("gone", true)
@@ -673,23 +641,96 @@ func TestResyncEnqueuesEveryEndpoint(t *testing.T) {
 	// An endpoint that turns up unscheduled while the list is being made is
 	// newer than the list.
 	cached.onList = func() { svc.unscheduled.set("newer", true) }
-	svc.resyncOnce(context.Background(), cached, queue)
+	svc.enqueueAll(context.Background(), cached, queue)
 	if queue.Len() != 2 {
-		t.Fatalf("resync queued %d endpoints, want 2", queue.Len())
+		t.Fatalf("start-up queued %d endpoints, want 2", queue.Len())
 	}
 	svc.unscheduled.mu.Lock()
 	defer svc.unscheduled.mu.Unlock()
 	if _, kept := svc.unscheduled.members["gone"]; kept {
-		t.Fatal("resync kept an endpoint that no longer exists")
+		t.Fatal("start-up kept an endpoint that no longer exists")
 	}
 	if _, kept := svc.unscheduled.members["newer"]; !kept {
-		t.Fatal("resync dropped an endpoint recorded after its list")
+		t.Fatal("start-up dropped an endpoint recorded after its list")
+	}
+}
+
+// Nothing enqueues endpoints on a timer: the one source that lists them runs
+// once, and an idle controller never reconciles.
+func TestNoPeriodicSourceIsRegistered(t *testing.T) {
+	var lists atomic.Int32
+	svc := &Service{Namespace: "service"}
+	var reconciled atomic.Int32
+	startControllerWith(t, svc, func(c *fakes) {
+		c.project.endpoints = []*connect.ConnectEndpoint{endpointObject("ce-one"), endpointObject("ce-two")}
+		c.project.onList = func() { lists.Add(1) }
+	}, reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
+		reconciled.Add(1)
+		return reconcile.Result{}, nil
+	}))
+	eventually(t, "the start-up enqueue", func() bool { return reconciled.Load() == 2 })
+	time.Sleep(300 * time.Millisecond)
+	if lists.Load() != 1 || reconciled.Load() != 2 {
+		t.Fatalf("listed %d times and reconciled %d, want one list and 2 reconciles at start-up only", lists.Load(), reconciled.Load())
+	}
+	sources, err := (&Service{Namespace: "service"}).Watches(Sources{Project: &fakeCache{}, Hub: fakeCluster{cache: &fakeCache{}}, Presence: &fakeCache{}, Projects: &fakeCache{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var funcs int
+	for _, s := range sources {
+		if _, ok := s.(source.Func); ok {
+			funcs++
+		}
+	}
+	if funcs != 1 {
+		t.Fatalf("%d function sources, want only the start-up enqueue", funcs)
+	}
+}
+
+// An update that changes only status, or only what the API server maintains,
+// does not wake the endpoint: the reconcile writes that status itself. A
+// spec, label, annotation, finalizer or deletion change does.
+func TestEndpointStatusOnlyUpdateDoesNotWake(t *testing.T) {
+	svc := &Service{Namespace: "service"}
+	name := Name("p", "g", "a")
+	var reconciled atomic.Int32
+	caches := startController(t, svc, 1, reconcile.Func(func(context.Context, reconcile.Request) (reconcile.Result, error) {
+		reconciled.Add(1)
+		return reconcile.Result{}, nil
+	}))
+	informer := caches.project.informer(endpointGVK)
+	base := endpointObject(name)
+	base.Generation, base.ResourceVersion = 1, "1"
+	base.Labels, base.Annotations = map[string]string{"a": "1"}, map[string]string{"b": "1"}
+	status := base.DeepCopy()
+	status.ResourceVersion = "2"
+	status.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "controller"}}
+	status.Status.Revision = 7
+	status.Status.VerifiedAt = &metav1.Time{Time: time.Now()}
+	informer.UpdateFrom(t, base, status)
+	time.Sleep(200 * time.Millisecond)
+	if reconciled.Load() != 0 {
+		t.Fatalf("a status-only update reconciled the endpoint %d times", reconciled.Load())
+	}
+	deleting := base.DeepCopy()
+	deleting.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	for label, changed := range map[string]*connect.ConnectEndpoint{
+		"generation": func() *connect.ConnectEndpoint { e := base.DeepCopy(); e.Generation = 2; return e }(),
+		"label":      func() *connect.ConnectEndpoint { e := base.DeepCopy(); e.Labels["a"] = "2"; return e }(),
+		"annotation": func() *connect.ConnectEndpoint { e := base.DeepCopy(); e.Annotations["c"] = "1"; return e }(),
+		"finalizer":  func() *connect.ConnectEndpoint { e := base.DeepCopy(); e.Finalizers = []string{"f"}; return e }(),
+		"deletion":   deleting,
+	} {
+		before := reconciled.Load()
+		informer.UpdateFrom(t, base, changed)
+		eventually(t, label+" change to wake the endpoint", func() bool { return reconciled.Load() > before })
 	}
 }
 
 // Only a deleted Project, or one that starts deleting, wakes its endpoints.
 func TestProjectDeletionWakesItsEndpoints(t *testing.T) {
-	svc := &Service{Namespace: "service", ResyncPeriod: time.Hour}
+	svc := &Service{Namespace: "service"}
 	member := func(name, project string) *connect.ConnectEndpoint {
 		return &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: name}, Spec: connect.ConnectEndpointSpec{CustomerProject: project}}
 	}
@@ -738,9 +779,12 @@ func TestStepSeparatesWaitsFromFailures(t *testing.T) {
 		wait   time.Duration
 	}{
 		"nothing":              {},
-		"known wait":           {err: waiting("hub placement to terminate"), wait: waitRecheck},
-		"wait inside a wrap":   {err: fmt.Errorf("sync: %w", waiting("owned bindings")), wait: waitRecheck},
-		"several waits":        {err: errors.Join(waiting("one"), waiting("two")), wait: waitRecheck},
+		"watched wait":         {err: waiting("owned bindings to terminate")},
+		"wait inside a wrap":   {err: fmt.Errorf("sync: %w", waiting("owned bindings"))},
+		"several waits":        {err: errors.Join(waiting("one"), waiting("two"))},
+		"unwatched wait":       {err: waitingUnwatched("hub placement to terminate"), wait: waitRecheck},
+		"unwatched in a wrap":  {err: fmt.Errorf("sync: %w", waitingUnwatched("certificate removal")), wait: waitRecheck},
+		"mixed waits":          {err: errors.Join(waiting("one"), waitingUnwatched("two")), wait: waitRecheck},
 		"real failure":         {err: errors.New("hub refused"), failed: true},
 		"failure among waits":  {err: errors.Join(waiting("one"), errors.New("hub refused")), failed: true},
 		"failure in a wrapper": {err: fmt.Errorf("sync: %w", errors.New("hub refused")), failed: true},

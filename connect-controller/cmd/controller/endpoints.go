@@ -56,7 +56,7 @@ type endpointFlags struct {
 func (options *endpointFlags) register() {
 	flag.BoolVar(&options.PrivateDNS, "demand-private-dns", false, "authorize the configured NetworkContext resolver on demand attachments")
 	flag.BoolVar(&options.Demand, "gateway-demand", false, "deliver project-selected gateway provisioning requests through Karmada (no cell credentials)")
-	flag.BoolVar(&options.DemandReachability, "gateway-demand-reachability-check", false, "check each demand gateway over public HTTP/3 and HTTP/2 before publishing its DNS and reporting it Serving; needs outbound UDP and TCP 443 from the controller, so enable it per environment once that egress is confirmed (off trusts provider acknowledgments alone)")
+	flag.BoolVar(&options.DemandReachability, "gateway-demand-reachability-check", false, "deprecated and ignored: the controller no longer checks reachability, which is left to external monitoring; accepted so existing deployments start")
 	flag.StringVar(&options.ProbeCA, "endpoint-probe-ca", "", "trusted probe serving CA")
 	flag.StringVar(&options.ProbeCertificate, "endpoint-probe-client-cert", "", "probe mTLS client certificate")
 	flag.StringVar(&options.ProbeKey, "endpoint-probe-client-key", "", "probe mTLS client key")
@@ -73,7 +73,7 @@ func (options *endpointFlags) register() {
 	flag.StringVar(&options.CertificateNamespace, "certificate-namespace", "", "stored certificate namespace")
 	flag.StringVar(&options.RuntimeNamespace, "endpoint-runtime-namespace", "masque-system", "existing shared provider namespace")
 	flag.IntVar(&options.Workers, "endpoint-workers", endpoints.DefaultWorkers, "endpoints reconciled at once")
-	flag.DurationVar(&options.Resync, "endpoint-resync", endpoints.DefaultResync, "how often every endpoint is reconciled without a change; changes and timed waits wake an endpoint sooner")
+	flag.DurationVar(&options.Resync, "endpoint-resync", time.Minute, "deprecated and ignored: endpoints are reconciled when something they depend on changes, never on a timer; accepted so existing deployments start")
 	flag.StringVar(&options.ConfigFile, "endpoint-config", "", "operator capacity, cell readers and external probe JSON configuration")
 }
 
@@ -123,11 +123,9 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 			return nil, err
 		}
 		driver := &endpoints.KubernetesDriver{Project: project, Karmada: hub.GetClient(), KarmadaReader: hub.GetAPIReader(), Certificates: certificates, CertificateNamespace: options.CertificateNamespace, RuntimeNamespace: options.RuntimeNamespace, Zone: options.Zone, Domain: options.Domain, Now: time.Now}
-		service := &endpoints.Service{Workers: options.Workers, ResyncPeriod: options.Resync, Demand: driver, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now, ExpiryMargin: 5 * time.Minute}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
+		service := &endpoints.Service{Workers: options.Workers, Demand: driver, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now, ExpiryMargin: 5 * time.Minute}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
 		service.PresenceNetworks = controller.GatewayPresenceNetworks
 		service.PrivateDNS = options.PrivateDNS
-		service.CheckReachability = demandReachabilityCheck(options.DemandReachability)
-		service.ReachabilityDisabled = !options.DemandReachability
 		service.AuthorizedKeys = func(ctx context.Context, customer client.Client, endpoint *connect.ConnectEndpoint) (endpoints.DesiredKeys, error) {
 			return controller.DemandAuthorizedKeys(ctx, customer, service, endpoint)
 		}
@@ -223,26 +221,11 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 			return nil, err
 		}
 	}
-	service := &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: project, Driver: driver, Now: time.Now, ExpiryMargin: 5 * time.Minute, DNSDrain: 2 * time.Minute, ObserveWithdrawal: options.observeWithdrawal}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Capacity: config.Capacity, Reachability: config.Reachability, Provision: options.Provision, Workers: options.Workers, ResyncPeriod: options.Resync}
+	service := &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: project, Driver: driver, Now: time.Now, ExpiryMargin: 5 * time.Minute, DNSDrain: 2 * time.Minute, ObserveWithdrawal: options.observeWithdrawal}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Capacity: config.Capacity, Reachability: config.Reachability, Provision: options.Provision, Workers: options.Workers}
 	if err := registerEndpointService(mgr, service, writerConfig, options.Namespace, nil, nil, projects); err != nil {
 		return nil, err
 	}
 	return service, nil
-}
-
-// demandReachabilityCheck returns the external check demand mode runs before
-// it publishes a gateway's DNS and reports it Serving. When disabled, provider
-// acknowledgments alone establish Serving, as the gateway-demand README
-// records.
-func demandReachabilityCheck(enabled bool) func(context.Context, string, string, connect.EndpointAddresses) error {
-	if !enabled {
-		return func(context.Context, string, string, connect.EndpointAddresses) error { return nil }
-	}
-	return func(ctx context.Context, hostname, certificateRevision string, addresses connect.EndpointAddresses) error {
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		return endpointprobe.CheckPublicListener(ctx, hostname, []string{certificateRevision}, addresses)
-	}
 }
 
 // demandHubScheme adds the Karmada types the demand sweep reads (policies and
@@ -294,8 +277,9 @@ func presenceCache(config *rest.Config, types *runtime.Scheme) (cache.Cache, err
 func registerEndpointService(mgr mcmanager.Manager, service *endpoints.Service, projectConfig *rest.Config, namespace string, hub cluster.Cluster, hubConfig *rest.Config, projects cache.Cache) error {
 	local := mgr.GetLocalManager()
 	// The service project is a different cluster from the manager's own. Its
-	// cache only feeds events; the reconciler writes, and reads what it is
-	// about to write, through its live client.
+	// cache feeds events and serves the reads of certificate and DNS record
+	// requests; the reconciler writes, and reads the endpoint it is about to
+	// write, through its live client.
 	project, err := cluster.New(projectConfig, func(o *cluster.Options) {
 		o.Scheme = scheme
 		o.Cache.DefaultNamespaces = map[string]cache.Config{namespace: {}}
@@ -308,6 +292,9 @@ func registerEndpointService(mgr mcmanager.Manager, service *endpoints.Service, 
 		return err
 	}
 	sources := endpoints.Sources{Project: project.GetCache(), Projects: projects}
+	if hub != nil && service.Demand != nil {
+		service.Demand.ProjectReader = cachedReads{cache: project.GetCache(), live: service.Demand.Project}
+	}
 	if hub != nil {
 		hubTypes, err := demandHubScheme()
 		if err != nil {
@@ -351,4 +338,37 @@ func (c liveNamespaces) Get(ctx context.Context, key client.ObjectKey, obj clien
 		return c.reader.Get(ctx, key, obj, opts...)
 	}
 	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// cachedReadTimeout bounds a read from the project cache. A cache read waits
+// for its informer to sync, and one whose RBAC or CRD is missing never does;
+// after the timeout the read goes to the API server instead of holding a
+// worker.
+const cachedReadTimeout = 5 * time.Second
+
+// cachedReads reads from the cache and falls back to the API server when the
+// cache cannot answer in time. A missing object is an answer, not a failure.
+type cachedReads struct {
+	cache cache.Cache
+	live  client.Reader
+}
+
+func (r cachedReads) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	cached, cancel := context.WithTimeout(ctx, cachedReadTimeout)
+	defer cancel()
+	err := r.cache.Get(cached, key, obj, opts...)
+	if err != nil && ctx.Err() == nil && cached.Err() != nil {
+		return r.live.Get(ctx, key, obj, opts...)
+	}
+	return err
+}
+
+func (r cachedReads) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	cached, cancel := context.WithTimeout(ctx, cachedReadTimeout)
+	defer cancel()
+	err := r.cache.List(cached, list, opts...)
+	if err != nil && ctx.Err() == nil && cached.Err() != nil {
+		return r.live.List(ctx, list, opts...)
+	}
+	return err
 }
