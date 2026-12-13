@@ -315,15 +315,23 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	if record {
 		endpoint.Status.PreviousServing = &connect.ServingCertificate{Generation: endpoint.Generation, Revision: endpoint.Status.Revision, CertificateRevision: endpoint.Status.CertificateRevision, NotAfter: *endpoint.Status.NotAfter}
 	}
+	// The records are published, so the withdrawal no longer stands, whether
+	// or not the endpoint is Ready yet.
+	cleared := meta.RemoveStatusCondition(&endpoint.Status.Conditions, ConditionDNSWithdrawn)
 	if expiring {
-		return s.demandNotReady(ctx, endpoint, "CertificateExpiring", certificateErr)
+		err := s.demandNotReady(ctx, endpoint, "CertificateExpiring", certificateErr)
+		if cleared {
+			if updateErr := s.Reconciler.Project.Status().Update(ctx, endpoint); updateErr != nil {
+				return updateErr
+			}
+		}
+		return err
 	}
 	// VerifiedAt marks when the endpoint began serving this revision and
 	// certificate. It is written when Ready turns True or the serving
 	// revision or certificate changes, never to refresh it.
 	condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready")
 	current := condition != nil && condition.Status == metav1.ConditionTrue && condition.Reason == "Serving" && condition.ObservedGeneration == endpoint.Generation && endpoint.Status.VerifiedAt != nil
-	cleared := meta.RemoveStatusCondition(&endpoint.Status.Conditions, ConditionDNSWithdrawn)
 	if !current || record || cleared {
 		setReady(endpoint, true, "Serving")
 		verified := metav1.NewTime(now)

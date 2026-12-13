@@ -185,7 +185,15 @@ func TestReflectedCapacityLifecycle(t *testing.T) {
 		}
 		identity.CurrentSince = time.Time{}
 		if verifyReflectedCapacity(endpoint, source, identity, good, now) == nil {
-			t.Fatal("identity-only mode needs a placement start time")
+			t.Fatal("identity-only mode rejected a report because the placement has no start time")
+		}
+		// A cell clock ahead of the controller's does not discard a report.
+		future := reflect("obj.status.observedAt='2026-01-01T12:00:30Z'")
+		if verifyReflectedCapacity(endpoint, source, identity, future, now) == nil {
+			t.Fatal("identity-only mode rejected a report stamped 30s in the future")
+		}
+		if verify(future, now) != nil {
+			t.Fatal("legacy mode accepted a report stamped in the future")
 		}
 		identity.CurrentSince = now
 		if verifyReflectedCapacity(endpoint, source, identity, reflect("obj.metadata.labels['resourcebinding.karmada.io/permanent-id']='binding-b'"), now.Add(10*time.Minute)) != nil {

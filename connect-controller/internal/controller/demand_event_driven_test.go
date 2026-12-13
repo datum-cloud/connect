@@ -173,3 +173,35 @@ func TestDemandOldReportWithMatchingIdentityCounts(t *testing.T) {
 	world.sweep(3)
 	world.requireReady(true, "an hour old report after a restart")
 }
+
+// A report stamped ahead of the controller's clock, because the cell's clock
+// runs fast, counts at once. Nothing re-evaluates it later, so rejecting it
+// would leave a new endpoint waiting for a report that never comes.
+func TestDemandFutureStampedReportCounts(t *testing.T) {
+	world := newDemandWorld(t)
+	world.serve()
+	world.sweep(2)
+	world.place()
+	world.sweep(1)
+	world.clock = world.clock.Add(time.Second)
+	world.report("Serving", "", func(evidence map[string]any) { evidence["observedAt"] = world.clock.Add(30 * time.Second) })
+	world.sweep(1)
+	world.requireReady(true, "a report stamped 30s ahead")
+}
+
+// Records published again clear the withdrawal even when the certificate is
+// inside its expiry margin and the endpoint is not Ready.
+func TestDemandRepublishClearsWithdrawalWhileExpiring(t *testing.T) {
+	world := withdrawnWorld(t)
+	world.clock = world.endpoint().Status.NotAfter.Add(-5 * time.Minute).Add(time.Second)
+	world.observe("Serving", "", nil)
+	world.sweep(1)
+	world.requireRoutes("republished")
+	endpoint := world.endpoint()
+	if meta.IsStatusConditionTrue(endpoint.Status.Conditions, "DNSWithdrawn") {
+		t.Fatalf("withdrawal kept with the records published: %+v", endpoint.Status.Conditions)
+	}
+	if condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready"); condition == nil || condition.Reason != "CertificateExpiring" {
+		t.Fatalf("Ready condition %+v, want CertificateExpiring", condition)
+	}
+}

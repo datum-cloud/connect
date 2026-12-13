@@ -105,7 +105,7 @@ func verifyReflectedState(endpoint *connect.ConnectEndpoint, source *unstructure
 		return nil
 	}
 	created := source.GetCreationTimestamp()
-	if created.IsZero() || evidence.MemberCreated.Before(created.Time) || (!selected.IdentityOnly && (selected.CurrentSince.IsZero() || evidence.ObservedAt.Before(selected.CurrentSince))) || evidence.ObservedAt.Before(evidence.MemberCreated) || evidence.ObservedAt.After(now) || (!selected.IdentityOnly && now.Sub(evidence.ObservedAt) >= time.Minute) {
+	if created.IsZero() || evidence.MemberCreated.Before(created.Time) || (!selected.IdentityOnly && (selected.CurrentSince.IsZero() || evidence.ObservedAt.Before(selected.CurrentSince))) || evidence.ObservedAt.Before(evidence.MemberCreated) || (!selected.IdentityOnly && evidence.ObservedAt.After(now)) || (!selected.IdentityOnly && now.Sub(evidence.ObservedAt) >= time.Minute) {
 		return nil
 	}
 	if evidence.Capacity.ListenerGeneration <= 0 || evidence.Capacity.ListenerResourceVersion == "" || ValidateAssignment(evidence.Capacity.Assignment) != nil {
