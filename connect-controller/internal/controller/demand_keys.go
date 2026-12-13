@@ -445,6 +445,11 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		keys[endpoints.AuthorizedKeyName(endpoint.Name, key)] = key
 	}
 	// Releasing unneeded addresses is best effort and never blocks keys.
+	// Pruning is safe against a Connector list that is behind only because
+	// the claims were listed first, from the API server: IPClaims are
+	// unstructured, which the customer client never caches. If they were ever
+	// cached, this ordering would no longer hold and a claim just made for a
+	// Connector the cache has not seen could be released.
 	if locations, err := demandLocations(ctx, service, gateway); err != nil {
 		log.FromContext(ctx).Error(err, "skipped releasing Connector addresses", "gateway", gateway.Name)
 	} else if err := pruneDemandAddresses(ctx, customer, claims, connectors.Items, networkName, locations); err != nil {

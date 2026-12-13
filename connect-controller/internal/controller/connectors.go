@@ -169,9 +169,20 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 		var obj connectv1alpha1.ConnectGateway
 		if err := c.Get(ctx, key, &obj); err != nil {
 			if apierrors.IsNotFound(err) {
+				// The gateway's endpoints end because it is gone; wake them
+				// now rather than at the next resync.
+				if r.Endpoints != nil {
+					r.Endpoints.KickGateway(ctx, string(req.ClusterName), key.Namespace, key.Name)
+				}
 				return ctrl.Result{}, nil
 			}
 			return ctrl.Result{}, err
+		}
+		if r.Endpoints != nil {
+			// Whatever this reconcile does, including failing before Sync,
+			// its endpoints are woken, so that revoking one never waits on
+			// the gateway reconciler being healthy.
+			defer r.Endpoints.KickGateway(ctx, string(req.ClusterName), obj.Namespace, obj.Name)
 		}
 		if effectiveGatewayContract(obj.Spec) == managedGatewayContract {
 			locations, listErr := listPlacementLocations(ctx, c)
