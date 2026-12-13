@@ -19,6 +19,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -526,9 +527,46 @@ func TestPanickingRoundRetriesOnTheAgentsSchedule(t *testing.T) {
 		}
 	}
 	r.reconciler.mu.Lock()
-	defer r.reconciler.mu.Unlock()
-	if r.reconciler.lastRound == nil || r.reconciler.lastErr == nil || !strings.Contains(r.reconciler.lastErr.Error(), "malformed object") {
-		t.Fatalf("the panicking round was not recorded: last round %v, error %v", r.reconciler.lastRound, r.reconciler.lastErr)
+	recorded := r.reconciler.lastRound != nil && r.reconciler.lastErr != nil && strings.Contains(r.reconciler.lastErr.Error(), "malformed object")
+	r.reconciler.mu.Unlock()
+	if !recorded {
+		t.Fatal("the panicking round was not recorded")
+	}
+	_ = r.access.refresh(t.Context())
+	if r.check() == nil {
+		t.Fatal("the leader is ready though every round panics")
+	}
+}
+
+// TestMissingSecretRoundBacksOff drives real rounds: a request whose Secret is
+// missing is retried every secretRetry, and once the wait outlasts
+// secretPatience only at pendingRetry.
+func TestMissingSecretRoundBacksOff(t *testing.T) {
+	f := newAgentFixture(t, false)
+	_, digest := tlsFixture(t, "missing.example.test", f.now)
+	request := object(demandGVK, CellNamespace, "ce-c123456789012345678901234567890123456789")
+	request.SetUID("missing-request")
+	request.SetGeneration(1)
+	request.SetCreationTimestamp(metav1.NewTime(f.now.Add(-time.Minute)))
+	request.Object["spec"] = map[string]any{"location": f.config.Metro, "hostname": "missing.example.test", "revision": int64(1), "certificateRef": map[string]any{"name": DemandSecretName(request.GetName(), digest), "revision": digest}}
+	if err := f.cell.Create(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	waits := newCertificateWaits()
+	round := func() time.Duration {
+		next, _ := reconcileCellPlanned(t.Context(), f.cell, f.config, func() time.Time { return f.now }, waits)
+		return next
+	}
+	if got := round(); got != secretRetry {
+		t.Fatalf("a fresh wait for a missing Secret runs again after %s, want %s", got, secretRetry)
+	}
+	key := string(request.GetUID()) + "/" + digest
+	if _, ok := waits.since[key]; !ok {
+		t.Fatalf("the round did not record the wait for %s", key)
+	}
+	waits.since[key] = f.now.Add(-secretPatience)
+	if got := round(); got <= secretRetry {
+		t.Fatalf("a wait past the patience runs again after %s, want longer than %s", got, secretRetry)
 	}
 }
 

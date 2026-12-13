@@ -139,7 +139,7 @@ type certificateWaits struct {
 }
 
 func newCertificateWaits() *certificateWaits {
-	return &certificateWaits{since: map[string]time.Time{}}
+	return &certificateWaits{since: map[string]time.Time{}, seen: map[string]bool{}}
 }
 
 // retry reports how soon to look again for the Secret of request at revision.
@@ -201,7 +201,11 @@ func reconcileCellPlanned(ctx context.Context, cell client.Client, config Capaci
 	plan := &roundPlan{waits: waits}
 	waits.begin()
 	err := reconcileCellRound(ctx, cell, config, now, plan)
-	waits.end()
+	if err == nil {
+		// A round that failed may not have reached every waiting request,
+		// so only a clean round forgets the waits it did not see.
+		waits.end()
+	}
 	if err != nil {
 		plan.within(pendingRetry)
 		if apierrors.IsConflict(err) {

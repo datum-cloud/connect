@@ -108,7 +108,8 @@ func (r *CellReconciler) Reconcile(ctx context.Context, _ reconcile.Request) (re
 func (r *CellReconciler) round(ctx context.Context) (next time.Duration, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			next, err = pendingRetry, fmt.Errorf("cell agent round panicked: %v\n%s", recovered, debug.Stack())
+			log.Printf("cell agent round panicked: %v\n%s", recovered, debug.Stack())
+			next, err = pendingRetry, roundPanic{recovered}
 		}
 	}()
 	r.mu.Lock()
@@ -119,6 +120,12 @@ func (r *CellReconciler) round(ctx context.Context) (next time.Duration, err err
 	r.mu.Unlock()
 	return reconcileCellPlanned(ctx, cellClient{Client: r.Client, reader: r.Reader}, r.Config, time.Now, waits)
 }
+
+// roundPanic is the error of a round that panicked. Readiness treats it as a
+// failed round: an image that panics on every round stops its own rollout.
+type roundPanic struct{ value any }
+
+func (p roundPanic) Error() string { return fmt.Sprintf("cell agent round panicked: %v", p.value) }
 
 // cellWatch is a kind a round reads, with the updates of it that can change
 // the round's outcome.

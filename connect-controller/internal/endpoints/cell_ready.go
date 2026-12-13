@@ -76,6 +76,8 @@ func (r *CellReconciler) ReadyCheck(config ReadyConfig) healthz.Checker {
 			// round error can also be admission refusing one request, which
 			// must not take the whole agent out of service.
 			return fmt.Errorf("latest round was not authenticated: %w", r.lastErr)
+		case errors.As(r.lastErr, new(roundPanic)):
+			return fmt.Errorf("latest round panicked: %w", r.lastErr)
 		case isNoMatch(r.lastErr):
 			return fmt.Errorf("latest round found a missing CRD: %w", r.lastErr)
 		}
