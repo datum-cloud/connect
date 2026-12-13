@@ -776,15 +776,15 @@ func TestStepSeparatesWaitsFromFailures(t *testing.T) {
 	for name, test := range map[string]struct {
 		err    error
 		failed bool
-		wait   time.Duration
+		wait   bool
 	}{
 		"nothing":              {},
 		"watched wait":         {err: waiting("owned bindings to terminate")},
 		"wait inside a wrap":   {err: fmt.Errorf("sync: %w", waiting("owned bindings"))},
 		"several waits":        {err: errors.Join(waiting("one"), waiting("two"))},
-		"unwatched wait":       {err: waitingUnwatched("hub placement to terminate"), wait: waitRecheck},
-		"unwatched in a wrap":  {err: fmt.Errorf("sync: %w", waitingUnwatched("certificate removal")), wait: waitRecheck},
-		"mixed waits":          {err: errors.Join(waiting("one"), waitingUnwatched("two")), wait: waitRecheck},
+		"unwatched wait":       {err: waitingUnwatched("hub placement to terminate"), wait: true},
+		"unwatched in a wrap":  {err: fmt.Errorf("sync: %w", waitingUnwatched("certificate removal")), wait: true},
+		"mixed waits":          {err: errors.Join(waiting("one"), waitingUnwatched("two")), wait: true},
 		"real failure":         {err: errors.New("hub refused"), failed: true},
 		"failure among waits":  {err: errors.Join(waiting("one"), errors.New("hub refused")), failed: true},
 		"failure in a wrapper": {err: fmt.Errorf("sync: %w", errors.New("hub refused")), failed: true},
@@ -794,8 +794,8 @@ func TestStepSeparatesWaitsFromFailures(t *testing.T) {
 			ctx, wake := withWakeup(context.Background())
 			failed := false
 			svc.step(ctx, &failed, "test", test.err, "step")
-			if failed != test.failed || wake.earliest() != test.wait {
-				t.Fatalf("failed %v, recheck %v; want %v, %v", failed, wake.earliest(), test.failed, test.wait)
+			if failed != test.failed || wake.waitsUnwatched() != test.wait || wake.earliest() != 0 {
+				t.Fatalf("failed %v, unwatched wait %v, timer %v; want %v, %v and no timer", failed, wake.waitsUnwatched(), wake.earliest(), test.failed, test.wait)
 			}
 			if got := counted() - before; (got == 1) != test.failed || got > 1 {
 				t.Fatalf("counted %v failures", got)
@@ -866,5 +866,23 @@ func TestSourcesDoNotBlockTheManager(t *testing.T) {
 		if _, syncing := s.(source.TypedSyncingSource[reconcile.Request]); syncing {
 			t.Errorf("%T makes the manager wait for it to sync", s)
 		}
+	}
+}
+
+// A wait on something no watch covers is rechecked after 2s, then 4s, doubling
+// to a five minute cap, until a reconcile no longer waits.
+func TestUnwatchedWaitsBackOff(t *testing.T) {
+	var waits unwatchedWaits
+	var got []time.Duration
+	for range 12 {
+		got = append(got, waits.next("endpoint"))
+	}
+	want := []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second, 64 * time.Second, 128 * time.Second, 256 * time.Second, waitRecheckMax, waitRecheckMax, waitRecheckMax, waitRecheckMax}
+	if !slices.Equal(got, want) {
+		t.Fatalf("rechecks %v, want %v", got, want)
+	}
+	waits.reset("endpoint")
+	if got := waits.next("endpoint"); got != waitRecheck {
+		t.Fatalf("first recheck after a reset = %v, want %v", got, waitRecheck)
 	}
 }

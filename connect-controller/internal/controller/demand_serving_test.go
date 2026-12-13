@@ -86,6 +86,8 @@ type demandWorld struct {
 	// noCell simulates a Location with no gateway-enabled member cluster:
 	// the scheduler finds no cluster fit for the request.
 	noCell bool
+	// failRoutes makes creating an address record fail.
+	failRoutes bool
 	// failBindingList makes hub ResourceBinding lists fail.
 	failBindingList bool
 }
@@ -100,6 +102,9 @@ func newDemandWorld(t *testing.T) *demandWorld {
 		}
 	}
 	stamp := func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if world.failRoutes && obj.GetObjectKind().GroupVersionKind() == demandRecordGVK && strings.Contains(obj.GetName(), "-route-") {
+			return fmt.Errorf("record store unavailable")
+		}
 		if obj.GetUID() == "" {
 			obj.SetUID(types.UID(fmt.Sprintf("uid-%s-%d", obj.GetName(), world.clock.UnixNano())))
 		}
@@ -121,7 +126,20 @@ func newDemandWorld(t *testing.T) *demandWorld {
 	world.certificates = build(interceptor.Funcs{})
 	zone := unstructuredObject(schema.GroupVersionKind{Group: demandRecordGVK.Group, Version: demandRecordGVK.Version, Kind: "DNSZone"}, "service", "shared")
 	zone.Object["spec"] = map[string]any{"domainName": "connect.example.test"}
-	world.store = build(interceptor.Funcs{Delete: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+	world.store = build(interceptor.Funcs{Update: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+		// The API server raises an endpoint's generation when its spec changes.
+		if endpoint, ok := obj.(*connectv1alpha1.ConnectEndpoint); ok {
+			current := &connectv1alpha1.ConnectEndpoint{}
+			if err := target.Get(ctx, client.ObjectKeyFromObject(endpoint), current); err != nil {
+				return err
+			}
+			endpoint.Generation = current.Generation
+			if !reflect.DeepEqual(current.Spec, endpoint.Spec) {
+				endpoint.Generation++
+			}
+		}
+		return target.Update(ctx, obj, opts...)
+	}, Delete: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 		world.deletions = append(world.deletions, "project/"+obj.GetObjectKind().GroupVersionKind().Kind+"/"+obj.GetName())
 		if err := target.Delete(ctx, obj, opts...); err != nil {
 			return err

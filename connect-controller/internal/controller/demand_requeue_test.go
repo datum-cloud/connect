@@ -9,6 +9,7 @@ import (
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/endpoints"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -65,16 +66,36 @@ func TestDemandReconcileReturnsWhenTheWithdrawalWindowEnds(t *testing.T) {
 	}
 }
 
-// A serving endpoint asks for no later look: nothing about it needs checking
-// until a watched object changes.
+// A serving endpoint asks for no later look but the one deadline it knows:
+// the certificate's expiry margin.
 func TestDemandReconcileOfServingEndpointAsksForNoRecheck(t *testing.T) {
 	world, _ := servedWorld(t)
 	for range 3 {
 		world.report("Serving", "", nil)
-		if result := world.reconcileEndpoint(); result.RequeueAfter != 0 {
-			t.Fatalf("serving endpoint asked to run again after %v, want no timer", result.RequeueAfter)
+		result := world.reconcileEndpoint()
+		margin := world.endpoint().Status.NotAfter.Sub(world.clock) - 5*time.Minute
+		if result.RequeueAfter < margin-5*time.Second || result.RequeueAfter > margin {
+			t.Fatalf("serving endpoint asked to run again after %v, want only the %v until the expiry margin", result.RequeueAfter, margin)
 		}
 	}
+}
+
+// At the certificate's expiry margin, with no renewal delivered, the endpoint
+// stops being Ready on its own wake, and its records stay.
+func TestDemandCertificateExpiryEndsReady(t *testing.T) {
+	world, _ := servedWorld(t)
+	world.requireReady(true, "before the margin")
+	world.clock = world.endpoint().Status.NotAfter.Add(-5 * time.Minute).Add(time.Second)
+	world.report("Serving", "", nil)
+	result := world.reconcileEndpoint()
+	if result.RequeueAfter != 0 {
+		t.Fatalf("expired endpoint asks to run again after %v", result.RequeueAfter)
+	}
+	endpoint := world.endpoint()
+	if condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready"); condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "CertificateExpiring" {
+		t.Fatalf("Ready condition %+v, want False/CertificateExpiring", condition)
+	}
+	world.requireRoutes("after the margin")
 }
 
 // A Location that stops matching is held for ten minutes before its endpoint

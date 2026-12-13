@@ -78,3 +78,45 @@ func TestDemandVerifiedAtIsNotRefreshed(t *testing.T) {
 		t.Fatalf("endpoint not Ready: %+v", after.Status.Conditions)
 	}
 }
+
+// Persisting the assignment raises the reservation's generation. The report
+// that carried the assignment still counts as evidence for it, so the endpoint
+// is Ready from that one report, with no later report, and a report naming
+// other addresses is still stale.
+func TestDemandReadyFromTheReportThatCarriedTheAssignment(t *testing.T) {
+	world := newDemandWorld(t)
+	world.serve()
+	world.sweep(2)
+	world.place()
+	world.sweep(1)
+	world.clock = world.clock.Add(time.Second)
+	world.report("Serving", "", nil)
+	world.sweep(1)
+	endpoint := world.endpoint()
+	if endpoint.Spec.Assignment != world.assignment || endpoint.Generation == 0 {
+		t.Fatalf("assignment %+v at generation %d, want it persisted with a generation bump", endpoint.Spec.Assignment, endpoint.Generation)
+	}
+	world.requireReady(true, "the one Serving report, no report after the assignment write")
+}
+
+// The same when the pass that persisted the assignment could not publish the
+// records: the retry has the new generation and no new report, and still
+// counts the report that carried the assignment.
+func TestDemandRetryAfterTheAssignmentNeedsNoNewReport(t *testing.T) {
+	world := newDemandWorld(t)
+	world.serve()
+	world.sweep(2)
+	world.place()
+	world.sweep(1)
+	world.clock = world.clock.Add(time.Second)
+	world.report("Serving", "", nil)
+	world.failRoutes = true
+	world.sweep(1)
+	if world.endpoint().Spec.Assignment != world.assignment {
+		t.Fatal("assignment not persisted")
+	}
+	world.requireReady(false, "records could not be published")
+	world.failRoutes = false
+	world.sweep(1)
+	world.requireReady(true, "retry with no new report")
+}

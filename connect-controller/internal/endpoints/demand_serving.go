@@ -65,6 +65,20 @@ func (tracker *demandTracker) forget(uid types.UID) {
 	delete(tracker.entries, uid)
 }
 
+// adoptGeneration keeps the report that carried an assignment as evidence for
+// it. Persisting the assignment is this controller's own write: it raised the
+// reservation generation by one from the generation the evidence was verified
+// at, and the Update's resourceVersion check means nothing else changed the
+// reservation in between. The epoch moves to the new generation and keeps its
+// start, so that report still postdates the epoch. Every other part of the
+// epoch (request, policy, binding, cluster, Work and member identity) is
+// unchanged, and a report naming a different assignment is rejected as stale.
+func (track *demandTrack) adoptGeneration(endpoint *connect.ConnectEndpoint, observed int64) {
+	if track.epoch.reservation == endpoint.UID && track.epoch.reservationGeneration == observed {
+		track.epoch.reservationGeneration = endpoint.Generation
+	}
+}
+
 // observeDemand resolves the request's single hub placement and returns the
 // member's authenticated, fresh report, or nil during any gap. It also
 // returns the cell Karmada placed the request on once that placement held
@@ -197,6 +211,16 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		// still lapses at its expiry margin.
 		log.FromContext(ctx).V(1).Info("gateway demand certificate renewal pending", "endpoint", endpoint.Name, "reason", certificateErr.Error())
 	}
+	// The certificate's expiry margin is a known deadline, so the endpoint
+	// wakes once when it arrives. Inside the margin the endpoint is not Ready
+	// until a renewed certificate is delivered; DNS is left alone.
+	if endpoint.Status.NotAfter != nil {
+		if until := endpoint.Status.NotAfter.Sub(now) - s.Reconciler.ExpiryMargin; until > 0 {
+			requeueIn(ctx, until)
+		} else {
+			return s.demandNotReady(ctx, endpoint, "CertificateExpiring", certificateErr)
+		}
+	}
 	state, cell := s.observeDemand(ctx, endpoint)
 	track := s.tracker.get(endpoint.UID)
 	if reason := staleAssignment(endpoint.Spec.Assignment, cell, state); reason != "" {
@@ -214,19 +238,18 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		track.notServingSince = time.Time{}
 		return nil
 	}
-	persisted := false
 	if endpoint.Spec.Assignment.Cell == "" && state != nil && state.Capacity != nil {
 		// The cell's authenticated capacity report carries the listener
 		// addresses whether or not it serves yet, so the hostname can be
 		// published without waiting for Serving. The assignment changes only
 		// through reassignDemand, which clears it. Persisting it changes the
-		// reservation generation and so the placement epoch: Ready waits for
-		// the next report observed after that.
+		// reservation generation, and so the placement epoch.
+		observed := endpoint.Generation
 		endpoint.Spec.Assignment = state.Capacity.Assignment
 		if err := s.Reconciler.Project.Update(ctx, endpoint); err != nil {
 			return err
 		}
-		persisted = true
+		track.adoptGeneration(endpoint, observed)
 	}
 	assigned := endpoint.Spec.Assignment
 	if !serving {
@@ -276,9 +299,6 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	track.withdrawn = false
 	if err := driver.publishRoutes(ctx, endpoint, true); err != nil {
 		return s.demandNotReady(ctx, endpoint, "DNSPending", err)
-	}
-	if persisted {
-		return s.demandNotReady(ctx, endpoint, "ServingEvidencePending", nil)
 	}
 	// In demand mode PreviousServing records the last revision the member
 	// reported Serving; its Secret is kept through later rotations until a

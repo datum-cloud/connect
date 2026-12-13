@@ -47,6 +47,24 @@ type wakeupKey struct{}
 type wakeup struct {
 	mu    sync.Mutex
 	after time.Duration
+	// unwatched is set when a step waits on something no watch covers.
+	unwatched bool
+}
+
+// markUnwatched records that the reconcile waits on something no watch
+// covers, so it is rechecked on a backoff (see unwatchedWaits).
+func markUnwatched(ctx context.Context) {
+	if wake, _ := ctx.Value(wakeupKey{}).(*wakeup); wake != nil {
+		wake.mu.Lock()
+		defer wake.mu.Unlock()
+		wake.unwatched = true
+	}
+}
+
+func (w *wakeup) waitsUnwatched() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.unwatched
 }
 
 func withWakeup(ctx context.Context) (context.Context, *wakeup) {
@@ -171,9 +189,39 @@ func (k *keyedMutex) lock(key string) (unlock func()) {
 	}
 }
 
-// waitRecheck is how soon an endpoint is reconciled again when it waits on
-// something no watch reports. Only waits made with waitingUnwatched use it.
-const waitRecheck = 2 * time.Second
+const (
+	// waitRecheck is how soon an endpoint is first reconciled again when it
+	// waits on something no watch reports. Only waits made with
+	// waitingUnwatched use it, and each further recheck of the same endpoint
+	// waits twice as long, up to waitRecheckMax.
+	waitRecheck    = 2 * time.Second
+	waitRecheckMax = 5 * time.Minute
+)
+
+// unwatchedWaits spaces the rechecks of endpoints that wait on something no
+// watch covers: waitRecheck, doubling to waitRecheckMax, until a reconcile
+// finds nothing left to wait for.
+type unwatchedWaits struct {
+	mu       sync.Mutex
+	attempts map[string]int
+}
+
+func (u *unwatchedWaits) next(name string) time.Duration {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.attempts == nil {
+		u.attempts = map[string]int{}
+	}
+	attempts := u.attempts[name]
+	u.attempts[name] = min(attempts+1, 16)
+	return min(waitRecheck<<min(attempts, 16), waitRecheckMax)
+}
+
+func (u *unwatchedWaits) reset(name string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	delete(u.attempts, name)
+}
 
 // waitingError is a step that cannot go on until something outside the
 // controller finishes. It is not a failure: no failure is counted and no
@@ -240,7 +288,7 @@ func waitsUnwatched(err error) bool {
 }
 
 // step records the outcome of one reconcile step. A wait is logged and left to
-// the watch that ends it, or rechecked when nothing watches it; any other
+// the watch that ends it, or rechecked on a backoff when nothing watches it; any other
 // error is logged, counted and retried with backoff.
 func (s *Service) step(ctx context.Context, failed *bool, name string, err error, message string, keysAndValues ...any) {
 	switch {
@@ -248,7 +296,7 @@ func (s *Service) step(ctx context.Context, failed *bool, name string, err error
 	case isWaiting(err):
 		log.FromContext(ctx).V(1).Info(message, append(keysAndValues, "reason", err.Error())...)
 		if waitsUnwatched(err) {
-			requeueIn(ctx, waitRecheck)
+			markUnwatched(ctx)
 		}
 	default:
 		log.FromContext(ctx).Error(err, message, keysAndValues...)

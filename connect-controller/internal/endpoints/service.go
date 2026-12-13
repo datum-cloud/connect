@@ -129,6 +129,9 @@ type Service struct {
 	unscheduled unscheduledSet
 	// failures paces the retry of endpoints whose last sync failed.
 	failures syncFailures
+	// unwatched paces the rechecks of endpoints waiting on something no
+	// watch covers.
+	unwatched unwatchedWaits
 	// gatewayLocks serializes the key sync of the endpoints of one gateway,
 	// which share its address claims.
 	gatewayLocks keyedMutex
@@ -381,6 +384,13 @@ func (s *Service) Reconcile(ctx context.Context, req reconcile.Request) (reconci
 		}
 	} else {
 		s.failures.reset(req.Name)
+	}
+	if wake.waitsUnwatched() {
+		if backoff := s.unwatched.next(req.Name); after == 0 || backoff < after {
+			after = backoff
+		}
+	} else {
+		s.unwatched.reset(req.Name)
 	}
 	if retry > 0 && (after == 0 || retry < after) {
 		after = retry
