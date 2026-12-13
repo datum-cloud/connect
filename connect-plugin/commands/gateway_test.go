@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -404,6 +403,9 @@ func TestJoinCutOffMidRequestSaysHowToContinue(t *testing.T) {
 		{"timeout in a retry", 2, "150ms", false, false, "stopped waiting after 150ms"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.signal && !canInterruptSelf {
+				t.Skip("this platform cannot send itself an interrupt")
+			}
 			previous := gatewayWaitRetry
 			gatewayWaitRetry = time.Millisecond
 			t.Cleanup(func() { gatewayWaitRetry = previous })
@@ -445,7 +447,7 @@ func TestJoinCutOffMidRequestSaysHowToContinue(t *testing.T) {
 				}
 				if tt.signal {
 					time.Sleep(50 * time.Millisecond)
-					syscall.Kill(syscall.Getpid(), syscall.SIGINT)
+					interruptSelf()
 				}
 			}()
 			cmd := newJoin(&options{baseURL: server.URL, timeout: time.Minute})
