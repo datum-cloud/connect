@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
@@ -23,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 var certificateGVK = schema.GroupVersionKind{Group: "certificates.miloapis.com", Version: "v1alpha1", Kind: "TLSCertificate"}
@@ -41,8 +43,11 @@ type KubernetesDriver struct {
 	// cached-read driver checks each once. The zone is not watched, because
 	// the controller has no list or watch on DNSZone.
 	zoneVerified sync.Map
-	Certificates client.Client
-	Karmada      client.Client
+	// signalForbidden is set when the cluster refuses the annotation patch,
+	// which needs a grant the deployer may leave out.
+	signalForbidden atomic.Bool
+	Certificates    client.Client
+	Karmada         client.Client
 	// KarmadaReader reads the hub from the API server, bypassing the cache
 	// Karmada may read through. A delete decided from bindings is confirmed
 	// with it. Nil reads through Karmada.
@@ -218,9 +223,11 @@ func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.Co
 	if err := d.record(ctx, endpoint, "challenge", fmt.Sprint(record["name"]), "CNAME", content); err != nil {
 		return Certificate{}, err
 	}
-	if err := d.signalChallengePublished(ctx, endpoint, request, fmt.Sprint(record["name"]), content); err != nil {
-		return Certificate{}, err
-	}
+	// Best effort and error free, so it can never end the pass before the
+	// readiness and issued-certificate checks below. It must run before them:
+	// the certificate is not Ready until delegation passes, and the signal is
+	// what starts that check.
+	d.signalChallengePublished(ctx, endpoint, request, fmt.Sprint(record["name"]), content)
 	conditions, _, _ := unstructured.NestedSlice(request.Object, "status", "conditions")
 	ready := false
 	for _, item := range conditions {
@@ -307,28 +314,44 @@ const dnsRecordsPublishedAnnotation = "certificates.miloapis.com/dns-records-pub
 // The token hashes the record set's UID, name and target, so it changes when
 // the required record changes (a new order or token) or the record set is
 // recreated, and is stable otherwise. A request that already carries the token
-// is not written, so a repeat pass makes no API call. The write is a merge
+// is not written, so a repeat pass normally makes no API call; a cache that
+// lags the patch can send one identical no-op patch. The signal is an
+// optimisation: its errors are logged at V(1) and never returned, and a
+// Forbidden answer stops further attempts. The write is a merge
 // patch of this one annotation. The DNSRecordSet and TLSCertificate watches
 // wake the endpoint; the patch's own event finds the token in place and stops.
-func (d *KubernetesDriver) signalChallengePublished(ctx context.Context, endpoint *connect.ConnectEndpoint, request *unstructured.Unstructured, name, content string) error {
+func (d *KubernetesDriver) signalChallengePublished(ctx context.Context, endpoint *connect.ConnectEndpoint, request *unstructured.Unstructured, name, content string) {
+	if d.signalForbidden.Load() {
+		return
+	}
 	recordSet := object(recordGVK, endpoint.Namespace, endpoint.Name+"-challenge")
 	if err := d.projectReader().Get(ctx, client.ObjectKeyFromObject(recordSet), recordSet); err != nil {
-		return client.IgnoreNotFound(err)
+		if !apierrors.IsNotFound(err) {
+			log.FromContext(ctx).V(1).Info("could not read the challenge record to signal its publication", "reason", err.Error())
+		}
+		return
 	}
 	if !owned(endpoint, recordSet) || !recordSet.GetDeletionTimestamp().IsZero() || !challengeProgrammed(recordSet, name, content, d.Domain) {
-		return nil
+		return
 	}
 	sum := sha256.Sum256([]byte(string(recordSet.GetUID()) + "\x00" + strings.TrimSuffix(name, ".") + "\x00" + content))
 	token := hex.EncodeToString(sum[:8])
 	if request.GetAnnotations()[dnsRecordsPublishedAnnotation] == token {
-		return nil
+		return
 	}
 	patch, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"annotations": map[string]string{dnsRecordsPublishedAnnotation: token}}})
 	if err != nil {
-		return err
+		return
 	}
 	target := object(certificateGVK, request.GetNamespace(), request.GetName())
-	return d.Project.Patch(ctx, target, client.RawPatch(types.MergePatchType, patch))
+	if err := d.Project.Patch(ctx, target, client.RawPatch(types.MergePatchType, patch)); err != nil {
+		if apierrors.IsForbidden(err) {
+			// The grant is optional. Without it the operator's own recheck
+			// applies, so stop asking for the life of the process.
+			d.signalForbidden.Store(true)
+		}
+		log.FromContext(ctx).V(1).Info("could not signal the published challenge record", "reason", err.Error())
+	}
 }
 
 // challengeProgrammed reports whether the record set's current generation was

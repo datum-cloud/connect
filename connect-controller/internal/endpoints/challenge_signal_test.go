@@ -2,11 +2,18 @@ package endpoints
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"testing"
+	"time"
 
+	connect "go.datum.net/connect-controller/api/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 type signalFixture struct {
@@ -163,5 +170,74 @@ func TestChallengeSignalChangesWithRequiredRecord(t *testing.T) {
 	after := f.signal()
 	if after == "" || after == before {
 		t.Fatalf("signal did not change with the required record: %q -> %q", before, after)
+	}
+}
+
+// The signal is an optimisation. A cluster that refuses the patch must not
+// fail the certificate step, and the refusal is not retried.
+func TestChallengeSignalForbiddenDoesNotBlockCertificate(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	endpoint := endpointFixture()
+	endpoint.Status.CertificateRef = connect.EndpointCertificateReference{Name: endpoint.Name, UID: "certificate-uid"}
+	stored, revision := tlsFixture(t, endpoint.Spec.Hostname, now)
+	sum := sha256.Sum256([]byte("certificate-uid"))
+	stored.Name = "tc-" + hex.EncodeToString(sum[:16])
+	stored.Namespace = "certificates"
+	stored.Labels = map[string]string{"certificates.miloapis.com/upstream-uid": "certificate-uid"}
+	request := object(certificateGVK, endpoint.Namespace, endpoint.Name)
+	request.SetUID("certificate-uid")
+	request.SetLabels(map[string]string{OwnerLabel: string(endpoint.UID)})
+	request.Object["spec"] = map[string]interface{}{"issuance": "DNS01", "dnsNames": []interface{}{endpoint.Spec.Hostname}}
+	request.Object["status"] = map[string]interface{}{
+		"conditions":          []interface{}{map[string]interface{}{"type": "Ready", "status": "True", "observedGeneration": int64(0)}},
+		"certificateRevision": revision,
+		"requiredDNSRecords":  []interface{}{map[string]interface{}{"name": "_acme-challenge." + endpoint.Spec.Hostname + ".", "type": "CNAME", "content": "token.delegation.example.test."}},
+	}
+	zone := object(schema.GroupVersionKind{Group: recordGVK.Group, Version: recordGVK.Version, Kind: "DNSZone"}, endpoint.Namespace, "shared")
+	zone.Object["spec"] = map[string]interface{}{"domainName": "connect.example.test"}
+	inner := resourceClient(t, endpoint, request, zone)
+	patches := 0
+	project := interceptor.NewClient(inner.(client.WithWatch), interceptor.Funcs{Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+		patches++
+		return apierrors.NewForbidden(schema.GroupResource{Group: certificateGVK.Group, Resource: "tlscertificates"}, obj.GetName(), errors.New("no patch"))
+	}})
+	driver := &KubernetesDriver{Project: project, Certificates: resourceClient(t, stored), CertificateNamespace: "certificates", Domain: "connect.example.test", Zone: "shared", Now: func() time.Time { return now }}
+	// First pass creates the challenge record; mark it programmed.
+	if _, err := driver.Certificate(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	record := object(recordGVK, endpoint.Namespace, endpoint.Name+"-challenge")
+	if err := inner.Get(ctx, client.ObjectKeyFromObject(record), record); err != nil {
+		t.Fatal(err)
+	}
+	record.Object["status"] = map[string]interface{}{"conditions": []interface{}{map[string]interface{}{"type": "Programmed", "status": "True", "observedGeneration": int64(0)}}}
+	if err := inner.Update(ctx, record); err != nil {
+		t.Fatal(err)
+	}
+	patches = 0
+	for pass := 1; pass <= 2; pass++ {
+		certificate, err := driver.Certificate(ctx, endpoint)
+		if err != nil || certificate.Revision != revision {
+			t.Fatalf("pass %d: got (%v, %v), want the issued certificate", pass, certificate, err)
+		}
+	}
+	if patches != 1 {
+		t.Fatalf("patch issued %d times across two passes, want 1", patches)
+	}
+}
+
+func TestChallengeProgrammedRejectsMoreThanOneRecord(t *testing.T) {
+	recordSet := object(recordGVK, "service", "x-challenge")
+	one := map[string]interface{}{"name": "_acme-challenge.host", "ttl": int64(60), "cname": map[string]interface{}{"content": "t."}}
+	other := map[string]interface{}{"name": "other", "ttl": int64(60), "cname": map[string]interface{}{"content": "u."}}
+	recordSet.Object["status"] = map[string]interface{}{"conditions": []interface{}{map[string]interface{}{"type": "Programmed", "status": "True", "observedGeneration": int64(0)}}}
+	recordSet.Object["spec"] = map[string]interface{}{"recordType": "CNAME", "records": []interface{}{one}}
+	if !challengeProgrammed(recordSet, "_acme-challenge.host.connect.example.test.", "t.", "connect.example.test") {
+		t.Fatal("the single matching record was rejected")
+	}
+	recordSet.Object["spec"] = map[string]interface{}{"recordType": "CNAME", "records": []interface{}{one, other}}
+	if challengeProgrammed(recordSet, "_acme-challenge.host.connect.example.test.", "t.", "connect.example.test") {
+		t.Fatal("a record set with two records was accepted")
 	}
 }
