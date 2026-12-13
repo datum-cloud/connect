@@ -570,6 +570,40 @@ func TestMissingSecretRoundBacksOff(t *testing.T) {
 	}
 }
 
+// TestFailedRoundKeepsCertificateWaits: a round that fails may not have
+// reached every waiting request, so it must not forget their waits and
+// restart the patience.
+func TestFailedRoundKeepsCertificateWaits(t *testing.T) {
+	f := newAgentFixture(t, false)
+	_, digest := tlsFixture(t, "kept.example.test", f.now)
+	request := object(demandGVK, CellNamespace, "ce-d123456789012345678901234567890123456789")
+	request.SetUID("kept-request")
+	request.SetGeneration(1)
+	request.SetCreationTimestamp(metav1.NewTime(f.now.Add(-time.Minute)))
+	request.Object["spec"] = map[string]any{"location": f.config.Metro, "hostname": "kept.example.test", "revision": int64(1), "certificateRef": map[string]any{"name": DemandSecretName(request.GetName(), digest), "revision": digest}}
+	if err := f.cell.Create(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	key := string(request.GetUID()) + "/" + digest
+	waits := newCertificateWaits()
+	waits.since[key] = f.now.Add(-secretPatience)
+	failing := interceptor.NewClient(f.cell.(client.WithWatch), interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return errors.New("list failed")
+		},
+	})
+	if _, err := reconcileCellPlanned(t.Context(), failing, f.config, func() time.Time { return f.now }, waits); err == nil {
+		t.Fatal("the round did not fail")
+	}
+	if _, ok := waits.since[key]; !ok {
+		t.Fatal("a failed round forgot a wait it never reached")
+	}
+	next, _ := reconcileCellPlanned(t.Context(), f.cell, f.config, func() time.Time { return f.now }, waits)
+	if next <= secretRetry {
+		t.Fatalf("after a failed round the wait restarted: runs again after %s, want longer than %s", next, secretRetry)
+	}
+}
+
 func TestCertificateWaitsBackOffAndForget(t *testing.T) {
 	start := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	waits := newCertificateWaits()
