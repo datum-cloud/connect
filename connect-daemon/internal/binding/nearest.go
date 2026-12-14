@@ -48,9 +48,21 @@ type measurement struct {
 	Candidates int
 	// Skipped is set when no measurement was made for want of time.
 	Skipped bool
-	// Times is the fastest connect time seen per Location that answered. It
-	// is empty when one Location was offered and so nothing was measured.
+	// Times is the fastest connect time seen per Location that answered.
 	Times map[string]time.Duration
+	// Failed holds, for each Location probed that no connect reached, the
+	// last error a probe met: the name has no address this host can use, or
+	// every connect failed. A Location the run was cut off before it
+	// finished is not in it, and neither is a Location that answered.
+	Failed map[string]error
+}
+
+// unreachable reports whether the run probed location and none of its
+// connects succeeded.
+func (m measurement) unreachable(location string) bool {
+	_, failed := m.Failed[location]
+	_, answered := m.Times[location]
+	return failed && !answered
 }
 
 // prober measures the connection time to the Locations of a gateway. The
@@ -140,12 +152,15 @@ func probeHost(host string) bool {
 
 // nearest measures the candidates and returns the Location to prefer.
 //
-// With one candidate it returns it without a probe. Otherwise every
-// candidate is probed in parallel, each connect timed probeSamples times in
-// a row, and a candidate's time is the least of its successful samples. The
-// whole run is cut off at the budget and uses what has been measured by
-// then; a candidate with no successful sample is left out. When none is
-// left the result has no preference.
+// Every candidate is probed, one alone too: a Location whose gateway name
+// has no address this host can use, such as an AAAA record only on a host
+// with no IPv6, must not be taken for the one to ask for. The candidates are
+// probed in parallel, each connect timed probeSamples times in a row, and a
+// candidate's time is the least of its successful samples. The whole run is
+// cut off at the budget and uses what has been measured by then; a
+// candidate with no successful sample is left out and, when a probe failed
+// for it, recorded in Failed. When none is left the result has no
+// preference.
 //
 // The fastest Location wins, the first by name among equals. When current,
 // the Location the binding already prefers, was measured and is within the
@@ -154,11 +169,7 @@ func probeHost(host string) bool {
 func (p prober) nearest(ctx context.Context, candidates []candidate, current string) measurement {
 	candidates = capCandidates(candidates, current)
 	result := measurement{Candidates: len(candidates)}
-	switch len(candidates) {
-	case 0:
-		return result
-	case 1:
-		result.Location = candidates[0].Location
+	if len(candidates) == 0 {
 		return result
 	}
 	ctx, cancel := context.WithTimeout(ctx, p.budget)
@@ -166,6 +177,7 @@ func (p prober) nearest(ctx context.Context, candidates []candidate, current str
 
 	var mu sync.Mutex
 	best := map[string]time.Duration{}
+	failed := map[string]error{}
 	var wg sync.WaitGroup
 	for _, c := range candidates {
 		wg.Go(func() {
@@ -175,6 +187,11 @@ func (p prober) nearest(ctx context.Context, candidates []candidate, current str
 				}
 				took, err := p.connectTime(ctx, c.Hostname)
 				if err != nil {
+					if ctx.Err() == nil {
+						mu.Lock()
+						failed[c.Location] = err
+						mu.Unlock()
+					}
 					continue
 				}
 				mu.Lock()
@@ -193,6 +210,7 @@ func (p prober) nearest(ctx context.Context, candidates []candidate, current str
 	}
 	mu.Lock()
 	result.Times = maps.Clone(best)
+	result.Failed = maps.Clone(failed)
 	mu.Unlock()
 	result.Location = choose(result.Times, current)
 	return result

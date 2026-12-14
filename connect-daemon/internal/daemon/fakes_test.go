@@ -494,6 +494,9 @@ type fakeTunnels struct {
 	// configured routes with tunnel.ErrRouteNotAllowed, as the real
 	// tunnel does before the host sees the network.
 	strict bool
+	// down makes an interface's tunnel report the session down with the
+	// error, as one that cannot reach its gateway does, and keep trying.
+	down map[string]error
 	// onStart, when set, runs at the start of each run with the
 	// interface and the number of runs so far.
 	onStart func(iface string, starts int)
@@ -532,6 +535,17 @@ func (f *fakeTunnels) advertise(iface string, routes ...netip.Prefix) {
 	f.mu.Unlock()
 }
 
+// setDown makes the interface's next tunnels report err and never attach;
+// nil makes them attach again.
+func (f *fakeTunnels) setDown(iface string, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down == nil {
+		f.down = map[string]error{}
+	}
+	f.down[iface] = err
+}
+
 func (f *fakeTunnels) setHold(iface string, hold chan struct{}) {
 	f.mu.Lock()
 	f.hold[iface] = hold
@@ -547,9 +561,15 @@ func (f *fakeTunnels) run(ctx context.Context, cfg tunnel.Config) error {
 	extra := f.extraRoutes[cfg.Interface]
 	hold := f.hold[cfg.Interface]
 	strict, onStart, starts := f.strict, f.onStart, f.starts[cfg.Interface]
+	down := f.down[cfg.Interface]
 	f.mu.Unlock()
 	if onStart != nil {
 		onStart(cfg.Interface, starts)
+	}
+	if down != nil {
+		cfg.Notify(tunnel.Update{Err: down})
+		<-ctx.Done()
+		return nil
 	}
 	if hold != nil {
 		select {
@@ -613,6 +633,22 @@ type fakeControl struct {
 	preferred map[string]string
 	removeErr error
 	log       []string
+
+	// relocations are the answers Relocate gives, in order; the last one
+	// repeats. relocated records each call's arguments.
+	relocations []binding.Relocation
+	relocated   []relocateCall
+	relocateErr error
+	// placements delivers placement events: WatchPlacements calls the
+	// function it was given for each value received.
+	placements chan struct{}
+	watched    []string
+}
+
+// relocateCall is one call of Relocate.
+type relocateCall struct {
+	network, served string
+	tunnelDown      bool
 }
 
 func newFakeControl() *fakeControl {
@@ -697,6 +733,41 @@ func (c *fakeControl) EnsureBinding(_ context.Context, network string, choice bi
 	c.bindings[network] = true
 	return binding.Joined{Binding: binding.Name(network, c.connector), Gateway: c.gateways[network], Created: created, PreferredLocation: c.preferred[network],
 		GatewaySource: c.source}, nil
+}
+
+func (c *fakeControl) Relocate(_ context.Context, network, served string, tunnelDown bool) (binding.Relocation, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.relocated = append(c.relocated, relocateCall{network, served, tunnelDown})
+	if c.relocateErr != nil {
+		return binding.Relocation{}, c.relocateErr
+	}
+	if len(c.relocations) == 0 {
+		return binding.Relocation{}, nil
+	}
+	i := min(len(c.relocated), len(c.relocations)) - 1
+	return c.relocations[i], nil
+}
+
+func (c *fakeControl) relocateCalls() []relocateCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.relocated)
+}
+
+func (c *fakeControl) WatchPlacements(ctx context.Context, gateway string, changed func()) error {
+	c.mu.Lock()
+	c.watched = append(c.watched, gateway)
+	events := c.placements
+	c.mu.Unlock()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-events:
+			changed()
+		}
+	}
 }
 
 func (c *fakeControl) RemoveBinding(_ context.Context, network string) (bool, error) {

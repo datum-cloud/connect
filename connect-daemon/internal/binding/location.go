@@ -24,10 +24,19 @@ const defaultMinMeasureTime = 5 * time.Second
 // Ready, so a placement that is not is left out. It returns nothing, and
 // logs, when the list fails: the measurement is never worth a join.
 func (w *Writer) readyCandidates(ctx context.Context, gateway string) []candidate {
-	var list placementList
-	if _, err := w.api.get(ctx, resource("connectgatewayplacements", ""), &list); err != nil {
+	out, err := w.listCandidates(ctx, gateway)
+	if err != nil {
 		w.log.Info("could not list the gateway's locations; the platform will choose one", "gateway", gateway, "err", err)
 		return nil
+	}
+	return out
+}
+
+// listCandidates is readyCandidates with the failure to list returned.
+func (w *Writer) listCandidates(ctx context.Context, gateway string) ([]candidate, error) {
+	var list placementList
+	if _, err := w.api.get(ctx, resource("connectgatewayplacements", ""), &list); err != nil {
+		return nil, err
 	}
 	var out []candidate
 	for _, p := range list.Items {
@@ -52,7 +61,7 @@ func (w *Writer) readyCandidates(ctx context.Context, gateway string) []candidat
 		out = append(out, candidate{Location: location, Hostname: p.Status.Hostname})
 	}
 	slices.SortFunc(out, func(a, b candidate) int { return strings.Compare(a.Location, b.Location) })
-	return out
+	return out, nil
 }
 
 // seen is how many ready Locations the measurement saw. A measurement that

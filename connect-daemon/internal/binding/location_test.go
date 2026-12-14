@@ -126,17 +126,31 @@ func TestEnsureBindingPrefersTheNearestLocation(t *testing.T) {
 		}
 	})
 
-	t.Run("a single ready location is preferred without a probe", func(t *testing.T) {
+	t.Run("a single ready location that answers is preferred", func(t *testing.T) {
 		f, server := newFakeCluster(t)
 		project(f)
 		f.putPlacement(placement("gw-managed", "region-one", host("region-one"), true))
 		w := newWriter(t, server, nil)
-		n := withProbes(w, nil)
+		n := withProbes(w, script{host("region-one"): {ms(8)}})
 		if _, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{}); err != nil {
 			t.Fatal(err)
 		}
-		if got := bindingSpecOf(f)["preferredLocation"]; got != "region-one" || len(n.hosts()) != 0 {
+		if got := bindingSpecOf(f)["preferredLocation"]; got != "region-one" || len(n.hosts()) == 0 {
 			t.Errorf("preferredLocation %v, probed %v", got, n.hosts())
+		}
+	})
+
+	t.Run("a single ready location that cannot be reached is not preferred", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		project(f)
+		f.putPlacement(placement("gw-managed", "region-one", host("region-one"), true))
+		w := newWriter(t, server, nil)
+		withProbes(w, script{host("region-one"): {-1}})
+		if _, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{}); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := bindingSpecOf(f)["preferredLocation"]; ok {
+			t.Errorf("preferredLocation %v was set for a location that does not answer", got)
 		}
 	})
 

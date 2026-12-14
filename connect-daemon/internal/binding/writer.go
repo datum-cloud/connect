@@ -204,6 +204,10 @@ type Writer struct {
 	classTimeout     time.Duration
 	bindingTimeout   time.Duration
 	joinBudget       time.Duration
+	// watchBackoff and watchMaxBackoff bound the wait before the placement
+	// watch is opened again.
+	watchBackoff    time.Duration
+	watchMaxBackoff time.Duration
 }
 
 // NewWriter returns a Writer. It makes no request.
@@ -230,6 +234,8 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 		classTimeout:     cfg.ConnectorClassTimeout,
 		bindingTimeout:   cfg.BindingTimeout,
 		joinBudget:       cfg.JoinBudget,
+		watchBackoff:     placementWatchBackoff,
+		watchMaxBackoff:  placementWatchMaxBackoff,
 	}
 	if w.log == nil {
 		w.log = slog.Default()

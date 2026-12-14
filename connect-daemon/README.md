@@ -593,8 +593,9 @@ in parallel, a connect is cut off after 1 second, and the whole measurement
 after 2 seconds, using what it has by then. The fastest Location wins; equal
 times go to the lower name. A Location the binding already prefers is kept
 when it is within the larger of 10 ms and 20% of the fastest, so small jitter
-does not move a device. With one ready Location there is nothing to compare
-and no probe is made.
+does not move a device. One ready Location is probed too: a gateway name with
+no address this host can use, such as one that has only an AAAA record on a
+host with no IPv6, is not reachable, and is never asked for.
 
 The result is the binding's `spec.preferredLocation`, the only field of an
 existing binding a join changes:
@@ -637,9 +638,35 @@ listed once per join. Only the join measures: the setup plan, which `datumctl
 connect join` asks for just before the join itself, makes sure of the binding
 but neither measures nor patches it.
 
-This is done when a device joins. Nothing measures in the background: a device
-that moves is served from the Location it was given until it joins again. The
-join does nothing new on the tunnel.
+A join measures when it runs. After that the daemon measures again only when
+an event says the choice may be wrong, and never on a timer:
+
+- A Location of the gateway becomes `Ready`. The daemon holds one watch open
+  on the gateway's placements (`labelSelector=connect.datum.net/gateway=NAME`).
+  When the binding has no `preferredLocation`, which is the case when no
+  Location was ready at the join, the Ready Locations are measured and the
+  nearest is asked for. A binding that has a preference is left alone.
+- The tunnel goes down. When the binding has no preference, or its preference
+  or the Location being served is one no probe from this host reached (the
+  name resolves to no address this host can use, or every connect fails), the
+  Locations are measured again and the nearest one that answers is asked for.
+  A preference that answers is kept: the failure is then not the Location's.
+  When no Location answers the binding is left as it is.
+
+The watch is opened again with a wait that doubles from 1 second up to 5
+minutes when it ends or is refused. Between measurements the locator waits for
+the attachment's backoff, which doubles up to its maximum, after one that
+changed nothing, and the wait starts over when a session comes up after being
+down. A move is read by the binding watch at once, and the attachment moves
+with it as it does for any location move.
+
+A join whose tunnel is down when its wait ends is a failure, not a success: it
+answers 502, takes the join back, and says so. When the daemon found that the
+Location being served, and every other Ready Location, cannot be reached from
+this host, the message says the gateway is not reachable from this host and
+why, for example that its name has no address this host can use. A join whose
+session is still being set up when the wait ends still succeeds, and the
+attachment goes on in the background.
 
 Measuring never fails a join. With no ready Location, or when no connect
 succeeds, or when the placements cannot be listed, the binding is created

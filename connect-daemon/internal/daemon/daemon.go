@@ -104,6 +104,14 @@ type ControlPlane interface {
 	// RemoveBinding deletes the network's binding and reports whether there
 	// was one.
 	RemoveBinding(ctx context.Context, network string) (bool, error)
+	// Relocate re-chooses the Location the network's binding is served
+	// from when it has no preference, or when the tunnel is down and the
+	// Location is one this host cannot reach. served is the Location the
+	// device attached to, or "".
+	Relocate(ctx context.Context, network, served string, tunnelDown bool) (binding.Relocation, error)
+	// WatchPlacements calls changed each time a Location of the gateway
+	// becomes Ready, until ctx ends.
+	WatchPlacements(ctx context.Context, gateway string, changed func()) error
 }
 
 // ResolverConfig is what a Resolver and a ControlPlane are built from at
@@ -642,6 +650,8 @@ func (d *Daemon) startAttachment(id, network string, p *project, initial *bindin
 		iface:    iface,
 		key:      p.key,
 		resolver: p.resolver,
+		control:  p.control,
+		relocate: make(chan struct{}, 1),
 		log:      d.log.With("project", id, "network", network, "interface", iface),
 		cancel:   cancel,
 		done:     make(chan struct{}),
@@ -1160,9 +1170,9 @@ func (d *Daemon) join(ctx context.Context, id, network string, options localapi.
 		select {
 		case <-a.first:
 		case <-wait.C:
-			return a.status(), nil
+			return d.joinUnfinished(id, network, a, had)
 		case <-ctx.Done():
-			return a.status(), nil
+			return d.joinUnfinished(id, network, a, had)
 		}
 		first := a.firstState
 		if first.phase == phaseAttached {
@@ -1266,6 +1276,28 @@ func (d *Daemon) takeBack(id, network string, a *attachment, had bool) {
 	}
 	d.mu.Unlock()
 	a.stop()
+}
+
+// joinUnfinished answers a join whose wait ended before the first attempt
+// had an outcome. While the session is still being set up that is success:
+// the attachment goes on in the background. When the tunnel has been trying
+// and is down, the gateway could not be attached to in the time, and a join
+// that says so is better than one that exits 0 on a network that carries
+// nothing: the join is taken back like one whose first attempt failed. The
+// error says when the gateway cannot be reached from this host.
+func (d *Daemon) joinUnfinished(id, network string, a *attachment, had bool) (localapi.Network, error) {
+	s := a.snapshot()
+	if s.phase != phaseDown {
+		return a.status(), nil
+	}
+	d.takeBack(id, network, a, had)
+	if s.unreachable != "" {
+		return localapi.Network{}, localapi.NewError(http.StatusBadGateway, "", fmt.Sprintf(
+			"Could not attach to network %s: %s. The gateway is not reachable from this host; check this host's network and DNS, then run the join again",
+			network, s.unreachable))
+	}
+	return localapi.Network{}, localapi.NewError(http.StatusBadGateway, "",
+		fmt.Sprintf("Could not attach to network %s: %s", network, s.err))
 }
 
 // helperReady is the check a join of a network that is already joined

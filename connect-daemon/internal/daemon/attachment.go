@@ -79,6 +79,10 @@ type snapshot struct {
 	dnsKnown bool
 	// site is the session's site routing, or nil.
 	site *siteRouting
+	// unreachable says why the gateway cannot be reached from this host,
+	// when the locator found that neither the Location being served nor any
+	// other Ready one answers. It is empty otherwise.
+	unreachable string
 	// pending is the plan the control plane moved the binding to while the
 	// helper holds no approval for it. The session keeps running under plan
 	// until an administrator approves pending.
@@ -104,7 +108,11 @@ type attachment struct {
 	iface    string
 	key      ed25519.PrivateKey
 	resolver Resolver
+	control  ControlPlane
 	log      *slog.Logger
+	// relocate nudges the locator: a Location of the gateway became Ready
+	// or the tunnel went down. Its one slot coalesces nudges.
+	relocate chan struct{}
 
 	cancel context.CancelFunc
 	// done is closed when run has returned and the host holds nothing of
@@ -189,6 +197,10 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 	}()
 	defer func() { <-watched }()
 
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	locating := false
+
 	plan := initial
 	delay := a.d.backoff.Initial
 	for ctx.Err() == nil {
@@ -213,6 +225,7 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 			}
 		}
 		a.update(func(s *snapshot) { s.plan = plan })
+		a.startLocator(ctx, plan.Gateway, &workers, &locating)
 		// A binding the daemon did not create, such as one an upgrade from
 		// the Rust daemon brought along, chose a gateway too: keep it for
 		// the next time the binding is created.
@@ -331,6 +344,9 @@ func (a *attachment) fail(err error) {
 	}
 	a.update(func(s *snapshot) { s.phase, s.err, s.stage, s.cause = next, err.Error(), stage, err })
 	a.outcome()
+	if stage == stageTunnel {
+		a.nudgeLocate()
+	}
 }
 
 // approvalCovers reports whether the helper holds an approval that covers
@@ -502,13 +518,16 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 					}
 					s.network, s.transport = connect.Network{}, ""
 				})
+				// The gateway may be one this host cannot reach: ask the
+				// locator whether another Location would do.
+				a.nudgeLocate()
 				return
 			}
 			mu.Lock()
 			up = true
 			mu.Unlock()
 			a.update(func(s *snapshot) {
-				s.phase, s.err, s.stage = phaseAttached, "", ""
+				s.phase, s.err, s.stage, s.unreachable = phaseAttached, "", "", ""
 				s.network, s.transport, s.stats = u.Network, u.Transport, u.Stats
 			})
 			a.outcome()
