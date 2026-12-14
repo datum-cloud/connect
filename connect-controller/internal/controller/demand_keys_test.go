@@ -849,6 +849,8 @@ func TestDemandResolverRouteConflict(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			world := newKeyWorld(t)
 			world.service.PrivateDNS = true
+			// The endpoint is older than the wait for a context to appear.
+			world.clock = world.clock.Add(time.Hour)
 			network := unstructuredObject(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "Network"}, "default", "default")
 			if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(network), network); err != nil {
 				t.Fatal(err)
@@ -940,10 +942,12 @@ func TestDemandResolverConflictNeedsAGrantedResolver(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			world := newKeyWorld(t)
 			world.service.PrivateDNS = true
+			world.clock = world.clock.Add(time.Hour)
 			world.bind("laptop-default", "laptop")
 			world.bind("phone-default", "phone")
 			obj := unstructuredObject(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "NetworkContext"}, "default", world.vpc.Name)
 			obj.SetGeneration(1)
+			obj.SetCreationTimestamp(metav1.NewTime(world.clock.Add(-time.Hour)))
 			obj.SetLabels(map[string]string{"networking.datumapis.com/network-uid": "network-uid"})
 			obj.Object["spec"] = map[string]any{"network": map[string]any{"name": test.network}, "location": map[string]any{"name": test.location}, "dns": map[string]any{"contextRef": map[string]any{"name": "dns"}, "accessBindingRef": map[string]any{"name": "access"}, "searches": []any{"example.internal"}}}
 			if err := unstructured.SetNestedStringSlice(obj.Object, test.nameservers, "spec", "dns", "nameservers"); err != nil {

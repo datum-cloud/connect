@@ -176,9 +176,9 @@ const demandResolverHoldDown = 2 * time.Minute
 // resolver. The network services operator writes spec.dns after it creates
 // the context, and Galactic ends a session whose key routes change, so a key
 // granted in between is rewritten with the resolver route and drops a client
-// that attached first. A key waits this long, and no longer, for the resolver
-// of a context that has none; a network without private DNS therefore pays
-// it once, at creation.
+// that attached first. A key waits this long, and no longer, for a context
+// that yields no resolver, or for a context that does not exist yet; a
+// network without private DNS therefore pays it once, at creation.
 const demandResolverSettle = 30 * time.Second
 
 // demandResolver returns the private DNS resolver the endpoint grants on the
@@ -230,12 +230,19 @@ func demandResolver(ctx context.Context, customer client.Client, service *endpoi
 	// Only a resolver that would be granted can conflict. A context that
 	// yields none leaves the baseline route as it is.
 	if candidate == nil {
-		if observation != nil && holdLeft == 0 {
-			created := observation.GetCreationTimestamp()
-			if _, has, _ := unstructured.NestedMap(observation.Object, "spec", "dns"); !has && !created.IsZero() {
-				// The context's creation is the deadline, so the wait is
-				// known and the resolver's arrival is a watch event.
-				if left := demandResolverSettle - now.Sub(created.Time); left > 0 {
+		if holdLeft == 0 {
+			// A context that yields no resolver is young while the operator
+			// may still write it, and an endpoint is young while the
+			// context for its Location may still be created. The creation
+			// time is the deadline, so the wait is known and the resolver's
+			// arrival is a watch event. A creation time in the future, from
+			// clock skew, never stretches the wait past the settle period.
+			created := endpoint.CreationTimestamp
+			if observation != nil {
+				created = observation.GetCreationTimestamp()
+			}
+			if !created.IsZero() {
+				if left := min(demandResolverSettle-now.Sub(created.Time), demandResolverSettle); left > 0 {
 					endpoints.WakeAfter(ctx, left)
 					return nil, "waiting for the NetworkContext resolver", "", nil
 				}
@@ -419,7 +426,7 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 	}
 	keys := map[string]endpoints.AuthorizedKey{}
 	resolver, pending, conflict, err := demandResolver(ctx, customer, service, endpoint, networkName, prefix, vpc)
-	if err != nil || pending != "" || conflict != "" {
+	if err != nil || conflict != "" {
 		return endpoints.DesiredKeys{}, err
 	}
 	// Only a Connector bound to this gateway's Network gets a key.
@@ -452,6 +459,13 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		// already delivered, so it is held instead. Holding it alone keeps
 		// one Connector's failing claim from blocking every other revocation.
 		held := endpoints.AuthorizedKeyName(endpoint.Name, endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc})
+		if pending != "" {
+			// The resolver route is not known yet. A key already delivered
+			// keeps its spec and no new one is written, so the first grant
+			// carries every route.
+			desired.Held = append(desired.Held, held)
+			continue
+		}
 		assigned, pool, reason, _, err := demandAddresses(ctx, customer, gateway, publicKey, networkName, endpoint.Spec.Metro)
 		if err != nil {
 			desired.Held = append(desired.Held, held)
