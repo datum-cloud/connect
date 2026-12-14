@@ -3,6 +3,7 @@ name: Publish Connect Controller
 on:
   push:
     branches: ["**"]
+    tags: ["v*"]
 
 jobs:
   publish-controller-image:
