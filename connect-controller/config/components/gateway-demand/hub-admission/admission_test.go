@@ -45,6 +45,8 @@ const (
 	domain = "connect.example.test"
 	mapped = "ns-11111111-2222-3333-4444-555555555555"
 	nonce  = "connect.datumapis.com/create-attempt"
+	// serving is the namespace of the serving-namespace component.
+	serving = "masque-certificates"
 )
 
 func (r resource) in(namespace string) resource { r.namespace = namespace; return r }
@@ -334,6 +336,29 @@ func TestDemandHubAdmission(t *testing.T) {
 	allow("create authorized key policy", create(policies, keyPolicy(keyName, policySpec(placement("dfw"), keySelector(keyName)))))
 	allow("create authorized key", create(keys, authorizedKey(keyName, keySpec(), object{"annotations": object{nonce: "first"}})))
 
+	// The serving namespace is off until the policy names it: the Role alone
+	// does not let the identity write there.
+	must("", "apply", "-k", "../serving-namespace")
+	servingSecrets, servingPolicies := secrets.in(serving), policies.in(serving)
+	servingSecretSelector := object{"apiVersion": "v1", "kind": "Secret", "namespace": serving, "name": secretName}
+	servingPolicy := func(selectors ...object) object {
+		return meta("policy.karmada.io/v1alpha1", "PropagationPolicy", serving, endpoint, object{"spec": policySpec(placement("dfw"), selectors...), "annotations": object{nonce: "first"}})
+	}
+	deny("serving Secret before it is configured", create(servingSecrets, secret(serving, secretName, "kubernetes.io/tls", revision, "first")), "Runtime objects must live")
+	deny("serving policy before it is configured", create(servingPolicies, servingPolicy(servingSecretSelector)), "Runtime objects must live")
+	must("", "patch", "validatingadmissionpolicy", "connect-gateway-demand-hub", "--type=json", "-p",
+		`[{"op":"test","path":"/spec/variables/2/name","value":"servingNamespace"},{"op":"replace","path":"/spec/variables/2/expression","value":"'`+serving+`'"}]`)
+	allow("create TLS Secret in the serving namespace", create(servingSecrets, secret(serving, secretName, "kubernetes.io/tls", revision, "first")))
+	allow("create policy for the serving namespace", create(servingPolicies, servingPolicy(servingSecretSelector)))
+	deny("serving policy selecting the request", create(servingPolicies, servingPolicy(object{"apiVersion": "connect.datumapis.com/v1alpha1", "kind": "GatewayProvisioningRequest", "namespace": serving, "name": endpoint})), "PropagationPolicy must place")
+	deny("serving policy selecting another namespace", create(servingPolicies, servingPolicy(secretSelector(secretName))), "PropagationPolicy must place")
+	deny("serving policy with no selector", create(servingPolicies, servingPolicy()), "PropagationPolicy must place")
+	deny("authorized key policy in the serving namespace", create(servingPolicies, meta("policy.karmada.io/v1alpha1", "PropagationPolicy", serving, keyName, object{"spec": policySpec(placement("dfw"), object{"apiVersion": "galactic.datumapis.com/v1alpha1", "kind": "MASQUEAuthorizedKey", "namespace": serving, "name": keyName}), "annotations": object{nonce: "first"}})), "PropagationPolicy must place")
+	must(encode(secret(serving, secretName, "kubernetes.io/tls", revision, "first")), "create", "-f", "-")
+	must(encode(servingPolicy(servingSecretSelector)), "create", "-f", "-")
+	allow("pinned serving policy delete", remove(servingPolicies, endpoint, matched))
+	allow("pinned serving Secret delete", remove(servingSecrets, secretName, matched))
+
 	must(encode(goodRequest), "create", "-f", "-")
 	must(encode(goodPolicy), "create", "-f", "-")
 	must(encode(goodSecret), "create", "-f", "-")
@@ -387,6 +412,10 @@ func TestDemandHubAdmission(t *testing.T) {
 
 	// Prove the remaining denials come from admission, not from RBAC.
 	must("", "create", "clusterrolebinding", "test-demand-admin", "--clusterrole=cluster-admin", "--serviceaccount=masque-system:connect-gateway-demand")
+	// The Role lets the identity read these kinds in the serving namespace, not write them; admission must refuse too.
+	deny("request in the serving namespace", create(requests.in(serving), request(serving, other, requestSpec(hostname), nil)), "Runtime objects must live")
+	deny("authorized key in the serving namespace", create(keys.in(serving), meta("galactic.datumapis.com/v1alpha1", "MASQUEAuthorizedKey", serving, keyName, object{"spec": keySpec(), "annotations": object{nonce: "first"}})), "Runtime objects must live")
+	deny("Secret in another namespace", create(secrets.in("kube-system"), secret("kube-system", secretName, "kubernetes.io/tls", revision, "first")), "Runtime objects must live")
 	deny("other resource", create(configMaps, meta("v1", "ConfigMap", "masque-system", "x", nil)), "gateway demand may not CREATE /configmaps")
 	deny("namespace delete", remove(namespaces.in(""), mapped, matched), "gateway demand may not DELETE /namespaces")
 	deny("Secret update", replace(secrets, secretName, "", secret("masque-system", secretName, "kubernetes.io/tls", revision, "")), "gateway demand may not UPDATE /secrets")

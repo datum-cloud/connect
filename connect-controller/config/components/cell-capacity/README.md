@@ -119,3 +119,28 @@ Without a verified binding/transport the hub must leave provisioning pending.
 Private-key sourcing and Secret delivery remain with the hub controller.
 `Serving` covers in-cell provider acknowledgements only; external TLS/protocol
 probes and DNS readiness are separate checks, and capacity is not authorization.
+
+## Reading certificate Secrets from another namespace (opt-in)
+
+`--serving-certificate-namespace=<name>` makes the agent read the request's certificate Secret, and cache and watch Secrets, in that namespace instead of `masque-system`. The default (empty) is unchanged. It must be a namespace name other than `masque-system`, and must match the hub controller's flag of the same name: the controller writes the Secrets on the hub in that namespace and Karmada delivers them to the same namespace on the member. Requests, `MASQUEEndpoint`s and leases stay in `masque-system`. The agent only reads Secrets and creates none.
+
+Today's Secret RBAC, from `observer.yaml`, is `get`, `list` and `watch` on Secrets in `masque-system` only. With the flag, grant the same three verbs in the new namespace (`get` serves a Secret the cache does not hold; `list` and `watch` feed the cache, which keeps only Secrets carrying the Karmada permanent-id label) and drop them in `masque-system`, since the agent no longer reads there:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: connect-cell-capacity-certificates, namespace: masque-certificates}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: connect-cell-capacity-certificates, namespace: masque-certificates}
+subjects: [{kind: ServiceAccount, namespace: masque-system, name: connect-cell-capacity}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: connect-cell-capacity-certificates}
+```
+
+The agent's `/readyz` permission check follows the flag, so a missing grant keeps the replica not ready. The namespace must exist on the member before Karmada can deliver into it; create it there rather than letting it propagate from the hub (see the gateway demand README).
+
