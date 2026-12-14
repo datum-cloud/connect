@@ -142,12 +142,9 @@ func resolveDemandGrant(ctx context.Context, c client.Client, service *endpoints
 		return nil, reason, message, err
 	}
 	key := endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc, Routes: []string{prefix}, Prefix: assigned, ClientPool: pool}
-	resolver, pending, conflict, err := demandResolver(ctx, c, service, endpoint, networkName, prefix, vpc)
+	resolver, conflict, err := demandResolver(ctx, c, service, endpoint, networkName, prefix, vpc)
 	if err != nil {
 		return nil, "", "", err
-	}
-	if pending != "" {
-		return nil, "ResolverPending", pending, nil
 	}
 	if conflict != "" {
 		return nil, "ResolverRouteConflict", conflict, nil
@@ -172,25 +169,18 @@ func resolveDemandGrant(ctx context.Context, c client.Client, service *endpoints
 // changes no key.
 const demandResolverHoldDown = 2 * time.Minute
 
-// demandResolverSettle is how long a new NetworkContext may take to get its
-// resolver. The network services operator writes spec.dns after it creates
-// the context, and Galactic ends a session whose key routes change, so a key
-// granted in between is rewritten with the resolver route and drops a client
-// that attached first. A key waits this long, and no longer, for a context
-// that yields no resolver, or for a context that does not exist yet; a
-// network without private DNS therefore pays it once, at creation.
-const demandResolverSettle = 30 * time.Second
-
 // demandResolver returns the private DNS resolver the endpoint grants on the
 // network, or a conflict with the baseline route. A resolver the
 // NetworkContext stops yielding is still returned for demandResolverHoldDown;
-// one that moves, or a Network that is gone, takes effect at once. A
-// NetworkContext younger than demandResolverSettle that has no spec.dns yet
-// returns a pending message: the grant waits for the resolver so that its
-// first revision carries every route.
-func demandResolver(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint, networkName, prefix string, vpc endpoints.VPCRef) (candidate *networkdns.Candidate, pending, conflict string, err error) {
+// one that moves, or a Network that is gone, takes effect at once. A context
+// that has no spec.dns yet yields no resolver and the grant carries the
+// baseline route only. The network services operator writes spec.dns only
+// once the network has an attached consumer, so the first key can never carry
+// the resolver; the key is rewritten when spec.dns appears, which reconnects
+// the first client once.
+func demandResolver(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint, networkName, prefix string, vpc endpoints.VPCRef) (candidate *networkdns.Candidate, conflict string, err error) {
 	if !service.PrivateDNS || endpoint.Spec.CustomerProject == "" {
-		return nil, "", "", nil
+		return nil, "", nil
 	}
 	read := func(kind, name string) (*unstructured.Unstructured, error) {
 		obj := &unstructured.Unstructured{}
@@ -207,64 +197,38 @@ func demandResolver(ctx context.Context, customer client.Client, service *endpoi
 	if err != nil || network == nil || network.GetDeletionTimestamp() != nil {
 		// A held resolver is keyed by the Network's UID, so a Network that
 		// is gone or recreated never inherits it.
-		return nil, "", "", err
+		return nil, "", err
 	}
-	waitPrefix := endpoints.ResolverKeyPrefix(endpoint) + networkName + "/"
-	held := waitPrefix + string(network.GetUID())
-	// A Network recreated under a new UID leaves no wait behind for the old one.
-	service.ResolverWaits.Forget(waitPrefix, held)
+	held := endpoints.ResolverKeyPrefix(endpoint) + networkName + "/" + string(network.GetUID())
 	// The resolver comes from spec because propagation to a cell carries
 	// spec, not status. Only the network services operator may write
 	// spec.dns; its admission policy refuses project writers.
 	observation, err := read("NetworkContext", vpc.Name)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", err
 	}
 	if observation != nil {
 		if name, _, _ := unstructured.NestedString(observation.Object, "spec", "network", "name"); name == networkName {
 			candidate = networkdns.Derive(observation, string(network.GetUID()), endpoint.Spec.Metro)
 		}
 	}
-	now := demandNow(service)
-	candidate, holdLeft := service.Resolvers.Observe(held, candidate, now, demandResolverHoldDown)
+	candidate, holdLeft := service.Resolvers.Observe(held, candidate, demandNow(service), demandResolverHoldDown)
 	// Nothing announces the end of the hold: the key changes when it ends, so
 	// the binding and the endpoint look again then, and at no other time.
 	endpoints.WakeAfter(ctx, holdLeft)
 	// Only a resolver that would be granted can conflict. A context that
 	// yields none leaves the baseline route as it is.
-	if candidate != nil {
-		service.ResolverWaits.Done(held)
-	}
 	if candidate == nil {
-		if holdLeft == 0 {
-			// A context that yields no resolver is young while the operator
-			// may still write it, and an endpoint is young while the
-			// context for its Location may still be created. The creation
-			// time is the deadline, so the wait is known and the resolver's
-			// arrival is a watch event. The wait also ends one period after
-			// this process first waited, so a creation time ahead of the
-			// clock cannot stretch it.
-			created := endpoint.CreationTimestamp
-			if observation != nil {
-				created = observation.GetCreationTimestamp()
-			}
-			if !created.IsZero() {
-				if left := service.ResolverWaits.Left(held, created.Time, now, demandResolverSettle); left > 0 {
-					endpoints.WakeAfter(ctx, left)
-					return nil, "waiting for the NetworkContext resolver", "", nil
-				}
-			}
-		}
-		return nil, "", "", nil
+		return nil, "", nil
 	}
 	baseline, err := netip.ParsePrefix(prefix)
 	if err != nil {
-		return nil, "", "invalid baseline IPv6 prefix", nil
+		return nil, "invalid baseline IPv6 prefix", nil
 	}
 	if baseline.Contains(candidate.Resolver.Addr()) {
-		return nil, "", fmt.Sprintf("baseline route %s includes configured resolver %s", prefix, candidate.Resolver.Addr()), nil
+		return nil, fmt.Sprintf("baseline route %s includes configured resolver %s", prefix, candidate.Resolver.Addr()), nil
 	}
-	return candidate, "", "", nil
+	return candidate, "", nil
 }
 
 // selectDemandPlacement returns the placement a binding should be served from:
@@ -432,7 +396,7 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		return endpoints.DesiredKeys{}, err
 	}
 	keys := map[string]endpoints.AuthorizedKey{}
-	resolver, pending, conflict, err := demandResolver(ctx, customer, service, endpoint, networkName, prefix, vpc)
+	resolver, conflict, err := demandResolver(ctx, customer, service, endpoint, networkName, prefix, vpc)
 	if err != nil || conflict != "" {
 		return endpoints.DesiredKeys{}, err
 	}
@@ -466,13 +430,6 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		// already delivered, so it is held instead. Holding it alone keeps
 		// one Connector's failing claim from blocking every other revocation.
 		held := endpoints.AuthorizedKeyName(endpoint.Name, endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc})
-		if pending != "" {
-			// The resolver route is not known yet. A key already delivered
-			// keeps its spec and no new one is written, so the first grant
-			// carries every route.
-			desired.Held = append(desired.Held, held)
-			continue
-		}
 		assigned, pool, reason, _, err := demandAddresses(ctx, customer, gateway, publicKey, networkName, endpoint.Spec.Metro)
 		if err != nil {
 			desired.Held = append(desired.Held, held)
