@@ -48,6 +48,10 @@ type KubernetesDriver struct {
 	signalForbidden atomic.Bool
 	Certificates    client.Client
 	Karmada         client.Client
+	// HubCache, when set, serves the reads of the gateway request, its policy
+	// and the authorized keys from the controller's hub cache, which already
+	// watches them; see hubCachedKinds. Writes always go to Karmada.
+	HubCache client.Reader
 	// KarmadaReader reads the hub from the API server, bypassing the cache
 	// Karmada may read through. A delete decided from bindings is confirmed
 	// with it. Nil reads through Karmada.

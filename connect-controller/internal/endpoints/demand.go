@@ -72,7 +72,7 @@ func (driver *KubernetesDriver) verifyDemandChild(ctx context.Context, endpoint 
 
 func (driver *KubernetesDriver) ensureDemandChild(ctx context.Context, endpoint *connect.ConnectEndpoint, desired *unstructured.Unstructured) error {
 	current := object(desired.GroupVersionKind(), desired.GetNamespace(), desired.GetName())
-	err := driver.Karmada.Get(ctx, client.ObjectKeyFromObject(current), current)
+	fromCache, err := driver.getHubChild(ctx, current)
 	if apierrors.IsNotFound(err) {
 		uidKey := demandUIDAnnotation(desired)
 		if previous := deliveryReceipt(endpoint, desired); previous != nil && previous.State == "Removed" && previous.UID != "" && previous.UID == endpoint.Annotations[uidKey] {
@@ -119,10 +119,12 @@ func (driver *KubernetesDriver) ensureDemandChild(ctx context.Context, endpoint 
 	if err != nil {
 		return err
 	}
-	if err := driver.reviseDemandChild(ctx, endpoint, desired, current); err != nil {
-		return err
-	}
-	return driver.verifyDemandChild(ctx, endpoint, desired, current)
+	return driver.settleHubChild(ctx, current, fromCache, func(current *unstructured.Unstructured) error {
+		if err := driver.reviseDemandChild(ctx, endpoint, desired, current); err != nil {
+			return err
+		}
+		return driver.verifyDemandChild(ctx, endpoint, desired, current)
+	})
 }
 
 // reviseDemandChild moves a created, receipted request or policy to the

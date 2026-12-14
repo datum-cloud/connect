@@ -113,11 +113,15 @@ type Service struct {
 	Reachability     []Reachability
 	Reconciler       *Reconciler
 	Root             client.Client
-	Customer         func(context.Context, string) (client.Client, error)
-	Namespace        string
-	Domain           string
-	Capacity         []Capacity
-	Provision        bool
+	// ProjectMetadata, when set, answers whether a customer Project is alive
+	// from the controller's cache of Project metadata, which already wakes
+	// the endpoints of a Project that is going away. Nil reads through Root.
+	ProjectMetadata client.Reader
+	Customer        func(context.Context, string) (client.Client, error)
+	Namespace       string
+	Domain          string
+	Capacity        []Capacity
+	Provision       bool
 	// Workers is how many endpoints the controller reconciles at once;
 	// DefaultWorkers when zero.
 	Workers    int
@@ -522,13 +526,32 @@ func (s *Service) syncDemandEndpoint(ctx context.Context, endpoint *connect.Conn
 	}
 }
 
-func (s *Service) ownerGone(ctx context.Context, endpoint *connect.ConnectEndpoint) (bool, error) {
-	project := object(schema.GroupVersionKind{Group: "resourcemanager.miloapis.com", Version: "v1alpha1", Kind: "Project"}, "", endpoint.Spec.CustomerProject)
-	if err := s.Root.Get(ctx, client.ObjectKeyFromObject(project), project); err != nil {
-		return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
+// projectAlive reports whether the cache holds the endpoint's customer Project,
+// not deleting, with the UID the endpoint was reserved for. Only that answer is
+// trusted from the cache: an endpoint ends when its Project is absent, deleting
+// or another incarnation, and a cache a moment behind a Project's creation
+// would say so too, so every other answer is confirmed on the API server.
+func (s *Service) projectAlive(ctx context.Context, endpoint *connect.ConnectEndpoint) bool {
+	if s.ProjectMetadata == nil || endpoint.Spec.CustomerProjectUID == "" {
+		return false
 	}
-	if string(project.GetUID()) != endpoint.Spec.CustomerProjectUID || !project.GetDeletionTimestamp().IsZero() {
-		return true, nil
+	project := metadataOf(projectGVK)
+	if err := s.ProjectMetadata.Get(ctx, client.ObjectKey{Name: endpoint.Spec.CustomerProject}, project); err != nil {
+		return false
+	}
+	return string(project.GetUID()) == endpoint.Spec.CustomerProjectUID && project.GetDeletionTimestamp().IsZero()
+}
+
+func (s *Service) ownerGone(ctx context.Context, endpoint *connect.ConnectEndpoint) (bool, error) {
+	if !s.projectAlive(ctx, endpoint) {
+		// Live read: see projectAlive.
+		project := object(projectGVK, "", endpoint.Spec.CustomerProject)
+		if err := s.Root.Get(ctx, client.ObjectKeyFromObject(project), project); err != nil {
+			return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
+		}
+		if string(project.GetUID()) != endpoint.Spec.CustomerProjectUID || !project.GetDeletionTimestamp().IsZero() {
+			return true, nil
+		}
 	}
 	customer, err := s.Customer(ctx, endpoint.Spec.CustomerProject)
 	if err != nil {

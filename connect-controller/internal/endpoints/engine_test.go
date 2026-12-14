@@ -269,9 +269,9 @@ func TestWatchesMapToEndpoint(t *testing.T) {
 		}
 	}
 	ctx := context.Background()
-	same("request", svc.byName(ctx, metadata(demandGVK, "runtime", name)))
-	same("policy", svc.byName(ctx, metadata(policyGVK, "runtime", name)))
-	same("authorized key", svc.byName(ctx, metadata(authorizedKeyGVK, "runtime", name+"-0123")))
+	same("request", svc.byFullName(ctx, object(demandGVK, "runtime", name)))
+	same("policy", svc.byFullName(ctx, object(policyGVK, "runtime", name)))
+	same("authorized key", svc.byFullName(ctx, object(authorizedKeyGVK, "runtime", name+"-0123")))
 	same("certificate", svc.byFullName(ctx, object(certificateGVK, "service", name)))
 	same("DNS record", svc.byFullName(ctx, object(recordGVK, "service", name+"-route-a")))
 	binding := &bindingapi.ResourceBinding{}
@@ -322,10 +322,10 @@ func TestControllerReconcilesEndpointOnWatchedChange(t *testing.T) {
 	for label, fire := range map[string]func(){
 		"certificate request": func() { caches.project.informer(certificateGVK).Add(t, object(certificateGVK, "service", name)) },
 		"DNS record":          func() { caches.project.informer(recordGVK).Add(t, object(recordGVK, "service", name+"-route-a")) },
-		"hub request":         func() { caches.hub.informer(demandGVK).Add(t, metadata(demandGVK, "runtime", name)) },
-		"hub policy":          func() { caches.hub.informer(policyGVK).Add(t, metadata(policyGVK, "runtime", name)) },
+		"hub request":         func() { caches.hub.informer(demandGVK).Add(t, object(demandGVK, "runtime", name)) },
+		"hub policy":          func() { caches.hub.informer(policyGVK).Add(t, object(policyGVK, "runtime", name)) },
 		"authorized key": func() {
-			caches.hub.informer(authorizedKeyGVK).Add(t, metadata(authorizedKeyGVK, "runtime", name+"-0123"))
+			caches.hub.informer(authorizedKeyGVK).Add(t, object(authorizedKeyGVK, "runtime", name+"-0123"))
 		},
 		"resource binding": func() {
 			binding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "runtime", Name: "binding"}}
@@ -989,7 +989,7 @@ func TestWatchesRegisterEverySource(t *testing.T) {
 	}
 	want := []string{
 		"endpoints", "TLSCertificate by full name", "DNSRecordSet by full name",
-		"GatewayProvisioningRequest by name", "PropagationPolicy by name", "MASQUEAuthorizedKey by name", "resource bindings",
+		"GatewayProvisioningRequest by full name", "PropagationPolicy by full name", "MASQUEAuthorizedKey by full name", "resource bindings",
 		"presence bindings", "ConnectGatewayPlacement by name", "projects", "kicks", "start",
 	}
 	got := slices.Clone(svc.registered)

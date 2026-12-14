@@ -290,7 +290,7 @@ func (d *KubernetesDriver) ensureAuthorizedKey(ctx context.Context, endpoint *co
 // its spec after advancing the receipt digest.
 func (d *KubernetesDriver) ensureHubChild(ctx context.Context, endpoint *connect.ConnectEndpoint, desired *unstructured.Unstructured, mutable bool) error {
 	current := object(desired.GroupVersionKind(), desired.GetNamespace(), desired.GetName())
-	err := d.Karmada.Get(ctx, client.ObjectKeyFromObject(current), current)
+	fromCache, err := d.getHubChild(ctx, current)
 	if apierrors.IsNotFound(err) {
 		// An absent object's receipt (an interrupted attempt or a key removed
 		// behind the controller's back) is forgotten so it can be recreated.
@@ -311,39 +311,41 @@ func (d *KubernetesDriver) ensureHubChild(ctx context.Context, endpoint *connect
 	if err != nil {
 		return err
 	}
-	if err := ownedHubChild(endpoint, current); err != nil {
-		return err
-	}
-	if !reflect.DeepEqual(current.Object["spec"], desired.Object["spec"]) {
-		if !mutable {
-			return fmt.Errorf("hub %s %s differs from its immutable spec", current.GetKind(), current.GetName())
+	return d.settleHubChild(ctx, current, fromCache, func(current *unstructured.Unstructured) error {
+		if err := ownedHubChild(endpoint, current); err != nil {
+			return err
 		}
-		if deliveryReceipt(endpoint, current).UID == "" {
-			// ownedHubChild matched the attempt nonce, so this is the object
-			// an interrupted create made. Record its UID before changing it.
-			if err := d.rememberDelivery(ctx, endpoint, current); err != nil {
+		if !reflect.DeepEqual(current.Object["spec"], desired.Object["spec"]) {
+			if !mutable {
+				return fmt.Errorf("hub %s %s differs from its immutable spec", current.GetKind(), current.GetName())
+			}
+			if deliveryReceipt(endpoint, current).UID == "" {
+				// ownedHubChild matched the attempt nonce, so this is the object
+				// an interrupted create made. Record its UID before changing it.
+				if err := d.rememberDelivery(ctx, endpoint, current); err != nil {
+					return err
+				}
+			}
+			receipt := deliveryReceipt(endpoint, current)
+			digest, err := deliveryDigest(desired)
+			if err != nil {
+				return err
+			}
+			if receipt.ContentDigest != digest {
+				updated := endpoint.DeepCopy()
+				deliveryReceipt(updated, current).ContentDigest = digest
+				if err := d.Project.Status().Update(ctx, updated); err != nil {
+					return err
+				}
+				*endpoint = *updated
+			}
+			current.Object["spec"] = desired.Object["spec"]
+			if err := d.Karmada.Update(ctx, current); err != nil {
 				return err
 			}
 		}
-		receipt := deliveryReceipt(endpoint, current)
-		digest, err := deliveryDigest(desired)
-		if err != nil {
-			return err
-		}
-		if receipt.ContentDigest != digest {
-			updated := endpoint.DeepCopy()
-			deliveryReceipt(updated, current).ContentDigest = digest
-			if err := d.Project.Status().Update(ctx, updated); err != nil {
-				return err
-			}
-			*endpoint = *updated
-		}
-		current.Object["spec"] = desired.Object["spec"]
-		if err := d.Karmada.Update(ctx, current); err != nil {
-			return err
-		}
-	}
-	return d.rememberDelivery(ctx, endpoint, current)
+		return d.rememberDelivery(ctx, endpoint, current)
+	})
 }
 
 // ownedHubChild accepts only the live incarnation this endpoint recorded, or
@@ -755,7 +757,14 @@ func (s *Service) keyClock() time.Time {
 // current hub spec. A key that stays AuthorizationPending for
 // KeyPendingDeadline is reported AuthorizationStalled with the same message.
 func (s *Service) AuthorizedKeyState(ctx context.Context, endpoint *connect.ConnectEndpoint, key AuthorizedKey) (KeyState, error) {
-	state, err := s.authorizedKeyState(ctx, endpoint, key)
+	state, err := s.authorizedKeyState(ctx, endpoint, key, false)
+	if err == nil && !state.Ready && s.Demand.HubCache != nil {
+		// A key reported not ready from the cache is confirmed on the API
+		// server, since a cache a moment behind a delivery says the same.
+		// This costs one read while a key is on its way; a Ready key is read
+		// from the cache alone.
+		state, err = s.authorizedKeyState(ctx, endpoint, key, true)
+	}
 	if err != nil {
 		return state, err
 	}
@@ -785,7 +794,7 @@ func (s *Service) AuthorizedKeyState(ctx context.Context, endpoint *connect.Conn
 	return state, nil
 }
 
-func (s *Service) authorizedKeyState(ctx context.Context, endpoint *connect.ConnectEndpoint, key AuthorizedKey) (KeyState, error) {
+func (s *Service) authorizedKeyState(ctx context.Context, endpoint *connect.ConnectEndpoint, key AuthorizedKey, live bool) (KeyState, error) {
 	hub, namespace := s.Demand.Karmada, s.Demand.RuntimeNamespace
 	pending := func(message string) (KeyState, error) {
 		return KeyState{Reason: ReasonAuthorizationPending, Message: message}, nil
@@ -793,7 +802,13 @@ func (s *Service) authorizedKeyState(ctx context.Context, endpoint *connect.Conn
 	desired, _ := authorizedKeyChildren(endpoint, key, namespace)
 	name := desired.GetName()
 	current := desired.DeepCopy()
-	if err := hub.Get(ctx, client.ObjectKeyFromObject(desired), current); apierrors.IsNotFound(err) {
+	var readErr error
+	if live {
+		readErr = hub.Get(ctx, client.ObjectKeyFromObject(desired), current)
+	} else {
+		_, readErr = s.Demand.getHubChild(ctx, current)
+	}
+	if err := readErr; apierrors.IsNotFound(err) {
 		if attempts := s.keyRetries.attempts(name); attempts > 0 {
 			return KeyState{Reason: ReasonPlacementMismatch, Message: fmt.Sprintf("the authorized key was placed on another cell; re-delivery %d is pending", attempts)}, nil
 		}
