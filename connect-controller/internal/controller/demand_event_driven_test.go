@@ -4,7 +4,12 @@ import (
 	"testing"
 	"time"
 
+	bindingapi "github.com/karmada-io/api/work/v1alpha2"
+	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
+	"go.datum.net/connect-controller/internal/endpoints"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // A new endpoint's records name the addresses its cell reports as soon as it
@@ -264,9 +269,171 @@ func TestDemandPublishesNothingWithoutACapacityReportWhileCertificatePending(t *
 	world := newDemandWorld(t)
 	world.gatewayReady()
 	world.sweep(4)
+	// The reservation already names addresses, so a path that published from
+	// the assignment instead of from a cell's report would publish them.
+	endpoint := world.endpoint()
+	endpoint.Spec.Assignment = world.assignment
+	if err := world.service.Reconciler.Project.Update(world.ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
 	world.place()
 	world.sweep(1)
 	if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
 		t.Fatalf("records published without a capacity report: %v", records)
+	}
+}
+
+// pendingWithRecords returns a world whose records are published from a
+// capacity report while the certificate is still pending.
+func pendingWithRecords(t *testing.T) *demandWorld {
+	t.Helper()
+	world := newDemandWorld(t)
+	world.gatewayReady()
+	world.sweep(4)
+	world.hostname = world.endpoint().Spec.Hostname
+	world.observe("CapacityVerified", "ProviderPending", nil)
+	world.sweep(1)
+	if records := world.records(); records["route-a"] == "" || records["route-aaaa"] == "" {
+		t.Fatalf("records not published while the certificate is pending: %v", records)
+	}
+	return world
+}
+
+func (world *demandWorld) requireNoRoutes(context string) {
+	world.t.Helper()
+	if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
+		world.t.Fatalf("%s: records remain: %v", context, records)
+	}
+}
+
+// Records published before the certificate exists go when the endpoint is
+// deleted, disabled or loses its Location, as they do once it serves.
+func TestDemandWithdrawsPendingRecordsWhenTheEndpointEnds(t *testing.T) {
+	for name, end := range map[string]func(*demandWorld){
+		"gateway deleted": func(world *demandWorld) {
+			if err := world.customer.Delete(world.ctx, world.gateway); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"disabled": func(world *demandWorld) {
+			endpoint := world.endpoint()
+			endpoint.Spec.Lifecycle = "Deleting"
+			if err := world.service.Reconciler.Project.Update(world.ctx, endpoint); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"location lost": func(world *demandWorld) {
+			gateway := &connectv1alpha1.ConnectGateway{}
+			if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(world.gateway), gateway); err != nil {
+				t.Fatal(err)
+			}
+			// The endpoint outlives a vanished Location for the hold.
+			for range 2 {
+				if err := world.service.Sync(world.ctx, world.customer, "customer", gateway, map[string]string{}); err != nil {
+					t.Fatal(err)
+				}
+				world.clock = world.clock.Add(endpoints.LocationHold + time.Minute)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			world := pendingWithRecords(t)
+			end(world)
+			world.sweep(12)
+			world.requireNoRoutes(name)
+		})
+	}
+}
+
+// A request Karmada places on no cell has nothing behind the records an
+// earlier pass published from a cell's report.
+func TestDemandWithdrawsPendingRecordsWhenUnscheduled(t *testing.T) {
+	world := pendingWithRecords(t)
+	binding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: world.name + "-binding"}}
+	if err := world.hubGet(binding); err != nil {
+		t.Fatal(err)
+	}
+	world.noCell = true
+	binding.Generation++
+	binding.Spec.Clusters = nil
+	binding.Status.SchedulerObservedGeneration = binding.Generation
+	binding.Status.Conditions = []metav1.Condition{{Type: bindingapi.Scheduled, Status: metav1.ConditionFalse, Reason: bindingapi.BindingReasonNoClusterFit}}
+	if err := world.hubRaw.Update(world.ctx, binding); err != nil {
+		t.Fatal(err)
+	}
+	world.sweep(2)
+	if ready := meta.FindStatusCondition(world.endpoint().Status.Conditions, "Ready"); ready == nil || ready.Reason != endpoints.ReasonLocationNotServed {
+		t.Fatalf("endpoint is not reported unscheduled: %+v", world.endpoint().Status.Conditions)
+	}
+	world.requireNoRoutes("unscheduled")
+}
+
+// Records that were withdrawn stay withdrawn, and an endpoint that served
+// keeps the records it has, until the member serves.
+func TestDemandPendingPublishGuards(t *testing.T) {
+	t.Run("withdrawn records are not published again", func(t *testing.T) {
+		world := newDemandWorld(t)
+		world.gatewayReady()
+		world.sweep(4)
+		world.hostname = world.endpoint().Spec.Hostname
+		endpoint := world.endpoint()
+		meta.SetStatusCondition(&endpoint.Status.Conditions, metav1.Condition{Type: endpoints.ConditionDNSWithdrawn, Status: metav1.ConditionTrue, Reason: "NotServing", ObservedGeneration: endpoint.Generation})
+		if err := world.service.Reconciler.Project.Status().Update(world.ctx, endpoint); err != nil {
+			t.Fatal(err)
+		}
+		world.observe("CapacityVerified", "ProviderPending", nil)
+		world.sweep(2)
+		world.requireNoRoutes("withdrawn endpoint")
+	})
+	t.Run("an endpoint that served is not moved", func(t *testing.T) {
+		world := newDemandWorld(t)
+		world.gatewayReady()
+		world.sweep(4)
+		world.hostname = world.endpoint().Spec.Hostname
+		endpoint := world.endpoint()
+		endpoint.Status.PreviousServing = &connectv1alpha1.ServingCertificate{Revision: 1}
+		if err := world.service.Reconciler.Project.Status().Update(world.ctx, endpoint); err != nil {
+			t.Fatal(err)
+		}
+		world.observe("CapacityVerified", "ProviderPending", nil)
+		world.sweep(2)
+		world.requireNoRoutes("endpoint that served")
+	})
+}
+
+// An assignment the cell no longer reports is released before anything is
+// published, and records follow the cell's report, never the old assignment.
+func TestDemandPendingPublishFollowsTheCellReport(t *testing.T) {
+	world := pendingWithRecords(t)
+	old := world.assignment
+	world.assignment.ListenerRef.UID = "listener-replacement"
+	world.assignment.Addresses.IPv4 = "192.0.2.20"
+	world.assignment.Addresses.IPv6 = "2001:db8::20"
+	world.observe("CapacityVerified", "ProviderPending", nil)
+	world.sweep(4)
+	records := world.records()
+	if records["route-a"] == "A "+old.Addresses.IPv4 || records["route-aaaa"] == "AAAA "+old.Addresses.IPv6 {
+		t.Fatalf("records still name the released assignment: %v", records)
+	}
+	if got := world.endpoint().Spec.Assignment; got != world.assignment {
+		t.Fatalf("assignment %+v, want the reported %+v", got, world.assignment)
+	}
+	if records["route-a"] != "A 192.0.2.20" {
+		t.Fatalf("records after the listener changed: %v", records)
+	}
+}
+
+// A report without capacity names no address, so nothing is assigned or
+// published from it.
+func TestDemandPendingPublishNeedsCapacityInTheReport(t *testing.T) {
+	world := newDemandWorld(t)
+	world.gatewayReady()
+	world.sweep(4)
+	world.hostname = world.endpoint().Spec.Hostname
+	world.observe("ProviderPending", "", func(evidence map[string]any) { delete(evidence, "capacity") })
+	world.sweep(2)
+	world.requireNoRoutes("report without capacity")
+	if assignment := world.endpoint().Spec.Assignment; assignment.Cell != "" {
+		t.Fatalf("assignment taken from a report without capacity: %+v", assignment)
 	}
 }

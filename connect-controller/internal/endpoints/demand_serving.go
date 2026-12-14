@@ -198,6 +198,15 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	}
 	if endpoint.Status.CertificateRevision == "" {
 		if unscheduled {
+			// A request no cell serves has nothing behind the records an
+			// earlier pass published from a cell's report, so they go until
+			// a cell serves it again. An endpoint that served keeps its
+			// records, as everywhere else.
+			if !hasServed(endpoint) {
+				if err := s.Demand.publishRoutes(ctx, endpoint, false); err != nil {
+					return s.demandNotReady(ctx, endpoint, "DNSWithdrawalPending", err)
+				}
+			}
 			return s.demandNotReadyMessage(ctx, endpoint, ReasonLocationNotServed, locationNotServedMessage, nil)
 		}
 		// DNS does not wait for the certificate: the cell's authenticated
@@ -361,7 +370,9 @@ func (s *Service) publishBeforeCertificate(ctx context.Context, endpoint *connec
 		return nil
 	}
 	state, cell := s.observeDemand(ctx, endpoint)
-	if state == nil || state.Capacity == nil {
+	if state == nil {
+		// verifyReflectedState yields a state only for a report with
+		// capacity, so state.Capacity is set below.
 		return nil
 	}
 	if reason := staleAssignment(endpoint.Spec.Assignment, cell, state); reason != "" {
@@ -373,9 +384,8 @@ func (s *Service) publishBeforeCertificate(ctx context.Context, endpoint *connec
 			return err
 		}
 	}
-	if endpoint.Spec.Assignment != state.Capacity.Assignment {
-		return nil
-	}
+	// The assignment now equals the report's: it was empty and is set from
+	// it, or it matched, or staleAssignment released it above.
 	return s.Demand.publishRoutes(ctx, endpoint, true)
 }
 
