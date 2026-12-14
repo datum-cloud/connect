@@ -2,6 +2,7 @@ package endpoints
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -198,7 +199,33 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	}
 	if endpoint.Status.CertificateRevision == "" {
 		if unscheduled {
+			// A request no cell serves has nothing behind the records an
+			// earlier pass published from a cell's report, so they go until
+			// a cell serves it again. An endpoint that served keeps its
+			// records, as everywhere else.
+			if !hasServed(endpoint) {
+				if err := s.Demand.publishRoutes(ctx, endpoint, false); err != nil {
+					return s.demandNotReady(ctx, endpoint, "DNSWithdrawalPending", err)
+				}
+			}
 			return s.demandNotReadyMessage(ctx, endpoint, ReasonLocationNotServed, locationNotServedMessage, nil)
+		}
+		var refused *certificateRefused
+		if errors.As(certificateErr, &refused) && !hasServed(endpoint) {
+			// The certificates controller will not issue, so the records
+			// published ahead of the certificate lead nowhere. They return
+			// when the request is accepted again, which is an event on the
+			// certificate request.
+			if err := s.Demand.publishRoutes(ctx, endpoint, false); err != nil {
+				return s.demandNotReady(ctx, endpoint, "DNSWithdrawalPending", err)
+			}
+			return s.demandNotReady(ctx, endpoint, "CertificateRefused", certificateErr)
+		}
+		// DNS does not wait for the certificate: the cell's authenticated
+		// capacity report names the addresses before any certificate exists.
+		// Ready still needs the certificate and Serving.
+		if err := s.publishBeforeCertificate(ctx, endpoint); err != nil {
+			return s.demandNotReady(ctx, endpoint, "DNSPending", err)
 		}
 		return s.demandNotReady(ctx, endpoint, "CertificatePending", certificateErr)
 	}
@@ -341,6 +368,37 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		}
 	}
 	return nil
+}
+
+// publishBeforeCertificate publishes a new endpoint's A and AAAA records from
+// the cell's authenticated capacity report while its first certificate is
+// still pending, so DNS propagates while the certificate issues. It persists
+// the assignment and publishes only the addresses an authentic report names,
+// as the serving path does, and never for an endpoint whose records were
+// withdrawn or that served before. A stale assignment is released first, so
+// records never name addresses the cell no longer reports.
+func (s *Service) publishBeforeCertificate(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	if hasServed(endpoint) || meta.IsStatusConditionTrue(endpoint.Status.Conditions, ConditionDNSWithdrawn) {
+		return nil
+	}
+	state, cell := s.observeDemand(ctx, endpoint)
+	if state == nil {
+		// verifyReflectedState yields a state only for a report with
+		// capacity, so state.Capacity is set below.
+		return nil
+	}
+	if reason := staleAssignment(endpoint.Spec.Assignment, cell, state); reason != "" {
+		return s.reassignDemand(ctx, endpoint, reason)
+	}
+	if endpoint.Spec.Assignment.Cell == "" {
+		endpoint.Spec.Assignment = state.Capacity.Assignment
+		if err := s.Reconciler.Project.Update(ctx, endpoint); err != nil {
+			return err
+		}
+	}
+	// The assignment now equals the report's: it was empty and is set from
+	// it, or it matched, or staleAssignment released it above.
+	return s.Demand.publishRoutes(ctx, endpoint, true)
 }
 
 // hasServed reports whether the member ever reported the endpoint Serving, so
