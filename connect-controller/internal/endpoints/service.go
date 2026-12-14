@@ -10,6 +10,7 @@ import (
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/networkdns"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -127,6 +128,8 @@ type Service struct {
 	// for, as their last sync saw them. The gauge is its size, so any worker
 	// may update it.
 	unscheduled unscheduledSet
+	// causes tells why each endpoint reconcile started.
+	causes reconcileCauses
 	// failures paces the retry of endpoints whose last sync failed.
 	failures syncFailures
 	// unwatched paces the rechecks of endpoints waiting on something no
@@ -163,10 +166,11 @@ type DesiredKeys struct {
 }
 
 func (s *Service) Sync(ctx context.Context, customer client.Client, projectName string, gateway *connect.ConnectGateway, locations map[string]string) error {
-	// The endpoint controller does not watch the customer project, so a
-	// change to the gateway wakes its endpoints from here, whatever the
-	// outcome.
-	defer s.kickWhere(ctx, indexGatewayUID, string(gateway.UID))
+	// The endpoint controller does not watch the customer project, so the
+	// gateway's reconcile wakes its endpoints (see KickGateway) when it changed
+	// something, the gateway is deleting or the reconcile failed. Sync does not
+	// wake them itself: the endpoints it writes reach the controller through
+	// its watch, and a Sync that changes nothing has nothing to announce.
 	scope := locationScope
 	if s.Demand != nil {
 		scope = demandScope
@@ -295,6 +299,7 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 			continue
 		}
 		endpoint := desired[locations[placement.Spec.LocationRef]]
+		before := placement.Status.DeepCopy()
 		condition := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "EndpointPending", Message: "waiting for managed endpoint", ObservedGeneration: placement.Generation}
 		placement.Status.AssignmentRef = ""
 		placement.Status.Hostname = ""
@@ -330,6 +335,11 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 		}
 		placement.Status.ObservedGeneration = placement.Generation
 		meta.SetStatusCondition(&placement.Status.Conditions, condition)
+		// A status that is already what Sync computed is not written, so a
+		// Sync that changes nothing is not a change.
+		if equality.Semantic.DeepEqual(before, &placement.Status) {
+			continue
+		}
 		if err := customer.Status().Update(ctx, placement); err != nil {
 			return err
 		}
@@ -378,25 +388,29 @@ func (s *Service) Sweep(ctx context.Context) error {
 // knows the end of; any other change reaches it through a watch.
 func (s *Service) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	ctx, wake := withWakeup(ctx)
+	started := time.Now()
+	endpointReconciles.WithLabelValues(s.causes.start(req.Name, started)).Inc()
 	failed, retry := s.reconcileEndpoint(ctx, req.NamespacedName)
 	after := wake.earliest()
+	cause := reconcileCauseWake
 	if failed {
 		if backoff := s.failures.fail(req.Name); after == 0 || backoff < after {
-			after = backoff
+			after, cause = backoff, reconcileCauseRetry
 		}
 	} else {
 		s.failures.reset(req.Name)
 	}
 	if wake.waitsUnwatched() {
 		if backoff := s.unwatched.next(req.Name); after == 0 || backoff < after {
-			after = backoff
+			after, cause = backoff, reconcileCauseRetry
 		}
 	} else {
 		s.unwatched.reset(req.Name)
 	}
 	if retry > 0 && (after == 0 || retry < after) {
-		after = retry
+		after, cause = retry, reconcileCauseWake
 	}
+	s.causes.finish(req.Name, started, after, cause)
 	return reconcile.Result{RequeueAfter: after}, nil
 }
 

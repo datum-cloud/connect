@@ -56,8 +56,34 @@ var cellAgentRounds = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Help: "Cell agent rounds started, by cause: event (a watched change or startup), wake (a planned deadline) or retry (after a failed round).",
 }, []string{"cause"})
 
+// Why an endpoint reconcile started. The set is fixed so the label stays small.
+const (
+	// reconcileCauseEvent is a watched change or the startup pass.
+	reconcileCauseEvent = "event"
+	// reconcileCauseKick is a wake from a project reconcile, which does not
+	// watch the customer project's objects itself.
+	reconcileCauseKick = "kick"
+	// reconcileCauseWake is the one-shot wake at a deadline a reconcile
+	// computed, such as a lease or the end of a hold.
+	reconcileCauseWake = "wake"
+	// reconcileCauseRetry is the backoff after a failed reconcile or a wait on
+	// something no watch covers.
+	reconcileCauseRetry = "retry"
+)
+
+// endpointReconciles counts the endpoint reconciles started, by what started
+// them. With no change anywhere it should not move; a steady rate of any cause
+// is work nothing asked for.
+var endpointReconciles = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "connect_endpoint_reconciles_total",
+	Help: "Endpoint reconciles started, by cause: event (a watched change or startup), kick (a project reconcile woke it), wake (a planned deadline) or retry (backoff after a failure or an unwatched wait).",
+}, []string{"cause"})
+
 func init() {
-	metrics.Registry.MustRegister(requestsUnscheduled, requestScheduleRetries, endpointSyncFailures, endpointSourcesUnsynced, cellAgentRounds)
+	metrics.Registry.MustRegister(requestsUnscheduled, requestScheduleRetries, endpointSyncFailures, endpointSourcesUnsynced, cellAgentRounds, endpointReconciles)
+	for _, cause := range []string{reconcileCauseEvent, reconcileCauseKick, reconcileCauseWake, reconcileCauseRetry} {
+		endpointReconciles.WithLabelValues(cause)
+	}
 	for _, cause := range []string{roundCauseEvent, roundCauseWake, roundCauseRetry} {
 		cellAgentRounds.WithLabelValues(cause)
 	}
