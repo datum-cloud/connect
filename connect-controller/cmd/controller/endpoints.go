@@ -243,13 +243,14 @@ func demandHubScheme() (*runtime.Scheme, error) {
 
 // demandHubCluster is the Karmada hub as the demand identity sees it. Its
 // cache holds only what that identity may list and watch: the runtime
-// namespace. Its client reads typed ResourceBindings from the cache; other
-// reads go to the API server. The client does not cache unstructured objects:
-// the driver reads the gateway request, its policy and the authorized keys
-// from the cache itself (see endpoints.KubernetesDriver.HubCache), and the
-// rest, Secrets (which carry private keys) and Namespaces among them, are read
-// live because the identity has no list or watch on them. Building it makes no request to the
-// hub, so an unreachable hub does not stop the controller from starting.
+// namespace. The cluster's client reads typed ResourceBindings from that
+// cache and sends every other read to the API server, since it does not cache
+// unstructured objects. The driver does not read through that client for the
+// gateway request, its policy and the authorized keys: it reads them from the
+// cache directly (see endpoints.KubernetesDriver.HubCache). Secrets, which
+// carry private keys, and Namespaces are always read live, because the
+// identity has no list or watch on them. Building the cluster makes no request
+// to the hub, so an unreachable hub does not stop the controller from starting.
 func demandHubCluster(config *rest.Config, types *runtime.Scheme, runtimeNamespace string) (cluster.Cluster, error) {
 	return cluster.New(config, func(o *cluster.Options) {
 		o.Scheme = types
