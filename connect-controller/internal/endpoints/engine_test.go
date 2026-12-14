@@ -587,6 +587,15 @@ func TestKicksWakeEndpoints(t *testing.T) {
 		if got := receiveKick(svc, 5*time.Second); got != endpoint.Name {
 			t.Fatalf("pending key woke %q, want %q", got, endpoint.Name)
 		}
+		// Looking again at a key that is still pending asks for nothing more.
+		for range 3 {
+			if _, err := svc.AuthorizedKeyState(ctx, endpoint, AuthorizedKey{PublicKey: "key", VPC: VPCRef{Namespace: "ns", Name: "vpc"}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := receiveKick(svc, 100*time.Millisecond); got != "" {
+			t.Fatalf("a key that was already pending woke %q again", got)
+		}
 	})
 	t.Run("gateway sync", func(t *testing.T) {
 		project := object(schema.GroupVersionKind{Group: "resourcemanager.miloapis.com", Version: "v1alpha1", Kind: "Project"}, "", "customer")
@@ -594,7 +603,8 @@ func TestKicksWakeEndpoints(t *testing.T) {
 		gateway := &connect.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gw", UID: "gw-uid"}, Spec: connect.ConnectGatewaySpec{ContractVersion: "managed-network-v1", Placement: &connect.ConnectGatewayPlacementPolicy{LocationSelector: metav1.LabelSelector{MatchLabels: map[string]string{"region": "a"}}}}}
 		location := object(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", "a")
 		location.Object["spec"] = map[string]interface{}{"topology": map[string]interface{}{"region": "a"}}
-		customer := resourceClient(t, gateway, location)
+		placement := &connect.ConnectGatewayPlacement{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gw-a", Labels: map[string]string{"connect.datum.net/gateway": "gw"}, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(gateway, connect.GroupVersion.WithKind("ConnectGateway"))}}, Spec: connect.ConnectGatewayPlacementSpec{GatewayRef: "gw", LocationRef: "a"}}
+		customer := resourceClient(t, gateway, location, placement)
 		store := resourceClient(t)
 		svc := &Service{Namespace: "service", Domain: "example.test", Provision: true, kicks: make(chan event.GenericEvent, 4), Demand: &KubernetesDriver{Project: store, Karmada: resourceClient(t), RuntimeNamespace: "runtime"}, Reconciler: &Reconciler{Project: store, Now: time.Now}, Root: resourceClient(t, project)}
 		mine := &connect.ConnectEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: Name("customer-uid", "gw-uid", "a")}, Spec: connect.ConnectEndpointSpec{GatewayUID: "gw-uid", CustomerProject: "customer"}}
@@ -603,11 +613,26 @@ func TestKicksWakeEndpoints(t *testing.T) {
 		if err := svc.Sync(ctx, customer, "customer", gateway, map[string]string{"a": "a"}); err != nil {
 			t.Fatal(err)
 		}
-		if got := receiveKick(svc, 5*time.Second); got != mine.Name {
-			t.Fatalf("Sync woke %q, want %q", got, mine.Name)
-		}
+		// Sync leaves the wake to the gateway's reconcile, which knows
+		// whether anything changed; see ConnectReconciler.kickReason.
 		if got := receiveKick(svc, 100*time.Millisecond); got != "" {
-			t.Fatalf("Sync also woke %q, an endpoint of another gateway", got)
+			t.Fatalf("Sync woke %q itself", got)
+		}
+		// The first Sync wrote the placement's status. A second finds it as it
+		// is and writes nothing, so the gateway's reconcile reports no change.
+		written := &connect.ConnectGatewayPlacement{}
+		if err := customer.Get(ctx, client.ObjectKeyFromObject(placement), written); err != nil || written.Status.Metro != "a" {
+			t.Fatalf("placement after Sync: %+v %v", written.Status, err)
+		}
+		if err := svc.Sync(ctx, customer, "customer", gateway, map[string]string{"a": "a"}); err != nil {
+			t.Fatal(err)
+		}
+		again := &connect.ConnectGatewayPlacement{}
+		if err := customer.Get(ctx, client.ObjectKeyFromObject(placement), again); err != nil {
+			t.Fatal(err)
+		}
+		if again.ResourceVersion != written.ResourceVersion {
+			t.Fatalf("a Sync that changed nothing wrote the placement: resourceVersion %s to %s", written.ResourceVersion, again.ResourceVersion)
 		}
 	})
 	t.Run("gateway and project lookups", func(t *testing.T) {

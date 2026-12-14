@@ -709,8 +709,8 @@ type keyPending struct {
 }
 
 // observe records the key as pending at now, unless it already is, and
-// returns since when it has been pending.
-func (pending *keyPending) observe(name string, now time.Time) time.Time {
+// returns since when it has been pending and whether this call began that.
+func (pending *keyPending) observe(name string, now time.Time) (time.Time, bool) {
 	pending.mu.Lock()
 	defer pending.mu.Unlock()
 	if pending.since == nil {
@@ -721,7 +721,7 @@ func (pending *keyPending) observe(name string, now time.Time) time.Time {
 		since = now
 		pending.since[name] = since
 	}
-	return since
+	return since, !found
 }
 
 func (pending *keyPending) clear(name string) {
@@ -765,11 +765,17 @@ func (s *Service) AuthorizedKeyState(ctx context.Context, endpoint *connect.Conn
 		return state, nil
 	}
 	// A key still pending is delivered by the endpoint's reconcile. The
-	// customer project is not watched by it, so a binding that finds its key
-	// pending asks for one.
-	s.kick(endpoint.Name)
+	// customer project is not watched by it, so a binding that first finds its
+	// key pending asks for one. Asking again on every later look would run the
+	// endpoint for a key it is already working on: its progress reaches the
+	// binding through the hub watches, and the binding's own reconcile wakes it
+	// whenever the binding changes.
 	now := s.keyClock()
-	if now.Sub(s.keyPending.observe(name, now)) >= KeyPendingDeadline {
+	since, first := s.keyPending.observe(name, now)
+	if first {
+		s.kick(endpoint.Name)
+	}
+	if now.Sub(since) >= KeyPendingDeadline {
 		state.Reason = ReasonAuthorizationStalled
 		state.Message = fmt.Sprintf("the authorized key has been pending for over %s: %s", KeyPendingDeadline, state.Message)
 	}
