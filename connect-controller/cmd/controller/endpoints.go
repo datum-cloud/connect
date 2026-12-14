@@ -244,9 +244,11 @@ func demandHubScheme() (*runtime.Scheme, error) {
 // demandHubCluster is the Karmada hub as the demand identity sees it. Its
 // cache holds only what that identity may list and watch: the runtime
 // namespace. Its client reads typed ResourceBindings from the cache; other
-// reads go to the API server. Unstructured objects are never cached, and
-// Secrets (which carry private keys) and Namespaces are read live because the
-// identity has no list or watch on them. Building it makes no request to the
+// reads go to the API server. The client does not cache unstructured objects:
+// the driver reads the gateway request, its policy and the authorized keys
+// from the cache itself (see endpoints.KubernetesDriver.HubCache), and the
+// rest, Secrets (which carry private keys) and Namespaces among them, are read
+// live because the identity has no list or watch on them. Building it makes no request to the
 // hub, so an unreachable hub does not stop the controller from starting.
 func demandHubCluster(config *rest.Config, types *runtime.Scheme, runtimeNamespace string) (cluster.Cluster, error) {
 	return cluster.New(config, func(o *cluster.Options) {
@@ -280,6 +282,21 @@ func placementCache(config *rest.Config, types *runtime.Scheme) (cache.Cache, er
 	})
 }
 
+// wireCachedReads points the endpoint service's repeated reads at the caches
+// its watches already fill: the Project metadata cache for the owner check,
+// the service project cache for certificates and records, and the hub cache,
+// which watches the gateway request, its policy and the authorized keys as
+// whole objects, for the hub children. A nil cache leaves that read live.
+func wireCachedReads(service *endpoints.Service, project, hub, projects cache.Cache) {
+	if projects != nil {
+		service.ProjectMetadata = cachedReads{cache: projects}
+	}
+	if hub != nil && service.Demand != nil {
+		service.Demand.ProjectReader = cachedReads{cache: project}
+		service.Demand.HubCache = cachedReads{cache: hub}
+	}
+}
+
 // registerEndpointService adds the endpoint controller and the clusters it
 // watches to the manager, so their caches start and stop with it. A source
 // that cannot sync, because its RBAC or CRD is missing or its cluster is
@@ -303,9 +320,11 @@ func registerEndpointService(mgr mcmanager.Manager, service *endpoints.Service, 
 		return err
 	}
 	sources := endpoints.Sources{Project: project.GetCache(), Projects: projects}
-	if hub != nil && service.Demand != nil {
-		service.Demand.ProjectReader = cachedReads{cache: project.GetCache()}
+	var hubCache cache.Cache
+	if hub != nil {
+		hubCache = hub.GetCache()
 	}
+	wireCachedReads(service, project.GetCache(), hubCache, projects)
 	if hub != nil {
 		hubTypes, err := demandHubScheme()
 		if err != nil {

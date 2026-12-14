@@ -689,9 +689,13 @@ func (s *Service) Watches(sources Sources) ([]source.Source, error) {
 	}
 	if sources.Hub != nil {
 		hub := sources.Hub.GetCache()
-		named(hub, demandGVK)
-		named(hub, policyGVK)
-		named(hub, authorizedKeyGVK)
+		// The request, its policy and the authorized keys are watched as
+		// whole objects, the type the driver's reads use (see hubCachedKinds),
+		// so one informer wakes the endpoint and serves its reads, and a read
+		// after a wake never sees an older copy than the event announced.
+		for _, gvk := range []schema.GroupVersionKind{demandGVK, policyGVK, authorizedKeyGVK} {
+			add(gvk.Kind+" by full name", source.Kind(hub, object(gvk, "", ""), handler.TypedEnqueueRequestsFromMapFunc(s.byFullName)))
+		}
 		add("resource bindings", source.Kind(hub, &bindingapi.ResourceBinding{}, handler.TypedEnqueueRequestsFromMapFunc(s.byResource)))
 	}
 	if sources.Presence != nil {
