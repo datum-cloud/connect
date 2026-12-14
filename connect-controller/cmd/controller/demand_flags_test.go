@@ -39,9 +39,10 @@ func TestGatewayDemandFlags(t *testing.T) {
 // it does nothing: reachability is left to external monitoring.
 func TestGatewayDemandReachabilityFlagIsAcceptedAndIgnored(t *testing.T) {
 	var options endpointFlags
-	options.register()
+	set := flag.NewFlagSet("test", flag.ContinueOnError)
+	options.register(set)
 	for _, name := range []string{"gateway-demand-reachability-check", "endpoint-resync"} {
-		registered := flag.Lookup(name)
+		registered := set.Lookup(name)
 		if registered == nil || !strings.Contains(registered.Usage, "deprecated and ignored") {
 			t.Fatalf("flag %s = %+v, want it registered and documented as deprecated and ignored", name, registered)
 		}
