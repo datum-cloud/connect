@@ -484,7 +484,7 @@ func TestDemandWithdrawsPendingRecordsWhenTheCertificateIsRefused(t *testing.T) 
 		{"invalid spec", "InvalidSpec", true},
 		{"denied authorization", "ManagedAuthorizationDenied", true},
 		{"conflict", "CertificateConflict", true},
-		{"issuer mode", "DNS01NotConfigured", true},
+		{"issuer mode", "IssuanceModeUnavailable", true},
 		{"authorization unavailable", "ManagedAuthorizationUnavailable", false},
 		{"authorization evaluation failed", "ManagedAuthorizationEvaluationFailed", false},
 	} {
@@ -519,4 +519,28 @@ func TestDemandWithdrawsPendingRecordsWhenTheCertificateIsRefused(t *testing.T) 
 		world.sweep(2)
 		world.requirePublished(true, "older generation")
 	})
+}
+
+// A refusal is a wait on a watched object: it is not a sync failure, and it
+// does not ask for a timer. The certificate request being accepted again
+// wakes the endpoint.
+func TestDemandCertificateRefusalIsAWaitNotAFailure(t *testing.T) {
+	world := pendingWithRecords(t)
+	world.acceptance("False", "InvalidSpec")
+	// The pass that withdraws the records waits for their deletion, which is
+	// the withdrawal's own backoff and not the refusal's.
+	world.reconcileEndpoint()
+	before := syncFailures(t)
+	for range 3 {
+		if result := world.reconcileEndpoint(); result.RequeueAfter != 0 || result.Requeue {
+			t.Fatalf("a refused certificate requeued: %+v", result)
+		}
+	}
+	if got := syncFailures(t) - before; got != 0 {
+		t.Fatalf("a refused certificate counted %v sync failures", got)
+	}
+	world.requirePublished(false, "refused")
+	if ready := meta.FindStatusCondition(world.endpoint().Status.Conditions, "Ready"); ready == nil || ready.Reason != "CertificateRefused" {
+		t.Fatalf("endpoint Ready %+v, want CertificateRefused", ready)
+	}
 }

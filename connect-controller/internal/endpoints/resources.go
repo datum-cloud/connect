@@ -192,6 +192,11 @@ func (e *certificateRefused) Error() string {
 	return fmt.Sprintf("the certificate request is not accepted (%s): %s", e.reason, e.message)
 }
 
+// Unwrap makes a refusal a wait. The certificate request is watched, so its
+// being accepted again wakes the endpoint, and retrying on backoff or
+// counting a sync failure would add a timer to an event.
+func (e *certificateRefused) Unwrap() error { return waiting("%s", e.Error()) }
+
 // transientAcceptance are the Accepted=False reasons the certificates
 // controller rechecks on its own: its access review was unavailable or failed
 // to evaluate. Every other reason (InvalidSpec, CertificateConflict,
