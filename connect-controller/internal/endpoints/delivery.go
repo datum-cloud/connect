@@ -128,9 +128,7 @@ func (d *KubernetesDriver) migrateInventory(ctx context.Context, endpoint *conne
 	for index := range endpoint.Status.DeliveryReceipts {
 		receipt := &endpoint.Status.DeliveryReceipts[index]
 		knownKind := (receipt.APIVersion == "v1" && receipt.Kind == "Secret") || (receipt.APIVersion == registrationGVK.GroupVersion().String() && receipt.Kind == registrationGVK.Kind) || (receipt.APIVersion == policyGVK.GroupVersion().String() && receipt.Kind == policyGVK.Kind)
-		servingKind := (receipt.APIVersion == "v1" && receipt.Kind == "Secret") || (receipt.APIVersion == policyGVK.GroupVersion().String() && receipt.Kind == policyGVK.Kind)
-		inServing := d.ServingNamespace != "" && receipt.Namespace == d.ServingNamespace && servingKind
-		if (receipt.Namespace != d.RuntimeNamespace && !inServing) || !knownKind {
+		if receipt.Namespace != d.RuntimeNamespace || !knownKind {
 			return fmt.Errorf("delivery inventory does not match configured runtime scope")
 		}
 		if receipt.State == "" {

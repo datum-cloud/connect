@@ -71,7 +71,11 @@ type KubernetesDriver struct {
 	Now              func() time.Time
 	secretRetries    retryBackoff
 	scheduleRetries  retryBackoff
-	ProbeEndpoint    func(context.Context, *connect.ConnectEndpoint, ListenerObservation, bool) error
+	copyRetries      retryBackoff
+	// copyPending holds the endpoints whose current Secret is not yet in the
+	// serving namespace and that were logged as such.
+	copyPending   sync.Map
+	ProbeEndpoint func(context.Context, *connect.ConnectEndpoint, ListenerObservation, bool) error
 
 	// TrustReportedState makes readiness depend on what providers report
 	// (instance state, applied revisions, forwardingStopped, a lease holder),

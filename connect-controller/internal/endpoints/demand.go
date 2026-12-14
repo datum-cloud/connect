@@ -3,6 +3,8 @@ package endpoints
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"reflect"
@@ -24,6 +26,20 @@ var demandGVK = schema.GroupVersionKind{Group: "connect.datumapis.com", Version:
 
 func demandUIDAnnotation(child *unstructured.Unstructured) string {
 	return "connect.datumapis.com/created-" + strings.ToLower(child.GetKind()) + "-uid"
+}
+
+// uidAnnotation is the annotation that records the UID of a child this
+// controller created, so a crash between the create and its receipt can be
+// recovered. Every child keeps the plain key that live endpoints already
+// carry, except a policy outside the runtime namespace: the serving
+// namespace's policy has the same kind and name as the runtime namespace's,
+// so its key includes the namespace.
+func (driver *KubernetesDriver) uidAnnotation(child *unstructured.Unstructured) string {
+	if child.GroupVersionKind() != policyGVK || child.GetNamespace() == driver.RuntimeNamespace || child.GetNamespace() == "" {
+		return demandUIDAnnotation(child)
+	}
+	sum := sha256.Sum256([]byte(child.GetNamespace()))
+	return demandUIDAnnotation(child) + "-" + hex.EncodeToString(sum[:6])
 }
 
 // demandLocation returns the Location a hub request or policy targets. Hub
@@ -55,7 +71,7 @@ func (driver *KubernetesDriver) verifyDemandChild(ctx context.Context, endpoint 
 	}
 	switch receipt.State {
 	case "Planned":
-		knownUID := endpoint.Annotations[demandUIDAnnotation(current)]
+		knownUID := endpoint.Annotations[driver.uidAnnotation(current)]
 		if endpoint.Annotations[allocationScopeAnnotation] != demandScope || receipt.UID != "" || (knownUID != "" && knownUID != string(current.GetUID())) || (knownUID == "" && receipt.AttemptNonce == "") || (receipt.AttemptNonce != "" && receipt.AttemptNonce != current.GetAnnotations()[demandNonceAnnotation]) {
 			return fmt.Errorf("pending hub %s has no matching creation evidence", current.GetKind())
 		}
@@ -73,7 +89,7 @@ func (driver *KubernetesDriver) ensureDemandChild(ctx context.Context, endpoint 
 	current := object(desired.GroupVersionKind(), desired.GetNamespace(), desired.GetName())
 	fromCache, err := driver.getHubChild(ctx, current)
 	if apierrors.IsNotFound(err) {
-		uidKey := demandUIDAnnotation(desired)
+		uidKey := driver.uidAnnotation(desired)
 		if previous := deliveryReceipt(endpoint, desired); previous != nil && previous.State == "Removed" && previous.UID != "" && previous.UID == endpoint.Annotations[uidKey] {
 			updated := endpoint.DeepCopy()
 			delete(updated.Annotations, uidKey)
@@ -107,7 +123,7 @@ func (driver *KubernetesDriver) ensureDemandChild(ctx context.Context, endpoint 
 		if updated.Annotations == nil {
 			updated.Annotations = map[string]string{}
 		}
-		updated.Annotations[demandUIDAnnotation(created)] = string(created.GetUID())
+		updated.Annotations[driver.uidAnnotation(created)] = string(created.GetUID())
 		if err := driver.Project.Update(ctx, updated); err != nil {
 			rollback := driver.Karmada.Delete(ctx, created, client.Preconditions{UID: &uid, ResourceVersion: &version})
 			return errors.Join(err, client.IgnoreNotFound(rollback))
@@ -355,10 +371,21 @@ func (driver *KubernetesDriver) servingNamespaces(endpoint *connect.ConnectEndpo
 	return namespaces
 }
 
+// servingPolicyIsOurs reports whether a live policy is the incarnation the
+// endpoint's receipt names, targeting the endpoint's Location, with no owner.
+func servingPolicyIsOurs(endpoint *connect.ConnectEndpoint, current *unstructured.Unstructured) bool {
+	receipt := deliveryReceipt(endpoint, current)
+	location, found := demandLocation(current)
+	return receipt != nil && receipt.State == "Created" && receipt.UID != "" && receipt.UID == string(current.GetUID()) && found && location == endpoint.Spec.Metro && len(current.GetOwnerReferences()) == 0
+}
+
 // removeServingPolicy deletes the endpoint's placement policy in a serving
-// namespace once nothing in that namespace needs it. The policy is checked
-// against its receipt as it stands, not revised first: with no Secret left it
-// would have no selector, which selects everything in the namespace.
+// namespace once nothing in that namespace needs it. While Secrets remain it
+// first completes an interrupted revision, as removeDemandChild does, so the
+// receipt still verifies. With none left it does not revise: a policy with no
+// selector selects everything in the namespace. The receipt is then trusted
+// for the UID alone, which the delete is pinned to, since the spec of a policy
+// that is going away does not matter.
 func (driver *KubernetesDriver) removeServingPolicy(ctx context.Context, endpoint *connect.ConnectEndpoint, namespace string) (bool, error) {
 	current := object(policyGVK, namespace, endpoint.Name)
 	err := driver.Karmada.Get(ctx, client.ObjectKeyFromObject(current), current)
@@ -368,8 +395,17 @@ func (driver *KubernetesDriver) removeServingPolicy(ctx context.Context, endpoin
 	if err != nil {
 		return false, err
 	}
-	if err := driver.verifyDemandChild(ctx, endpoint, current.DeepCopy(), current); err != nil {
-		return false, err
+	if desired, ok := servingPolicy(endpoint, namespace); ok {
+		if err := driver.reviseDemandChild(ctx, endpoint, desired, current); err != nil {
+			return false, err
+		}
+		if err := driver.verifyDemandChild(ctx, endpoint, desired, current); err != nil {
+			return false, err
+		}
+	} else if !servingPolicyIsOurs(endpoint, current) {
+		if err := driver.verifyDemandChild(ctx, endpoint, current.DeepCopy(), current); err != nil {
+			return false, err
+		}
 	}
 	_, err = driver.deleteRecordedDelivery(ctx, deliveryReceipt(endpoint, current), current)
 	return false, err

@@ -266,6 +266,20 @@ func demandHubScheme() (*runtime.Scheme, error) {
 	return hub, nil
 }
 
+// demandHubNamespaces are the namespaces the hub cache holds: the runtime
+// namespace, plus the serving namespace when one is configured. The serving
+// namespace holds the certificate Secrets, their placement policy and
+// Karmada's bindings for them, whose scheduling wakes the endpoint. Every
+// watched kind is listed there too, since a namespace is cached for all of
+// them.
+func demandHubNamespaces(runtimeNamespace, servingNamespace string) map[string]cache.Config {
+	namespaces := map[string]cache.Config{runtimeNamespace: {}}
+	if servingNamespace != "" {
+		namespaces[servingNamespace] = cache.Config{}
+	}
+	return namespaces
+}
+
 // demandHubCluster is the Karmada hub as the demand identity sees it. Its
 // cache holds only what that identity may list and watch: the runtime
 // namespace, plus the serving namespace when one is configured. The cluster's
@@ -279,14 +293,7 @@ func demandHubScheme() (*runtime.Scheme, error) {
 func demandHubCluster(config *rest.Config, types *runtime.Scheme, runtimeNamespace, servingNamespace string) (cluster.Cluster, error) {
 	return cluster.New(config, func(o *cluster.Options) {
 		o.Scheme = types
-		o.Cache.DefaultNamespaces = map[string]cache.Config{runtimeNamespace: {}}
-		if servingNamespace != "" {
-			// The serving namespace holds the certificate Secrets, their
-			// placement policy and Karmada's bindings for them, whose
-			// scheduling wakes the endpoint. Every watched kind is listed
-			// there too, since a namespace is cached for all of them.
-			o.Cache.DefaultNamespaces[servingNamespace] = cache.Config{}
-		}
+		o.Cache.DefaultNamespaces = demandHubNamespaces(runtimeNamespace, servingNamespace)
 		o.Cache.DefaultTransform = cache.TransformStripManagedFields()
 		o.Client.Cache = &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}, &corev1.Namespace{}}}
 	})

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 )
 
 // Building the hub's cluster and presence cache makes no request to the hub,
@@ -35,6 +36,13 @@ func TestServingNamespaceOption(t *testing.T) {
 	if _, err := demandHubCluster(config, types, "runtime", "serving"); err != nil {
 		t.Fatalf("hub cluster with a serving namespace: %v", err)
 	}
+	// The hub cache holds the serving namespace only when one is set.
+	if got := demandHubNamespaces("runtime", ""); len(got) != 1 || !hasKey(got, "runtime") {
+		t.Fatalf("hub cache namespaces without the option: %v", got)
+	}
+	if got := demandHubNamespaces("runtime", "serving"); len(got) != 2 || !hasKey(got, "runtime") || !hasKey(got, "serving") {
+		t.Fatalf("hub cache namespaces with the option: %v", got)
+	}
 	for name, test := range map[string]struct {
 		options endpointFlags
 		want    string
@@ -53,4 +61,9 @@ func TestServingNamespaceOption(t *testing.T) {
 			}
 		})
 	}
+}
+
+func hasKey(namespaces map[string]cache.Config, name string) bool {
+	_, found := namespaces[name]
+	return found
 }
