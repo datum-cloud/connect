@@ -236,7 +236,7 @@ func serveRequests(ctx context.Context, cell client.Client, config Capacity, val
 		}
 		spec := specs[request.GetUID()]
 		if spec.CertificateRef != nil {
-			reason, message := serveDemand(ctx, cell, request, spec, config.Assignment, now, plan)
+			reason, message := serveDemand(ctx, cell, request, spec, config.Assignment, config.secretNamespace(), now, plan)
 			if reason == "" && observeErr != nil {
 				reason = ReasonCapacityUnavailable
 			}
@@ -301,14 +301,14 @@ func truncateMessage(message string) string {
 // MASQUEEndpoint and returns no reason only when every live provider instance
 // has acknowledged the request's revision and certificate. With
 // ProviderPending or ProviderError it also returns the provider's message.
-func serveDemand(ctx context.Context, cell client.Client, request *unstructured.Unstructured, spec DemandSpec, assignment connect.EndpointAssignment, now func() time.Time, plan *roundPlan) (string, string) {
+func serveDemand(ctx context.Context, cell client.Client, request *unstructured.Unstructured, spec DemandSpec, assignment connect.EndpointAssignment, secretNamespace string, now func() time.Time, plan *roundPlan) (string, string) {
 	reason := func(reason string) (string, string) { return reason, "" }
 	ref := spec.CertificateRef
 	if spec.Revision <= 0 || !certificateRevisionPattern.MatchString(ref.Revision) || ref.Name != DemandSecretName(request.GetName(), ref.Revision) {
 		return reason(ReasonCertificateRefInvalid)
 	}
 	secret := &corev1.Secret{}
-	if err := cell.Get(ctx, client.ObjectKey{Namespace: CellNamespace, Name: ref.Name}, secret); err != nil {
+	if err := cell.Get(ctx, client.ObjectKey{Namespace: secretNamespace, Name: ref.Name}, secret); err != nil {
 		if !apierrors.IsNotFound(err) {
 			// A timeout, a server error or a refusal says nothing about the
 			// Secret, and no watch will announce its recovery.

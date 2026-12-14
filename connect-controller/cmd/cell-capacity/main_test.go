@@ -25,3 +25,17 @@ func TestParseOptions(t *testing.T) {
 		}
 	}
 }
+
+func TestParseServingCertificateNamespace(t *testing.T) {
+	if unset, err := parseOptions(nil); err != nil || unset.servingNamespace != "" {
+		t.Fatalf("default: %+v, %v", unset, err)
+	}
+	if set, err := parseOptions([]string{"--serving-certificate-namespace=masque-certificates"}); err != nil || set.servingNamespace != "masque-certificates" {
+		t.Fatalf("flag: %+v, %v", set, err)
+	}
+	for _, value := range []string{"masque-system", "Not_A_Name"} {
+		if _, err := parseOptions([]string{"--serving-certificate-namespace=" + value}); err == nil {
+			t.Fatalf("%q accepted", value)
+		}
+	}
+}

@@ -83,6 +83,18 @@ func (s *Service) ResolveVPC(networkUID, cell string) (connect.EndpointVPCRefere
 type Capacity struct {
 	Metro      string                     `json:"metro"`
 	Assignment connect.EndpointAssignment `json:"assignment"`
+	// ServingCertificateNamespace, when set, is the cell namespace the
+	// request's certificate Secret is read from instead of CellNamespace. It
+	// comes from the agent's flag, not from the configuration file.
+	ServingCertificateNamespace string `json:"-"`
+}
+
+// secretNamespace is the cell namespace holding the certificate Secrets.
+func (c Capacity) secretNamespace() string {
+	if c.ServingCertificateNamespace != "" {
+		return c.ServingCertificateNamespace
+	}
+	return CellNamespace
 }
 
 type Reachability struct {
