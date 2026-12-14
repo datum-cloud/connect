@@ -12,6 +12,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
 
+	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/endpoints"
 	"go.datum.net/connect-controller/internal/networkdns"
 )
@@ -178,5 +179,30 @@ func TestDemandPendingResolverRequeuesThroughTheReconcilers(t *testing.T) {
 	endpointResult := world.reconcileEndpoint()
 	if endpointResult.RequeueAfter <= 0 || endpointResult.RequeueAfter > demandResolverSettle+time.Second {
 		t.Fatalf("endpoint requeue after %s, want the end of the %s settle period", endpointResult.RequeueAfter, demandResolverSettle)
+	}
+}
+
+// Two endpoints of the same name in different namespaces wait for the same
+// Network's resolver apart, so retiring one never ends the other's wait.
+func TestResolverWaitsAreKeptPerNamespace(t *testing.T) {
+	world := newKeyWorld(t)
+	world.service.PrivateDNS = true
+	first := world.endpoint()
+	first.Namespace = "service"
+	second := first.DeepCopy()
+	second.Namespace = "other-service"
+	for _, endpoint := range []*connectv1alpha1.ConnectEndpoint{first, second} {
+		endpoint.CreationTimestamp = metav1.NewTime(world.clock)
+		ctx, _ := endpoints.CollectWakes(world.ctx)
+		if _, pending, _, err := demandResolver(ctx, world.customer, world.service, endpoint, "default", networkPrefixValue, world.vpc); err != nil || pending == "" {
+			t.Fatalf("pending %q, err %v; want a wait", pending, err)
+		}
+	}
+	if got := world.service.ResolverWaits.Len(); got != 2 {
+		t.Fatalf("%d waits for two endpoints, want 2", got)
+	}
+	world.service.ResolverWaits.Forget(endpoints.ResolverKeyPrefix(first), "")
+	if got := world.service.ResolverWaits.Len(); got != 1 {
+		t.Fatalf("%d waits after one endpoint retired, want the other's 1", got)
 	}
 }

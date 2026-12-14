@@ -174,6 +174,13 @@ type DesiredKeys struct {
 	Err error
 }
 
+// ResolverKeyPrefix starts the keys of an endpoint in the resolver wait and
+// hold-down tables. It carries the endpoint's namespace, so ending one
+// endpoint's entries never reaches a same-named endpoint in another namespace.
+func ResolverKeyPrefix(endpoint *connect.ConnectEndpoint) string {
+	return endpoint.Namespace + "/" + endpoint.Name + "/"
+}
+
 func (s *Service) Sync(ctx context.Context, customer client.Client, projectName string, gateway *connect.ConnectGateway, locations map[string]string) error {
 	// The endpoint controller does not watch the customer project, so the
 	// gateway's reconcile wakes its endpoints (see KickGateway) when it changed
@@ -521,7 +528,7 @@ func (s *Service) syncDemandEndpoint(ctx context.Context, endpoint *connect.Conn
 		}
 		if endpoint.Spec.Lifecycle == "Retired" {
 			s.tracker.forget(endpoint.UID)
-			s.ResolverWaits.Forget(endpoint.Name+"/", "")
+			s.ResolverWaits.Forget(ResolverKeyPrefix(endpoint), "")
 			s.Demand.scheduleRetries.reset(endpoint.Name)
 		}
 		return nil

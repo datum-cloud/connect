@@ -110,6 +110,13 @@ func (l lenientClusters) ForCluster(name multicluster.ClusterName, cl cluster.Cl
 	return lenientSource{src}, true, nil
 }
 
+// logMappingError reports a List that failed while mapping an event to the
+// requests it wakes. The event is not retried, so the reconciles it would
+// have woken wait for another event, and the log is the only trace.
+func logMappingError(ctx context.Context, err error, list string) {
+	log.FromContext(ctx).Error(err, "could not list objects to map an event to requests; the reconciles it would wake are not woken", "list", list)
+}
+
 // engagedRequest returns the request for an object of an engaged project, and
 // nothing for a project this process does not engage: a request for it could
 // never be served and would retry forever.
@@ -219,6 +226,7 @@ func (w *ExternalWatches) hubResourceBindingEndpoint(ctx context.Context, bindin
 func bindingsForGateway(ctx context.Context, reader client.Reader, namespace, gateway string) ([]reconcile.Request, error) {
 	var list connectv1alpha1.ConnectNetworkBindingList
 	if err := reader.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		logMappingError(ctx, err, "bindings")
 		return nil, err
 	}
 	var requests []reconcile.Request
@@ -239,6 +247,7 @@ func bindingRequests(ctx context.Context, clusters clusterReader, project multic
 	}
 	var list connectv1alpha1.ConnectNetworkBindingList
 	if err := reader.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+		logMappingError(ctx, err, "list")
 		return nil
 	}
 	var requests []mcreconcile.Request
@@ -389,6 +398,7 @@ func gatewayBindings(ctx context.Context, reader client.Reader, obj client.Objec
 func connectorBindings(ctx context.Context, reader client.Reader, obj client.Object) []reconcile.Request {
 	var list connectv1alpha1.ConnectNetworkBindingList
 	if err := reader.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
+		logMappingError(ctx, err, "list")
 		return nil
 	}
 	gateways := map[string]bool{}
@@ -411,6 +421,7 @@ func connectorBindings(ctx context.Context, reader client.Reader, obj client.Obj
 func policyBindings(ctx context.Context, reader client.Reader, obj client.Object) []reconcile.Request {
 	var list connectv1alpha1.ConnectNetworkBindingList
 	if err := reader.List(ctx, &list, client.InNamespace(obj.GetNamespace())); err != nil {
+		logMappingError(ctx, err, "list")
 		return nil
 	}
 	requests := make([]reconcile.Request, 0, len(list.Items))
@@ -433,6 +444,7 @@ func bindingsOfNetwork(ctx context.Context, reader client.Reader, namespace, net
 	}
 	var gateways connectv1alpha1.ConnectGatewayList
 	if err := reader.List(ctx, &gateways, client.InNamespace(namespace)); err != nil {
+		logMappingError(ctx, err, "gateways")
 		return nil
 	}
 	named := map[string]bool{}
@@ -443,6 +455,7 @@ func bindingsOfNetwork(ctx context.Context, reader client.Reader, namespace, net
 	}
 	var bindings connectv1alpha1.ConnectNetworkBindingList
 	if err := reader.List(ctx, &bindings, client.InNamespace(namespace)); err != nil {
+		logMappingError(ctx, err, "bindings")
 		return nil
 	}
 	var requests []reconcile.Request
@@ -514,6 +527,7 @@ func hasLabel(obj client.Object, label string) bool {
 func locationGateways(ctx context.Context, reader client.Reader, _ client.Object) []reconcile.Request {
 	var list connectv1alpha1.ConnectGatewayList
 	if err := reader.List(ctx, &list); err != nil {
+		logMappingError(ctx, err, "list")
 		return nil
 	}
 	var requests []reconcile.Request

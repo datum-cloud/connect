@@ -5,9 +5,12 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	policyapi "github.com/karmada-io/api/policy/v1alpha1"
+	"github.com/prometheus/client_golang/prometheus"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -19,11 +22,15 @@ import (
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/rest"
+	toolscache "k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
@@ -93,6 +100,12 @@ func (settings ConsumerPlacement) setup(mgr mcmanager.Manager) ([]string, error)
 			return nil, fmt.Errorf("add hub placement cache: %w", err)
 		}
 		clusters := managerClusters(mgr)
+		hubCache := settings.HubCache
+		hubWatchCache.Store(&hubCache)
+		registerHubWatchMetrics()
+		if err := mgr.GetLocalManager().Add(hubWatchStartupCheck{settings: settings}); err != nil {
+			return nil, fmt.Errorf("add hub watch check: %w", err)
+		}
 		registered = append(registered, controllerName+"/hub placements", controllerName+"/hub policies")
 		bldr = bldr.
 			WatchesRawSource(settings.hubChildSource(settings.HubCache, &connect.ConnectGatewayPlacement{}, clusters)).
@@ -127,10 +140,12 @@ func (settings ConsumerPlacement) hubChildHandler(clusters clusterReader) handle
 		}
 		reader, err := clusters(ctx, multicluster.ClusterName(settings.Project))
 		if err != nil {
+			logMappingError(ctx, err, "project cluster")
 			return nil
 		}
 		var sources connect.ConnectGatewayPlacementList
 		if err := reader.List(ctx, &sources, client.InNamespace(settings.SourceNamespace)); err != nil {
+			logMappingError(ctx, err, "source placements")
 			return nil
 		}
 		for index := range sources.Items {
@@ -171,6 +186,7 @@ func (settings ConsumerPlacement) children(projectName string, source *connect.C
 func (settings ConsumerPlacement) sync(ctx context.Context, project client.Client, projectName string, key client.ObjectKey) (ctrl.Result, error) {
 	source := &connect.ConnectGatewayPlacement{}
 	if err := project.Get(ctx, key, source); err != nil {
+		hubWaits.reset(waitKey(projectName, key))
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	tracked := controllerutil.ContainsFinalizer(source, projectionFinalizer)
@@ -262,6 +278,126 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 	return ctrl.Result{}, settings.clearHubWatchCondition(ctx, project, source)
 }
 
+// The hub child watch metrics read live state at scrape time. running is 1
+// while every hub child informer has synced and 0 otherwise, so it follows a
+// late sync up and a dead watch down. waiting counts the placements now
+// waiting on a hub child that no running watch will announce.
+var (
+	hubWatchCache atomic.Pointer[cache.Cache]
+	hubWaits      hubWatchWaits
+	hubWatchOnce  sync.Once
+)
+
+func registerHubWatchMetrics() {
+	hubWatchOnce.Do(func() {
+		metrics.Registry.MustRegister(
+			prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+				Name: "connect_consumer_placement_hub_watch_running",
+				Help: "1 while the hub child watches of the consumer placement controller have synced, 0 while any has not or has stopped.",
+			}, hubWatchRunningValue),
+			prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+				Name: "connect_consumer_placement_hub_watch_waiting",
+				Help: "Placements waiting on a hub child while the hub child watches are not running, so that nothing announces the child's removal.",
+			}, func() float64 { return float64(hubWaits.len()) }),
+		)
+	})
+}
+
+// hubWatchRunningValue is 1 when the hub child informers exist and have
+// synced, 0 when they do not or no hub cache is set.
+func hubWatchRunningValue() float64 {
+	hub := hubWatchCache.Load()
+	if hub == nil || (ConsumerPlacement{HubCache: *hub}).hubWatchRunning(context.Background()) != nil {
+		return 0
+	}
+	return 1
+}
+
+// hubWatchStartupWait is how long after start the watches have to sync before
+// the startup check reports them as not running.
+const hubWatchStartupWait = time.Minute
+
+// The wait of a placement whose hub watch is down starts at hubWatchRetryMin,
+// doubles for each look that finds it still down and stops at hubWatchRetryMax.
+// It starts over once the watch runs. The controller's own error backoff would
+// take it to about 16 minutes.
+const (
+	hubWatchRetryMin = 10 * time.Second
+	hubWatchRetryMax = 2 * time.Minute
+)
+
+// hubWatchWaits holds, for each placement waiting on a hub child while the
+// watch is down, how many looks have found it down.
+type hubWatchWaits struct {
+	mu    sync.Mutex
+	looks map[string]int
+}
+
+// fail records a look that found the watch down and returns when to look
+// again, and whether this is the first such look for the placement.
+func (w *hubWatchWaits) fail(key string) (time.Duration, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.looks == nil {
+		w.looks = map[string]int{}
+	}
+	looks, found := w.looks[key]
+	w.looks[key] = looks + 1
+	return min(hubWatchRetryMin<<min(looks, 10), hubWatchRetryMax), !found
+}
+
+// reset ends the placement's wait and reports whether it was down.
+func (w *hubWatchWaits) reset(key string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, found := w.looks[key]
+	delete(w.looks, key)
+	return found
+}
+
+func (w *hubWatchWaits) len() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.looks)
+}
+
+func waitKey(projectName string, key client.ObjectKey) string {
+	return projectName + "/" + key.String()
+}
+
+// hubWatchStartupCheck runs once at start and reports whether the hub child
+// watches sync, in the log. It is not a poll: it looks once, when the watches
+// are expected to have started. The metrics follow the watches after that.
+type hubWatchStartupCheck struct{ settings ConsumerPlacement }
+
+func (c hubWatchStartupCheck) NeedLeaderElection() bool { return false }
+
+func (c hubWatchStartupCheck) Start(ctx context.Context) error {
+	c.settings.checkHubWatchAtStart(ctx, hubWatchStartupWait)
+	return nil
+}
+
+var _ manager.LeaderElectionRunnable = hubWatchStartupCheck{}
+
+// checkHubWatchAtStart waits up to wait for the hub child informers to sync
+// and reports the outcome.
+func (settings ConsumerPlacement) checkHubWatchAtStart(ctx context.Context, wait time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	for _, child := range []client.Object{&connect.ConnectGatewayPlacement{}, &policyapi.PropagationPolicy{}} {
+		informer, err := settings.HubCache.GetInformer(ctx, child, cache.BlockUntilSynced(false))
+		if err == nil && !toolscache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
+			err = fmt.Errorf("hub %T watch has not synced within %s", child, wait)
+		}
+		if err != nil {
+			log.FromContext(ctx).Error(err, "the hub child watches are not running; a placement waiting on a hub child will retry on a short timer until they are. Check that the hub identity may list and watch them", "namespace", projectionNamespace)
+			return err
+		}
+	}
+	log.FromContext(ctx).Info("the hub child watches are running")
+	return nil
+}
+
 // hubWatchCondition is False on a source placement while the watch that would
 // wake it when its hub children change is not running, and True once it is.
 const hubWatchCondition = "HubWatchRunning"
@@ -287,19 +423,29 @@ func (settings ConsumerPlacement) hubWatchRunning(ctx context.Context) error {
 // placement no longer waits on a hub child, so a False left by an earlier wait
 // does not outlive it.
 func (settings ConsumerPlacement) clearHubWatchCondition(ctx context.Context, project client.Client, source *connect.ConnectGatewayPlacement) error {
+	settings.endHubWatchWait(ctx, source)
 	if !meta.RemoveStatusCondition(&source.Status.Conditions, hubWatchCondition) {
 		return nil
 	}
 	return project.Status().Update(ctx, source)
 }
 
+// endHubWatchWait ends the backoff of a placement that is no longer waiting on
+// a hub child, and logs that its watch is back when it had been down.
+func (settings ConsumerPlacement) endHubWatchWait(ctx context.Context, source *connect.ConnectGatewayPlacement) {
+	if hubWaits.reset(waitKey(settings.Project, client.ObjectKeyFromObject(source))) {
+		log.FromContext(ctx).Info("the hub child watches are running again", "placement", client.ObjectKeyFromObject(source))
+	}
+}
+
 // waitForHubChild is the wait for a hub child to finish being deleted. When
 // the hub cache's watches are running they announce its removal, so there is
 // nothing to poll. When they are not, nothing would wake this placement, so
-// it reports that on the source's HubWatchRunning condition and fails, which
-// runs it again on the controller's error backoff. Without the cache, which
-// only a placement that is disabled and finishing its cleanup lacks, the
-// child is looked at once a second.
+// it reports that on the source's HubWatchRunning condition and looks again
+// after a delay that doubles from hubWatchRetryMin to hubWatchRetryMax and
+// starts over once the watch runs. Without the cache, which only a placement
+// that is disabled and finishing its cleanup lacks, the child is looked at
+// once a second.
 func (settings ConsumerPlacement) waitForHubChild(ctx context.Context, project client.Client, source *connect.ConnectGatewayPlacement) (ctrl.Result, error) {
 	if settings.HubCache == nil {
 		return ctrl.Result{RequeueAfter: time.Second}, nil
@@ -310,11 +456,21 @@ func (settings ConsumerPlacement) waitForHubChild(ctx context.Context, project c
 		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, "NotRunning", err.Error()
 	}
 	if meta.SetStatusCondition(&source.Status.Conditions, condition) {
-		if updateErr := project.Status().Update(ctx, source); updateErr != nil && err == nil {
-			err = updateErr
+		if updateErr := project.Status().Update(ctx, source); updateErr != nil {
+			return ctrl.Result{}, updateErr
 		}
 	}
-	return ctrl.Result{}, err
+	if err != nil {
+		retry, first := hubWaits.fail(waitKey(settings.Project, client.ObjectKeyFromObject(source)))
+		if first {
+			// One line when the wait starts; the metrics and the condition
+			// show it for as long as it lasts.
+			log.FromContext(ctx).Error(err, "waiting on a hub child without a running watch", "placement", client.ObjectKeyFromObject(source))
+		}
+		return ctrl.Result{RequeueAfter: retry}, nil
+	}
+	settings.endHubWatchWait(ctx, source)
+	return ctrl.Result{}, nil
 }
 
 func repairChild(current, desired *unstructured.Unstructured) bool {

@@ -172,6 +172,7 @@ func (r *ConnectReconciler) kickNamespaceGateways(ctx context.Context, c client.
 	}
 	var gateways connectv1alpha1.ConnectGatewayList
 	if err := c.List(ctx, &gateways, client.InNamespace(namespace)); err != nil {
+		logMappingError(ctx, err, "gateways")
 		return
 	}
 	for index := range gateways.Items {
@@ -180,13 +181,16 @@ func (r *ConnectReconciler) kickNamespaceGateways(ctx context.Context, c client.
 }
 
 // kickConnectorGateways wakes the endpoints of the gateways whose bindings
-// name a Connector.
-func (r *ConnectReconciler) kickConnectorGateways(ctx context.Context, c client.Reader, project string, key client.ObjectKey) {
+// name a Connector, and counts the kick as reason. Without demand mode the
+// endpoints read no Connector, so nothing is woken and nothing is counted.
+func (r *ConnectReconciler) kickConnectorGateways(ctx context.Context, c client.Reader, project string, key client.ObjectKey, reason string) {
 	if !r.demand() {
 		return
 	}
+	recordKick("connector", reason)
 	var bindings connectv1alpha1.ConnectNetworkBindingList
 	if err := c.List(ctx, &bindings, client.InNamespace(key.Namespace)); err != nil {
+		logMappingError(ctx, err, "bindings")
 		return
 	}
 	kicked := map[string]bool{}
@@ -196,6 +200,18 @@ func (r *ConnectReconciler) kickConnectorGateways(ctx context.Context, c client.
 			r.Endpoints.KickGateway(ctx, project, key.Namespace, gateway)
 		}
 	}
+}
+
+// kickPolicyGateways wakes the endpoints of the gateways in a policy's
+// namespace, and counts the kick as reason. A policy's gateways are chosen by
+// name or label and change with the policy, so every gateway of the namespace
+// is woken.
+func (r *ConnectReconciler) kickPolicyGateways(ctx context.Context, c client.Reader, project, namespace, reason string) {
+	if !r.demand() {
+		return
+	}
+	recordKick("policy", reason)
+	r.kickNamespaceGateways(ctx, c, project, namespace)
 }
 
 // managerClusters reads the engaged project clusters of a manager.
@@ -319,20 +335,17 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 		if err := c.Get(ctx, key, &obj); err != nil {
 			if apierrors.IsNotFound(err) {
 				r.seen.forget(seenKey)
-				recordKick("connector", kickGone)
-				r.kickConnectorGateways(ctx, c, string(req.ClusterName), key)
+				r.kickConnectorGateways(ctx, c, string(req.ClusterName), key, kickGone)
 				return ctrl.Result{}, nil
 			}
-			recordKick("connector", kickFailed)
-			r.kickConnectorGateways(ctx, c, string(req.ClusterName), key)
+			r.kickConnectorGateways(ctx, c, string(req.ClusterName), key, kickFailed)
 			return ctrl.Result{}, err
 		}
 		tracker.reconciling(&obj)
 		read := obj.GetResourceVersion()
 		defer func() {
 			if reason, kick := r.kickReason(seenKey, &obj, tracker, err, read); kick {
-				recordKick("connector", reason)
-				r.kickConnectorGateways(ctx, c, string(req.ClusterName), key)
+				r.kickConnectorGateways(ctx, c, string(req.ClusterName), key, reason)
 			}
 		}()
 		if err := reconcileConnector(ctx, c, r.classClient, &obj); err != nil {
@@ -391,7 +404,10 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			// everything as it was wakes nothing: it only repeats what the
 			// endpoints already saw.
 			defer func() {
-				if reason, kick := r.kickReason(seenKey, &obj, tracker, err, read); kick {
+				// Policies select gateways by label, and the endpoints'
+				// network presence follows the policies that select the
+				// gateway, so a label edit wakes them like a spec edit.
+				if reason, kick := r.kickReasonWithLabels(seenKey, &obj, tracker, err, read, true); kick {
 					recordKick("gateway", reason)
 					r.Endpoints.KickGateway(ctx, string(req.ClusterName), obj.Namespace, obj.Name)
 				}
@@ -439,12 +455,27 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 		}
 		return ctrl.Result{RequeueAfter: 20 * time.Second}, nil
 	case "connectconnectionpolicy":
+		seenKey := req.String()
 		var obj connectv1alpha1.ConnectConnectionPolicy
 		if err := c.Get(ctx, key, &obj); err != nil {
 			if apierrors.IsNotFound(err) {
+				// The networks a gateway's endpoints advertise follow the
+				// policies that select it, so a policy that is gone changes
+				// them.
+				r.seen.forget(seenKey)
+				r.kickPolicyGateways(ctx, c, string(req.ClusterName), key.Namespace, kickGone)
 				return ctrl.Result{}, nil
 			}
+			r.kickPolicyGateways(ctx, c, string(req.ClusterName), key.Namespace, kickFailed)
 			return ctrl.Result{}, err
+		}
+		// An edit that changes the networks or gateways a policy names
+		// changes what the endpoints advertise, and the reconcile it starts
+		// writes only the policy's own status, so wake them for the edit.
+		if !obj.GetDeletionTimestamp().IsZero() {
+			r.kickPolicyGateways(ctx, c, string(req.ClusterName), key.Namespace, kickDeleting)
+		} else if r.seen.changed(seenKey, obj.GetUID(), obj.GetGeneration(), "") {
+			r.kickPolicyGateways(ctx, c, string(req.ClusterName), key.Namespace, kickSpec)
 		}
 		demand := r.Endpoints != nil && r.Endpoints.Demand != nil
 		if err := reconcileConnectionPolicy(ctx, c, &obj, demand); err != nil {

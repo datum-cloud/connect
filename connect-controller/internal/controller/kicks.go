@@ -2,7 +2,10 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"reflect"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -186,7 +189,9 @@ const (
 	// the cache, which is when the endpoints can read it too.
 	kickObserved = "observed"
 	// kickSpec is an object whose spec changed since the last reconcile this
-	// process made, or that this process has not reconciled yet.
+	// process made, or that this process has not reconciled yet. For a
+	// gateway it is also a labels change: policies select gateways by label,
+	// and a label edit bumps no generation.
 	kickSpec = "spec"
 )
 
@@ -205,17 +210,38 @@ type seenGenerations struct {
 type seenGeneration struct {
 	uid        types.UID
 	generation int64
+	// labels is the object's labels as one string, for the kinds whose labels
+	// the endpoints read; empty for the rest.
+	labels string
 }
 
-// changed records the object's identity and generation and reports whether
-// either differs from the last one recorded.
-func (s *seenGenerations) changed(key string, uid types.UID, generation int64) bool {
+// labelSignature is the labels a policy's gatewaySelector can match, in one
+// comparable string sorted by key. Those are the labels under policyLabelPrefix;
+// an edit to any other label changes nothing the endpoints read.
+func labelSignature(labels map[string]string) string {
+	keys := make([]string, 0, len(labels))
+	for key := range labels {
+		if strings.HasPrefix(key, policyLabelPrefix) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	var out strings.Builder
+	for _, key := range keys {
+		fmt.Fprintf(&out, "%q=%q,", key, labels[key])
+	}
+	return out.String()
+}
+
+// changed records the object's identity, generation and labels and reports
+// whether any differs from the last one recorded.
+func (s *seenGenerations) changed(key string, uid types.UID, generation int64, labels string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.last == nil {
 		s.last = map[string]seenGeneration{}
 	}
-	now := seenGeneration{uid: uid, generation: generation}
+	now := seenGeneration{uid: uid, generation: generation, labels: labels}
 	previous, ok := s.last[key]
 	s.last[key] = now
 	return !ok || previous != now
@@ -264,8 +290,19 @@ func (s *seenGenerations) observed(key, read string, wrote bool) bool {
 // wakes them then. read is the resourceVersion the reconcile read before it
 // wrote.
 func (r *ConnectReconciler) kickReason(key string, obj client.Object, tracker *writeTracker, err error, read string) (string, bool) {
+	return r.kickReasonWithLabels(key, obj, tracker, err, read, false)
+}
+
+// kickReasonWithLabels is kickReason for an object whose labels the endpoints
+// read. A label edit bumps no generation and the reconcile it starts may
+// write nothing, so a changed label counts as a changed spec.
+func (r *ConnectReconciler) kickReasonWithLabels(key string, obj client.Object, tracker *writeTracker, err error, read string, labelled bool) (string, bool) {
+	labels := ""
+	if labelled {
+		labels = labelSignature(obj.GetLabels())
+	}
 	// Evaluate every condition so the state is always recorded.
-	spec := r.seen.changed(key, obj.GetUID(), obj.GetGeneration())
+	spec := r.seen.changed(key, obj.GetUID(), obj.GetGeneration(), labels)
 	observed := r.seen.observed(key, read, tracker != nil && tracker.wroteSelf())
 	switch {
 	case !obj.GetDeletionTimestamp().IsZero():
