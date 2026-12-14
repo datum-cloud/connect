@@ -137,6 +137,9 @@ func TestBindingReconcileKicksOnlyWhenSomethingChanged(t *testing.T) {
 	if got := kickCount("binding", kickSpec) - startSpec; got != 1 {
 		t.Fatalf("first reconcile kicked %v times for a new binding, want 1", got)
 	}
+	// The workqueue merges kicks that arrive before the endpoint is taken, so
+	// each kick is waited for before the next one is sent.
+	watch.waitFor(t, func() bool { return watch.woken["ce-mine"] == 2 })
 	if err := reconcileBinding(r, "binding"); err != nil {
 		t.Fatal(err)
 	}
@@ -174,6 +177,7 @@ func TestBindingReconcileKicksOnlyWhenSomethingChanged(t *testing.T) {
 	if got := kickCount("binding", kickFailed) - startFailed; got != 1 {
 		t.Fatalf("a failing reconcile kicked %v times, want 1", got)
 	}
+	watch.waitFor(t, func() bool { return watch.woken["ce-mine"] == 4 })
 
 	// A binding that is deleting is woken for on every reconcile.
 	deleting := &connectv1alpha1.ConnectNetworkBinding{}
@@ -194,6 +198,7 @@ func TestBindingReconcileKicksOnlyWhenSomethingChanged(t *testing.T) {
 	if got := kickCount("binding", kickDeleting) - startDeleting; got != 1 {
 		t.Fatalf("a deleting binding kicked %v times, want 1", got)
 	}
+	watch.waitFor(t, func() bool { return watch.woken["ce-mine"] == 5 })
 
 	// The revoked binding's key reaches the endpoint: the gateway's
 	// endpoint ran again for each of those kicks, and another gateway's did
