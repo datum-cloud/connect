@@ -269,6 +269,17 @@ func presenceCache(config *rest.Config, types *runtime.Scheme) (cache.Cache, err
 	})
 }
 
+// placementCache watches the gateway presence placements the controller
+// creates in the hub's mapped namespaces, as metadata, to learn that a deleted
+// one is gone. Like presenceCache it is separate from the hub cluster's cache,
+// which is restricted to the runtime namespace.
+func placementCache(config *rest.Config, types *runtime.Scheme) (cache.Cache, error) {
+	return cache.New(config, cache.Options{
+		Scheme:           types,
+		DefaultTransform: cache.TransformStripManagedFields(),
+	})
+}
+
 // registerEndpointService adds the endpoint controller and the clusters it
 // watches to the manager, so their caches start and stop with it. A source
 // that cannot sync, because its RBAC or CRD is missing or its cluster is
@@ -310,7 +321,14 @@ func registerEndpointService(mgr mcmanager.Manager, service *endpoints.Service, 
 		if err := local.Add(presence); err != nil {
 			return err
 		}
-		sources.Hub, sources.Presence = hub, presence
+		placements, err := placementCache(hubConfig, hubTypes)
+		if err != nil {
+			return err
+		}
+		if err := local.Add(placements); err != nil {
+			return err
+		}
+		sources.Hub, sources.Presence, sources.Placements = hub, presence, placements
 	}
 	service.Customer = func(ctx context.Context, name string) (client.Client, error) {
 		cluster, err := mgr.GetCluster(ctx, multicluster.ClusterName(name))

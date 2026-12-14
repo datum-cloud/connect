@@ -170,6 +170,11 @@ func (s *Service) removePresence(ctx context.Context, endpoint *connect.ConnectE
 			return err
 		}
 		if !gone {
+			// Its removal is an event on the placements cache when there is
+			// one; otherwise nothing announces it.
+			if s.sources.Placements != nil {
+				return waiting("waiting for hub placement to terminate")
+			}
 			return waitingUnwatched("waiting for hub placement to terminate")
 		}
 		if err := s.Demand.markRemoved(ctx, endpoint, owner); err != nil {

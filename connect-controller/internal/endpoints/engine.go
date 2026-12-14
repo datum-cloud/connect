@@ -524,6 +524,11 @@ type Sources struct {
 	// Presence holds the gateway presence NetworkBindings of every hub
 	// namespace, as metadata. Nil without demand mode.
 	Presence cache.Cache
+	// Placements holds the gateway presence placements of every hub
+	// namespace, as metadata, to learn that a deleted one is gone. Nil
+	// without demand mode; without it the controller rechecks a placement it
+	// is waiting on to end, on a backoff.
+	Placements cache.Cache
 	// Projects holds the Milo Projects, as metadata, to learn of a deleted
 	// one. Nil leaves a deleted Project unnoticed until another event wakes
 	// its endpoints.
@@ -686,6 +691,9 @@ func (s *Service) Watches(sources Sources) ([]source.Source, error) {
 	}
 	if sources.Presence != nil {
 		out = append(out, lenient{source.Kind(sources.Presence, metadataOf(bindingGVK), handler.TypedEnqueueRequestsFromMapFunc(s.byPlacementOwner))})
+	}
+	if sources.Placements != nil {
+		named(sources.Placements, placementGVK)
 	}
 	if sources.Projects != nil {
 		out = append(out, lenient{source.Kind(sources.Projects, metadataOf(projectGVK), handler.TypedEnqueueRequestsFromMapFunc(s.byProject), projectGoing)})
