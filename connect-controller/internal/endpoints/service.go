@@ -127,6 +127,8 @@ type Service struct {
 	// for, as their last sync saw them. The gauge is its size, so any worker
 	// may update it.
 	unscheduled unscheduledSet
+	// causes tells why each endpoint reconcile started.
+	causes reconcileCauses
 	// failures paces the retry of endpoints whose last sync failed.
 	failures syncFailures
 	// unwatched paces the rechecks of endpoints waiting on something no
@@ -378,25 +380,29 @@ func (s *Service) Sweep(ctx context.Context) error {
 // knows the end of; any other change reaches it through a watch.
 func (s *Service) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	ctx, wake := withWakeup(ctx)
+	started := time.Now()
+	endpointReconciles.WithLabelValues(s.causes.start(req.Name, started)).Inc()
 	failed, retry := s.reconcileEndpoint(ctx, req.NamespacedName)
 	after := wake.earliest()
+	cause := reconcileCauseWake
 	if failed {
 		if backoff := s.failures.fail(req.Name); after == 0 || backoff < after {
-			after = backoff
+			after, cause = backoff, reconcileCauseRetry
 		}
 	} else {
 		s.failures.reset(req.Name)
 	}
 	if wake.waitsUnwatched() {
 		if backoff := s.unwatched.next(req.Name); after == 0 || backoff < after {
-			after = backoff
+			after, cause = backoff, reconcileCauseRetry
 		}
 	} else {
 		s.unwatched.reset(req.Name)
 	}
 	if retry > 0 && (after == 0 || retry < after) {
-		after = retry
+		after, cause = retry, reconcileCauseWake
 	}
+	s.causes.finish(req.Name, started, after, cause)
 	return reconcile.Result{RequeueAfter: after}, nil
 }
 

@@ -49,6 +49,9 @@ type ConnectReconciler struct {
 	mgr         mcmanager.Manager
 	kind        string
 	classClient client.Client
+	// seen is the last generation of each object this reconciler woke
+	// endpoints for; see kickReason.
+	seen seenGenerations
 }
 
 // +kubebuilder:rbac:groups=connect.datumapis.com,resources=connectorclasses;connectgatewayclasses;connectors;connectoradvertisements;connectgateways;connectgatewayplacements;connectconnectionpolicies;connectnetworkbindings,verbs=get;list;watch;create;update;patch;delete
@@ -201,7 +204,7 @@ func SetupProjectedConnectorClassesWithManager(mgr mcmanager.Manager, classClien
 	return nil
 }
 
-func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Request) (ctrl.Result, error) {
+func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Request) (result ctrl.Result, err error) {
 	logger := log.FromContext(ctx).WithValues("projectCluster", req.ClusterName)
 	cl, err := r.mgr.GetCluster(ctx, req.ClusterName)
 	if err != nil {
@@ -240,15 +243,29 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 	case "connector":
 		// A Connector that is gone, disabled or changed changes the keys its
 		// bindings' gateways authorize, and revoking one must not wait for the
-		// endpoint resync, so wake those endpoints whatever this reconcile does.
-		defer r.kickConnectorGateways(ctx, c, string(req.ClusterName), key)
+		// endpoint resync, so wake those endpoints when the reconcile changed
+		// something, whatever else it did; see kickReason.
+		tracker := trackWrites(c)
+		c = tracker
+		seenKey := req.String()
 		var obj connectv1alpha1.Connector
 		if err := c.Get(ctx, key, &obj); err != nil {
 			if apierrors.IsNotFound(err) {
+				r.seen.forget(seenKey)
+				recordKick("connector", kickGone)
+				r.kickConnectorGateways(ctx, c, string(req.ClusterName), key)
 				return ctrl.Result{}, nil
 			}
+			recordKick("connector", kickFailed)
+			r.kickConnectorGateways(ctx, c, string(req.ClusterName), key)
 			return ctrl.Result{}, err
 		}
+		defer func() {
+			if reason, kick := r.kickReason(seenKey, &obj, tracker, err); kick {
+				recordKick("connector", reason)
+				r.kickConnectorGateways(ctx, c, string(req.ClusterName), key)
+			}
+		}()
 		if err := reconcileConnector(ctx, c, r.classClient, &obj); err != nil {
 			logger.Error(err, "reconcile Connector")
 			return ctrl.Result{}, err
@@ -274,23 +291,40 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			return ctrl.Result{RequeueAfter: time.Minute}, nil
 		}
 	case "connectgateway":
+		tracker := trackWrites(c)
+		c = tracker
+		seenKey := req.String()
 		var obj connectv1alpha1.ConnectGateway
 		if err := c.Get(ctx, key, &obj); err != nil {
 			if apierrors.IsNotFound(err) {
 				// The gateway's endpoints end because it is gone; wake them
 				// now rather than at the next resync.
+				r.seen.forget(seenKey)
 				if r.Endpoints != nil {
+					recordKick("gateway", kickGone)
 					r.Endpoints.KickGateway(ctx, string(req.ClusterName), key.Namespace, key.Name)
 				}
 				return ctrl.Result{}, nil
 			}
+			if r.Endpoints != nil {
+				recordKick("gateway", kickFailed)
+				r.Endpoints.KickGateway(ctx, string(req.ClusterName), key.Namespace, key.Name)
+			}
 			return ctrl.Result{}, err
 		}
 		if r.Endpoints != nil {
-			// Whatever this reconcile does, including failing before Sync,
-			// its endpoints are woken, so that revoking one never waits on
-			// the gateway reconciler being healthy.
-			defer r.Endpoints.KickGateway(ctx, string(req.ClusterName), obj.Namespace, obj.Name)
+			// The endpoints are woken when this reconcile changed something,
+			// the gateway is deleting or was edited, and whenever it fails,
+			// including before Sync, so that revoking one never waits on the
+			// gateway reconciler being healthy. A reconcile that finds
+			// everything as it was wakes nothing: it only repeats what the
+			// endpoints already saw.
+			defer func() {
+				if reason, kick := r.kickReason(seenKey, &obj, tracker, err); kick {
+					recordKick("gateway", reason)
+					r.Endpoints.KickGateway(ctx, string(req.ClusterName), obj.Namespace, obj.Name)
+				}
+			}()
 		}
 		if effectiveGatewayContract(obj.Spec) == managedGatewayContract {
 			locations, listErr := listPlacementLocations(ctx, c)
@@ -345,19 +379,38 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 		}
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	case "connectnetworkbinding":
+		tracker := trackWrites(c)
+		c = tracker
+		seenKey := req.String()
 		var obj connectv1alpha1.ConnectNetworkBinding
 		if err := c.Get(ctx, key, &obj); err != nil {
 			if apierrors.IsNotFound(err) {
 				// A removed binding revokes its Connector's key. Its
 				// gateway is no longer known, so wake the namespace's.
+				r.seen.forget(seenKey)
+				if r.demand() {
+					recordKick("binding", kickGone)
+				}
 				r.kickNamespaceGateways(ctx, c, string(req.ClusterName), key.Namespace)
 				return ctrl.Result{}, nil
+			}
+			if r.demand() {
+				recordKick("binding", kickFailed)
+				r.kickNamespaceGateways(ctx, c, string(req.ClusterName), key.Namespace)
 			}
 			return ctrl.Result{}, err
 		}
 		if r.demand() {
-			// Adding a key and removing one wake the gateway's endpoints now.
-			defer r.Endpoints.KickGateway(ctx, string(req.ClusterName), obj.Namespace, obj.Spec.GatewayRef)
+			// Adding a key, changing one and removing one wake the gateway's
+			// endpoints now: a binding that is deleting, was edited, failed
+			// or changed the project wakes them. A reconcile that finds the
+			// binding as it was wakes nothing.
+			defer func() {
+				if reason, kick := r.kickReason(seenKey, &obj, tracker, err); kick {
+					recordKick("binding", reason)
+					r.Endpoints.KickGateway(ctx, string(req.ClusterName), obj.Namespace, obj.Spec.GatewayRef)
+				}
+			}()
 		}
 		var gateway connectv1alpha1.ConnectGateway
 		gatewayErr := c.Get(ctx, types.NamespacedName{Namespace: obj.Namespace, Name: obj.Spec.GatewayRef}, &gateway)

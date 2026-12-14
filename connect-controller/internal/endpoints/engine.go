@@ -155,6 +155,65 @@ func (f *syncFailures) reset(name string) {
 	delete(f.attempts, name)
 }
 
+// reconcileCauses tells why an endpoint's reconcile started, for
+// connect_endpoint_reconciles_total. It reads state the controller already
+// has and adds no timer: a kick notes itself when it is sent, and a reconcile
+// that asked to run again at a time notes the time and why. A reconcile that
+// starts after that time counts as the timer's cause, and a kick that has not
+// been counted counts as a kick; any other counts as an event. The queue merges
+// requests for one endpoint, so a change that lands in the same moment as a
+// timer or a kick is counted as the timer or the kick.
+type reconcileCauses struct {
+	mu     sync.Mutex
+	kicked map[string]struct{}
+	due    map[string]dueWake
+}
+
+type dueWake struct {
+	at    time.Time
+	cause string
+}
+
+func (c *reconcileCauses) kick(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.kicked == nil {
+		c.kicked = map[string]struct{}{}
+	}
+	c.kicked[name] = struct{}{}
+}
+
+// start returns the cause of a reconcile of name that starts at now and
+// forgets what it noted for it.
+func (c *reconcileCauses) start(name string, now time.Time) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, kicked := c.kicked[name]
+	delete(c.kicked, name)
+	due, timed := c.due[name]
+	delete(c.due, name)
+	switch {
+	case timed && !now.Before(due.at):
+		return due.cause
+	case kicked:
+		return reconcileCauseKick
+	}
+	return reconcileCauseEvent
+}
+
+// finish notes that name runs again after d, for cause. Zero d notes nothing.
+func (c *reconcileCauses) finish(name string, now time.Time, d time.Duration, cause string) {
+	if d <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.due == nil {
+		c.due = map[string]dueWake{}
+	}
+	c.due[name] = dueWake{at: now.Add(d), cause: cause}
+}
+
 // keyedMutex is a mutex per key. A key's entry lives only while someone holds
 // or waits for it.
 type keyedMutex struct {
@@ -347,6 +406,7 @@ func (s *Service) kick(name string) {
 	if s.kicks == nil || name == "" {
 		return
 	}
+	s.causes.kick(name)
 	wake := s.kickEvent(name)
 	select {
 	case s.kicks <- wake:

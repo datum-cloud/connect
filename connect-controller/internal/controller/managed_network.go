@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -324,6 +325,7 @@ func updateManagedEndpointStatus(ctx context.Context, customer client.Client, ga
 }
 
 func updateManagedGatewayStatus(ctx context.Context, c client.Client, gateway *connectv1alpha1.ConnectGateway, matched, ready, unavailable, unserved int32, resolved bool, message string) error {
+	before := gateway.Status.DeepCopy()
 	gateway.Status.ObservedGeneration = gateway.Generation
 	gateway.Status.ClassRef = ""
 	gateway.Status.Phase = ""
@@ -371,6 +373,11 @@ func updateManagedGatewayStatus(ctx context.Context, c client.Client, gateway *c
 		}
 	}
 	gateway.Status.Conditions = fixed
+	// A status that is already what the reconcile computed is not written, so
+	// a reconcile that changes nothing reports no change; see kickReason.
+	if equality.Semantic.DeepEqual(before, &gateway.Status) {
+		return nil
+	}
 	return c.Status().Update(ctx, gateway)
 }
 
@@ -475,6 +482,7 @@ func managedBindingNetwork(binding *connectv1alpha1.ConnectNetworkBinding, gatew
 }
 
 func reconcileManagedNetworkBinding(ctx context.Context, c client.Client, binding *connectv1alpha1.ConnectNetworkBinding, gateway *connectv1alpha1.ConnectGateway, services ...*endpoints.Service) error {
+	before := binding.Status.DeepCopy()
 	binding.Status.EndpointID = ""
 	binding.Status.AssignedAddress = ""
 	binding.Status.PeerAddress = ""
@@ -483,6 +491,9 @@ func reconcileManagedNetworkBinding(ctx context.Context, c client.Client, bindin
 	setCondition := func(status metav1.ConditionStatus, reason, message string) error {
 		binding.Status.ObservedGeneration = binding.Generation
 		meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, Reason: reason, Message: message, ObservedGeneration: binding.Generation})
+		if equality.Semantic.DeepEqual(before, &binding.Status) {
+			return nil
+		}
 		return c.Status().Update(ctx, binding)
 	}
 	networkName := managedBindingNetwork(binding, gateway)
