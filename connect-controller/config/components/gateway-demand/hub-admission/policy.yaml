@@ -87,7 +87,7 @@ spec:
           request.options.preconditions.uid == oldObject.metadata.uid &&
           request.options.preconditions.resourceVersion == oldObject.metadata.resourceVersion)
 
-    - message: Runtime objects must live in the hub runtime namespace (TLS Secrets and their policy may live in the serving namespace); presence objects in a Milo mapped namespace.
+    - message: Runtime objects must live in the hub runtime namespace; presence objects in a Milo mapped namespace.
       reason: Forbidden
       expression: >-
         variables.target == '/namespaces' ||
@@ -206,7 +206,7 @@ spec:
             object.spec.certificateRef.revision.matches('^[0-9a-f]{64}$') &&
             object.spec.certificateRef.name == object.metadata.name + '-' + object.spec.certificateRef.revision)))
 
-    - message: PropagationPolicy must place only its same-named request and that endpoint's TLS Secrets, only those Secrets (in the serving namespace), or only its same-named authorized key, on exactly one gateway cluster in the Location.
+    - message: PropagationPolicy must place only its same-named request and that endpoint's TLS Secrets, or only its same-named authorized key, on exactly one gateway cluster in the Location.
       reason: Forbidden
       expression: >-
         variables.target != 'policy.karmada.io/propagationpolicies' || (
