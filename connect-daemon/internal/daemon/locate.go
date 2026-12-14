@@ -16,6 +16,24 @@ func (a *attachment) nudgeLocate() {
 	}
 }
 
+// nudgePlacement is nudgeLocate for a Location of the gateway becoming
+// Ready, which changes what the locator looks at.
+func (a *attachment) nudgePlacement() {
+	a.placements.Add(1)
+	a.nudgeLocate()
+}
+
+// lookInputs is what a look at the binding's location depends on that the
+// locator can see without making one.
+type lookInputs struct {
+	// preferred is the binding's preference as the last look left it.
+	preferred string
+	// served is the Location the session attached to.
+	served string
+	// placements is the count of Locations that became Ready.
+	placements uint64
+}
+
 // startLocator starts the locator once, for the gateway the plan names. The
 // returned wait group ends with ctx.
 func (a *attachment) startLocator(ctx context.Context, gateway string, workers *sync.WaitGroup, started *bool) {
@@ -27,7 +45,7 @@ func (a *attachment) startLocator(ctx context.Context, gateway string, workers *
 		// The watch holds one stream open and nudges when a Location of
 		// the gateway is Ready. It reconnects with its own capped backoff.
 		workers.Go(func() {
-			if err := a.control.WatchPlacements(ctx, gateway, a.nudgeLocate); err != nil && ctx.Err() == nil {
+			if err := a.control.WatchPlacements(ctx, gateway, a.nudgePlacement); err != nil && ctx.Err() == nil {
 				a.log.Warn("the watch on the gateway's locations stopped", "gateway", gateway, "err", err)
 			}
 		})
@@ -43,11 +61,17 @@ func (a *attachment) startLocator(ctx context.Context, gateway string, workers *
 // A nudge that finds nothing to change, or whose attempt failed, holds the
 // locator for a wait that doubles from the attachment's initial backoff to
 // its maximum, so a gateway that stays unreachable, or a control plane that
-// refuses the reads, is asked about at a falling rate. Nothing runs when no
-// event arrives, and a session that attaches after being down resets it.
+// refuses the reads, is asked about at a falling rate. A nudge that arrives
+// when the preference, the Location being served and the Locations that
+// became Ready are what they were at the last look that found nothing to
+// change is dropped without a look: the tunnel failing again during a long
+// outage learns nothing new. Nothing runs when no event arrives, and a
+// session that attaches after being down resets both.
 func (a *attachment) locate(ctx context.Context) {
 	delay := a.d.backoff.Initial
 	wasDown := false
+	// quiet holds the inputs of the last look that found nothing to change.
+	var quiet *lookInputs
 	for {
 		select {
 		case <-ctx.Done():
@@ -61,17 +85,25 @@ func (a *attachment) locate(ctx context.Context) {
 			wasDown = true
 		case phaseAttached:
 			if wasDown {
-				delay, wasDown = a.d.backoff.Initial, false
+				delay, wasDown, quiet = a.d.backoff.Initial, false, nil
 			}
 		}
 		served := ""
 		if s.plan != nil {
 			served = s.plan.Location
 		}
+		in := lookInputs{served: served, placements: a.placements.Load()}
+		if quiet != nil {
+			in.preferred = quiet.preferred
+			if in == *quiet {
+				continue
+			}
+		}
 		res, err := a.control.Relocate(ctx, a.network, served, s.phase == phaseDown)
 		if ctx.Err() != nil {
 			return
 		}
+		quiet = nil
 		switch {
 		case err != nil:
 			a.log.Warn("could not re-choose the binding's location", "err", err, "retry_after", delay)
@@ -96,9 +128,10 @@ func (a *attachment) locate(ctx context.Context) {
 			a.update(func(s *snapshot) { s.unreachable = fmt.Sprintf("%s cannot be reached from this host: %v", where, why) })
 			a.log.Warn("the gateway cannot be reached from this host, and no other location of it is ready and reachable",
 				"served", served, "locations", res.Candidates, "err", why, "retry_after", delay)
-		case res.Candidates == 0:
-			// Nothing was measured: no wait is owed.
-			continue
+		}
+		if err == nil && !res.Pending {
+			in.preferred = res.Preferred
+			quiet = &in
 		}
 		timer := time.NewTimer(delay)
 		select {

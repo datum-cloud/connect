@@ -642,23 +642,35 @@ A join measures when it runs. After that the daemon measures again only when
 an event says the choice may be wrong, and never on a timer:
 
 - A Location of the gateway becomes `Ready`. The daemon holds one watch open
-  on the gateway's placements (`labelSelector=connect.datum.net/gateway=NAME`).
-  When the binding has no `preferredLocation`, which is the case when no
-  Location was ready at the join, the Ready Locations are measured and the
-  nearest is asked for. A binding that has a preference is left alone.
-- The tunnel goes down. When the binding has no preference, or its preference
-  or the Location being served is one no probe from this host reached (the
-  name resolves to no address this host can use, or every connect fails), the
-  Locations are measured again and the nearest one that answers is asked for.
-  A preference that answers is kept: the failure is then not the Location's.
-  When no Location answers the binding is left as it is.
+  on the gateway's placements (`labelSelector=connect.datum.net/gateway=NAME`)
+  and keeps each placement's last state, so only a change from not Ready to
+  Ready counts; a later report of a placement that stays Ready, or one listed
+  again when the watch is reopened, does not. When the binding has no
+  `preferredLocation`, which is the case when no Location was ready at the
+  join, the Ready Locations are measured and the nearest is asked for. A
+  binding that has a preference is left alone.
+- The tunnel goes down. When the binding has no preference, it is set at the
+  first look: the Locations are measured and the nearest one that answers is
+  asked for. When it has one, the preference is replaced only if two looks in
+  a row found it unreachable (the name resolves to no address this host can
+  use, or every connect fails), so one failed measurement does not move a
+  binding to another Location and back. The count is kept in memory and starts
+  over when the preference answers, when the tunnel works, or when the
+  preference changes. A preference that answers is never replaced, and when no
+  Location answers the binding is left as it is.
 
 The watch is opened again with a wait that doubles from 1 second up to 5
-minutes when it ends or is refused. Between measurements the locator waits for
-the attachment's backoff, which doubles up to its maximum, after one that
-changed nothing, and the wait starts over when a session comes up after being
-down. A move is read by the binding watch at once, and the attachment moves
-with it as it does for any location move.
+minutes when it ends or is refused. The wait starts over only after a stream
+has stayed open for 30 seconds, so a server that sends the current placements
+and closes the stream is not reopened every second. Between measurements the
+locator waits for the attachment's backoff, which doubles up to its maximum,
+after one that changed nothing, whether or not a Location was measured, and the
+wait starts over when a session comes up after being down. A tunnel failure
+that finds the preference, the Location being served and the Locations that
+became Ready as they were at the last look that changed nothing causes no look
+at all, so a long outage does not list the placements or probe again. A move is
+read by the binding watch at once, and the attachment moves with it as it does
+for any location move.
 
 A join whose tunnel is down when its wait ends is a failure, not a success: it
 answers 502, takes the join back, and says so. When the daemon found that the

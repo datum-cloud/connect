@@ -17,30 +17,39 @@ const (
 	// before WatchPlacements opens its stream again after it ended.
 	placementWatchBackoff    = time.Second
 	placementWatchMaxBackoff = 5 * time.Minute
+	// placementWatchStable is how long a stream must stay open before the
+	// wait before the next one starts over, as client-go does. A server that
+	// answers with its first events and closes the stream does not reset it.
+	placementWatchStable = 30 * time.Second
 )
 
 // WatchPlacements calls changed each time a ConnectGatewayPlacement of the
-// gateway is reported Ready, until ctx ends. It returns nil then.
+// gateway becomes Ready, until ctx ends. It returns nil then.
 //
-// It holds one watch stream open and waits on it: nothing is polled. The
-// stream starts with a report of each placement that exists, so changed is
-// called at once for one already Ready. A stream that ends, or cannot be
-// opened, is opened again after a wait that doubles from one second up to
-// five minutes and starts over once a stream has delivered an event. Events
-// that arrive faster than changed returns are not queued: changed is called
-// from this goroutine and should return quickly, for example by nudging a
-// worker.
+// It holds one watch stream open and waits on it: nothing is polled. Each
+// placement's last reported state is kept, so changed is called when a
+// placement goes from not Ready, or from unknown, to Ready, and not for a
+// later report of one that stays Ready. The stream starts with a report of
+// each placement that exists, so changed is called once for one already
+// Ready, and not again when the stream is opened anew and reports it
+// again. A stream that ends, or cannot be opened, is opened again after a
+// wait that doubles from one second up to five minutes and starts over only
+// once a stream has stayed open for 30 seconds. Events that arrive faster
+// than changed returns are not queued: changed is called from this
+// goroutine and should return quickly, for example by nudging a worker.
 func (w *Writer) WatchPlacements(ctx context.Context, gateway string, changed func()) error {
 	if !validName(gateway) {
 		return errors.New("binding: the gateway name is not a valid resource name")
 	}
 	delay := w.watchBackoff
+	ready := map[string]bool{}
 	for ctx.Err() == nil {
-		delivered, err := w.streamPlacements(ctx, gateway, changed)
+		opened := time.Now()
+		err := w.streamPlacements(ctx, gateway, ready, changed)
 		if ctx.Err() != nil {
 			return nil
 		}
-		if delivered {
+		if time.Since(opened) >= w.watchStable {
 			delay = w.watchBackoff
 		}
 		w.log.Info("the watch on the gateway's locations ended; opening it again",
@@ -73,39 +82,47 @@ type placementEvent struct {
 	} `json:"object"`
 }
 
-// streamPlacements opens one watch stream and reads it until it ends. It
-// reports whether any event arrived.
-func (w *Writer) streamPlacements(ctx context.Context, gateway string, changed func()) (bool, error) {
+// streamPlacements opens one watch stream and reads it until it ends. ready
+// holds each placement's last reported state and is updated.
+func (w *Writer) streamPlacements(ctx context.Context, gateway string, ready map[string]bool, changed func()) error {
 	query := url.Values{"watch": {"true"}, "labelSelector": {gatewayLabel + "=" + gateway}}
 	body, err := w.api.stream(ctx, resource("connectgatewayplacements", "")+"?"+query.Encode())
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer body.Close()
 	dec := json.NewDecoder(body)
-	delivered := false
 	for {
 		var ev placementEvent
 		if err := dec.Decode(&ev); err != nil {
 			if errors.Is(err, io.EOF) {
-				return delivered, errors.New("the stream was closed")
+				return errors.New("the stream was closed")
 			}
-			return delivered, fmt.Errorf("read the stream: %w", err)
+			return fmt.Errorf("read the stream: %w", err)
 		}
-		delivered = true
+		name := ev.Object.Metadata.Name
 		switch ev.Type {
 		case "ADDED", "MODIFIED":
 			owner := ev.Object.Spec.GatewayRef
 			if owner == "" {
 				owner = ev.Object.Metadata.Labels[gatewayLabel]
 			}
-			if ready := find(ev.Object.Status.Conditions, "Ready"); owner == gateway && ready != nil && ready.Status == "True" {
+			if owner != gateway {
+				continue
+			}
+			cond := find(ev.Object.Status.Conditions, "Ready")
+			now := cond != nil && cond.Status == "True"
+			was := ready[name]
+			ready[name] = now
+			if now && !was {
 				changed()
 			}
+		case "DELETED":
+			delete(ready, name)
 		case "ERROR":
 			// An expired or refused watch: open a new one. The status's
 			// text is its reason only, as with other refusals.
-			return delivered, fmt.Errorf("the control plane ended the watch (%s)", orUnknown(ev.Object.Reason))
+			return fmt.Errorf("the control plane ended the watch (%s)", orUnknown(ev.Object.Reason))
 		}
 	}
 }

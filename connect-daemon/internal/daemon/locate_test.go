@@ -157,3 +157,58 @@ func TestTheLocatorStaysQuietWithoutEvents(t *testing.T) {
 	}
 	_ = iface
 }
+
+func TestTheLocatorWaitsAfterALookThatMeasuredNothing(t *testing.T) {
+	e, plan, _ := locatorEnv(t)
+	e.d.backoff = Backoff{Initial: 150 * time.Millisecond, Max: 300 * time.Millisecond}
+	events := make(chan struct{})
+	e.control.placements = events
+	// No Location was ready to measure.
+	e.control.relocations = []binding.Relocation{{Gateway: plan.Gateway}}
+	e.join("net-a")
+	e.waitState("net-a", localapi.StateConnected)
+
+	start := time.Now()
+	events <- struct{}{}
+	e.relocates(1)
+	events <- struct{}{}
+	e.relocates(2)
+	if took := time.Since(start); took < 120*time.Millisecond {
+		t.Errorf("the second look came %v after the first event; the locator did not wait", took)
+	}
+}
+
+func TestTheLocatorSkipsALookWhenNothingHasChanged(t *testing.T) {
+	e, plan, _ := locatorEnv(t)
+	e.d.backoff = Backoff{Initial: 10 * time.Millisecond, Max: 20 * time.Millisecond}
+	events := make(chan struct{})
+	e.control.placements = events
+	e.control.relocations = []binding.Relocation{{Gateway: plan.Gateway, Candidates: 2, Preferred: "region-two"}}
+	e.join("net-a")
+	e.waitState("net-a", localapi.StateConnected)
+	e.d.mu.Lock()
+	a := e.d.projects[testProject].attachments["net-a"]
+	e.d.mu.Unlock()
+
+	// The tunnel failing again and again, as in a long outage.
+	a.nudgeLocate()
+	e.relocates(1)
+	for range 3 {
+		time.Sleep(40 * time.Millisecond)
+		a.nudgeLocate()
+	}
+	time.Sleep(60 * time.Millisecond)
+	if calls := e.control.relocateCalls(); len(calls) != 1 {
+		t.Fatalf("the locator looked %d times with nothing changed: %+v", len(calls), calls)
+	}
+
+	// A Location becoming Ready is a change.
+	events <- struct{}{}
+	e.relocates(2)
+	time.Sleep(40 * time.Millisecond)
+	a.nudgeLocate()
+	time.Sleep(60 * time.Millisecond)
+	if calls := e.control.relocateCalls(); len(calls) != 2 {
+		t.Errorf("the locator looked %d times, want 2: a look is owed for the event only", len(calls))
+	}
+}

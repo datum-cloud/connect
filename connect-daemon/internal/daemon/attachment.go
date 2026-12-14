@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.datum.net/connect-go"
@@ -113,6 +114,8 @@ type attachment struct {
 	// relocate nudges the locator: a Location of the gateway became Ready
 	// or the tunnel went down. Its one slot coalesces nudges.
 	relocate chan struct{}
+	// placements counts the times a Location of the gateway became Ready.
+	placements atomic.Uint64
 
 	cancel context.CancelFunc
 	// done is closed when run has returned and the host holds nothing of

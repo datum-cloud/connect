@@ -42,6 +42,7 @@ func TestRelocate(t *testing.T) {
 		wantMoved  bool
 		wantProbed bool
 		wantStuck  bool // ServedUnreachable
+		looks      int  // how many looks to make; one when zero
 	}{
 		{
 			name:    "no preference: the nearest ready location is asked for",
@@ -70,10 +71,38 @@ func TestRelocate(t *testing.T) {
 			wantPrefer: "region-one", wantProbed: true,
 		},
 		{
-			name:    "a preference that cannot be reached is replaced when the tunnel is down",
+			name:    "a preference that cannot be reached is replaced when the tunnel is down, at the second look",
 			current: "region-one", served: "region-one", tunnelDown: true,
 			times:      script{one: {-1}, two: {ms(30)}},
-			wantPrefer: "region-two", wantMoved: true, wantProbed: true,
+			wantPrefer: "region-two", wantMoved: true, wantProbed: true, looks: 2,
+		},
+		{
+			// Kills the mutant that needs the served Location to be unreachable
+			// too: nothing is being served yet.
+			name:    "a preference that cannot be reached is replaced when nothing is served",
+			current: "region-one", served: "", tunnelDown: true,
+			times:      script{one: {-1}, two: {ms(30)}},
+			wantPrefer: "region-two", wantMoved: true, wantProbed: true, looks: 2,
+		},
+		{
+			// The served Location answers, so it is not what failed, but the
+			// preference does not, so it is replaced all the same.
+			name:    "a preference that cannot be reached is replaced when the served location answers",
+			current: "region-one", served: "region-two", tunnelDown: true,
+			times:      script{one: {-1}, two: {ms(30)}},
+			wantPrefer: "region-two", wantProbed: true, looks: 2,
+		},
+		{
+			name:    "a preference that answers is kept, and the unreachable served location is reported",
+			current: "region-two", served: "region-one", tunnelDown: true,
+			times:      script{one: {-1}, two: {ms(20)}},
+			wantPrefer: "region-two", wantProbed: true, wantStuck: true,
+		},
+		{
+			name:    "a preference that cannot be reached is not replaced at the first look",
+			current: "region-one", served: "region-one", tunnelDown: true,
+			times:      script{one: {-1}, two: {ms(30)}},
+			wantPrefer: "region-one", wantProbed: true,
 		},
 		{
 			name:    "a preference that answers is kept when the tunnel is down",
@@ -97,9 +126,13 @@ func TestRelocate(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			w, f, n := relocateSetup(t, tt.current, tt.times)
-			got, err := w.Relocate(ctx, writerNetwork, tt.served, tt.tunnelDown)
-			if err != nil {
-				t.Fatal(err)
+			var got Relocation
+			var err error
+			for range max(tt.looks, 1) {
+				got, err = w.Relocate(ctx, writerNetwork, tt.served, tt.tunnelDown)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			spec := bindingSpecOf(f)
 			prefer, _ := spec["preferredLocation"].(string)
@@ -249,12 +282,16 @@ func (p *placementStream) opened() int {
 }
 
 func placementEventLine(kind, gateway string, ready bool) string {
+	return placementEventNamed(kind, gateway, gateway+"-x", ready)
+}
+
+func placementEventNamed(kind, gateway, name string, ready bool) string {
 	status := "False"
 	if ready {
 		status = "True"
 	}
 	line, _ := json.Marshal(map[string]any{"type": kind, "object": map[string]any{
-		"metadata": map[string]any{"name": gateway + "-x", "labels": map[string]string{gatewayLabel: gateway}},
+		"metadata": map[string]any{"name": name, "labels": map[string]string{gatewayLabel: gateway}},
 		"spec":     map[string]any{"gatewayRef": gateway},
 		"status":   map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": status}}},
 	}})
@@ -365,4 +402,209 @@ func TestWatchPlacementsBacksOffWhileTheControlPlaneRefuses(t *testing.T) {
 	if first, last := times[1].Sub(times[0]), times[len(times)-1].Sub(times[len(times)-2]); last <= first {
 		t.Errorf("the wait did not grow: first %v, last %v", first, last)
 	}
+}
+
+// look sets what the network does for the next Relocate and makes one.
+func look(t *testing.T, w *Writer, n *fakeNetwork, times script, served string, tunnelDown bool) Relocation {
+	t.Helper()
+	n.mu.Lock()
+	n.times, n.calls = times, nil
+	n.mu.Unlock()
+	got, err := w.Relocate(context.Background(), writerNetwork, served, tunnelDown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func TestRelocateWaitsForASecondLookBeforeReplacingAPreference(t *testing.T) {
+	one, two := host("region-one"), host("region-two")
+	failing := script{one: {-1}, two: {ms(30)}}
+	w, f, n := relocateSetup(t, "region-one", failing)
+
+	first := look(t, w, n, failing, "region-one", true)
+	if first.Moved || !first.Pending || len(patches(f)) != 0 {
+		t.Fatalf("the first look moved the binding or did not wait: %+v, patches %v", first, patches(f))
+	}
+	second := look(t, w, n, failing, "region-one", true)
+	if !second.Moved || second.Pending || bindingSpecOf(f)["preferredLocation"] != "region-two" {
+		t.Errorf("the second look did not move the binding: %+v", second)
+	}
+}
+
+func TestRelocateDoesNotFlapOnOneTransientFailure(t *testing.T) {
+	one, two := host("region-one"), host("region-two")
+	failing := script{one: {-1}, two: {ms(30)}}
+	answering := script{one: {ms(40)}, two: {ms(30)}}
+	w, f, n := relocateSetup(t, "region-one", failing)
+
+	// A, failing once, answering again, failing once, answering again.
+	for i, times := range []script{failing, answering, failing, answering} {
+		got := look(t, w, n, times, "region-one", true)
+		if got.Moved || len(patches(f)) != 0 || bindingSpecOf(f)["preferredLocation"] != "region-one" {
+			t.Fatalf("look %d moved the binding: %+v, patches %v", i+1, got, patches(f))
+		}
+	}
+	// The tunnel working between two failed looks breaks the run too.
+	look(t, w, n, failing, "region-one", true)
+	look(t, w, n, failing, "region-one", false)
+	if got := look(t, w, n, failing, "region-one", true); got.Moved || !got.Pending || len(patches(f)) != 0 {
+		t.Errorf("a failed look after a working tunnel moved the binding: %+v", got)
+	}
+	_, _ = one, two
+}
+
+func TestRelocateSetsAnUnsetPreferenceAtTheFirstLook(t *testing.T) {
+	two := host("region-two")
+	w, f, n := relocateSetup(t, "", script{host("region-one"): {-1}, two: {ms(30)}})
+	got := look(t, w, n, script{host("region-one"): {-1}, two: {ms(30)}}, "region-one", true)
+	if !got.Moved || got.Pending || bindingSpecOf(f)["preferredLocation"] != "region-two" {
+		t.Errorf("an unset preference was not set at the first look: %+v", got)
+	}
+}
+
+func TestRelocateLeavesABindingWithNoGatewayAlone(t *testing.T) {
+	f, server := newFakeCluster(t)
+	project(f)
+	nearTwo(f)
+	b := existingBinding("")
+	delete(b["spec"].(object), "gatewayRef")
+	f.put(bindingsPath+"/"+bindingName(), b)
+	f.put(connectorsPath+"/"+writerConnector, ownConnector())
+	w := newWriter(t, server, nil)
+	n := withProbes(w, script{})
+	if _, err := w.Relocate(context.Background(), writerNetwork, "region-one", true); err != nil {
+		t.Fatal(err)
+	}
+	if len(n.hosts()) != 0 || len(patches(f)) != 0 {
+		t.Errorf("probed %v, patched %v", n.hosts(), patches(f))
+	}
+	for _, r := range f.requests {
+		if strings.Contains(r, "connectgatewayplacements") {
+			t.Errorf("the placements were read for a binding with no gateway: %v", f.requests)
+		}
+	}
+}
+
+func TestWatchPlacementsCallsChangedOnlyWhenAPlacementBecomesReady(t *testing.T) {
+	stream := &placementStream{t: t, events: make(chan string)}
+	server := httptest.NewServer(stream)
+	t.Cleanup(server.Close)
+	w := newWriter(t, server, nil)
+	w.watchBackoff, w.watchMaxBackoff = 10*time.Millisecond, 20*time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel) // runs before the server closes, so a failed test does not hang
+	changed := make(chan struct{}, 8)
+	done := make(chan error, 1)
+	go func() { done <- w.WatchPlacements(ctx, "gw-managed", func() { changed <- struct{}{} }) }()
+
+	expect := func(want bool, what string) {
+		t.Helper()
+		select {
+		case <-changed:
+			if !want {
+				t.Fatalf("changed was called for %s", what)
+			}
+		case <-time.After(150 * time.Millisecond):
+			if want {
+				t.Fatalf("changed was not called for %s", what)
+			}
+		}
+	}
+	send := func(kind, name string, ready bool) {
+		stream.events <- placementEventNamed(kind, "gw-managed", name, ready)
+	}
+	send("ADDED", "p1", true)
+	expect(true, "the first report of a Ready placement")
+	send("MODIFIED", "p1", true)
+	send("MODIFIED", "p1", true)
+	expect(false, "a Ready placement that stays Ready")
+	send("MODIFIED", "p1", false)
+	expect(false, "a placement that is no longer Ready")
+	send("MODIFIED", "p1", true)
+	expect(true, "a placement that became Ready again")
+	send("ADDED", "p2", true)
+	expect(true, "another placement that is Ready")
+	send("DELETED", "p2", true)
+	send("ADDED", "p2", true)
+	expect(true, "a placement that was deleted and made again")
+
+	// The stream is opened anew and lists what exists: placements that are
+	// still Ready are not news.
+	stream.events <- ""
+	for stream.opened() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	send("ADDED", "p1", true)
+	send("ADDED", "p2", true)
+	expect(false, "a Ready placement listed again after a reconnect")
+	cancel()
+	<-done
+}
+
+func TestWatchPlacementsKeepsBackingOffFromAStreamThatClosesAtOnce(t *testing.T) {
+	var mu sync.Mutex
+	var opens []time.Time
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		opens = append(opens, time.Now())
+		mu.Unlock()
+		// The initial burst, then the end of the stream.
+		fmt.Fprintln(rw, placementEventLine("ADDED", "gw-managed", true))
+	}))
+	t.Cleanup(server.Close)
+	w := newWriter(t, server, nil)
+	w.watchBackoff, w.watchMaxBackoff, w.watchStable = 20*time.Millisecond, 160*time.Millisecond, time.Second
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	if err := w.WatchPlacements(ctx, "gw-managed", func() {}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	// Waits of 20, 40, 80, 160, 160... ms make about 7 opens in 600 ms; a
+	// wait that starts over at each event makes about 25.
+	if len(opens) < 4 || len(opens) > 10 {
+		t.Fatalf("the stream was opened %d times", len(opens))
+	}
+	if last := opens[len(opens)-1].Sub(opens[len(opens)-2]); last < 100*time.Millisecond {
+		t.Errorf("the last wait was %v: the wait started over", last)
+	}
+}
+
+func TestWatchPlacementsStartsTheWaitOverAfterAStreamThatStayedOpen(t *testing.T) {
+	stream := &placementStream{t: t, events: make(chan string)}
+	server := httptest.NewServer(stream)
+	t.Cleanup(server.Close)
+	w := newWriter(t, server, nil)
+	w.watchBackoff, w.watchMaxBackoff, w.watchStable = 50*time.Millisecond, time.Second, 60*time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel) // runs before the server closes, so a failed test does not hang
+	done := make(chan error, 1)
+	go func() { done <- w.WatchPlacements(ctx, "gw-managed", func() {}) }()
+	waitOpens := func(n int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for stream.opened() < n {
+			if time.Now().After(deadline) {
+				t.Fatalf("the stream was opened %d times, want %d", stream.opened(), n)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	// Three streams that end at once leave the next wait at 200 ms.
+	for opens := 1; opens <= 3; opens++ {
+		waitOpens(opens)
+		stream.events <- ""
+	}
+	waitOpens(4)
+	time.Sleep(100 * time.Millisecond) // this one stays open long enough
+	closed := time.Now()
+	stream.events <- ""
+	waitOpens(5)
+	if gap := time.Since(closed); gap > 150*time.Millisecond {
+		t.Errorf("the stream was opened again %v after a stable one ended; want about 50ms", gap)
+	}
+	cancel()
+	<-done
 }

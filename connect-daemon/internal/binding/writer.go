@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -208,6 +209,14 @@ type Writer struct {
 	// watch is opened again.
 	watchBackoff    time.Duration
 	watchMaxBackoff time.Duration
+	// watchStable is how long a placement watch stream must stay open for
+	// the wait before the next one to start over.
+	watchStable time.Duration
+
+	// misses holds, per network, the preference the last look found
+	// unreachable and in how many looks in a row.
+	missMu sync.Mutex
+	misses map[string]miss
 }
 
 // NewWriter returns a Writer. It makes no request.
@@ -236,6 +245,7 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 		joinBudget:       cfg.JoinBudget,
 		watchBackoff:     placementWatchBackoff,
 		watchMaxBackoff:  placementWatchMaxBackoff,
+		watchStable:      placementWatchStable,
 	}
 	if w.log == nil {
 		w.log = slog.Default()

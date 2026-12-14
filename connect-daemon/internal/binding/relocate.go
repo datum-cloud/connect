@@ -30,6 +30,45 @@ type Relocation struct {
 	// ServedUnreachable is set when the Location being served could not be
 	// reached from this host and no reachable Location was found to move to.
 	ServedUnreachable bool
+	// Pending is set when the binding's preference was found unreachable
+	// for the first time in a row and Relocate waits for a second look
+	// before it moves the binding.
+	Pending bool
+}
+
+// relocateConfirm is how many looks in a row must find the preference
+// unreachable before Relocate replaces it.
+const relocateConfirm = 2
+
+// miss is how many looks in a row found a network's preference unreachable.
+type miss struct {
+	preferred string
+	looks     int
+}
+
+// missed counts a look that found the network's preference unreachable and
+// returns how many in a row have, counting this one. A different preference
+// starts the count over.
+func (w *Writer) missed(network, preferred string) int {
+	w.missMu.Lock()
+	defer w.missMu.Unlock()
+	if w.misses == nil {
+		w.misses = map[string]miss{}
+	}
+	m := w.misses[network]
+	if m.preferred != preferred {
+		m = miss{preferred: preferred}
+	}
+	m.looks++
+	w.misses[network] = m
+	return m.looks
+}
+
+// answered forgets the count of looks for the network.
+func (w *Writer) answered(network string) {
+	w.missMu.Lock()
+	defer w.missMu.Unlock()
+	delete(w.misses, network)
 }
 
 // Relocate re-chooses where the network's binding is served from. It is
@@ -48,8 +87,13 @@ type Relocation struct {
 //     address in a family this host has: the nearest Location that answered
 //     is asked for instead.
 //
-// A binding that has a preference and a working tunnel is left alone, and
-// so is one whose Locations none answered: moving it would be a guess. The
+// A preference is replaced only when two looks in a row found it
+// unreachable, so that one failed measurement does not move a binding and
+// back again; the first look reports Pending. An unset preference is set at
+// the first look, and a preference that answers is never replaced. State for
+// the count is kept in memory. A binding that has a preference and a
+// working tunnel is left alone, and so is one whose Locations none
+// answered: moving it would be a guess. The
 // binding is read again at each call, so a preference another client set
 // is respected. A binding that does not exist is not an error: it reports
 // an empty Relocation.
@@ -72,6 +116,10 @@ func (w *Writer) Relocate(ctx context.Context, network, served string, tunnelDow
 	result := Relocation{Gateway: b.Spec.GatewayRef, Preferred: b.Spec.PreferredLocation}
 	current := b.Spec.PreferredLocation
 	if result.Gateway == "" || (current != "" && !tunnelDown) {
+		if !tunnelDown {
+			// A working tunnel ends a run of failed looks.
+			w.answered(network)
+		}
 		return result, nil
 	}
 	candidates, err := w.listCandidates(ctx, result.Gateway)
@@ -92,12 +140,23 @@ func (w *Writer) Relocate(ctx context.Context, network, served string, tunnelDow
 			result.Unreachable[location] = why
 		}
 	}
-	// A preference that was measured and answers, or that nothing could
-	// measure, is kept: the tunnel's failure is then not the Location's.
-	if current != "" && !m.unreachable(current) && !(served != "" && m.unreachable(served)) {
+	// A preference that was measured and answers is never replaced, and a
+	// preference nothing could measure is kept: the tunnel's failure is then
+	// not the Location's.
+	prefAnswers := current != "" && !m.unreachable(current)
+	servedBad := served != "" && m.unreachable(served)
+	if prefAnswers && !servedBad {
+		w.answered(network)
 		return result, nil
 	}
-	if m.Location == "" || m.Location == current {
+	move := !prefAnswers && m.Location != "" && m.Location != current
+	confirmed := true
+	if current != "" && !prefAnswers {
+		confirmed = w.missed(network, current) >= relocateConfirm
+	} else {
+		w.answered(network)
+	}
+	if !move {
 		if served != "" {
 			result.ServedUnreachable = m.unreachable(served)
 		} else {
@@ -108,6 +167,13 @@ func (w *Writer) Relocate(ctx context.Context, network, served string, tunnelDow
 			"stage", "location_relocate")
 		return result, nil
 	}
+	if !confirmed {
+		result.Pending = true
+		w.log.Info("the binding's preferred location was not reachable; looking once more before moving it",
+			"gateway", result.Gateway, "preferred", current, "stage", "location_relocate")
+		return result, nil
+	}
+	w.answered(network)
 	path := resource("connectnetworkbindings", existing.name)
 	moved, err := w.preferLocation(ctx, path, &b, m.Location)
 	if err != nil {
