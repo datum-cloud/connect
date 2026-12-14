@@ -41,7 +41,7 @@ func init() {
 
 func main() {
 	var managedEndpoints endpointFlags
-	managedEndpoints.register()
+	managedEndpoints.register(flag.CommandLine)
 	var discoveryKubeconfig, projectKubeconfig, providerProject string
 	var internalServiceDiscovery bool
 	var placement controller.ConsumerPlacement
