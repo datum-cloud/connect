@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"reflect"
 	"sync"
 	"sync/atomic"
 
@@ -17,7 +18,7 @@ import (
 // doing work or only repeating it.
 var projectKicks = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Name: "connect_project_kicks_total",
-	Help: "Times a project reconcile woke a gateway's endpoints, by the kind reconciled and the reason: gone, deleting, failed, wrote or spec.",
+	Help: "Times a project reconcile woke a gateway's endpoints, by the kind reconciled and the reason: gone, deleting, failed, wrote, observed or spec.",
 }, []string{"kind", "reason"})
 
 func init() { metrics.Registry.MustRegister(projectKicks) }
@@ -32,17 +33,41 @@ func recordKick(kind, reason string) { projectKicks.WithLabelValues(kind, reason
 type writeTracker struct {
 	client.Client
 	writes atomic.Int64
+	own    atomic.Int64
+	target atomic.Pointer[client.Object]
 }
 
 func trackWrites(c client.Client) *writeTracker { return &writeTracker{Client: c} }
 
+// reconciling names the object the reconcile is about, so that writes to it
+// are told apart from writes to anything else.
+func (t *writeTracker) reconciling(obj client.Object) { t.target.Store(&obj) }
+
+// note counts a successful write, and counts it as the reconciled object's
+// own when it is one.
+func (t *writeTracker) note(obj client.Object) {
+	t.writes.Add(1)
+	if target := t.target.Load(); target != nil && reflect.TypeOf(*target) == reflect.TypeOf(obj) && client.ObjectKeyFromObject(*target) == client.ObjectKeyFromObject(obj) {
+		t.own.Add(1)
+	}
+}
+
 // wrote reports whether anything was created, updated, patched or deleted.
 func (t *writeTracker) wrote() bool { return t.writes.Load() > 0 }
+
+// wroteElsewhere reports whether anything but the reconciled object itself
+// was written. Those writes are what other objects' readers see through
+// their own watches; a write to the object itself comes back to the
+// reconciler as its own watch event, which is when the cache has it.
+func (t *writeTracker) wroteElsewhere() bool { return t.writes.Load() > t.own.Load() }
+
+// wroteSelf reports whether the reconciled object itself was written.
+func (t *writeTracker) wroteSelf() bool { return t.own.Load() > 0 }
 
 func (t *writeTracker) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
 	err := t.Client.Create(ctx, obj, opts...)
 	if err == nil {
-		t.writes.Add(1)
+		t.note(obj)
 	}
 	return err
 }
@@ -50,7 +75,7 @@ func (t *writeTracker) Create(ctx context.Context, obj client.Object, opts ...cl
 func (t *writeTracker) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
 	err := t.Client.Update(ctx, obj, opts...)
 	if err == nil {
-		t.writes.Add(1)
+		t.note(obj)
 	}
 	return err
 }
@@ -58,7 +83,7 @@ func (t *writeTracker) Update(ctx context.Context, obj client.Object, opts ...cl
 func (t *writeTracker) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 	err := t.Client.Patch(ctx, obj, patch, opts...)
 	if err == nil {
-		t.writes.Add(1)
+		t.note(obj)
 	}
 	return err
 }
@@ -66,7 +91,7 @@ func (t *writeTracker) Patch(ctx context.Context, obj client.Object, patch clien
 func (t *writeTracker) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
 	err := t.Client.Delete(ctx, obj, opts...)
 	if err == nil {
-		t.writes.Add(1)
+		t.note(obj)
 	}
 	return err
 }
@@ -74,7 +99,7 @@ func (t *writeTracker) Delete(ctx context.Context, obj client.Object, opts ...cl
 func (t *writeTracker) DeleteAllOf(ctx context.Context, obj client.Object, opts ...client.DeleteAllOfOption) error {
 	err := t.Client.DeleteAllOf(ctx, obj, opts...)
 	if err == nil {
-		t.writes.Add(1)
+		t.note(obj)
 	}
 	return err
 }
@@ -95,7 +120,7 @@ type trackedSubResource struct {
 func (s trackedSubResource) Create(ctx context.Context, obj, sub client.Object, opts ...client.SubResourceCreateOption) error {
 	err := s.SubResourceWriter.Create(ctx, obj, sub, opts...)
 	if err == nil {
-		s.tracker.writes.Add(1)
+		s.tracker.note(obj)
 	}
 	return err
 }
@@ -103,7 +128,7 @@ func (s trackedSubResource) Create(ctx context.Context, obj, sub client.Object, 
 func (s trackedSubResource) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 	err := s.SubResourceWriter.Update(ctx, obj, opts...)
 	if err == nil {
-		s.tracker.writes.Add(1)
+		s.tracker.note(obj)
 	}
 	return err
 }
@@ -111,7 +136,7 @@ func (s trackedSubResource) Update(ctx context.Context, obj client.Object, opts 
 func (s trackedSubResource) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 	err := s.SubResourceWriter.Patch(ctx, obj, patch, opts...)
 	if err == nil {
-		s.tracker.writes.Add(1)
+		s.tracker.note(obj)
 	}
 	return err
 }
@@ -124,7 +149,7 @@ type trackedSubResourceClient struct {
 func (s trackedSubResourceClient) Create(ctx context.Context, obj, sub client.Object, opts ...client.SubResourceCreateOption) error {
 	err := s.SubResourceClient.Create(ctx, obj, sub, opts...)
 	if err == nil {
-		s.tracker.writes.Add(1)
+		s.tracker.note(obj)
 	}
 	return err
 }
@@ -132,7 +157,7 @@ func (s trackedSubResourceClient) Create(ctx context.Context, obj, sub client.Ob
 func (s trackedSubResourceClient) Update(ctx context.Context, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 	err := s.SubResourceClient.Update(ctx, obj, opts...)
 	if err == nil {
-		s.tracker.writes.Add(1)
+		s.tracker.note(obj)
 	}
 	return err
 }
@@ -140,7 +165,7 @@ func (s trackedSubResourceClient) Update(ctx context.Context, obj client.Object,
 func (s trackedSubResourceClient) Patch(ctx context.Context, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 	err := s.SubResourceClient.Patch(ctx, obj, patch, opts...)
 	if err == nil {
-		s.tracker.writes.Add(1)
+		s.tracker.note(obj)
 	}
 	return err
 }
@@ -157,6 +182,9 @@ const (
 	// kickWrote is a reconcile that wrote or deleted an object, or changed a
 	// status.
 	kickWrote = "wrote"
+	// kickObserved is a reconcile that read its own earlier write back from
+	// the cache, which is when the endpoints can read it too.
+	kickObserved = "observed"
 	// kickSpec is an object whose spec changed since the last reconcile this
 	// process made, or that this process has not reconciled yet.
 	kickSpec = "spec"
@@ -168,6 +196,10 @@ const (
 type seenGenerations struct {
 	mu   sync.Mutex
 	last map[string]seenGeneration
+	// written holds, for an object whose own write a reconcile has made, the
+	// resourceVersion the reconcile read before writing it. The endpoints'
+	// cache has the write once a read returns another one.
+	written map[string]string
 }
 
 type seenGeneration struct {
@@ -193,24 +225,57 @@ func (s *seenGenerations) forget(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.last, key)
+	delete(s.written, key)
+}
+
+// observed reports whether the cache has moved past the resourceVersion a
+// reconcile read before it wrote the object, and so holds that write, and
+// clears the record when it has. It records the next own write when wrote
+// is set.
+func (s *seenGenerations) observed(key, read string, wrote bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.written == nil {
+		s.written = map[string]string{}
+	}
+	before, pending := s.written[key]
+	observed := pending && before != read
+	if observed {
+		delete(s.written, key)
+	}
+	if wrote {
+		s.written[key] = read
+	}
+	return observed
 }
 
 // kickReason decides whether a finished reconcile of obj wakes the endpoints
 // that read what it maintains, and why. It wakes them when the object is
-// deleting, the reconcile failed, the reconcile changed the project, or the
-// object's spec changed. A reconcile that only finds everything as it was,
-// such as one that a watch on a related object started, wakes nothing: the
-// endpoints have already seen every change that mattered.
-func (r *ConnectReconciler) kickReason(key string, obj client.Object, tracker *writeTracker, err error) (string, bool) {
-	// Evaluate every condition so the generation is always recorded.
+// deleting, the reconcile failed, the reconcile changed something besides
+// the object, or the object's spec changed. A reconcile that only finds
+// everything as it was, such as one that a watch on a related object
+// started, wakes nothing: the endpoints have already seen every change that
+// mattered.
+//
+// A write to the object itself does not wake them yet. The endpoints read
+// the object through a cache that has not seen the write, and the reconcile
+// the write's own watch event starts finds nothing to change. That reconcile
+// reads the new resourceVersion, which shows the cache holds the write, and
+// wakes them then. read is the resourceVersion the reconcile read before it
+// wrote.
+func (r *ConnectReconciler) kickReason(key string, obj client.Object, tracker *writeTracker, err error, read string) (string, bool) {
+	// Evaluate every condition so the state is always recorded.
 	spec := r.seen.changed(key, obj.GetUID(), obj.GetGeneration())
+	observed := r.seen.observed(key, read, tracker != nil && tracker.wroteSelf())
 	switch {
 	case !obj.GetDeletionTimestamp().IsZero():
 		return kickDeleting, true
 	case err != nil:
 		return kickFailed, true
-	case tracker != nil && tracker.wrote():
+	case tracker != nil && tracker.wroteElsewhere():
 		return kickWrote, true
+	case observed:
+		return kickObserved, true
 	case spec:
 		return kickSpec, true
 	}

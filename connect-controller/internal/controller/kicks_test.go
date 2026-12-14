@@ -126,22 +126,30 @@ func TestBindingReconcileKicksOnlyWhenSomethingChanged(t *testing.T) {
 	watch := startKickWatch(t, svc, demandMember("ce-mine", "gw"), demandMember("ce-other", "other"))
 	r := &ConnectReconciler{Endpoints: svc, kind: "connectnetworkbinding", mgr: customerManager{cluster: customerCluster{client: customer}}}
 
-	// The first reconcile writes the binding's status and has not seen it
-	// before: it wakes the endpoints.
-	startWrote := kickCount("binding", kickWrote)
+	// The first reconcile has not seen the binding before: it wakes the
+	// endpoints. It writes the binding's status, which the endpoints' cache
+	// does not have yet, so the reconcile that write starts wakes them once
+	// more, when it reads the write back.
+	startSpec, startObserved := kickCount("binding", kickSpec), kickCount("binding", kickObserved)
 	if err := reconcileBinding(r, "binding"); err != nil {
 		t.Fatal(err)
 	}
-	if got := kickCount("binding", kickWrote) - startWrote; got != 1 {
-		t.Fatalf("first reconcile wrote the status and kicked %v times for it, want 1", got)
+	if got := kickCount("binding", kickSpec) - startSpec; got != 1 {
+		t.Fatalf("first reconcile kicked %v times for a new binding, want 1", got)
 	}
-	watch.waitFor(t, func() bool { return watch.woken["ce-mine"] == 2 })
+	if err := reconcileBinding(r, "binding"); err != nil {
+		t.Fatal(err)
+	}
+	if got := kickCount("binding", kickObserved) - startObserved; got != 1 {
+		t.Fatalf("the reconcile that read the write back kicked %v times, want 1", got)
+	}
+	watch.waitFor(t, func() bool { return watch.woken["ce-mine"] == 3 })
 
 	// Reconciling the same binding again, as a resync or a watch on a related
 	// object does, finds nothing to change and wakes nothing.
 	total := func() float64 {
 		var sum float64
-		for _, reason := range []string{kickGone, kickDeleting, kickFailed, kickWrote, kickSpec} {
+		for _, reason := range []string{kickGone, kickDeleting, kickFailed, kickWrote, kickObserved, kickSpec} {
 			sum += kickCount("binding", reason)
 		}
 		return sum
@@ -203,9 +211,9 @@ func TestBindingReconcileKicksOnlyWhenSomethingChanged(t *testing.T) {
 	if got := kickCount("binding", kickGone) - startGone; got != 0 && got != 1 {
 		t.Fatalf("gone binding kicked %v times", got)
 	}
-	// The kicks are one per cause, in order: wrote, failed, deleting.
+	// The kicks are one per cause, in order: new, observed, failed, deleting.
 	// Wait for the controller to take them all, then confirm no more came.
-	watch.waitFor(t, func() bool { return watch.woken["ce-mine"] >= 4 })
+	watch.waitFor(t, func() bool { return watch.woken["ce-mine"] >= 5 })
 	time.Sleep(100 * time.Millisecond)
 	if got := watch.count("ce-other"); got != 1 {
 		t.Fatalf("an endpoint of another gateway ran %d times, want only its startup pass", got)
@@ -234,7 +242,7 @@ func TestKickReasonFollowsTheSpec(t *testing.T) {
 		{"recreated under the same name", object("b", 1), nil, kickSpec, true},
 		{"failed", object("b", 1), errors.New("boom"), kickFailed, true},
 	} {
-		got, ok := r.kickReason("key", step.obj, tracker, step.err)
+		got, ok := r.kickReason("key", step.obj, tracker, step.err, "")
 		if got != step.want || ok != step.wantOK {
 			t.Fatalf("%s: kick reason %q (%v), want %q (%v)", step.name, got, ok, step.want, step.wantOK)
 		}
@@ -243,13 +251,62 @@ func TestKickReasonFollowsTheSpec(t *testing.T) {
 	if err := tracker.Create(context.Background(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "x"}}); err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := r.kickReason("key", object("b", 1), tracker, nil); !ok || got != kickWrote {
+	if got, ok := r.kickReason("key", object("b", 1), tracker, nil, ""); !ok || got != kickWrote {
 		t.Fatalf("a reconcile that wrote kicked %q (%v), want %q", got, ok, kickWrote)
 	}
 	deleting := object("b", 1)
 	now := metav1.Now()
 	deleting.SetDeletionTimestamp(&now)
-	if got, ok := r.kickReason("key", deleting, trackWrites(testClient(t).Build()), nil); !ok || got != kickDeleting {
+	if got, ok := r.kickReason("key", deleting, trackWrites(testClient(t).Build()), nil, ""); !ok || got != kickDeleting {
 		t.Fatalf("a deleting object kicked %q (%v), want %q", got, ok, kickDeleting)
+	}
+}
+
+// A reconcile that writes the object it reconciles does not wake the
+// endpoints at once: their cache does not have the write, and the reconcile
+// the write starts finds nothing to change. They are woken when a reconcile
+// reads the write back, which is when the cache has it.
+func TestKickWaitsForTheCacheToHoldTheObjectsOwnWrite(t *testing.T) {
+	connector := &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "laptop", UID: "connector-uid", Generation: 1, ResourceVersion: "1"}}
+	tracker := trackWrites(testClient(t, connector.DeepCopy()).Build())
+	obj := connector.DeepCopy()
+	tracker.reconciling(obj)
+	r := &ConnectReconciler{}
+	if _, ok := r.kickReason("laptop", obj, trackWrites(testClient(t).Build()), nil, "1"); !ok {
+		t.Fatal("the first reconcile of a Connector did not kick")
+	}
+
+	// The reconcile writes the Connector's status.
+	if err := tracker.Get(context.Background(), client.ObjectKeyFromObject(obj), obj); err != nil {
+		t.Fatal(err)
+	}
+	read := obj.ResourceVersion
+	obj.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Ready", LastTransitionTime: metav1.Now()}}
+	if err := tracker.Status().Update(context.Background(), obj); err != nil {
+		t.Fatal(err)
+	}
+	if reason, ok := r.kickReason("laptop", obj, tracker, nil, read); ok {
+		t.Fatalf("the writing reconcile kicked %q before the cache held its write", reason)
+	}
+
+	// The reconcile the write started reads the new resourceVersion, writes
+	// nothing, and wakes the endpoints.
+	idle := trackWrites(testClient(t).Build())
+	if reason, ok := r.kickReason("laptop", obj, idle, nil, obj.ResourceVersion); !ok || reason != kickObserved {
+		t.Fatalf("the reconcile that read the write back kicked %q (%v), want %q", reason, ok, kickObserved)
+	}
+	if reason, ok := r.kickReason("laptop", obj, idle, nil, obj.ResourceVersion); ok {
+		t.Fatalf("a repeat kicked %q", reason)
+	}
+
+	// A write to anything else is seen through that object's own watch, so
+	// it wakes them at once.
+	other := trackWrites(testClient(t).Build())
+	other.reconciling(obj)
+	if err := other.Create(context.Background(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "x"}}); err != nil {
+		t.Fatal(err)
+	}
+	if reason, ok := r.kickReason("laptop", obj, other, nil, obj.ResourceVersion); !ok || reason != kickWrote {
+		t.Fatalf("a write elsewhere kicked %q (%v), want %q", reason, ok, kickWrote)
 	}
 }

@@ -260,8 +260,10 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			r.kickConnectorGateways(ctx, c, string(req.ClusterName), key)
 			return ctrl.Result{}, err
 		}
+		tracker.reconciling(&obj)
+		read := obj.GetResourceVersion()
 		defer func() {
-			if reason, kick := r.kickReason(seenKey, &obj, tracker, err); kick {
+			if reason, kick := r.kickReason(seenKey, &obj, tracker, err, read); kick {
 				recordKick("connector", reason)
 				r.kickConnectorGateways(ctx, c, string(req.ClusterName), key)
 			}
@@ -312,6 +314,8 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			}
 			return ctrl.Result{}, err
 		}
+		tracker.reconciling(&obj)
+		read := obj.GetResourceVersion()
 		if r.Endpoints != nil {
 			// The endpoints are woken when this reconcile changed something,
 			// the gateway is deleting or was edited, and whenever it fails,
@@ -320,7 +324,7 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			// everything as it was wakes nothing: it only repeats what the
 			// endpoints already saw.
 			defer func() {
-				if reason, kick := r.kickReason(seenKey, &obj, tracker, err); kick {
+				if reason, kick := r.kickReason(seenKey, &obj, tracker, err, read); kick {
 					recordKick("gateway", reason)
 					r.Endpoints.KickGateway(ctx, string(req.ClusterName), obj.Namespace, obj.Name)
 				}
@@ -400,13 +404,15 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			}
 			return ctrl.Result{}, err
 		}
+		tracker.reconciling(&obj)
+		read := obj.GetResourceVersion()
 		if r.demand() {
 			// Adding a key, changing one and removing one wake the gateway's
 			// endpoints now: a binding that is deleting, was edited, failed
 			// or changed the project wakes them. A reconcile that finds the
 			// binding as it was wakes nothing.
 			defer func() {
-				if reason, kick := r.kickReason(seenKey, &obj, tracker, err); kick {
+				if reason, kick := r.kickReason(seenKey, &obj, tracker, err, read); kick {
 					recordKick("binding", reason)
 					r.Endpoints.KickGateway(ctx, string(req.ClusterName), obj.Namespace, obj.Spec.GatewayRef)
 				}
