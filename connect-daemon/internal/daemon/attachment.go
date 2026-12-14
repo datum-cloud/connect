@@ -84,10 +84,42 @@ type snapshot struct {
 	// when the locator found that neither the Location being served nor any
 	// other Ready one answers. It is empty otherwise.
 	unreachable string
+	// refusal says how the gateway last refused the session, or none.
+	refusal refusal
+	// refusedFor is the delay a retryable refusal asked for.
+	refusedFor time.Duration
 	// pending is the plan the control plane moved the binding to while the
 	// helper holds no approval for it. The session keeps running under plan
 	// until an administrator approves pending.
 	pending *binding.Plan
+}
+
+// refusal is how the gateway refused a session.
+type refusal int
+
+const (
+	// refusalNone is no refusal: the session failed some other way.
+	refusalNone refusal = iota
+	// refusalRetryable is a refusal with a delay to wait, such as the 503
+	// the gateway sends while it releases the device's previous admission.
+	refusalRetryable
+	// refusalDefinitive is a refusal that waiting does not change, such as
+	// a 403 or a 404.
+	refusalDefinitive
+)
+
+// classifyRefusal says how err refuses a session, and for a retryable
+// refusal the delay it asked for.
+func classifyRefusal(err error) (refusal, time.Duration) {
+	var later interface{ RetryAfter() time.Duration }
+	if errors.As(err, &later) && later.RetryAfter() > 0 {
+		return refusalRetryable, later.RetryAfter()
+	}
+	var status *masque.StatusError
+	if errors.As(err, &status) && status.Code >= 400 && status.Code < 500 {
+		return refusalDefinitive, 0
+	}
+	return refusalNone, 0
 }
 
 // stageError is a failed attempt and the step that failed.
@@ -140,6 +172,21 @@ type attachment struct {
 
 	mu sync.Mutex
 	st snapshot
+	// changed is closed, and replaced, at each change of st, once someone
+	// asked for it with changes.
+	changed chan struct{}
+}
+
+// changes returns a channel that is closed at the next change of the
+// attachment's state. Ask for it before reading the state, so that a change
+// between the two is not missed.
+func (a *attachment) changes() <-chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.changed == nil {
+		a.changed = make(chan struct{})
+	}
+	return a.changed
 }
 
 // wake makes a waiting attachment try again now.
@@ -161,6 +208,10 @@ func (a *attachment) snapshot() snapshot {
 func (a *attachment) update(change func(*snapshot)) {
 	a.mu.Lock()
 	change(&a.st)
+	if a.changed != nil {
+		close(a.changed)
+		a.changed = nil
+	}
 	a.mu.Unlock()
 }
 
@@ -522,6 +573,10 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 						s.err = u.Err.Error()
 					}
 					s.network, s.transport = connect.Network{}, ""
+					s.refusal, s.refusedFor = refusalNone, 0
+					if u.Err != nil {
+						s.refusal, s.refusedFor = classifyRefusal(u.Err)
+					}
 				})
 				// The gateway may be one this host cannot reach: ask the
 				// locator whether another Location would do.
@@ -535,6 +590,7 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 			a.update(func(s *snapshot) {
 				recovered = s.phase != phaseAttached
 				s.phase, s.err, s.stage, s.unreachable = phaseAttached, "", "", ""
+				s.refusal, s.refusedFor = refusalNone, 0
 				s.network, s.transport, s.stats = u.Network, u.Transport, u.Stats
 			})
 			a.outcome()

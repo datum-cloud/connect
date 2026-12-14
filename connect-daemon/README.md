@@ -674,6 +674,15 @@ client changes is seen at the next look, not before, because reading it takes
 a look. A move is read by the binding watch at once, and the attachment moves
 with it as it does for any location move.
 
+While the gateway still holds the device's previous admission it refuses the
+session with a 503 and a delay to wait. The join does not fail on that: when
+its wait ends with the tunnel down for that reason, it goes on waiting, woken
+by the attachment's changes and not by polling, until the session attaches
+(success) or 2 minutes have passed since the join began (`Options.JoinRefusedWait`),
+and then answers 502 naming the release. A refusal that waiting does not change,
+such as a 403 or a 404, fails the join at once. A gateway found unreachable
+from this host ends the longer wait too.
+
 A join whose tunnel is down when its wait ends is a failure, not a success: it
 answers 502, takes the join back, and says so. When the daemon found that the
 Location being served, and every other Ready Location, cannot be reached from

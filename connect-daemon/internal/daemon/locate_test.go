@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"go.datum.net/connect-daemon/internal/tunnel"
+	"go.datum.net/connect-go/masque"
 	"net/http"
 	"strings"
 	"testing"
@@ -238,4 +239,99 @@ func TestTheLocatorLooksAgainWhenTheTunnelFailsAfterARecovery(t *testing.T) {
 	// A new outage is looked at, though the inputs are as they were.
 	cfg.Notify(tunnel.Update{Err: errors.New("down again")})
 	e.relocates(2)
+}
+
+// releasingError is a refusal with a delay to wait, as the gateway sends
+// while it releases a device's previous admission.
+type releasingError struct{}
+
+func (releasingError) Error() string {
+	return "masque: provider refused the h3 request: 503 Service Unavailable"
+}
+func (releasingError) RetryAfter() time.Duration { return time.Second }
+
+// joinWhileRefused starts a join whose tunnel the gateway refuses with err
+// and returns what the join answers, with the hold that lets it attach.
+func joinWhileRefused(t *testing.T, e *env, iface string, err error) (chan struct{}, <-chan error, time.Time) {
+	t.Helper()
+	hold := make(chan struct{})
+	e.tunnels.setHold(iface, hold)
+	started := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{})
+		done <- err
+	}()
+	eventually(t, "the tunnel to start", func() bool { return e.tunnels.config(iface).Notify != nil })
+	e.tunnels.config(iface).Notify(tunnel.Update{Err: err})
+	return hold, done, started
+}
+
+func TestJoinKeepsWaitingWhileTheGatewayReleasesAPreviousAdmission(t *testing.T) {
+	e, _, iface := locatorEnv(t)
+	e.d.joinWait, e.d.joinRefusedWait = 100*time.Millisecond, 5*time.Second
+	hold, done, started := joinWhileRefused(t, e, iface, releasingError{})
+
+	// Past the ordinary wait, still refused: the join does not answer.
+	select {
+	case err := <-done:
+		t.Fatalf("the join answered while the gateway only asked it to wait: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(hold) // the previous admission is released and the session attaches
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Join = %v, want success once the session attached", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the join did not end when the session attached")
+	}
+	if time.Since(started) < 300*time.Millisecond {
+		t.Error("the join ended before the gateway let it attach")
+	}
+	e.waitState("net-a", localapi.StateConnected)
+}
+
+func TestJoinFailsNamingTheReasonWhenTheGatewayKeepsAskingToWait(t *testing.T) {
+	e, _, iface := locatorEnv(t)
+	e.d.joinWait, e.d.joinRefusedWait = 100*time.Millisecond, 400*time.Millisecond
+	_, done, started := joinWhileRefused(t, e, iface, releasingError{})
+
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the join did not end at its deadline")
+	}
+	var apiErr *localapi.Error
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadGateway || !strings.Contains(apiErr.Message, "still releasing a previous admission") {
+		t.Fatalf("Join = %v, want a 502 naming the release", err)
+	}
+	if took := time.Since(started); took < 350*time.Millisecond {
+		t.Errorf("the join gave up after %v, before its deadline", took)
+	}
+	if status := e.status("net-a"); status.Running {
+		t.Errorf("the failed join left an attachment: %+v", status)
+	}
+}
+
+func TestJoinFailsAtOnceOnARefusalThatWaitingDoesNotChange(t *testing.T) {
+	e, _, iface := locatorEnv(t)
+	e.d.joinWait, e.d.joinRefusedWait = 5*time.Second, 5*time.Second
+	_, done, started := joinWhileRefused(t, e, iface, &masque.StatusError{Code: http.StatusForbidden})
+
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the join waited on a refusal that will not change")
+	}
+	var apiErr *localapi.Error
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadGateway || !strings.Contains(apiErr.Message, "refused") {
+		t.Errorf("Join = %v, want a 502 saying the gateway refused", err)
+	}
+	if took := time.Since(started); took > time.Second {
+		t.Errorf("the join took %v", took)
+	}
 }
