@@ -12,7 +12,6 @@ import (
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -179,7 +178,20 @@ func (driver *KubernetesDriver) syncDemand(ctx context.Context, endpoint *connec
 		if err := driver.ensureDemandChild(ctx, endpoint, request); err != nil {
 			return err
 		}
-		return driver.ensureDemandChild(ctx, endpoint, policy)
+		if err := driver.ensureDemandChild(ctx, endpoint, policy); err != nil {
+			return err
+		}
+		// A serving namespace's policy follows its Secrets. With none left
+		// it stays as it is until the endpoint is deleted: it selects only
+		// names, so it places nothing, and the next Secret revises it.
+		for _, namespace := range driver.servingNamespaces(endpoint) {
+			if servingPolicy, ok := servingPolicy(endpoint, namespace); ok {
+				if err := driver.ensureDemandChild(ctx, endpoint, servingPolicy); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	case "Deleting":
 		// Authorized keys and their policies go first, since they name the
 		// endpoint. The request follows so the member disables and releases
@@ -191,9 +203,13 @@ func (driver *KubernetesDriver) syncDemand(ctx context.Context, endpoint *connec
 		if done, err := driver.removeDemandChild(ctx, endpoint, request); err != nil || !done {
 			return err
 		}
-		for _, name := range secretNames(endpoint) {
-			secret := &corev1.Secret{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"}, ObjectMeta: metav1.ObjectMeta{Namespace: driver.RuntimeNamespace, Name: name}}
-			if done, err := driver.removeHubSecret(ctx, endpoint, secret); err != nil || !done {
+		for _, ref := range liveSecrets(endpoint) {
+			if done, err := driver.removeHubSecret(ctx, endpoint, hubSecret(ref.Namespace, ref.Name)); err != nil || !done {
+				return err
+			}
+		}
+		for _, namespace := range driver.servingNamespaces(endpoint) {
+			if done, err := driver.removeServingPolicy(ctx, endpoint, namespace); err != nil || !done {
 				return err
 			}
 		}
@@ -280,18 +296,27 @@ func demandChildren(endpoint *connect.ConnectEndpoint, namespace string) (*unstr
 	}
 	request.Object["spec"] = spec
 	selectors := []interface{}{map[string]interface{}{"apiVersion": demandGVK.GroupVersion().String(), "kind": demandGVK.Kind, "namespace": namespace, "name": endpoint.Name}}
-	var secrets []string
-	for _, receipt := range endpoint.Status.DeliveryReceipts {
-		if receipt.APIVersion == "v1" && receipt.Kind == "Secret" && receipt.Namespace == namespace && receipt.State != "Removed" && !slices.Contains(secrets, receipt.Name) {
-			secrets = append(secrets, receipt.Name)
-		}
-	}
+	selectors = append(selectors, secretSelectors(endpoint, namespace)...)
+	policy := object(policyGVK, namespace, endpoint.Name)
+	policy.Object["spec"] = demandPolicySpec(endpoint, selectors)
+	return request, policy
+}
+
+// secretSelectors selects the endpoint's live Secrets in one namespace.
+func secretSelectors(endpoint *connect.ConnectEndpoint, namespace string) []interface{} {
+	secrets := slices.Clone(secretsIn(endpoint, namespace))
 	slices.Sort(secrets)
+	var selectors []interface{}
 	for _, name := range secrets {
 		selectors = append(selectors, map[string]interface{}{"apiVersion": "v1", "kind": "Secret", "namespace": namespace, "name": name})
 	}
-	policy := object(policyGVK, namespace, endpoint.Name)
-	policy.Object["spec"] = map[string]interface{}{
+	return selectors
+}
+
+// demandPolicySpec places the selected objects on the single member serving
+// the endpoint's Location.
+func demandPolicySpec(endpoint *connect.ConnectEndpoint, selectors []interface{}) map[string]interface{} {
+	return map[string]interface{}{
 		"priority": int64(0), "preemption": "Never", "schedulerName": "default-scheduler", "conflictResolution": "Abort",
 		"resourceSelectors": selectors,
 		"placement": map[string]interface{}{
@@ -299,5 +324,53 @@ func demandChildren(endpoint *connect.ConnectEndpoint, namespace string) (*unstr
 			"spreadConstraints": []interface{}{map[string]interface{}{"spreadByField": "cluster", "minGroups": int64(1), "maxGroups": int64(1)}},
 		},
 	}
-	return request, policy
+}
+
+// servingPolicy places the endpoint's certificate Secrets that live in a
+// namespace other than the runtime namespace. A policy only selects objects
+// of its own namespace, and one with no selectors would select everything in
+// it, so there is no policy while no live Secret is recorded there.
+func servingPolicy(endpoint *connect.ConnectEndpoint, namespace string) (*unstructured.Unstructured, bool) {
+	selectors := secretSelectors(endpoint, namespace)
+	if len(selectors) == 0 {
+		return nil, false
+	}
+	policy := object(policyGVK, namespace, endpoint.Name)
+	policy.Object["spec"] = demandPolicySpec(endpoint, selectors)
+	return policy, true
+}
+
+// servingNamespaces are the namespaces other than the runtime namespace in
+// which the endpoint has recorded Secrets or a placement policy.
+func (driver *KubernetesDriver) servingNamespaces(endpoint *connect.ConnectEndpoint) []string {
+	var namespaces []string
+	for _, receipt := range endpoint.Status.DeliveryReceipts {
+		secret := receipt.APIVersion == "v1" && receipt.Kind == "Secret"
+		policy := receipt.APIVersion == policyGVK.GroupVersion().String() && receipt.Kind == policyGVK.Kind
+		if (secret || policy) && receipt.Namespace != driver.RuntimeNamespace && receipt.State != "Removed" && !slices.Contains(namespaces, receipt.Namespace) {
+			namespaces = append(namespaces, receipt.Namespace)
+		}
+	}
+	slices.Sort(namespaces)
+	return namespaces
+}
+
+// removeServingPolicy deletes the endpoint's placement policy in a serving
+// namespace once nothing in that namespace needs it. The policy is checked
+// against its receipt as it stands, not revised first: with no Secret left it
+// would have no selector, which selects everything in the namespace.
+func (driver *KubernetesDriver) removeServingPolicy(ctx context.Context, endpoint *connect.ConnectEndpoint, namespace string) (bool, error) {
+	current := object(policyGVK, namespace, endpoint.Name)
+	err := driver.Karmada.Get(ctx, client.ObjectKeyFromObject(current), current)
+	if apierrors.IsNotFound(err) {
+		return true, driver.markRemoved(ctx, endpoint, current)
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := driver.verifyDemandChild(ctx, endpoint, current.DeepCopy(), current); err != nil {
+		return false, err
+	}
+	_, err = driver.deleteRecordedDelivery(ctx, deliveryReceipt(endpoint, current), current)
+	return false, err
 }

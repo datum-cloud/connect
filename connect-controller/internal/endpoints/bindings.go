@@ -13,7 +13,8 @@ import (
 // unreachable, and a reconcile must not hang on that.
 const bindingReadTimeout = 10 * time.Second
 
-// listBindings lists the runtime namespace's ResourceBindings. By default it
+// listBindings lists the ResourceBindings of the runtime namespace and, when
+// one is configured, the serving namespace. By default it
 // reads the hub cache, which lags the hub and wakes the endpoint when it
 // changes. A caller about to delete something because a binding is absent,
 // mismatched or settled passes live, and the read goes to the API server: a
@@ -25,9 +26,31 @@ func (d *KubernetesDriver) listBindings(ctx context.Context, live bool) ([]bindi
 	}
 	ctx, cancel := context.WithTimeout(ctx, bindingReadTimeout)
 	defer cancel()
-	list := new(bindingapi.ResourceBindingList)
-	if err := reader.List(ctx, list, client.InNamespace(d.RuntimeNamespace)); err != nil {
-		return nil, err
+	var items []bindingapi.ResourceBinding
+	for _, namespace := range d.bindingNamespaces() {
+		list := new(bindingapi.ResourceBindingList)
+		if err := reader.List(ctx, list, client.InNamespace(namespace)); err != nil {
+			return nil, err
+		}
+		items = append(items, list.Items...)
 	}
-	return list.Items, nil
+	return items, nil
+}
+
+// bindingNamespaces are the hub namespaces that hold objects the endpoint
+// controller delivers: the request lives in the runtime namespace, and
+// certificate Secrets in the serving namespace when there is one.
+func (d *KubernetesDriver) bindingNamespaces() []string {
+	if d.ServingNamespace == "" || d.ServingNamespace == d.RuntimeNamespace {
+		return []string{d.RuntimeNamespace}
+	}
+	return []string{d.RuntimeNamespace, d.ServingNamespace}
+}
+
+// secretNamespace is the hub namespace new certificate Secrets are written to.
+func (d *KubernetesDriver) secretNamespace() string {
+	if d.ServingNamespace != "" {
+		return d.ServingNamespace
+	}
+	return d.RuntimeNamespace
 }

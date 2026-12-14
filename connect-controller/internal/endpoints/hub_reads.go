@@ -18,7 +18,7 @@ var hubCachedKinds = map[schema.GroupVersionKind]bool{demandGVK: true, policyGVK
 
 // hubCached reports whether a read of obj may come from the hub cache.
 func (d *KubernetesDriver) hubCached(obj *unstructured.Unstructured) bool {
-	return d.HubCache != nil && obj.GetNamespace() == d.RuntimeNamespace && hubCachedKinds[obj.GroupVersionKind()]
+	return d.HubCache != nil && (obj.GetNamespace() == d.RuntimeNamespace || (d.ServingNamespace != "" && obj.GetNamespace() == d.ServingNamespace)) && hubCachedKinds[obj.GroupVersionKind()]
 }
 
 // getHubChild reads a request, policy or authorized key the reconcile is
