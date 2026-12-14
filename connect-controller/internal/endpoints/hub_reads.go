@@ -3,7 +3,6 @@ package endpoints
 import (
 	"context"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -29,16 +28,20 @@ func (d *KubernetesDriver) hubCached(obj *unstructured.Unstructured) bool {
 // read conflicts and is retried. Absence is the exception, since it leads to
 // a create: a cache that has not seen an object made a moment ago says
 // NotFound, so absence is confirmed on the API server before anything is
-// created.
+// created. A cache error is answered on the API server as well.
 func (d *KubernetesDriver) getHubChild(ctx context.Context, obj *unstructured.Unstructured) (fromCache bool, err error) {
 	if !d.hubCached(obj) {
 		return false, d.Karmada.Get(ctx, client.ObjectKeyFromObject(obj), obj)
 	}
-	err = d.HubCache.Get(ctx, client.ObjectKeyFromObject(obj), obj)
-	if apierrors.IsNotFound(err) {
-		return false, d.Karmada.Get(ctx, client.ObjectKeyFromObject(obj), obj)
+	if err := d.HubCache.Get(ctx, client.ObjectKeyFromObject(obj), obj); err == nil {
+		return true, nil
 	}
-	return err == nil, err
+	// NotFound is confirmed on the API server before anything is created. Any
+	// other error, including the cache's wait for a sync that is not coming
+	// when its watch does not run, is answered there too, so a cache that is
+	// down costs one live read and not the cache's whole timeout on every
+	// reconcile.
+	return false, d.Karmada.Get(ctx, client.ObjectKeyFromObject(obj), obj)
 }
 
 // settleHubChild runs check on a hub child read by getHubChild. A check that

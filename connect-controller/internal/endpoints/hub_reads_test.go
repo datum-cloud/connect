@@ -94,3 +94,33 @@ func TestSettleHubChildRetriesOnceOnLiveCopy(t *testing.T) {
 		t.Fatalf("settle: err %v, checks %d, API reads %d; want success after 2 checks and 1 read", err, checks, reads.Load())
 	}
 }
+
+type failingReader struct{ reads atomic.Int64 }
+
+func (r *failingReader) Get(context.Context, client.ObjectKey, client.Object, ...client.GetOption) error {
+	r.reads.Add(1)
+	return errors.New("timed out waiting for cache to be synced")
+}
+
+func (r *failingReader) List(context.Context, client.ObjectList, ...client.ListOption) error {
+	return errors.New("timed out waiting for cache to be synced")
+}
+
+// A cache that errors, as one does when its watch never runs, is answered on
+// the API server, so an unsynced cache costs one live read and not its
+// timeout on every reconcile.
+func TestHubChildReadFallsBackOnACacheError(t *testing.T) {
+	const namespace = "masque-system"
+	present := hubRequest(namespace, "present")
+	hub, _, reads := countingHub(t, present)
+	broken := &failingReader{}
+	driver := &KubernetesDriver{Karmada: hub, HubCache: broken, RuntimeNamespace: namespace}
+	got := hubRequest(namespace, "present")
+	fromCache, err := driver.getHubChild(context.Background(), got)
+	if err != nil || fromCache {
+		t.Fatalf("read with a failing cache: fromCache %v, err %v; want a live read", fromCache, err)
+	}
+	if broken.reads.Load() != 1 || reads.Load() != 1 {
+		t.Fatalf("cache reads %d, API reads %d; want 1 and 1", broken.reads.Load(), reads.Load())
+	}
+}

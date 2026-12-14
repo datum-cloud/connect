@@ -282,6 +282,21 @@ func placementCache(config *rest.Config, types *runtime.Scheme) (cache.Cache, er
 	})
 }
 
+// wireCachedReads points the endpoint service's repeated reads at the caches
+// its watches already fill: the Project metadata cache for the owner check,
+// the service project cache for certificates and records, and the hub cache,
+// which watches the gateway request, its policy and the authorized keys as
+// whole objects, for the hub children. A nil cache leaves that read live.
+func wireCachedReads(service *endpoints.Service, project, hub, projects cache.Cache) {
+	if projects != nil {
+		service.ProjectMetadata = cachedReads{cache: projects}
+	}
+	if hub != nil && service.Demand != nil {
+		service.Demand.ProjectReader = cachedReads{cache: project}
+		service.Demand.HubCache = cachedReads{cache: hub}
+	}
+}
+
 // registerEndpointService adds the endpoint controller and the clusters it
 // watches to the manager, so their caches start and stop with it. A source
 // that cannot sync, because its RBAC or CRD is missing or its cluster is
@@ -305,15 +320,11 @@ func registerEndpointService(mgr mcmanager.Manager, service *endpoints.Service, 
 		return err
 	}
 	sources := endpoints.Sources{Project: project.GetCache(), Projects: projects}
-	if projects != nil {
-		service.ProjectMetadata = cachedReads{cache: projects}
+	var hubCache cache.Cache
+	if hub != nil {
+		hubCache = hub.GetCache()
 	}
-	if hub != nil && service.Demand != nil {
-		service.Demand.ProjectReader = cachedReads{cache: project.GetCache()}
-		// The hub cache watches the gateway request, its policy and the
-		// authorized keys as whole objects, so their reads come from it.
-		service.Demand.HubCache = cachedReads{cache: hub.GetCache()}
-	}
+	wireCachedReads(service, project.GetCache(), hubCache, projects)
 	if hub != nil {
 		hubTypes, err := demandHubScheme()
 		if err != nil {
