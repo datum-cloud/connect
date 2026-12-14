@@ -757,11 +757,83 @@ func TestDemandResolverHoldDown(t *testing.T) {
 	// ends: no object records that, so nothing else wakes them.
 	setDNS(nil)
 	ctx, wake := endpoints.CollectWakes(world.ctx)
-	if _, conflict, err := demandResolver(ctx, world.customer, world.service, world.endpoint(), "default", networkPrefixValue, world.vpc); err != nil || conflict != "" {
+	if _, _, conflict, err := demandResolver(ctx, world.customer, world.service, world.endpoint(), "default", networkPrefixValue, world.vpc); err != nil || conflict != "" {
 		t.Fatalf("resolver while held: %q, %v", conflict, err)
 	}
 	if left := wake(); left <= 0 || left > demandResolverHoldDown {
 		t.Fatalf("a held resolver asked to be looked at again after %s, want the end of the %s hold", left, demandResolverHoldDown)
+	}
+}
+
+// The network services operator writes spec.dns after it creates the
+// NetworkContext. A key granted in between would be rewritten with the
+// resolver route, which ends the session of a client that attached first, so
+// the first grant waits for the resolver and carries every route.
+func TestDemandKeyWaitsForResolverOfNewContext(t *testing.T) {
+	world := newKeyWorld(t)
+	world.service.PrivateDNS = true
+	obj := unstructuredObject(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "NetworkContext"}, "default", world.vpc.Name)
+	obj.SetGeneration(1)
+	obj.SetCreationTimestamp(metav1.NewTime(world.clock))
+	obj.SetLabels(map[string]string{"networking.datumapis.com/network-uid": "network-uid"})
+	obj.Object["spec"] = map[string]any{"network": map[string]any{"name": "default"}, "location": map[string]any{"name": "dfw"}}
+	if err := world.customer.Create(world.ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	world.bind("laptop-default", "laptop")
+	world.sweep(1)
+	if world.keyNamed(laptopKey) != nil || world.keyUpdates != 0 {
+		t.Fatal("a key was granted before the context had its resolver")
+	}
+	binding := world.reconcile("laptop-default")
+	if ready := meta.FindStatusCondition(binding.Status.Conditions, "Ready"); ready == nil || ready.Reason != "ResolverPending" {
+		t.Fatalf("binding while the resolver is pending: %+v", binding.Status.Conditions)
+	}
+	if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+		t.Fatal(err)
+	}
+	dns := map[string]any{"nameservers": []any{"fd53::53"}, "contextRef": map[string]any{"name": "dns"}, "accessBindingRef": map[string]any{"name": "access"}, "searches": []any{"example.internal"}}
+	if err := unstructured.SetNestedField(obj.Object, dns, "spec", "dns"); err != nil {
+		t.Fatal(err)
+	}
+	if err := world.customer.Update(world.ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	world.sweep(1)
+	got, _, err := unstructured.NestedStringSlice(world.keyNamed(laptopKey).Object, "spec", "routes")
+	if want := []string{networkPrefixValue, "fd53::53/128"}; err != nil || !slices.Equal(got, want) {
+		t.Fatalf("first grant routes %v, want %v: %v", got, want, err)
+	}
+	if world.keyUpdates != 0 {
+		t.Fatalf("the first grant was rewritten %d times", world.keyUpdates)
+	}
+}
+
+// A context that never gets a resolver must not hold keys back for good.
+func TestDemandKeyGrantsBaselineAfterResolverSettles(t *testing.T) {
+	world := newKeyWorld(t)
+	world.service.PrivateDNS = true
+	obj := unstructuredObject(schema.GroupVersionKind{Group: "networking.datumapis.com", Version: "v1alpha", Kind: "NetworkContext"}, "default", world.vpc.Name)
+	obj.SetGeneration(1)
+	obj.SetCreationTimestamp(metav1.NewTime(world.clock))
+	obj.SetLabels(map[string]string{"networking.datumapis.com/network-uid": "network-uid"})
+	obj.Object["spec"] = map[string]any{"network": map[string]any{"name": "default"}, "location": map[string]any{"name": "dfw"}}
+	if err := world.customer.Create(world.ctx, obj); err != nil {
+		t.Fatal(err)
+	}
+	ctx, wake := endpoints.CollectWakes(world.ctx)
+	if _, pending, _, err := demandResolver(ctx, world.customer, world.service, world.endpoint(), "default", networkPrefixValue, world.vpc); err != nil || pending == "" {
+		t.Fatalf("new context without a resolver: pending %q, %v", pending, err)
+	}
+	if left := wake(); left <= 0 || left > demandResolverSettle {
+		t.Fatalf("pending resolver asked to be looked at after %s, want the end of the %s settle", left, demandResolverSettle)
+	}
+	world.bind("laptop-default", "laptop")
+	world.clock = world.clock.Add(demandResolverSettle + time.Second)
+	world.sweep(1)
+	got, _, err := unstructured.NestedStringSlice(world.keyNamed(laptopKey).Object, "spec", "routes")
+	if want := []string{networkPrefixValue}; err != nil || !slices.Equal(got, want) {
+		t.Fatalf("baseline routes %v, want %v: %v", got, want, err)
 	}
 }
 
