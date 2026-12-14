@@ -29,7 +29,7 @@ func TestDemandHubRoles(t *testing.T) {
 	read("presence.yaml", &presence)
 	if presence.Kind != "ClusterRole" || presence.AggregationRule != nil || !reflect.DeepEqual(presence.Rules, []rbac.PolicyRule{
 		rule("", "namespaces", "get", "create"),
-		rule("connect.datumapis.com", "connectgatewayplacements", "get", "create", "delete"),
+		rule("connect.datumapis.com", "connectgatewayplacements", "get", "list", "watch", "create", "delete"),
 		rule("networking.datumapis.com", "networkbindings", "list", "watch", "create", "delete"),
 	}) {
 		t.Fatalf("unexpected mapped presence permissions: %+v", presence)

@@ -145,6 +145,8 @@ type Service struct {
 	kickBacklog kickPending
 	// sources are what the controller watches; see SetupWithManager.
 	sources Sources
+	// registered names the sources Watches built, for tests of the wiring.
+	registered []string
 
 	// AuthorizedKeys returns the Connector keys the customer project
 	// authorizes on a demand endpoint; nil disables key delivery.

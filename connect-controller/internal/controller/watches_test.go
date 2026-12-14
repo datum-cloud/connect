@@ -176,8 +176,8 @@ func TestEndpointStatusChangeUpdatesPlacementAndGateway(t *testing.T) {
 	endpointInformer := fixture.endpointInformer(t)
 
 	// The first reconcile reserves the endpoint; the placement waits for it.
-	if result := reconcileGateway(); result.RequeueAfter != projectResync {
-		t.Fatalf("requeue after %s, want the %s resync and no 5s poll", result.RequeueAfter, projectResync)
+	if result := reconcileGateway(); result.RequeueAfter != 0 {
+		t.Fatalf("requeue after %s, want none: every input is watched", result.RequeueAfter)
 	}
 	placementReady := func() (bool, bool) {
 		t.Helper()
@@ -229,8 +229,8 @@ func TestEndpointStatusChangeUpdatesPlacementAndGateway(t *testing.T) {
 	if len(got) != 1 || !got[request] {
 		t.Fatalf("endpoint change enqueued %v, want only %v", got, request)
 	}
-	if result := reconcileGateway(); result.RequeueAfter != projectResync {
-		t.Fatalf("requeue after %s, want the %s resync", result.RequeueAfter, projectResync)
+	if result := reconcileGateway(); result.RequeueAfter != 0 {
+		t.Fatalf("requeue after %s, want none: every input is watched", result.RequeueAfter)
 	}
 	if placement, gateway := placementReady(); !placement || !gateway {
 		t.Fatalf("placement ready=%v gateway ready=%v after the endpoint change, want both", placement, gateway)
@@ -394,8 +394,10 @@ func TestKeyStatusChangeUpdatesBinding(t *testing.T) {
 	}
 	key := world.keyNamed(laptopKey)
 	world.placeKey(key, "cell-a", nil)
-	if result := reconcileBinding("laptop-default"); result.RequeueAfter != notReadyRequeue {
-		t.Fatalf("requeue after %s, want %s for a binding that is not Ready", result.RequeueAfter, notReadyRequeue)
+	// The key is pending, which is reported stalled after a deadline no
+	// object announces: the binding looks again then, and at no other time.
+	if result := reconcileBinding("laptop-default"); result.RequeueAfter <= 0 || result.RequeueAfter > endpoints.KeyPendingDeadline {
+		t.Fatalf("requeue after %s, want the end of the %s pending deadline", result.RequeueAfter, endpoints.KeyPendingDeadline)
 	}
 	if condition := readyCondition(world.getBinding("laptop-default")); condition == nil || condition.Status == metav1.ConditionTrue {
 		t.Fatalf("binding Ready before the cell reports the key: %+v", condition)
@@ -430,8 +432,8 @@ func TestKeyStatusChangeUpdatesBinding(t *testing.T) {
 	if condition := readyCondition(world.getBinding("laptop-default")); condition == nil || condition.Status != metav1.ConditionTrue || condition.Reason != "Authorized" {
 		t.Fatalf("binding after the key status change: %+v", condition)
 	}
-	if result.RequeueAfter != demandBindingResync {
-		t.Fatalf("a Ready binding requeues after %s, want %s", result.RequeueAfter, demandBindingResync)
+	if result.RequeueAfter != 0 {
+		t.Fatalf("a Ready binding requeues after %s, want none", result.RequeueAfter)
 	}
 }
 
@@ -760,14 +762,13 @@ func TestLocationWatchWakesManagedGateways(t *testing.T) {
 	sameNames(t, "a relabeled Location", events.names(), "gw-one", "gw-two", "gw-three")
 }
 
-// TestRequeueIntervals pins the intervals the watches lean on, so a change to
-// one is a deliberate change to how long a missed event can go unnoticed.
+// TestRequeueIntervals pins the intervals of the legacy managed mode, which is
+// the only mode that still looks again on a timer.
 func TestRequeueIntervals(t *testing.T) {
 	for name, test := range map[string]struct{ got, want time.Duration }{
-		"project resync":        {projectResync, 5 * time.Minute},
-		"demand binding resync": {demandBindingResync, 2 * time.Minute},
-		"not Ready requeue":     {notReadyRequeue, 15 * time.Second},
-		"legacy gateway":        {legacyGatewayRequeue, 5 * time.Second},
+		"legacy resync":    {legacyResync, 5 * time.Minute},
+		"legacy not Ready": {legacyNotReadyRequeue, 15 * time.Second},
+		"legacy gateway":   {legacyGatewayRequeue, 5 * time.Second},
 	} {
 		if test.got != test.want {
 			t.Errorf("%s is %s, want %s", name, test.got, test.want)
@@ -775,12 +776,14 @@ func TestRequeueIntervals(t *testing.T) {
 	}
 }
 
+// A demand binding waits for no timer: only for the deadline of the Location
+// it prefers.
 func TestBindingRequeue(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	binding := func(status metav1.ConditionStatus, reason string, transitioned time.Time) *connectv1alpha1.ConnectNetworkBinding {
+	binding := func(status metav1.ConditionStatus, reason string) *connectv1alpha1.ConnectNetworkBinding {
 		item := &connectv1alpha1.ConnectNetworkBinding{ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(now.Add(-time.Hour))}}
 		if reason != "" {
-			item.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: status, Reason: reason, LastTransitionTime: metav1.NewTime(transitioned)}}
+			item.Status.Conditions = []metav1.Condition{{Type: "Ready", Status: status, Reason: reason, LastTransitionTime: metav1.NewTime(now)}}
 		}
 		return item
 	}
@@ -789,16 +792,14 @@ func TestBindingRequeue(t *testing.T) {
 		demand  bool
 		want    time.Duration
 	}{
-		"new binding":                 {binding(metav1.ConditionFalse, "", now), false, notReadyRequeue},
-		"not Ready":                   {binding(metav1.ConditionFalse, "NetworkNotReady", now), false, notReadyRequeue},
-		"Ready":                       {binding(metav1.ConditionTrue, "Resolved", now), false, projectResync},
-		"demand not Ready":            {binding(metav1.ConditionFalse, "AddressPending", now), true, notReadyRequeue},
-		"demand Ready":                {binding(metav1.ConditionTrue, "Authorized", now), true, demandBindingResync},
-		"key pending, deadline far":   {binding(metav1.ConditionFalse, endpoints.ReasonAuthorizationPending, now.Add(-time.Minute)), true, notReadyRequeue},
-		"key pending, deadline soon":  {binding(metav1.ConditionFalse, endpoints.ReasonAuthorizationPending, now.Add(-endpoints.KeyPendingDeadline+4*time.Second)), true, 5 * time.Second},
-		"key pending, deadline past":  {binding(metav1.ConditionFalse, endpoints.ReasonAuthorizationPending, now.Add(-endpoints.KeyPendingDeadline-time.Second)), true, notReadyRequeue},
-		"stalled":                     {binding(metav1.ConditionFalse, endpoints.ReasonAuthorizationStalled, now.Add(-endpoints.KeyPendingDeadline)), true, notReadyRequeue},
-		"pending but not demand mode": {binding(metav1.ConditionFalse, endpoints.ReasonAuthorizationPending, now.Add(-endpoints.KeyPendingDeadline+4*time.Second)), false, notReadyRequeue},
+		"legacy new binding": {binding(metav1.ConditionFalse, ""), false, legacyNotReadyRequeue},
+		"legacy not Ready":   {binding(metav1.ConditionFalse, "NetworkNotReady"), false, legacyNotReadyRequeue},
+		"legacy Ready":       {binding(metav1.ConditionTrue, "Resolved"), false, legacyResync},
+		"demand new binding": {binding(metav1.ConditionFalse, ""), true, 0},
+		"demand not Ready":   {binding(metav1.ConditionFalse, "AddressPending"), true, 0},
+		"demand Ready":       {binding(metav1.ConditionTrue, "Authorized"), true, 0},
+		"demand pending":     {binding(metav1.ConditionFalse, endpoints.ReasonAuthorizationPending), true, 0},
+		"demand stalled":     {binding(metav1.ConditionFalse, endpoints.ReasonAuthorizationStalled), true, 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := bindingRequeue(test.binding, now, test.demand); got != test.want {
@@ -808,16 +809,26 @@ func TestBindingRequeue(t *testing.T) {
 	}
 
 	// A binding waiting for the Location it prefers looks again as its grace
-	// ends, and not before it needs to.
-	waiting := binding(metav1.ConditionFalse, "NoReadyPlacement", now)
+	// ends, and not before.
+	waiting := binding(metav1.ConditionFalse, "NoReadyPlacement")
 	waiting.Spec.PreferredLocation = "example-location"
 	waiting.CreationTimestamp = metav1.NewTime(now.Add(-demandPreferredGrace + 3*time.Second))
 	if got, want := bindingRequeue(waiting, now, true), 4*time.Second; got != want {
 		t.Fatalf("waiting binding requeues after %s, want the end of its grace, %s", got, want)
 	}
 	waiting.CreationTimestamp = metav1.NewTime(now.Add(-demandPreferredGrace + time.Minute))
-	if got := bindingRequeue(waiting, now, true); got != notReadyRequeue {
-		t.Fatalf("binding early in its grace requeues after %s, want %s", got, notReadyRequeue)
+	if got, want := bindingRequeue(waiting, now, true), time.Minute+time.Second; got != want {
+		t.Fatalf("binding early in its grace requeues after %s, want its end, %s", got, want)
+	}
+	waiting.CreationTimestamp = metav1.NewTime(now.Add(-demandPreferredGrace - time.Second))
+	if got := bindingRequeue(waiting, now, true); got != 0 {
+		t.Fatalf("binding past its grace requeues after %s, want none", got)
+	}
+	ready := binding(metav1.ConditionTrue, "Authorized")
+	ready.Spec.PreferredLocation = "example-location"
+	ready.CreationTimestamp = metav1.NewTime(now)
+	if got := bindingRequeue(ready, now, true); got != 0 {
+		t.Fatalf("a Ready binding requeues after %s, want none", got)
 	}
 }
 

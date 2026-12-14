@@ -208,7 +208,10 @@ func demandResolver(ctx context.Context, customer client.Client, service *endpoi
 			candidate = networkdns.Derive(observation, string(network.GetUID()), endpoint.Spec.Metro)
 		}
 	}
-	candidate = service.Resolvers.Observe(held, candidate, demandNow(service), demandResolverHoldDown)
+	candidate, holdLeft := service.Resolvers.Observe(held, candidate, demandNow(service), demandResolverHoldDown)
+	// Nothing announces the end of the hold: the key changes when it ends, so
+	// the binding and the endpoint look again then, and at no other time.
+	endpoints.WakeAfter(ctx, holdLeft)
 	// Only a resolver that would be granted can conflict. A context that
 	// yields none leaves the baseline route as it is.
 	if candidate == nil {

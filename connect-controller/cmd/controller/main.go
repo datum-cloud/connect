@@ -168,7 +168,7 @@ func main() {
 		ctrl.Log.Error(err, "create Connect consumer-project manager")
 		os.Exit(1)
 	}
-	if err := controller.SetupProjectedConnectorClassesWithManager(consumerManager, mgr.GetLocalManager().GetClient()); err != nil {
+	if err := controller.SetupProjectedConnectorClassesWithManager(consumerManager, mgr.GetLocalManager().GetClient(), mgr.GetLocalManager().GetCache()); err != nil {
 		ctrl.Log.Error(err, "setup projected ConnectorClass controller")
 		os.Exit(1)
 	}

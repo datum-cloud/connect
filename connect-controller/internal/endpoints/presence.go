@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -136,6 +137,18 @@ func (s *Service) presenceCondition(ctx context.Context, endpoint *connect.Conne
 	return s.Reconciler.Project.Status().Update(ctx, endpoint)
 }
 
+// placementWatchRunning reports whether the placements informer exists and
+// has synced. A cache that was configured but never started, or whose watch
+// the hub refuses, announces nothing, and a wait that relied on it would
+// never end.
+func (s *Service) placementWatchRunning(ctx context.Context) bool {
+	if s.sources.Placements == nil {
+		return false
+	}
+	informer, err := s.sources.Placements.GetInformer(ctx, metadataOf(placementGVK), cache.BlockUntilSynced(false))
+	return err == nil && informer.HasSynced()
+}
+
 func (s *Service) removePresence(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
 	for _, receipt := range endpoint.Status.DeliveryReceipts {
 		if receipt.Kind != placementGVK.Kind || receipt.APIVersion != placementGVK.GroupVersion().String() || receipt.State == "Removed" {
@@ -170,6 +183,11 @@ func (s *Service) removePresence(ctx context.Context, endpoint *connect.ConnectE
 			return err
 		}
 		if !gone {
+			// Its removal is an event on the placements cache while that
+			// cache's watch is running; otherwise nothing announces it.
+			if s.placementWatchRunning(ctx) {
+				return waiting("waiting for hub placement to terminate")
+			}
 			return waitingUnwatched("waiting for hub placement to terminate")
 		}
 		if err := s.Demand.markRemoved(ctx, endpoint, owner); err != nil {

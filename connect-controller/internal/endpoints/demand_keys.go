@@ -775,6 +775,9 @@ func (s *Service) AuthorizedKeyState(ctx context.Context, endpoint *connect.Conn
 	if first {
 		s.kick(endpoint.Name)
 	}
+	// The key is reported stalled when the deadline passes, which no object
+	// announces, so the binding looks again then.
+	requeueIn(ctx, KeyPendingDeadline-now.Sub(since))
 	if now.Sub(since) >= KeyPendingDeadline {
 		state.Reason = ReasonAuthorizationStalled
 		state.Message = fmt.Sprintf("the authorized key has been pending for over %s: %s", KeyPendingDeadline, state.Message)

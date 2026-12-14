@@ -10,6 +10,7 @@ import (
 	policyapi "github.com/karmada-io/api/policy/v1alpha1"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -44,8 +45,9 @@ type ConsumerPlacement struct {
 	Project, SourceNamespace, Gateway, Location, Member, Domain string
 	Hub                                                         client.Client
 	// HubCache caches the hub children this controller projects, so a change
-	// to one reaches the source placement at once. Nil leaves the placement
-	// on its resync.
+	// to one reaches the source placement at once. It is set whenever the
+	// placement is enabled; without it the placement can only be finishing
+	// the cleanup of a finalized source, which polls the hub child.
 	HubCache cache.Cache
 }
 
@@ -76,28 +78,39 @@ func (settings ConsumerPlacement) NewHubCache(config *rest.Config, scheme *runti
 }
 
 func (settings ConsumerPlacement) Setup(mgr mcmanager.Manager) error {
-	bldr := mcbuilder.ControllerManagedBy(mgr).Named("consumer-gateway-placement").For(&connect.ConnectGatewayPlacement{}, mcbuilder.WithEngageWithLocalCluster(false))
+	_, err := settings.setup(mgr)
+	return err
+}
+
+// setup registers the controller and returns the watches it added, as
+// "consumer-gateway-placement/watch".
+func (settings ConsumerPlacement) setup(mgr mcmanager.Manager) ([]string, error) {
+	const controllerName = "consumer-gateway-placement"
+	var registered []string
+	bldr := mcbuilder.ControllerManagedBy(mgr).Named(controllerName).For(&connect.ConnectGatewayPlacement{}, mcbuilder.WithEngageWithLocalCluster(false))
 	if settings.HubCache != nil {
 		if err := mgr.GetLocalManager().Add(settings.HubCache); err != nil {
-			return fmt.Errorf("add hub placement cache: %w", err)
+			return nil, fmt.Errorf("add hub placement cache: %w", err)
 		}
 		clusters := managerClusters(mgr)
+		registered = append(registered, controllerName+"/hub placements", controllerName+"/hub policies")
 		bldr = bldr.
 			WatchesRawSource(settings.hubChildSource(settings.HubCache, &connect.ConnectGatewayPlacement{}, clusters)).
 			WatchesRawSource(settings.hubChildSource(settings.HubCache, &policyapi.PropagationPolicy{}, clusters))
 	}
-	return bldr.Complete(mcreconcile.Func(func(ctx context.Context, req mcreconcile.Request) (ctrl.Result, error) {
+	err := bldr.Complete(mcreconcile.Func(func(ctx context.Context, req mcreconcile.Request) (ctrl.Result, error) {
 		cluster, err := mgr.GetCluster(ctx, req.ClusterName)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		return settings.sync(ctx, cluster.GetClient(), string(req.ClusterName), req.NamespacedName)
 	}))
+	return registered, err
 }
 
 // hubChildSource watches one kind of hub child, leniently: a hub identity
-// without the right to watch it leaves the placement on its resync. A resync of a child that did
-// not change wakes nothing.
+// without the right to watch it leaves the placement waiting for other events.
+// A resync of a child that did not change wakes nothing.
 func (settings ConsumerPlacement) hubChildSource(hub cache.Cache, child client.Object, clusters clusterReader) source.TypedSource[mcreconcile.Request] {
 	return lenientRaw(source.TypedKind[client.Object, mcreconcile.Request](hub, child, settings.hubChildHandler(clusters), predicate.TypedResourceVersionChangedPredicate[client.Object]{}))
 }
@@ -105,7 +118,7 @@ func (settings ConsumerPlacement) hubChildSource(hub cache.Cache, child client.O
 // hubChildHandler enqueues the source placement of a changed hub child. The
 // child's label holds the source's UID, which no name can be derived from, so
 // the source is the placement in the enabled project that has that UID. A
-// child of another source is left to the resync.
+// child of another source belongs to another placement and wakes nothing.
 func (settings ConsumerPlacement) hubChildHandler(clusters clusterReader) handler.TypedEventHandler[client.Object, mcreconcile.Request] {
 	return handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, child client.Object) []mcreconcile.Request {
 		uid := child.GetLabels()[projectionUID]
@@ -178,8 +191,10 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 		return ctrl.Result{}, fmt.Errorf("source placement lacks UID")
 	}
 	if active && !tracked {
+		// The update is an event on the source, which runs this again with
+		// the finalizer in place.
 		controllerutil.AddFinalizer(source, projectionFinalizer)
-		return ctrl.Result{RequeueAfter: time.Second}, project.Update(ctx, source)
+		return ctrl.Result{}, project.Update(ctx, source)
 	}
 	if settings.Hub == nil {
 		return ctrl.Result{}, fmt.Errorf("restore --karmada-kubeconfig to reconcile finalized placement %s", key)
@@ -211,10 +226,10 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 					return ctrl.Result{}, err
 				}
 			}
-			return ctrl.Result{RequeueAfter: time.Second}, nil
+			return settings.waitForHubChild(ctx, project, source)
 		}
 		if current.GetDeletionTimestamp() != nil {
-			return ctrl.Result{RequeueAfter: time.Second}, nil
+			return settings.waitForHubChild(ctx, project, source)
 		}
 		if repairChild(current, desired) {
 			if current.GetUID() == "" || current.GetResourceVersion() == "" {
@@ -224,6 +239,9 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 		}
 	}
 	if !active {
+		if err := settings.clearHubWatchCondition(ctx, project, source); err != nil {
+			return ctrl.Result{}, err
+		}
 		controllerutil.RemoveFinalizer(source, projectionFinalizer)
 		return ctrl.Result{}, project.Update(ctx, source)
 	}
@@ -240,8 +258,63 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 		}
 	}
 	// The hub children are watched, so a repair or a loss reaches this
-	// placement at once and the resync only backs up a missed event.
-	return ctrl.Result{RequeueAfter: projectResync}, nil
+	// placement at once.
+	return ctrl.Result{}, settings.clearHubWatchCondition(ctx, project, source)
+}
+
+// hubWatchCondition is False on a source placement while the watch that would
+// wake it when its hub children change is not running, and True once it is.
+const hubWatchCondition = "HubWatchRunning"
+
+// hubWatchRunning reports whether the informers behind the hub child watches
+// exist and have synced. A cache that is configured but not started, or whose
+// watch the hub refuses (a missing list or watch right), never announces a
+// removal.
+func (settings ConsumerPlacement) hubWatchRunning(ctx context.Context) error {
+	for _, child := range []client.Object{&connect.ConnectGatewayPlacement{}, &policyapi.PropagationPolicy{}} {
+		informer, err := settings.HubCache.GetInformer(ctx, child, cache.BlockUntilSynced(false))
+		if err != nil {
+			return fmt.Errorf("hub %T watch is not running: %w", child, err)
+		}
+		if !informer.HasSynced() {
+			return fmt.Errorf("hub %T watch has not synced; check that the hub identity may list and watch it in %s", child, projectionNamespace)
+		}
+	}
+	return nil
+}
+
+// clearHubWatchCondition removes the HubWatchRunning condition once the
+// placement no longer waits on a hub child, so a False left by an earlier wait
+// does not outlive it.
+func (settings ConsumerPlacement) clearHubWatchCondition(ctx context.Context, project client.Client, source *connect.ConnectGatewayPlacement) error {
+	if !meta.RemoveStatusCondition(&source.Status.Conditions, hubWatchCondition) {
+		return nil
+	}
+	return project.Status().Update(ctx, source)
+}
+
+// waitForHubChild is the wait for a hub child to finish being deleted. When
+// the hub cache's watches are running they announce its removal, so there is
+// nothing to poll. When they are not, nothing would wake this placement, so
+// it reports that on the source's HubWatchRunning condition and fails, which
+// runs it again on the controller's error backoff. Without the cache, which
+// only a placement that is disabled and finishing its cleanup lacks, the
+// child is looked at once a second.
+func (settings ConsumerPlacement) waitForHubChild(ctx context.Context, project client.Client, source *connect.ConnectGatewayPlacement) (ctrl.Result, error) {
+	if settings.HubCache == nil {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	err := settings.hubWatchRunning(ctx)
+	condition := metav1.Condition{Type: hubWatchCondition, Status: metav1.ConditionTrue, Reason: "Running", Message: "the hub child watches are running", ObservedGeneration: source.Generation}
+	if err != nil {
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, "NotRunning", err.Error()
+	}
+	if meta.SetStatusCondition(&source.Status.Conditions, condition) {
+		if updateErr := project.Status().Update(ctx, source); updateErr != nil && err == nil {
+			err = updateErr
+		}
+	}
+	return ctrl.Result{}, err
 }
 
 func repairChild(current, desired *unstructured.Unstructured) bool {

@@ -25,8 +25,10 @@ type held struct {
 // to grant. A non-nil candidate is returned as is and replaces anything held,
 // so a resolver that moves takes effect at once. A nil candidate returns the
 // last resolver seen for key until period has passed since it was first
-// missing, then nil.
-func (h *HoldDown) Observe(key string, candidate *Candidate, now time.Time, period time.Duration) *Candidate {
+// missing, then nil. While a lost resolver is held, the second result is how
+// long is left of the hold: the time the caller must look again, since nothing
+// else announces the end of a hold. It is zero otherwise.
+func (h *HoldDown) Observe(key string, candidate *Candidate, now time.Time, period time.Duration) (*Candidate, time.Duration) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.seen == nil {
@@ -34,11 +36,11 @@ func (h *HoldDown) Observe(key string, candidate *Candidate, now time.Time, peri
 	}
 	if candidate != nil {
 		h.seen[key] = held{candidate: *candidate}
-		return candidate
+		return candidate, 0
 	}
 	entry, ok := h.seen[key]
 	if !ok {
-		return nil
+		return nil, 0
 	}
 	if entry.lost.IsZero() {
 		entry.lost = now
@@ -46,8 +48,8 @@ func (h *HoldDown) Observe(key string, candidate *Candidate, now time.Time, peri
 	}
 	if now.Sub(entry.lost) >= period {
 		delete(h.seen, key)
-		return nil
+		return nil, 0
 	}
 	kept := entry.candidate
-	return &kept
+	return &kept, period - now.Sub(entry.lost)
 }
