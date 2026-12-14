@@ -89,7 +89,13 @@ func TestNearest(t *testing.T) {
 		current string
 		want    string
 	}{
-		{name: "one location is returned without a probe", names: []string{"region-one"}, want: "region-one"},
+		{
+			name:  "one location that answers is returned",
+			names: []string{"region-one"},
+			times: script{"gw-region-one.example.test": {ms(40)}},
+			want:  "region-one",
+		},
+		{name: "one location that does not answer is no preference", names: []string{"region-one"}, want: ""},
 		{name: "no location is no preference", names: nil, want: ""},
 		{
 			name:  "the fastest location wins",
@@ -194,10 +200,31 @@ func TestNearest(t *testing.T) {
 			if got.Location != tt.want {
 				t.Errorf("nearest = %q, want %q (times %v)", got.Location, tt.want, got.Times)
 			}
-			if len(tt.names) == 1 && len(n.hosts()) != 0 {
-				t.Errorf("a single location was probed: %v", n.hosts())
+			if len(tt.names) == 1 && len(n.hosts()) == 0 {
+				t.Error("a single location was not probed")
 			}
 		})
+	}
+}
+
+func TestNearestRecordsTheLocationsThatCouldNotBeReached(t *testing.T) {
+	failing := errors.New("no such host")
+	p := prober{samples: 3, budget: time.Second, dialTimeout: time.Second,
+		connectTime: func(_ context.Context, host string) (time.Duration, error) {
+			if host == "gw-region-one.example.test" {
+				return 0, failing
+			}
+			return ms(12), nil
+		}}
+	m := p.nearest(context.Background(), candidates("region-one", "region-two"), "")
+	if m.Location != "region-two" {
+		t.Errorf("Location = %q, want region-two", m.Location)
+	}
+	if !m.unreachable("region-one") || !errors.Is(m.Failed["region-one"], failing) {
+		t.Errorf("region-one is not recorded as unreachable: %v", m.Failed)
+	}
+	if m.unreachable("region-two") {
+		t.Error("region-two answered and is recorded as unreachable")
 	}
 }
 
@@ -414,4 +441,30 @@ func TestNearestProbesAtMostSixteenLocations(t *testing.T) {
 			t.Errorf("times %v, chose %q", got.Times, got.Location)
 		}
 	})
+}
+
+func TestNearestDoesNotRecordALocationTheBudgetCutOff(t *testing.T) {
+	// These Locations' connects are still waiting when the budget ends and
+	// fail with the context's error then. That is no evidence about a
+	// Location: none may be reported unreachable, or a tunnel failing on a
+	// slow network would have a good preference replaced.
+	times := script{"gw-fast.example.test": {ms(5)}}
+	names := []string{"fast"}
+	for i := range 15 {
+		name := fmt.Sprintf("slow-%02d", i)
+		names = append(names, name)
+		times["gw-"+name+".example.test"] = []time.Duration{block}
+	}
+	p := testProber(&fakeNetwork{times: times})
+	p.budget = 50 * time.Millisecond
+	// The probes see the budget end and return at once; the results are
+	// read only after they have had time to record, if they were going to.
+	p.beforeSnapshot = func() { time.Sleep(30 * time.Millisecond) }
+	got := p.nearest(context.Background(), candidates(names...), "")
+	if len(got.Failed) != 0 {
+		t.Errorf("Locations cut off by the budget were recorded as failed: %v", got.Failed)
+	}
+	if got.Location != "fast" {
+		t.Errorf("nearest = %q, want fast", got.Location)
+	}
 }

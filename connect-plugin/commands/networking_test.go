@@ -20,7 +20,7 @@ func TestJoinRequestTimeoutCoversFreshBindingReconciliation(t *testing.T) {
 		value    time.Duration
 		want     time.Duration
 	}{
-		{name: "default", value: 30 * time.Second, want: 4 * time.Minute},
+		{name: "default", value: 30 * time.Second, want: defaultJoinRequestTimeout},
 		{name: "custom longer", provided: true, value: 3 * time.Minute, want: 3 * time.Minute},
 		{name: "custom shorter", provided: true, value: 20 * time.Second, want: 20 * time.Second},
 	} {
@@ -49,7 +49,7 @@ func TestUpRequestTimeoutCoversConnectorClassWait(t *testing.T) {
 		value    time.Duration
 		want     time.Duration
 	}{
-		{name: "default", value: 30 * time.Second, want: 4 * time.Minute},
+		{name: "default", value: 30 * time.Second, want: defaultJoinRequestTimeout},
 		{name: "explicit", provided: true, value: 20 * time.Second, want: 20 * time.Second},
 	} {
 		t.Run(test.name, func(t *testing.T) {

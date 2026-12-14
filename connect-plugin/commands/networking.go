@@ -48,7 +48,14 @@ var joinPollInterval = 100 * time.Millisecond
 
 const planRereadEvery = 10
 
-const defaultJoinRequestTimeout = 4 * time.Minute
+// daemonJoinRefusedWait is the longest the daemon keeps waiting, after its
+// ordinary wait, while the gateway only asks it to wait, as
+// Options.JoinRefusedWait in the daemon module says (2 minutes).
+const daemonJoinRefusedWait = 2 * time.Minute
+
+// defaultJoinRequestTimeout covers the daemon's join budget, then its longer
+// wait, and 30 seconds of margin.
+const defaultJoinRequestTimeout = daemonJoinBudget + daemonJoinRefusedWait + 30*time.Second
 
 // daemonJoinBudget is the longest the daemon's join takes, as
 // binding.DefaultJoinBudget in the daemon module says. It must stay well

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.datum.net/connect-go"
@@ -79,10 +81,50 @@ type snapshot struct {
 	dnsKnown bool
 	// site is the session's site routing, or nil.
 	site *siteRouting
+	// unreachable says why the gateway cannot be reached from this host,
+	// when the locator found that neither the Location being served nor any
+	// other Ready one answers. It is empty otherwise.
+	unreachable string
+	// refusal says how the gateway last refused the session, or none.
+	refusal refusal
+	// refusedFor is the delay a retryable refusal asked for.
+	refusedFor time.Duration
 	// pending is the plan the control plane moved the binding to while the
 	// helper holds no approval for it. The session keeps running under plan
 	// until an administrator approves pending.
 	pending *binding.Plan
+}
+
+// refusal is how the gateway refused a session.
+type refusal int
+
+const (
+	// refusalNone is no refusal: the session failed some other way.
+	refusalNone refusal = iota
+	// refusalRetryable is a refusal with a delay to wait, such as the 503
+	// the gateway sends while it releases the device's previous admission.
+	refusalRetryable
+	// refusalDefinitive is a refusal that waiting does not change: a 400,
+	// which says the request itself is wrong. Other statuses, such as a 404
+	// while the gateway is still provisioning or a 429, are not: they end
+	// a join at the first wait as any other failure does. A 429's
+	// Retry-After is not read, because the client library exposes the delay
+	// of a 503 only.
+	refusalDefinitive
+)
+
+// classifyRefusal says how err refuses a session, and for a retryable
+// refusal the delay it asked for.
+func classifyRefusal(err error) (refusal, time.Duration) {
+	var later interface{ RetryAfter() time.Duration }
+	if errors.As(err, &later) && later.RetryAfter() > 0 {
+		return refusalRetryable, later.RetryAfter()
+	}
+	var status *masque.StatusError
+	if errors.As(err, &status) && status.Code == http.StatusBadRequest {
+		return refusalDefinitive, 0
+	}
+	return refusalNone, 0
 }
 
 // stageError is a failed attempt and the step that failed.
@@ -104,7 +146,15 @@ type attachment struct {
 	iface    string
 	key      ed25519.PrivateKey
 	resolver Resolver
+	control  ControlPlane
 	log      *slog.Logger
+	// relocate nudges the locator: a Location of the gateway became Ready
+	// or the tunnel went down. Its one slot coalesces nudges.
+	relocate chan struct{}
+	// placements counts the times a Location of the gateway became Ready.
+	placements atomic.Uint64
+	// recoveries counts the times the session came up.
+	recoveries atomic.Uint64
 
 	cancel context.CancelFunc
 	// done is closed when run has returned and the host holds nothing of
@@ -127,6 +177,21 @@ type attachment struct {
 
 	mu sync.Mutex
 	st snapshot
+	// changed is closed, and replaced, at each change of st, once someone
+	// asked for it with changes.
+	changed chan struct{}
+}
+
+// changes returns a channel that is closed at the next change of the
+// attachment's state. Ask for it before reading the state, so that a change
+// between the two is not missed.
+func (a *attachment) changes() <-chan struct{} {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.changed == nil {
+		a.changed = make(chan struct{})
+	}
+	return a.changed
 }
 
 // wake makes a waiting attachment try again now.
@@ -148,6 +213,10 @@ func (a *attachment) snapshot() snapshot {
 func (a *attachment) update(change func(*snapshot)) {
 	a.mu.Lock()
 	change(&a.st)
+	if a.changed != nil {
+		close(a.changed)
+		a.changed = nil
+	}
 	a.mu.Unlock()
 }
 
@@ -189,6 +258,10 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 	}()
 	defer func() { <-watched }()
 
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	locating := false
+
 	plan := initial
 	delay := a.d.backoff.Initial
 	for ctx.Err() == nil {
@@ -213,6 +286,7 @@ func (a *attachment) run(ctx context.Context, initial *binding.Plan) {
 			}
 		}
 		a.update(func(s *snapshot) { s.plan = plan })
+		a.startLocator(ctx, plan.Gateway, &workers, &locating)
 		// A binding the daemon did not create, such as one an upgrade from
 		// the Rust daemon brought along, chose a gateway too: keep it for
 		// the next time the binding is created.
@@ -331,6 +405,9 @@ func (a *attachment) fail(err error) {
 	}
 	a.update(func(s *snapshot) { s.phase, s.err, s.stage, s.cause = next, err.Error(), stage, err })
 	a.outcome()
+	if stage == stageTunnel {
+		a.nudgeLocate()
+	}
 }
 
 // approvalCovers reports whether the helper holds an approval that covers
@@ -501,17 +578,33 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 						s.err = u.Err.Error()
 					}
 					s.network, s.transport = connect.Network{}, ""
+					s.refusal, s.refusedFor = refusalNone, 0
+					if u.Err != nil {
+						s.refusal, s.refusedFor = classifyRefusal(u.Err)
+					}
 				})
+				// The gateway may be one this host cannot reach: ask the
+				// locator whether another Location would do.
+				a.nudgeLocate()
 				return
 			}
 			mu.Lock()
 			up = true
 			mu.Unlock()
+			recovered := false
 			a.update(func(s *snapshot) {
-				s.phase, s.err, s.stage = phaseAttached, "", ""
+				recovered = s.phase != phaseAttached
+				s.phase, s.err, s.stage, s.unreachable = phaseAttached, "", "", ""
+				s.refusal, s.refusedFor = refusalNone, 0
 				s.network, s.transport, s.stats = u.Network, u.Transport, u.Stats
 			})
 			a.outcome()
+			if recovered {
+				// A session that came up ends the outage: the locator
+				// forgets what it learned during it.
+				a.recoveries.Add(1)
+				a.nudgeLocate()
+			}
 		},
 	}
 	result := make(chan error, 1)

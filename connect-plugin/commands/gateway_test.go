@@ -195,8 +195,8 @@ func TestFriendlyErrorForTheGatewayCodes(t *testing.T) {
 // waiting on a gateway ends with the daemon's gateway_provisioning answer and
 // not a client timeout.
 func TestDefaultJoinRequestTimeoutOutlastsTheDaemonBudget(t *testing.T) {
-	if defaultJoinRequestTimeout < daemonJoinBudget+30*time.Second {
-		t.Errorf("request timeout %s leaves less than 30s after the daemon's %s", defaultJoinRequestTimeout, daemonJoinBudget)
+	if defaultJoinRequestTimeout < daemonJoinBudget+daemonJoinRefusedWait+30*time.Second {
+		t.Errorf("request timeout %s leaves less than 30s after the daemon's %s budget and %s longer wait", defaultJoinRequestTimeout, daemonJoinBudget, daemonJoinRefusedWait)
 	}
 }
 

@@ -89,6 +89,10 @@ type Session interface {
 	Close() error
 }
 
+// defaultJoinRefusedWait is how long, in all, a join waits while the gateway
+// only refuses with a delay to wait.
+const defaultJoinRefusedWait = 2 * time.Minute
+
 // ControlPlane creates and removes the device's objects in one project. A
 // *binding.Writer is one.
 type ControlPlane interface {
@@ -104,6 +108,17 @@ type ControlPlane interface {
 	// RemoveBinding deletes the network's binding and reports whether there
 	// was one.
 	RemoveBinding(ctx context.Context, network string) (bool, error)
+	// Relocate re-chooses the Location the network's binding is served
+	// from when it has no preference, or when the tunnel is down and the
+	// Location is one this host cannot reach. served is the Location the
+	// device attached to, or "".
+	Relocate(ctx context.Context, network, served string, tunnelDown bool) (binding.Relocation, error)
+	// Recovered says the network's tunnel came up: what Relocate counted
+	// against its preference during the outage is forgotten.
+	Recovered(network string)
+	// WatchPlacements calls changed each time a Location of the gateway
+	// becomes Ready, until ctx ends.
+	WatchPlacements(ctx context.Context, gateway string, changed func()) error
 }
 
 // ResolverConfig is what a Resolver and a ControlPlane are built from at
@@ -167,6 +182,10 @@ type Options struct {
 	// it answers with the attachment still connecting. Zero means 30
 	// seconds.
 	JoinWait time.Duration
+	// JoinRefusedWait is the most a join waits, from its start, while the
+	// gateway only refuses with a delay to wait, as it does while it
+	// releases the device's previous admission. Zero means 2 minutes.
+	JoinRefusedWait time.Duration
 	// Logger receives the daemon's logs. Nil means slog.Default.
 	Logger *slog.Logger
 	// RustImportFailure is why importing the Rust daemon's state failed at
@@ -200,6 +219,8 @@ type Daemon struct {
 	uid          uint32
 	backoff      Backoff
 	joinWait     time.Duration
+	// joinRefusedWait is Options.JoinRefusedWait.
+	joinRefusedWait time.Duration
 	// attachmentStarted, when set, is called as a join starts an attachment.
 	// Tests count attempts with it.
 	attachmentStarted func()
@@ -266,18 +287,19 @@ func New(options Options) (*Daemon, error) {
 		return nil, err
 	}
 	d := &Daemon{
-		log:           options.Logger,
-		store:         st,
-		helper:        options.Helper,
-		helperSocket:  options.HelperSocket,
-		newResolver:   options.NewResolver,
-		newControl:    options.NewControlPlane,
-		runTunnel:     options.RunTunnel,
-		uid:           options.UID,
-		backoff:       options.Backoff,
-		joinWait:      options.JoinWait,
-		helperTimeout: 30 * time.Second,
-		state:         state,
+		log:             options.Logger,
+		store:           st,
+		helper:          options.Helper,
+		helperSocket:    options.HelperSocket,
+		newResolver:     options.NewResolver,
+		newControl:      options.NewControlPlane,
+		runTunnel:       options.RunTunnel,
+		uid:             options.UID,
+		backoff:         options.Backoff,
+		joinWait:        options.JoinWait,
+		joinRefusedWait: options.JoinRefusedWait,
+		helperTimeout:   30 * time.Second,
+		state:           state,
 
 		defaultCredentials: options.DefaultCredentialsFile,
 
@@ -318,6 +340,9 @@ func New(options Options) (*Daemon, error) {
 	}
 	if d.joinWait <= 0 {
 		d.joinWait = 30 * time.Second
+	}
+	if d.joinRefusedWait <= 0 {
+		d.joinRefusedWait = defaultJoinRefusedWait
 	}
 	if d.siteInterval <= 0 {
 		d.siteInterval = siteInterval
@@ -642,6 +667,8 @@ func (d *Daemon) startAttachment(id, network string, p *project, initial *bindin
 		iface:    iface,
 		key:      p.key,
 		resolver: p.resolver,
+		control:  p.control,
+		relocate: make(chan struct{}, 1),
 		log:      d.log.With("project", id, "network", network, "interface", iface),
 		cancel:   cancel,
 		done:     make(chan struct{}),
@@ -1156,13 +1183,44 @@ func (d *Daemon) join(ctx context.Context, id, network string, options localapi.
 	defer wait.Stop()
 	deadline := time.Now().Add(d.joinWait)
 	retried := false
+	waitC := wait.C
+	// refusedC fires at the end of the longer wait, which starts when the
+	// first wait ends while the gateway only refuses with a delay to wait.
+	var refusedC <-chan time.Time
 	for {
+		// Ask for the state's changes before reading it, so none is missed.
+		changed := a.changes()
+		if s := a.snapshot(); s.phase == phaseDown && s.refusal == refusalDefinitive {
+			d.takeBack(id, network, a, had)
+			return localapi.Network{}, localapi.NewError(http.StatusBadGateway, "",
+				fmt.Sprintf("Could not attach to network %s: the gateway refused it: %s", network, s.err))
+		} else if refusedC != nil && s.unreachable != "" {
+			// The gateway cannot be reached from this host: no waiting
+			// helps, and the answer says so.
+			return d.joinUnfinished(id, network, a, had)
+		}
 		select {
 		case <-a.first:
-		case <-wait.C:
-			return a.status(), nil
+		case <-changed:
+			continue
+		case <-waitC:
+			s := a.snapshot()
+			if s.phase != phaseDown || s.refusal != refusalRetryable {
+				return d.joinUnfinished(id, network, a, had)
+			}
+			// Waiting is what the gateway asked for: go on, up to a known
+			// deadline, and wake on the attachment's changes.
+			d.log.Info("the gateway is still releasing a previous admission of this device; the join keeps waiting",
+				"network", network, "retry_after", s.refusedFor, "err", s.err)
+			refused := time.NewTimer(max(d.joinRefusedWait-d.joinWait, 0))
+			defer refused.Stop()
+			refusedC = refused.C
+			waitC = nil
+			continue
+		case <-refusedC:
+			return d.joinRefused(id, network, a, had)
 		case <-ctx.Done():
-			return a.status(), nil
+			return d.joinUnfinished(id, network, a, had)
 		}
 		first := a.firstState
 		if first.phase == phaseAttached {
@@ -1266,6 +1324,46 @@ func (d *Daemon) takeBack(id, network string, a *attachment, had bool) {
 	}
 	d.mu.Unlock()
 	a.stop()
+}
+
+// joinUnfinished answers a join whose wait ended before the first attempt
+// had an outcome. While the session is still being set up that is success:
+// the attachment goes on in the background. When the tunnel has been trying
+// and is down, the gateway could not be attached to in the time, and a join
+// that says so is better than one that exits 0 on a network that carries
+// nothing: the join is taken back like one whose first attempt failed. The
+// error says when the gateway cannot be reached from this host.
+func (d *Daemon) joinUnfinished(id, network string, a *attachment, had bool) (localapi.Network, error) {
+	s := a.snapshot()
+	if s.phase != phaseDown {
+		return a.status(), nil
+	}
+	d.takeBack(id, network, a, had)
+	if s.unreachable != "" {
+		return localapi.Network{}, localapi.NewError(http.StatusBadGateway, "", fmt.Sprintf(
+			"Could not attach to network %s: %s. The gateway is not reachable from this host; check this host's network and DNS, then run the join again",
+			network, s.unreachable))
+	}
+	return localapi.Network{}, localapi.NewError(http.StatusBadGateway, "",
+		fmt.Sprintf("Could not attach to network %s: %s", network, s.err))
+}
+
+// joinRefused answers a join whose longer wait ended with the gateway still
+// refusing with a delay to wait. It names the reason.
+func (d *Daemon) joinRefused(id, network string, a *attachment, had bool) (localapi.Network, error) {
+	s := a.snapshot()
+	if s.phase != phaseDown {
+		return d.joinUnfinished(id, network, a, had)
+	}
+	if s.refusal != refusalRetryable {
+		// The refusals gave way to another failure and no attempt since
+		// attached: the longer wait ends with that one.
+		return d.joinUnfinished(id, network, a, had)
+	}
+	d.takeBack(id, network, a, had)
+	return localapi.Network{}, localapi.NewError(http.StatusBadGateway, "", fmt.Sprintf(
+		"Could not attach to network %s: the gateway is still releasing a previous admission of this device and kept refusing it for %s (%s). Run the join again in a minute",
+		network, d.joinRefusedWait.Round(time.Second), s.err))
 }
 
 // helperReady is the check a join of a network that is already joined
