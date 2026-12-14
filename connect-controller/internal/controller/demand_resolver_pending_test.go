@@ -115,6 +115,9 @@ func TestDemandKeyWaitsForAnAbsentContext(t *testing.T) {
 	if _, pending, left = world.resolve(world.clock.Add(-demandResolverSettle - time.Second)); pending != "" || left != 0 {
 		t.Fatalf("absent context after the settle period: pending %q, wake %s", pending, left)
 	}
+	if got := world.service.ResolverWaits.Len(); got != 0 {
+		t.Fatalf("%d waits still counted after the wait ended", got)
+	}
 }
 
 // A key already delivered stays as it is while the grant waits for a

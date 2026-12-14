@@ -1,6 +1,7 @@
 package networkdns
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -37,7 +38,36 @@ func (s *Settle) Left(key string, created, now time.Time, period time.Duration) 
 	if limit := start.first.Add(period); limit.Before(end) {
 		end = limit
 	}
-	return max(end.Sub(now), 0)
+	left := max(end.Sub(now), 0)
+	if left == 0 && !now.Before(created.Add(period)) {
+		// The wait is over, and the creation time alone says so from now on,
+		// so nothing needs to be kept. A creation time in the future is the
+		// exception: the first-seen time is what ends that wait, so its
+		// entry stays until the creation time has passed too, or until the
+		// object goes (Forget) or its resolver arrives (Done).
+		delete(s.first, key)
+	}
+	return left
+}
+
+// Forget drops every key that starts with prefix except keep, which may be
+// empty. It runs when an endpoint ends, or when its network is recreated
+// under a new identity, so no entry outlives the object it waited on.
+func (s *Settle) Forget(prefix, keep string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key := range s.first {
+		if key != keep && strings.HasPrefix(key, prefix) {
+			delete(s.first, key)
+		}
+	}
+}
+
+// Len is the number of waits being counted.
+func (s *Settle) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.first)
 }
 
 // Done forgets key, once its resolver has arrived.

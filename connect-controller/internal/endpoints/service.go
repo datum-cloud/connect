@@ -517,6 +517,7 @@ func (s *Service) syncDemandEndpoint(ctx context.Context, endpoint *connect.Conn
 		}
 		if endpoint.Spec.Lifecycle == "Retired" {
 			s.tracker.forget(endpoint.UID)
+			s.ResolverWaits.Forget(endpoint.Name+"/", "")
 			s.Demand.scheduleRetries.reset(endpoint.Name)
 		}
 		return nil

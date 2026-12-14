@@ -210,6 +210,8 @@ func demandResolver(ctx context.Context, customer client.Client, service *endpoi
 		return nil, "", "", err
 	}
 	held := endpoint.Name + "/" + networkName + "/" + string(network.GetUID())
+	// A Network recreated under a new UID leaves no wait behind for the old one.
+	service.ResolverWaits.Forget(endpoint.Name+"/"+networkName+"/", held)
 	// The resolver comes from spec because propagation to a cell carries
 	// spec, not status. Only the network services operator may write
 	// spec.dns; its admission policy refuses project writers.
