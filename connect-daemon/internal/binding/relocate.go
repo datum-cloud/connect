@@ -188,6 +188,10 @@ func (w *Writer) Relocate(ctx context.Context, network, served string, tunnelDow
 	return result, nil
 }
 
+// Recovered forgets the looks that found the network's preference
+// unreachable: the tunnel came up, so the next failure is a new one.
+func (w *Writer) Recovered(network string) { w.answered(network) }
+
 // unreachableList renders the unreachable Locations for a log line.
 func unreachableList(m map[string]error) string {
 	out := make([]string, 0, len(m))

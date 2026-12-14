@@ -447,9 +447,7 @@ func TestNearestDoesNotRecordALocationTheBudgetCutOff(t *testing.T) {
 	// These Locations' connects are still waiting when the budget ends and
 	// fail with the context's error then. That is no evidence about a
 	// Location: none may be reported unreachable, or a tunnel failing on a
-	// slow network would have a good preference replaced. Several are used
-	// so that a recording made at the budget would show whichever probe
-	// runs first.
+	// slow network would have a good preference replaced.
 	times := script{"gw-fast.example.test": {ms(5)}}
 	names := []string{"fast"}
 	for i := range 15 {
@@ -459,6 +457,9 @@ func TestNearestDoesNotRecordALocationTheBudgetCutOff(t *testing.T) {
 	}
 	p := testProber(&fakeNetwork{times: times})
 	p.budget = 50 * time.Millisecond
+	// The probes see the budget end and return at once; the results are
+	// read only after they have had time to record, if they were going to.
+	p.beforeSnapshot = func() { time.Sleep(30 * time.Millisecond) }
 	got := p.nearest(context.Background(), candidates(names...), "")
 	if len(got.Failed) != 0 {
 		t.Errorf("Locations cut off by the budget were recorded as failed: %v", got.Failed)

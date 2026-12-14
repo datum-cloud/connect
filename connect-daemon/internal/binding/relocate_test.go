@@ -608,3 +608,34 @@ func TestWatchPlacementsStartsTheWaitOverAfterAStreamThatStayedOpen(t *testing.T
 	cancel()
 	<-done
 }
+
+func TestRelocateForgetsTheLooksWhenTheTunnelRecovers(t *testing.T) {
+	failing := script{host("region-one"): {-1}, host("region-two"): {ms(30)}}
+	w, f, n := relocateSetup(t, "region-one", failing)
+	look(t, w, n, failing, "region-one", true)
+	// The session came up, and hours later an unrelated failure comes.
+	w.Recovered(writerNetwork)
+	got := look(t, w, n, failing, "region-one", true)
+	if got.Moved || !got.Pending || len(patches(f)) != 0 {
+		t.Errorf("a failure after a recovery moved the binding on its second look: %+v", got)
+	}
+}
+
+func TestRelocateKeepsAPreferenceThatAnswersWhenANearerLocationExists(t *testing.T) {
+	f, server := newFakeCluster(t)
+	project(f)
+	nearTwo(f)
+	f.putPlacement(placement("gw-managed", "region-three", host("region-three"), true))
+	f.put(bindingsPath+"/"+bindingName(), existingBinding("region-two"))
+	f.put(connectorsPath+"/"+writerConnector, ownConnector())
+	w := newWriter(t, server, nil)
+	times := script{host("region-one"): {-1}, host("region-two"): {ms(90)}, host("region-three"): {ms(10)}}
+	n := withProbes(w, times)
+	// The served Location cannot be reached, but the preference answers.
+	for range 3 {
+		got := look(t, w, n, times, "region-one", true)
+		if got.Moved || !got.ServedUnreachable || len(patches(f)) != 0 || bindingSpecOf(f)["preferredLocation"] != "region-two" {
+			t.Fatalf("a preference that answers was replaced: %+v, patches %v", got, patches(f))
+		}
+	}
+}

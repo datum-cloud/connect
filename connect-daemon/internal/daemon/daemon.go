@@ -109,6 +109,9 @@ type ControlPlane interface {
 	// Location is one this host cannot reach. served is the Location the
 	// device attached to, or "".
 	Relocate(ctx context.Context, network, served string, tunnelDown bool) (binding.Relocation, error)
+	// Recovered says the network's tunnel came up: what Relocate counted
+	// against its preference during the outage is forgotten.
+	Recovered(network string)
 	// WatchPlacements calls changed each time a Location of the gateway
 	// becomes Ready, until ctx ends.
 	WatchPlacements(ctx context.Context, gateway string, changed func()) error

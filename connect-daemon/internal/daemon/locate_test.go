@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"go.datum.net/connect-daemon/internal/tunnel"
 	"net/http"
 	"strings"
 	"testing"
@@ -211,4 +212,30 @@ func TestTheLocatorSkipsALookWhenNothingHasChanged(t *testing.T) {
 	if calls := e.control.relocateCalls(); len(calls) != 2 {
 		t.Errorf("the locator looked %d times, want 2: a look is owed for the event only", len(calls))
 	}
+}
+
+func TestTheLocatorLooksAgainWhenTheTunnelFailsAfterARecovery(t *testing.T) {
+	e, plan, iface := locatorEnv(t)
+	e.d.backoff = Backoff{Initial: 10 * time.Millisecond, Max: 20 * time.Millisecond}
+	e.control.relocations = []binding.Relocation{{Gateway: plan.Gateway, Candidates: 2, Preferred: "region-two"}}
+	e.join("net-a")
+	e.waitState("net-a", localapi.StateConnected)
+	cfg := e.tunnels.config(iface)
+
+	cfg.Notify(tunnel.Update{Err: errors.New("down")})
+	e.relocates(1)
+	time.Sleep(50 * time.Millisecond)
+	// The session comes up: the outage is over and nothing is looked at.
+	cfg.Notify(tunnel.Update{Attached: true})
+	eventually(t, "the control plane to be told of the recovery", func() bool {
+		e.control.mu.Lock()
+		defer e.control.mu.Unlock()
+		return len(e.control.recovered) > 0
+	})
+	if calls := e.control.relocateCalls(); len(calls) != 1 {
+		t.Fatalf("the recovery caused a look: %+v", calls)
+	}
+	// A new outage is looked at, though the inputs are as they were.
+	cfg.Notify(tunnel.Update{Err: errors.New("down again")})
+	e.relocates(2)
 }

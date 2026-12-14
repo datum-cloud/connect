@@ -655,7 +655,7 @@ an event says the choice may be wrong, and never on a timer:
   a row found it unreachable (the name resolves to no address this host can
   use, or every connect fails), so one failed measurement does not move a
   binding to another Location and back. The count is kept in memory and starts
-  over when the preference answers, when the tunnel works, or when the
+  over when the preference answers, when the tunnel comes up, or when the
   preference changes. A preference that answers is never replaced, and when no
   Location answers the binding is left as it is.
 
@@ -664,13 +664,15 @@ minutes when it ends or is refused. The wait starts over only after a stream
 has stayed open for 30 seconds, so a server that sends the current placements
 and closes the stream is not reopened every second. Between measurements the
 locator waits for the attachment's backoff, which doubles up to its maximum,
-after one that changed nothing, whether or not a Location was measured, and the
-wait starts over when a session comes up after being down. A tunnel failure
-that finds the preference, the Location being served and the Locations that
-became Ready as they were at the last look that changed nothing causes no look
-at all, so a long outage does not list the placements or probe again. A move is
-read by the binding watch at once, and the attachment moves with it as it does
-for any location move.
+after one that changed nothing, whether or not a Location was measured. A
+session that comes up ends the outage: the wait, the last look and the count
+of failed looks start over, and no look is made for it. A tunnel failure that
+finds the Location being served and the Locations that became Ready as they
+were at the last look that changed nothing causes no look at all, so a long
+outage does not list the placements or probe again. A preference that another
+client changes is seen at the next look, not before, because reading it takes
+a look. A move is read by the binding watch at once, and the attachment moves
+with it as it does for any location move.
 
 A join whose tunnel is down when its wait ends is a failure, not a success: it
 answers 502, takes the join back, and says so. When the daemon found that the

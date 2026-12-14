@@ -77,6 +77,10 @@ type prober struct {
 	samples     int
 	budget      time.Duration
 	dialTimeout time.Duration
+	// beforeSnapshot, when set, runs when the run ends and before its
+	// results are read. Tests use it to let probes that saw the budget end
+	// finish first.
+	beforeSnapshot func()
 }
 
 // newProber returns the prober a Writer uses.
@@ -207,6 +211,9 @@ func (p prober) nearest(ctx context.Context, candidates []candidate, current str
 	select {
 	case <-done:
 	case <-ctx.Done():
+	}
+	if p.beforeSnapshot != nil {
+		p.beforeSnapshot()
 	}
 	mu.Lock()
 	result.Times = maps.Clone(best)

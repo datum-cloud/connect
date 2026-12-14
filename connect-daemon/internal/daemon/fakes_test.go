@@ -639,6 +639,7 @@ type fakeControl struct {
 	relocations []binding.Relocation
 	relocated   []relocateCall
 	relocateErr error
+	recovered   []string
 	// placements delivers placement events: WatchPlacements calls the
 	// function it was given for each value received.
 	placements chan struct{}
@@ -747,6 +748,12 @@ func (c *fakeControl) Relocate(_ context.Context, network, served string, tunnel
 	}
 	i := min(len(c.relocated), len(c.relocations)) - 1
 	return c.relocations[i], nil
+}
+
+func (c *fakeControl) Recovered(network string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.recovered = append(c.recovered, network)
 }
 
 func (c *fakeControl) relocateCalls() []relocateCall {

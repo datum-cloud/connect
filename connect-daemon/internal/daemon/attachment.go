@@ -116,6 +116,8 @@ type attachment struct {
 	relocate chan struct{}
 	// placements counts the times a Location of the gateway became Ready.
 	placements atomic.Uint64
+	// recoveries counts the times the session came up.
+	recoveries atomic.Uint64
 
 	cancel context.CancelFunc
 	// done is closed when run has returned and the host holds nothing of
@@ -529,11 +531,19 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 			mu.Lock()
 			up = true
 			mu.Unlock()
+			recovered := false
 			a.update(func(s *snapshot) {
+				recovered = s.phase != phaseAttached
 				s.phase, s.err, s.stage, s.unreachable = phaseAttached, "", "", ""
 				s.network, s.transport, s.stats = u.Network, u.Transport, u.Stats
 			})
 			a.outcome()
+			if recovered {
+				// A session that came up ends the outage: the locator
+				// forgets what it learned during it.
+				a.recoveries.Add(1)
+				a.nudgeLocate()
+			}
 		},
 	}
 	result := make(chan error, 1)
