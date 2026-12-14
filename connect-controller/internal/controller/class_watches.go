@@ -55,6 +55,7 @@ var classChanged = predicate.TypedFuncs[*connectv1alpha1.ConnectorClass]{
 func connectorsOfClass(ctx context.Context, reader client.Reader, class *connectv1alpha1.ConnectorClass) []reconcile.Request {
 	var connectors connectv1alpha1.ConnectorList
 	if err := reader.List(ctx, &connectors); err != nil {
+		logMappingError(ctx, err, "connectors")
 		return nil
 	}
 	var requests []reconcile.Request
@@ -88,6 +89,7 @@ func connectorsSharingKey(ctx context.Context, reader client.Reader, obj client.
 	}
 	var connectors connectv1alpha1.ConnectorList
 	if err := reader.List(ctx, &connectors); err != nil {
+		logMappingError(ctx, err, "connectors")
 		return nil
 	}
 	var requests []reconcile.Request
@@ -126,6 +128,7 @@ func advertisementInputWatches() []inputWatch {
 func advertisementsWhere(ctx context.Context, reader client.Reader, namespace string, match func(*connectv1alpha1.ConnectorAdvertisement) bool) []reconcile.Request {
 	var advertisements connectv1alpha1.ConnectorAdvertisementList
 	if err := reader.List(ctx, &advertisements, client.InNamespace(namespace)); err != nil {
+		logMappingError(ctx, err, "advertisements")
 		return nil
 	}
 	var requests []reconcile.Request
@@ -203,6 +206,7 @@ func policyInputWatches() []inputWatch {
 func gatewayPolicies(ctx context.Context, reader client.Reader, obj client.Object) []reconcile.Request {
 	var policies connectv1alpha1.ConnectConnectionPolicyList
 	if err := reader.List(ctx, &policies, client.InNamespace(obj.GetNamespace())); err != nil {
+		logMappingError(ctx, err, "policies")
 		return nil
 	}
 	requests := make([]reconcile.Request, 0, len(policies.Items))

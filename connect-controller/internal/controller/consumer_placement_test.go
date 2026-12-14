@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	dto "github.com/prometheus/client_model/go"
 	"reflect"
 	"testing"
 	"time"
@@ -260,8 +261,9 @@ func (c stoppedHubCache) GetInformer(context.Context, client.Object, ...cache.In
 
 // A placement waiting for a hub child to finish terminating relies on the hub
 // cache to announce its removal. It may rely on that only while the cache's
-// watches run; otherwise it fails, which runs it again on the controller's
-// error backoff, and reports why on the source placement.
+// watches run; otherwise it looks again after a short, fixed time instead of
+// the controller's error backoff, which climbs to about 16 minutes, and
+// reports why on the source placement.
 func TestConsumerPlacementWaitFollowsTheRunningHubWatch(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -271,8 +273,8 @@ func TestConsumerPlacementWaitFollowsTheRunningHubWatch(t *testing.T) {
 		running metav1.ConditionStatus
 	}{
 		{"no cache polls", nil, false, time.Second, ""},
-		{"cache never started", stoppedHubCache{err: errors.New("the cache is not started")}, true, 0, metav1.ConditionFalse},
-		{"cache not synced", stoppedHubCache{}, true, 0, metav1.ConditionFalse},
+		{"cache never started", stoppedHubCache{err: errors.New("the cache is not started")}, false, hubWatchRetry, metav1.ConditionFalse},
+		{"cache not synced", stoppedHubCache{}, false, hubWatchRetry, metav1.ConditionFalse},
 		{"cache synced", stoppedHubCache{synced: true}, false, 0, metav1.ConditionTrue},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -364,8 +366,8 @@ func TestConsumerPlacementClearsTheWatchConditionWhenTheWaitEnds(t *testing.T) {
 	// A stopped cache makes the wait report False.
 	settings.Enabled = false
 	settings.HubCache = stoppedHubCache{}
-	if _, err := settings.sync(ctx, project, "project", key); err == nil {
-		t.Fatal("the wait did not fail with a stopped watch")
+	if result, err := settings.sync(ctx, project, "project", key); err != nil || result.RequeueAfter != hubWatchRetry {
+		t.Fatalf("the wait with a stopped watch returned %+v, %v; want a requeue after %s", result, err, hubWatchRetry)
 	}
 	live := &connect.ConnectGatewayPlacement{}
 	if err := project.Get(ctx, key, live); err != nil || meta.FindStatusCondition(live.Status.Conditions, hubWatchCondition) == nil {
@@ -391,5 +393,35 @@ func TestConsumerPlacementClearsTheWatchConditionWhenTheWaitEnds(t *testing.T) {
 		if condition := meta.FindStatusCondition(live.Status.Conditions, hubWatchCondition); condition != nil {
 			t.Fatalf("%s condition %+v outlived the wait", hubWatchCondition, condition)
 		}
+	}
+}
+
+// The hub watches are checked once at start, so a watch the hub identity may
+// not run shows in the log and the gauge before any placement waits on it.
+func TestHubWatchStartupCheckReportsWatchesThatDoNotSync(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		cache   cache.Cache
+		wantErr bool
+		gauge   float64
+	}{
+		{"cache never started", stoppedHubCache{err: errors.New("the cache is not started")}, true, 0},
+		{"cache not synced", stoppedHubCache{}, true, 0},
+		{"cache synced", stoppedHubCache{synced: true}, false, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			settings := ConsumerPlacement{HubCache: test.cache}
+			err := settings.checkHubWatchAtStart(t.Context(), 50*time.Millisecond)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("startup check error = %v, want error %v", err, test.wantErr)
+			}
+			var metric dto.Metric
+			if err := hubWatchRunningGauge.Write(&metric); err != nil {
+				t.Fatal(err)
+			}
+			if got := metric.GetGauge().GetValue(); got != test.gauge {
+				t.Fatalf("gauge = %v, want %v", got, test.gauge)
+			}
+		})
 	}
 }

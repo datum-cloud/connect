@@ -2,12 +2,16 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/go-logr/logr/funcr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
 	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
@@ -238,5 +242,35 @@ func TestBindingStatusIsWrittenOnlyWhenItChanges(t *testing.T) {
 		if got := reconcileOnce(); got != 0 {
 			t.Fatalf("a repeat wrote %d statuses, want 0", got)
 		}
+	}
+}
+
+// An event whose objects cannot be listed wakes nothing and is not retried,
+// so the failure is logged.
+func TestMappingHelpersLogListErrors(t *testing.T) {
+	failing := testClient(t).WithInterceptorFuncs(interceptor.Funcs{List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+		return errors.New("cache unavailable")
+	}}).Build()
+	obj := &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "laptop"}}
+	for name, call := range map[string]func(context.Context) []reconcile.Request{
+		"connectorsOfClass": func(ctx context.Context) []reconcile.Request {
+			return connectorsOfClass(ctx, failing, &connectv1alpha1.ConnectorClass{})
+		},
+		"connectorsSharingKey": func(ctx context.Context) []reconcile.Request { return connectorsSharingKey(ctx, failing, obj) },
+		"connectorBindings":    func(ctx context.Context) []reconcile.Request { return connectorBindings(ctx, failing, obj) },
+		"gatewayBindings":      func(ctx context.Context) []reconcile.Request { return gatewayBindings(ctx, failing, obj) },
+		"gatewayPolicies":      func(ctx context.Context) []reconcile.Request { return gatewayPolicies(ctx, failing, obj) },
+		"locationGateways":     func(ctx context.Context) []reconcile.Request { return locationGateways(ctx, failing, obj) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logged strings.Builder
+			ctx := log.IntoContext(context.Background(), funcr.New(func(prefix, args string) { logged.WriteString(prefix + args) }, funcr.Options{}))
+			if got := call(ctx); got != nil {
+				t.Fatalf("returned %v for a failed list, want none", got)
+			}
+			if !strings.Contains(logged.String(), "cache unavailable") {
+				t.Fatalf("the list failure was not logged: %q", logged.String())
+			}
+		})
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	policyapi "github.com/karmada-io/api/policy/v1alpha1"
+	"github.com/prometheus/client_golang/prometheus"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -19,11 +20,15 @@ import (
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/rest"
+	toolscache "k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
@@ -93,6 +98,9 @@ func (settings ConsumerPlacement) setup(mgr mcmanager.Manager) ([]string, error)
 			return nil, fmt.Errorf("add hub placement cache: %w", err)
 		}
 		clusters := managerClusters(mgr)
+		if err := mgr.GetLocalManager().Add(hubWatchStartupCheck{settings: settings}); err != nil {
+			return nil, fmt.Errorf("add hub watch check: %w", err)
+		}
 		registered = append(registered, controllerName+"/hub placements", controllerName+"/hub policies")
 		bldr = bldr.
 			WatchesRawSource(settings.hubChildSource(settings.HubCache, &connect.ConnectGatewayPlacement{}, clusters)).
@@ -262,6 +270,60 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 	return ctrl.Result{}, settings.clearHubWatchCondition(ctx, project, source)
 }
 
+// hubWatchRunningGauge is 1 once the hub child watches have synced and 0 when
+// they had not within hubWatchStartupWait of the controller starting, so a
+// watch the hub identity may not run shows before any placement waits on it.
+var hubWatchRunningGauge = prometheus.NewGauge(prometheus.GaugeOpts{
+	Name: "connect_consumer_placement_hub_watch_running",
+	Help: "Whether the hub child watches of the consumer placement controller have synced: 1 when they have, 0 when they had not shortly after start.",
+})
+
+func init() { metrics.Registry.MustRegister(hubWatchRunningGauge) }
+
+// hubWatchStartupWait is how long after start the watches have to sync before
+// the startup check reports them as not running.
+const hubWatchStartupWait = time.Minute
+
+// hubWatchRetry is how soon a placement waiting on a hub child looks again
+// while the watches that would wake it are not running. It stands in for the
+// controller's error backoff, which climbs to about 16 minutes.
+const hubWatchRetry = 10 * time.Second
+
+// hubWatchStartupCheck runs once at start and reports whether the hub child
+// watches sync, in the log and the hubWatchRunningGauge. It is not a poll: it
+// looks once, when the watches are expected to have started.
+type hubWatchStartupCheck struct{ settings ConsumerPlacement }
+
+func (c hubWatchStartupCheck) NeedLeaderElection() bool { return false }
+
+func (c hubWatchStartupCheck) Start(ctx context.Context) error {
+	c.settings.checkHubWatchAtStart(ctx, hubWatchStartupWait)
+	return nil
+}
+
+var _ manager.LeaderElectionRunnable = hubWatchStartupCheck{}
+
+// checkHubWatchAtStart waits up to wait for the hub child informers to sync
+// and reports the outcome.
+func (settings ConsumerPlacement) checkHubWatchAtStart(ctx context.Context, wait time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	for _, child := range []client.Object{&connect.ConnectGatewayPlacement{}, &policyapi.PropagationPolicy{}} {
+		informer, err := settings.HubCache.GetInformer(ctx, child, cache.BlockUntilSynced(false))
+		if err == nil && !toolscache.WaitForCacheSync(ctx.Done(), informer.HasSynced) {
+			err = fmt.Errorf("hub %T watch has not synced within %s", child, wait)
+		}
+		if err != nil {
+			hubWatchRunningGauge.Set(0)
+			log.FromContext(ctx).Error(err, "the hub child watches are not running; a placement waiting on a hub child will retry on a short timer until they are. Check that the hub identity may list and watch them", "namespace", projectionNamespace)
+			return err
+		}
+	}
+	hubWatchRunningGauge.Set(1)
+	log.FromContext(ctx).Info("the hub child watches are running")
+	return nil
+}
+
 // hubWatchCondition is False on a source placement while the watch that would
 // wake it when its hub children change is not running, and True once it is.
 const hubWatchCondition = "HubWatchRunning"
@@ -296,8 +358,9 @@ func (settings ConsumerPlacement) clearHubWatchCondition(ctx context.Context, pr
 // waitForHubChild is the wait for a hub child to finish being deleted. When
 // the hub cache's watches are running they announce its removal, so there is
 // nothing to poll. When they are not, nothing would wake this placement, so
-// it reports that on the source's HubWatchRunning condition and fails, which
-// runs it again on the controller's error backoff. Without the cache, which
+// it reports that on the source's HubWatchRunning condition and looks again
+// after hubWatchRetry; the controller's error backoff would take it to about
+// 16 minutes. Without the cache, which
 // only a placement that is disabled and finishing its cleanup lacks, the
 // child is looked at once a second.
 func (settings ConsumerPlacement) waitForHubChild(ctx context.Context, project client.Client, source *connect.ConnectGatewayPlacement) (ctrl.Result, error) {
@@ -310,11 +373,15 @@ func (settings ConsumerPlacement) waitForHubChild(ctx context.Context, project c
 		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, "NotRunning", err.Error()
 	}
 	if meta.SetStatusCondition(&source.Status.Conditions, condition) {
-		if updateErr := project.Status().Update(ctx, source); updateErr != nil && err == nil {
-			err = updateErr
+		if updateErr := project.Status().Update(ctx, source); updateErr != nil {
+			return ctrl.Result{}, updateErr
 		}
 	}
-	return ctrl.Result{}, err
+	if err != nil {
+		log.FromContext(ctx).Error(err, "waiting on a hub child without a running watch", "placement", client.ObjectKeyFromObject(source))
+		return ctrl.Result{RequeueAfter: hubWatchRetry}, nil
+	}
+	return ctrl.Result{}, nil
 }
 
 func repairChild(current, desired *unstructured.Unstructured) bool {
