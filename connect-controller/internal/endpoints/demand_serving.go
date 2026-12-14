@@ -200,6 +200,12 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		if unscheduled {
 			return s.demandNotReadyMessage(ctx, endpoint, ReasonLocationNotServed, locationNotServedMessage, nil)
 		}
+		// DNS does not wait for the certificate: the cell's authenticated
+		// capacity report names the addresses before any certificate exists.
+		// Ready still needs the certificate and Serving.
+		if err := s.publishBeforeCertificate(ctx, endpoint); err != nil {
+			return s.demandNotReady(ctx, endpoint, "DNSPending", err)
+		}
 		return s.demandNotReady(ctx, endpoint, "CertificatePending", certificateErr)
 	}
 	if certificateErr != nil {
@@ -341,6 +347,36 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		}
 	}
 	return nil
+}
+
+// publishBeforeCertificate publishes a new endpoint's A and AAAA records from
+// the cell's authenticated capacity report while its first certificate is
+// still pending, so DNS propagates while the certificate issues. It persists
+// the assignment and publishes only the addresses an authentic report names,
+// as the serving path does, and never for an endpoint whose records were
+// withdrawn or that served before. A stale assignment is released first, so
+// records never name addresses the cell no longer reports.
+func (s *Service) publishBeforeCertificate(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	if hasServed(endpoint) || meta.IsStatusConditionTrue(endpoint.Status.Conditions, ConditionDNSWithdrawn) {
+		return nil
+	}
+	state, cell := s.observeDemand(ctx, endpoint)
+	if state == nil || state.Capacity == nil {
+		return nil
+	}
+	if reason := staleAssignment(endpoint.Spec.Assignment, cell, state); reason != "" {
+		return s.reassignDemand(ctx, endpoint, reason)
+	}
+	if endpoint.Spec.Assignment.Cell == "" {
+		endpoint.Spec.Assignment = state.Capacity.Assignment
+		if err := s.Reconciler.Project.Update(ctx, endpoint); err != nil {
+			return err
+		}
+	}
+	if endpoint.Spec.Assignment != state.Capacity.Assignment {
+		return nil
+	}
+	return s.Demand.publishRoutes(ctx, endpoint, true)
 }
 
 // hasServed reports whether the member ever reported the endpoint Serving, so

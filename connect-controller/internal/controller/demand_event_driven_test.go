@@ -205,3 +205,68 @@ func TestDemandRepublishClearsWithdrawalWhileExpiring(t *testing.T) {
 		t.Fatalf("Ready condition %+v, want CertificateExpiring", condition)
 	}
 }
+
+// DNS does not wait for the certificate: the A and AAAA records name the
+// addresses the cell's authenticated report carries as soon as it has them,
+// while the certificate is still pending. The gateway is Ready only once the
+// certificate is delivered and the member serves, and revoking the gateway
+// withdraws the records.
+func TestDemandPublishesRecordsWhileCertificatePending(t *testing.T) {
+	world := newDemandWorld(t)
+	world.gatewayReady()
+	world.sweep(4)
+	world.hostname = world.endpoint().Spec.Hostname
+
+	// Nothing but the challenge exists before the cell reports.
+	if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
+		t.Fatalf("records published before any cell report: %v", records)
+	}
+	world.observe("CapacityVerified", "ProviderPending", nil)
+	world.sweep(1)
+	endpoint := world.endpoint()
+	if endpoint.Status.CertificateRevision != "" {
+		t.Fatalf("the certificate was delivered: %q", endpoint.Status.CertificateRevision)
+	}
+	if records := world.records(); records["route-a"] != "A 192.0.2.10" || records["route-aaaa"] != "AAAA 2001:db8::10" {
+		t.Fatalf("records while the certificate is pending: %v", records)
+	}
+	world.requireReady(false, "records published, certificate pending")
+	if condition := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready"); condition == nil || condition.Reason != "CertificatePending" {
+		t.Fatalf("endpoint condition %+v, want CertificatePending", endpoint.Status.Conditions)
+	}
+
+	// The certificate alone does not make it Ready; Serving does.
+	world.issue()
+	world.sweep(3)
+	world.requireReady(false, "certificate issued, member not serving")
+	if records := world.records(); records["route-a"] == "" {
+		t.Fatalf("records lost when the certificate arrived: %v", records)
+	}
+	world.observe("Serving", "", nil)
+	world.sweep(1)
+	world.requireReady(true, "certificate and Serving")
+
+	// Revocation withdraws the records.
+	if err := world.customer.Delete(world.ctx, world.gateway); err != nil {
+		t.Fatal(err)
+	}
+	world.sweep(3)
+	world.observe("CapacityVerified", "", nil)
+	world.sweep(12)
+	if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
+		t.Fatalf("records survived revocation: %v", records)
+	}
+}
+
+// Without an authenticated capacity report no address is published, whether
+// or not the certificate is pending.
+func TestDemandPublishesNothingWithoutACapacityReportWhileCertificatePending(t *testing.T) {
+	world := newDemandWorld(t)
+	world.gatewayReady()
+	world.sweep(4)
+	world.place()
+	world.sweep(1)
+	if records := world.records(); records["route-a"] != "" || records["route-aaaa"] != "" {
+		t.Fatalf("records published without a capacity report: %v", records)
+	}
+}
