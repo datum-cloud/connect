@@ -680,8 +680,12 @@ its wait ends with the tunnel down for that reason, it goes on waiting, woken
 by the attachment's changes and not by polling, until the session attaches
 (success) or 2 minutes have passed since the join began (`Options.JoinRefusedWait`),
 and then answers 502 naming the release. A refusal that waiting does not change,
-such as a 403 or a 404, fails the join at once. A gateway found unreachable
-from this host ends the longer wait too.
+a 400, fails the join at once; a 404, which the gateway may answer while it is
+provisioning, or a 429, ends the join at its ordinary wait like any other
+failure (the delay of a 429 is not read, because the client library exposes
+the delay of a 503 only). In the longer wait, a failure of another kind does
+not end it: the join waits for the deadline unless the session attaches, a
+later failure is a 400, or the gateway is found unreachable from this host.
 
 A join whose tunnel is down when its wait ends is a failure, not a success: it
 answers 502, takes the join back, and says so. When the daemon found that the

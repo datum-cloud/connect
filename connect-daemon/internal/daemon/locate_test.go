@@ -316,10 +316,10 @@ func TestJoinFailsNamingTheReasonWhenTheGatewayKeepsAskingToWait(t *testing.T) {
 	}
 }
 
-func TestJoinFailsAtOnceOnARefusalThatWaitingDoesNotChange(t *testing.T) {
+func TestJoinFailsAtOnceOnABadRequest(t *testing.T) {
 	e, _, iface := locatorEnv(t)
 	e.d.joinWait, e.d.joinRefusedWait = 5*time.Second, 5*time.Second
-	_, done, started := joinWhileRefused(t, e, iface, &masque.StatusError{Code: http.StatusForbidden})
+	_, done, started := joinWhileRefused(t, e, iface, &masque.StatusError{Code: http.StatusBadRequest})
 
 	var err error
 	select {
@@ -333,5 +333,110 @@ func TestJoinFailsAtOnceOnARefusalThatWaitingDoesNotChange(t *testing.T) {
 	}
 	if took := time.Since(started); took > time.Second {
 		t.Errorf("the join took %v", took)
+	}
+}
+
+func TestJoinDoesNotFailAtOnceOnA404WhileTheGatewayProvisions(t *testing.T) {
+	e, _, iface := locatorEnv(t)
+	e.d.joinWait, e.d.joinRefusedWait = 400*time.Millisecond, 5*time.Second
+	_, done, started := joinWhileRefused(t, e, iface, &masque.StatusError{Code: http.StatusNotFound})
+
+	select {
+	case err := <-done:
+		t.Fatalf("the join answered before its wait ended: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the join did not end at its wait")
+	}
+	var apiErr *localapi.Error
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadGateway {
+		t.Errorf("Join = %v, want a 502 at the end of the wait", err)
+	}
+	if took := time.Since(started); took < 350*time.Millisecond {
+		t.Errorf("the join ended after %v, before its wait", took)
+	}
+}
+
+func TestJoinEndsAtOnceWhenTheGatewayIsFoundUnreachableWhileWaiting(t *testing.T) {
+	e, plan, iface := locatorEnv(t)
+	e.d.backoff = Backoff{Initial: 10 * time.Millisecond, Max: 20 * time.Millisecond}
+	e.d.joinWait, e.d.joinRefusedWait = 100*time.Millisecond, 10*time.Second
+	events := make(chan struct{})
+	e.control.placements = events
+	e.control.relocations = []binding.Relocation{{Gateway: plan.Gateway, Candidates: 1}}
+	_, done, started := joinWhileRefused(t, e, iface, releasingError{})
+
+	select {
+	case err := <-done:
+		t.Fatalf("the join answered while the gateway only asked it to wait: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	// A Location becomes Ready, and the look finds the served one unreachable.
+	e.control.mu.Lock()
+	e.control.relocations = []binding.Relocation{{
+		Gateway: plan.Gateway, Candidates: 1, ServedUnreachable: true,
+		Unreachable: map[string]error{"region-one": errNoSuchHost},
+	}}
+	e.control.mu.Unlock()
+	events <- struct{}{}
+
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the join kept waiting on a gateway that cannot be reached")
+	}
+	var apiErr *localapi.Error
+	if !errors.As(err, &apiErr) || !strings.Contains(apiErr.Message, "cannot be reached from this host") {
+		t.Errorf("Join = %v, want the unreachable message", err)
+	}
+	if took := time.Since(started); took > 5*time.Second {
+		t.Errorf("the join took %v", took)
+	}
+}
+
+func TestJoinKeepsWaitingThroughAFailureOfAnotherKind(t *testing.T) {
+	e, _, iface := locatorEnv(t)
+	e.d.joinWait, e.d.joinRefusedWait = 100*time.Millisecond, 10*time.Second
+	hold, done, _ := joinWhileRefused(t, e, iface, releasingError{})
+	time.Sleep(250 * time.Millisecond) // past the ordinary wait
+	// One network error between two refusals does not end the wait.
+	e.tunnels.config(iface).Notify(tunnel.Update{Err: errors.New("read udp: i/o timeout")})
+	select {
+	case err := <-done:
+		t.Fatalf("one failure of another kind ended the longer wait: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(hold)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Join = %v, want success once the session attached", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the join did not end when the session attached")
+	}
+}
+
+func TestJoinEndsAtOnceOnABadRequestAfterAFailureOfAnotherKind(t *testing.T) {
+	e, _, iface := locatorEnv(t)
+	e.d.joinWait, e.d.joinRefusedWait = 100*time.Millisecond, 10*time.Second
+	_, done, _ := joinWhileRefused(t, e, iface, releasingError{})
+	time.Sleep(250 * time.Millisecond)
+	e.tunnels.config(iface).Notify(tunnel.Update{Err: errors.New("read udp: i/o timeout")})
+	time.Sleep(100 * time.Millisecond)
+	e.tunnels.config(iface).Notify(tunnel.Update{Err: &masque.StatusError{Code: http.StatusBadRequest}})
+	select {
+	case err := <-done:
+		var apiErr *localapi.Error
+		if !errors.As(err, &apiErr) || !strings.Contains(apiErr.Message, "refused") {
+			t.Errorf("Join = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a 400 did not end the longer wait")
 	}
 }

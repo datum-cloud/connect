@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
@@ -103,8 +104,12 @@ const (
 	// refusalRetryable is a refusal with a delay to wait, such as the 503
 	// the gateway sends while it releases the device's previous admission.
 	refusalRetryable
-	// refusalDefinitive is a refusal that waiting does not change, such as
-	// a 403 or a 404.
+	// refusalDefinitive is a refusal that waiting does not change: a 400,
+	// which says the request itself is wrong. Other statuses, such as a 404
+	// while the gateway is still provisioning or a 429, are not: they end
+	// a join at the first wait as any other failure does. A 429's
+	// Retry-After is not read, because the client library exposes the delay
+	// of a 503 only.
 	refusalDefinitive
 )
 
@@ -116,7 +121,7 @@ func classifyRefusal(err error) (refusal, time.Duration) {
 		return refusalRetryable, later.RetryAfter()
 	}
 	var status *masque.StatusError
-	if errors.As(err, &status) && status.Code >= 400 && status.Code < 500 {
+	if errors.As(err, &status) && status.Code == http.StatusBadRequest {
 		return refusalDefinitive, 0
 	}
 	return refusalNone, 0

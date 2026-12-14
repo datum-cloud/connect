@@ -1194,7 +1194,9 @@ func (d *Daemon) join(ctx context.Context, id, network string, options localapi.
 			d.takeBack(id, network, a, had)
 			return localapi.Network{}, localapi.NewError(http.StatusBadGateway, "",
 				fmt.Sprintf("Could not attach to network %s: the gateway refused it: %s", network, s.err))
-		} else if refusedC != nil && (s.phase != phaseDown || s.refusal != refusalRetryable || s.unreachable != "") {
+		} else if refusedC != nil && s.unreachable != "" {
+			// The gateway cannot be reached from this host: no waiting
+			// helps, and the answer says so.
 			return d.joinUnfinished(id, network, a, had)
 		}
 		select {
@@ -1350,7 +1352,12 @@ func (d *Daemon) joinUnfinished(id, network string, a *attachment, had bool) (lo
 // refusing with a delay to wait. It names the reason.
 func (d *Daemon) joinRefused(id, network string, a *attachment, had bool) (localapi.Network, error) {
 	s := a.snapshot()
-	if s.phase != phaseDown || s.refusal != refusalRetryable {
+	if s.phase != phaseDown {
+		return d.joinUnfinished(id, network, a, had)
+	}
+	if s.refusal != refusalRetryable {
+		// The refusals gave way to another failure and no attempt since
+		// attached: the longer wait ends with that one.
 		return d.joinUnfinished(id, network, a, had)
 	}
 	d.takeBack(id, network, a, had)

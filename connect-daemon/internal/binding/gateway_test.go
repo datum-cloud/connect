@@ -411,11 +411,12 @@ func TestEnsureBindingWaitsForTheGateway(t *testing.T) {
 	})
 }
 
-// The whole join ends inside the plugin's request budget of 4 minutes
-// (defaultJoinRequestTimeout in connect-plugin/commands/networking.go), with
-// room for one API request's timeout to finish after the wait.
+// The whole join ends inside the plugin's request budget of 350 seconds
+// (defaultJoinRequestTimeout in connect-plugin/commands/networking.go: this
+// budget, the daemon's 2 minute longer wait and 30 seconds), with room for
+// one API request's timeout to finish after the wait.
 func TestJoinBudgetFitsTheClientBudget(t *testing.T) {
-	const pluginRequestBudget = 4 * time.Minute
+	const pluginRequestBudget = 350 * time.Second
 	if DefaultJoinBudget+requestTimeout+10*time.Second > pluginRequestBudget {
 		t.Errorf("join budget %s plus a request's %s leaves no margin in %s", DefaultJoinBudget, requestTimeout, pluginRequestBudget)
 	}
