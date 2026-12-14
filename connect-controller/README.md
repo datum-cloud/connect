@@ -105,7 +105,7 @@ for that endpoint and bindings report `ResolverRouteConflict` rather than
 granting the overlapping route. A NetworkContext that yields no resolver, for
 another network or location or with a nameserver Connect cannot use, changes
 nothing. A resolver the NetworkContext stops yielding stays granted for a
-two-minute hold-down, so a brief loss does not end connected sessions. A NetworkContext that is young and yields no resolver holds the grant for up to 30 seconds from its creation. The wait is kept in memory, so a controller restart restarts it for a context that is still young, by at most 30 seconds. Moving the resolver outside the prefix restores normal
+two-minute hold-down, so a brief loss does not end connected sessions. The network services operator writes `spec.dns` only once the network has an attached consumer, so the first key for a network carries the baseline route alone and is granted at once. When `spec.dns` appears the key is rewritten with the resolver route, which reconnects the first client once. Moving the resolver outside the prefix restores normal
 reconciliation. The controller checks the allocation; it does not change it.
 
 Connect reads the resolver from `NetworkContext.spec.dns` because propagation
