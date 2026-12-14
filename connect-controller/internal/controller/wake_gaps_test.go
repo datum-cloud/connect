@@ -9,8 +9,11 @@ import (
 
 	"github.com/go-logr/logr/funcr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
@@ -55,7 +58,7 @@ func TestGatewayLabelEditWakesItsEndpoints(t *testing.T) {
 	if err := customer.Get(context.Background(), client.ObjectKeyFromObject(gateway), live); err != nil {
 		t.Fatal(err)
 	}
-	live.Labels = map[string]string{"team": "blue"}
+	live.Labels = map[string]string{policyLabelPrefix + "team": "blue"}
 	if err := customer.Update(context.Background(), live); err != nil {
 		t.Fatal(err)
 	}
@@ -252,25 +255,102 @@ func TestMappingHelpersLogListErrors(t *testing.T) {
 		return errors.New("cache unavailable")
 	}}).Build()
 	obj := &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "laptop"}}
-	for name, call := range map[string]func(context.Context) []reconcile.Request{
-		"connectorsOfClass": func(ctx context.Context) []reconcile.Request {
-			return connectorsOfClass(ctx, failing, &connectv1alpha1.ConnectorClass{})
+	networkContext := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"network": map[string]any{"name": "net"}}}}
+	networkContext.SetNamespace("default")
+	claim := &unstructured.Unstructured{}
+	claim.SetNamespace("default")
+	claim.SetOwnerReferences([]metav1.OwnerReference{{Kind: "ConnectGateway", Name: "gw", UID: "u", Controller: ptr(true)}})
+	binding := &connectv1alpha1.ConnectNetworkBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "binding"}}
+	svc := &endpoints.Service{Namespace: "service", Demand: &endpoints.KubernetesDriver{}}
+	r := &ConnectReconciler{Endpoints: svc}
+	clusters := func(_ context.Context, _ multicluster.ClusterName) (client.Reader, error) { return failing, nil }
+	settings := ConsumerPlacement{Project: "project", SourceNamespace: "default", Gateway: "gw", Location: "dfw"}
+	hubChild := &connectv1alpha1.ConnectGatewayPlacement{ObjectMeta: metav1.ObjectMeta{Namespace: projectionNamespace, Name: "cp-child", Labels: map[string]string{projectionUID: "source-uid"}}}
+	mapHubChild := func(ctx context.Context, readers clusterReader) {
+		queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[mcreconcile.Request]())
+		defer queue.ShutDown()
+		settings.hubChildHandler(readers).Create(ctx, event.TypedCreateEvent[client.Object]{Object: hubChild}, queue)
+	}
+	for name, call := range map[string]func(context.Context){
+		"hubChildHandler list": func(ctx context.Context) { mapHubChild(ctx, clusters) },
+		"hubChildHandler cluster": func(ctx context.Context) {
+			mapHubChild(ctx, func(context.Context, multicluster.ClusterName) (client.Reader, error) {
+				return nil, errors.New("cache unavailable")
+			})
 		},
-		"connectorsSharingKey": func(ctx context.Context) []reconcile.Request { return connectorsSharingKey(ctx, failing, obj) },
-		"connectorBindings":    func(ctx context.Context) []reconcile.Request { return connectorBindings(ctx, failing, obj) },
-		"gatewayBindings":      func(ctx context.Context) []reconcile.Request { return gatewayBindings(ctx, failing, obj) },
-		"gatewayPolicies":      func(ctx context.Context) []reconcile.Request { return gatewayPolicies(ctx, failing, obj) },
-		"locationGateways":     func(ctx context.Context) []reconcile.Request { return locationGateways(ctx, failing, obj) },
+		"connectorsOfClass":      func(ctx context.Context) { connectorsOfClass(ctx, failing, &connectv1alpha1.ConnectorClass{}) },
+		"connectorsSharingKey":   func(ctx context.Context) { connectorsSharingKey(ctx, failing, obj) },
+		"connectorBindings":      func(ctx context.Context) { connectorBindings(ctx, failing, obj) },
+		"gatewayBindings":        func(ctx context.Context) { gatewayBindings(ctx, failing, obj) },
+		"gatewayPolicies":        func(ctx context.Context) { gatewayPolicies(ctx, failing, obj) },
+		"locationGateways":       func(ctx context.Context) { locationGateways(ctx, failing, obj) },
+		"policyBindings":         func(ctx context.Context) { policyBindings(ctx, failing, obj) },
+		"networkBindings":        func(ctx context.Context) { networkBindings(ctx, failing, obj) },
+		"networkContextBindings": func(ctx context.Context) { networkContextBindings(ctx, failing, networkContext) },
+		"ipClaimBindings":        func(ctx context.Context) { ipClaimBindings(ctx, failing, claim) },
+		"placementBindings": func(ctx context.Context) {
+			placementBindings(ctx, failing, &connectv1alpha1.ConnectGatewayPlacement{ObjectMeta: metav1.ObjectMeta{Namespace: "default"}, Spec: connectv1alpha1.ConnectGatewayPlacementSpec{GatewayRef: "gw"}})
+		},
+		"connectorAdvertisements": func(ctx context.Context) { connectorAdvertisements(ctx, failing, obj) },
+		"siblingAdvertisements":   func(ctx context.Context) { siblingAdvertisements(ctx, failing, obj) },
+		"bindingAdvertisements":   func(ctx context.Context) { bindingAdvertisements(ctx, failing, binding) },
+		"bindingRequests": func(ctx context.Context) {
+			bindingRequests(ctx, clusters, "customer", "default", func(*connectv1alpha1.ConnectNetworkBinding) bool { return true })
+		},
+		"kickNamespaceGateways": func(ctx context.Context) { r.kickNamespaceGateways(ctx, failing, "customer", "default") },
+		"kickConnectorGateways": func(ctx context.Context) {
+			r.kickConnectorGateways(ctx, failing, "customer", client.ObjectKeyFromObject(obj), kickSpec)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var logged strings.Builder
 			ctx := log.IntoContext(context.Background(), funcr.New(func(prefix, args string) { logged.WriteString(prefix + args) }, funcr.Options{}))
-			if got := call(ctx); got != nil {
-				t.Fatalf("returned %v for a failed list, want none", got)
-			}
+			call(ctx)
 			if !strings.Contains(logged.String(), "cache unavailable") {
 				t.Fatalf("the list failure was not logged: %q", logged.String())
 			}
 		})
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// Policies select gateways by labels under the policy prefix, so an edit to
+// any other label wakes nothing, and an edit to a policy label does.
+func TestOnlyPolicyLabelEditsKickAGateway(t *testing.T) {
+	gateway := &connectv1alpha1.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gw", UID: "gw-uid", Generation: 1}, Spec: connectv1alpha1.ConnectGatewaySpec{ContractVersion: managedGatewayContract}}
+	customer := testClient(t, gateway.DeepCopy()).Build()
+	svc := &endpoints.Service{Namespace: "service", Demand: &endpoints.KubernetesDriver{}}
+	r := &ConnectReconciler{Endpoints: svc, kind: "connectgateway", mgr: customerManager{cluster: customerCluster{client: customer}}}
+	// The first reconciles wake them and write the status; settle past both.
+	for range 3 {
+		if err := reconcileKind(r, "gw"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	edit := func(labels map[string]string) float64 {
+		t.Helper()
+		live := &connectv1alpha1.ConnectGateway{}
+		if err := customer.Get(context.Background(), client.ObjectKeyFromObject(gateway), live); err != nil {
+			t.Fatal(err)
+		}
+		live.Labels = labels
+		if err := customer.Update(context.Background(), live); err != nil {
+			t.Fatal(err)
+		}
+		before := kickCount("gateway", kickSpec)
+		if err := reconcileKind(r, "gw"); err != nil {
+			t.Fatal(err)
+		}
+		return kickCount("gateway", kickSpec) - before
+	}
+	if got := edit(map[string]string{"team": "blue", "app.kubernetes.io/name": "x"}); got != 0 {
+		t.Fatalf("an unrelated label edit kicked %v times, want 0", got)
+	}
+	if got := edit(map[string]string{"team": "red", policyLabelPrefix + "tier": "gold"}); got != 1 {
+		t.Fatalf("a policy label edit kicked %v times, want 1", got)
+	}
+	if got := edit(map[string]string{"team": "green", policyLabelPrefix + "tier": "gold"}); got != 0 {
+		t.Fatalf("an unrelated edit beside a policy label kicked %v times, want 0", got)
 	}
 }

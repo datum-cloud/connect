@@ -172,6 +172,7 @@ func (r *ConnectReconciler) kickNamespaceGateways(ctx context.Context, c client.
 	}
 	var gateways connectv1alpha1.ConnectGatewayList
 	if err := c.List(ctx, &gateways, client.InNamespace(namespace)); err != nil {
+		logMappingError(ctx, err, "gateways")
 		return
 	}
 	for index := range gateways.Items {
@@ -189,6 +190,7 @@ func (r *ConnectReconciler) kickConnectorGateways(ctx context.Context, c client.
 	recordKick("connector", reason)
 	var bindings connectv1alpha1.ConnectNetworkBindingList
 	if err := c.List(ctx, &bindings, client.InNamespace(key.Namespace)); err != nil {
+		logMappingError(ctx, err, "bindings")
 		return
 	}
 	kicked := map[string]bool{}

@@ -215,11 +215,15 @@ type seenGeneration struct {
 	labels string
 }
 
-// labelSignature is the labels in one comparable string, sorted by key.
+// labelSignature is the labels a policy's gatewaySelector can match, in one
+// comparable string sorted by key. Those are the labels under policyLabelPrefix;
+// an edit to any other label changes nothing the endpoints read.
 func labelSignature(labels map[string]string) string {
 	keys := make([]string, 0, len(labels))
 	for key := range labels {
-		keys = append(keys, key)
+		if strings.HasPrefix(key, policyLabelPrefix) {
+			keys = append(keys, key)
+		}
 	}
 	sort.Strings(keys)
 	var out strings.Builder
