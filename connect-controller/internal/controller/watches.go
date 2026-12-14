@@ -31,23 +31,18 @@ import (
 	"go.datum.net/connect-controller/internal/endpoints"
 )
 
+// The managed-endpoints mode (--managed-endpoints), which gateway demand
+// replaces, still looks again on a timer: its endpoint is Ready only while its
+// last verification is under ten seconds old, and no write announces when that
+// lapses. These timers apply to it alone; gateway demand has none.
 const (
-	// projectResync is how often a project-side reconciler looks again at an
-	// object that nothing changed. State outside the project cluster reaches
-	// the reconcilers through the watches below, so this only bounds how long
-	// an event that was missed can go unnoticed.
-	projectResync = 5 * time.Minute
+	// legacyResync is how often a legacy managed binding looks again once it
+	// is Ready, to catch an event it missed.
+	legacyResync = 5 * time.Minute
 
-	// demandBindingResync is the resync of a Ready demand binding. Private DNS
-	// holds a lost resolver for demandResolverHoldDown and then changes the
-	// key, which no object records, so the binding looks again by then.
-	demandBindingResync = demandResolverHoldDown
-
-	// notReadyRequeue is how soon a binding that is not Ready looks again. A
-	// binding waits on state no watch reports, such as a Network's prefix
-	// before its status is written, so it checks more often than a Ready one
-	// that only needs to catch a missed event.
-	notReadyRequeue = 15 * time.Second
+	// legacyNotReadyRequeue is how soon a legacy managed binding that is not
+	// Ready looks again, for state no watch reports.
+	legacyNotReadyRequeue = 15 * time.Second
 
 	// legacyGatewayRequeue is how soon a legacy managed gateway looks again.
 	// Its endpoint is Ready only while its last verification is under ten
@@ -58,7 +53,7 @@ const (
 // ExternalWatches are the informer caches for state a project-side reconciler
 // reads but that lives outside the project clusters it engages. They are the
 // endpoint controller's own caches, which it adds to the manager; a nil cache
-// leaves the reconcilers on their resync for that state.
+// leaves the reconcilers without events for that state; see report.
 type ExternalWatches struct {
 	// ServiceProject caches the ConnectEndpoints the endpoint layer writes in
 	// the service project.
@@ -76,10 +71,10 @@ type ExternalWatches struct {
 func (w *ExternalWatches) report(demand bool) {
 	logger := log.Log.WithName("external-watches")
 	if w == nil || w.ServiceProject == nil {
-		logger.Info("the service project cache is off; gateways and bindings learn of endpoint changes at the resync", "resync", projectResync.String())
+		logger.Info("the service project cache is off; gateways and bindings do not learn of endpoint changes until something else wakes them")
 	}
 	if demand && (w == nil || w.Hub == nil) {
-		logger.Info("the hub cache is off; gateways and bindings learn of hub scheduling and key status at the resync", "resync", projectResync.String())
+		logger.Info("the hub cache is off; gateways and bindings do not learn of hub scheduling and key status until something else wakes them")
 	}
 }
 
@@ -90,14 +85,14 @@ type clusterReader func(ctx context.Context, name multicluster.ClusterName) (cli
 // sync, and does not fail the controller when it cannot start. A controller
 // whose source fails exits the manager, which a missing permission or CRD on
 // another cluster must not do: the source retries or stays off, and the
-// reconcilers fall back on their resync.
+// reconcilers wait for another event.
 type lenientSource struct {
 	source.TypedSource[mcreconcile.Request]
 }
 
 func (l lenientSource) Start(ctx context.Context, queue workqueue.TypedRateLimitingInterface[mcreconcile.Request]) error {
 	if err := l.TypedSource.Start(ctx, queue); err != nil {
-		log.FromContext(ctx).Error(err, "watch is off; relying on the resync")
+		log.FromContext(ctx).Error(err, "watch is off; the reconcilers it feeds wait for other events")
 	}
 	return nil
 }
@@ -565,34 +560,27 @@ func networkContextObject() *unstructured.Unstructured {
 
 func ipClaimObject() *unstructured.Unstructured { return unstructuredOf(ipClaimGVK) }
 
-// bindingRequeue is when a managed binding looks again without an event. A
-// binding that is not Ready checks every notReadyRequeue, for state no watch
-// reports; a Ready one waits for the resync, which in demand mode is also the
-// end of a resolver hold-down. Two deadlines shorten it: a binding waiting for
-// the Location it prefers moves to another placement once demandPreferredGrace
-// has passed, and a key pending for KeyPendingDeadline is reported stalled.
+// bindingRequeue is when a managed binding looks again without an event.
+//
+// A legacy managed binding polls (see legacyResync). A demand binding follows
+// its inputs through watches, so it waits only for deadlines it knows: a
+// binding waiting for the Location it prefers moves to another placement once
+// demandPreferredGrace has passed. The end of a private DNS hold and a key
+// pending for KeyPendingDeadline are reported by the code that knows them,
+// through endpoints.WakeAfter.
 func bindingRequeue(binding *connectv1alpha1.ConnectNetworkBinding, now time.Time, demand bool) time.Duration {
-	after := projectResync
-	if demand {
-		after = demandBindingResync
-	}
 	ready := meta.FindStatusCondition(binding.Status.Conditions, "Ready")
-	if ready != nil && ready.Status == metav1.ConditionTrue {
-		return after
-	}
-	after = min(after, notReadyRequeue)
+	isReady := ready != nil && ready.Status == metav1.ConditionTrue
 	if !demand {
-		return after
+		if isReady {
+			return legacyResync
+		}
+		return legacyNotReadyRequeue
 	}
-	if binding.Spec.PreferredLocation != "" {
-		if remaining := demandPreferredGrace - now.Sub(binding.CreationTimestamp.Time); remaining > 0 && remaining < after {
-			after = remaining + time.Second
+	if !isReady && binding.Spec.PreferredLocation != "" {
+		if remaining := demandPreferredGrace - now.Sub(binding.CreationTimestamp.Time); remaining > 0 {
+			return remaining + time.Second
 		}
 	}
-	if ready != nil && ready.Reason == endpoints.ReasonAuthorizationPending {
-		if remaining := endpoints.KeyPendingDeadline - now.Sub(ready.LastTransitionTime.Time); remaining > 0 && remaining < after {
-			after = remaining + time.Second
-		}
-	}
-	return after
+	return 0
 }

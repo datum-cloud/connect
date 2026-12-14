@@ -89,6 +89,21 @@ func requeueIn(ctx context.Context, d time.Duration) {
 	}
 }
 
+// WakeAfter asks for the object being reconciled to run again after d, for a
+// wait whose end only the caller knows, such as the hold on a private DNS
+// resolver or the deadline of a pending key. It reaches the collector of the
+// reconcile the context belongs to: the endpoint controller's, or one a
+// project reconcile made with CollectWakes. It does nothing outside both.
+func WakeAfter(ctx context.Context, d time.Duration) { requeueIn(ctx, d) }
+
+// CollectWakes returns a context in which WakeAfter records the waits of a
+// reconcile outside the endpoint controller, and a function that returns the
+// earliest of them, or zero for none.
+func CollectWakes(ctx context.Context) (context.Context, func() time.Duration) {
+	ctx, wake := withWakeup(ctx)
+	return ctx, wake.earliest
+}
+
 func (w *wakeup) earliest() time.Duration {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -510,7 +525,8 @@ type Sources struct {
 	// namespace, as metadata. Nil without demand mode.
 	Presence cache.Cache
 	// Projects holds the Milo Projects, as metadata, to learn of a deleted
-	// one. Nil leaves that to the resync.
+	// one. Nil leaves a deleted Project unnoticed until another event wakes
+	// its endpoints.
 	Projects cache.Cache
 }
 

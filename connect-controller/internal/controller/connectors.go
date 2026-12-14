@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -90,15 +91,27 @@ func (r *ConnectReconciler) SetupWithManager(mgr mcmanager.Manager) error {
 			bldr = bldr.Owns(&connectv1alpha1.ConnectGatewayPlacement{})
 		}
 		var inputs []inputWatch
-		switch {
-		case item.name == "connectgateway" && r.Endpoints != nil:
-			bldr = r.watchGatewayInputs(bldr, clusters)
+		var classes []classSource
+		switch item.name {
+		case "connectgateway":
+			if r.Endpoints != nil {
+				bldr = r.watchGatewayInputs(bldr, clusters)
+			}
 			inputs = gatewayInputWatches()
-		case item.name == "connectnetworkbinding":
+		case "connectnetworkbinding":
 			if r.Endpoints != nil {
 				bldr = r.watchBindingInputs(bldr, clusters)
 			}
 			inputs = bindingInputWatches(demand)
+		case "connector":
+			// The platform class a Connector names is in this cluster, and
+			// two Connectors with one key decide between themselves.
+			classes = append(classes, classSource{classes: local.GetCache(), requests: connectorsOfClass})
+			inputs = connectorInputWatches()
+		case "connectoradvertisement":
+			inputs = advertisementInputWatches()
+		case "connectconnectionpolicy":
+			inputs = policyInputWatches()
 		}
 		built, err := bldr.Build(&ConnectReconciler{mgr: mgr, kind: item.name, classClient: local.GetClient(), Endpoints: r.Endpoints})
 		if err != nil {
@@ -107,6 +120,11 @@ func (r *ConnectReconciler) SetupWithManager(mgr mcmanager.Manager) error {
 		for _, input := range inputs {
 			if err := built.MultiClusterWatch(input.multicluster()); err != nil {
 				return fmt.Errorf("watch %s for the %s controller: %w", input.name, item.name, err)
+			}
+		}
+		for _, class := range classes {
+			if err := built.MultiClusterWatch(class); err != nil {
+				return fmt.Errorf("watch platform classes for the %s controller: %w", item.name, err)
 			}
 		}
 	}
@@ -194,12 +212,19 @@ func (r *ConnectReconciler) watchBindingInputs(bldr *mcbuilder.Builder, clusters
 // SetupProjectedConnectorClassesWithManager registers ConnectorClass status
 // reconciliation on an entitlement-scoped multicluster manager. The caller is
 // responsible for engaging only projects with an active Connect entitlement.
-func SetupProjectedConnectorClassesWithManager(mgr mcmanager.Manager, classClient client.Client) error {
-	if err := mcbuilder.ControllerManagedBy(mgr).
+//
+// classes is the cache of the cluster that holds the platform classes. A change
+// to one is an event for the class projected from it in each project.
+func SetupProjectedConnectorClassesWithManager(mgr mcmanager.Manager, classClient client.Client, classes cache.Cache) error {
+	built, err := mcbuilder.ControllerManagedBy(mgr).
 		Named("connectorclass-projected").
 		For(&connectv1alpha1.ConnectorClass{}, mcbuilder.WithEngageWithLocalCluster(false)).
-		Complete(&ConnectReconciler{mgr: mgr, kind: "connectorclass", classClient: classClient}); err != nil {
+		Build(&ConnectReconciler{mgr: mgr, kind: "connectorclass", classClient: classClient})
+	if err != nil {
 		return fmt.Errorf("register projected ConnectorClass controller: %w", err)
+	}
+	if err := built.MultiClusterWatch(classSource{classes: classes, requests: projectedClassOf}); err != nil {
+		return fmt.Errorf("watch platform classes for the projected ConnectorClass controller: %w", err)
 	}
 	return nil
 }
@@ -226,7 +251,8 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			logger.Error(err, "reconcile projected ConnectorClass")
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: time.Minute}, nil
+		// The platform class it follows is watched; see classSource.
+		return ctrl.Result{}, nil
 	case "connectgatewayclass":
 		var obj connectv1alpha1.ConnectGatewayClass
 		if err := c.Get(ctx, key, &obj); err != nil {
@@ -272,8 +298,9 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			logger.Error(err, "reconcile Connector")
 			return ctrl.Result{}, err
 		}
-		// The referenced management-cluster class can change independently.
-		return ctrl.Result{RequeueAfter: time.Minute}, nil
+		// The referenced management-cluster class and the Connectors that
+		// share its key are watched; see classSource and connectorInputWatches.
+		return ctrl.Result{}, nil
 	case "connectoradvertisement":
 		var obj connectv1alpha1.ConnectorAdvertisement
 		if err := c.Get(ctx, key, &obj); err != nil {
@@ -288,10 +315,9 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 		}
 		// A binding of the Connector gaining or losing its range changes
 		// status.routes without changing the advertisement, and so does
-		// another advertisement taking or giving up a network, so recheck.
-		if condition := meta.FindStatusCondition(obj.Status.Conditions, "Accepted"); condition != nil && (len(obj.Spec.Networks) > 0 && condition.Status == metav1.ConditionTrue || condition.Reason == "ConnectorNotFound" || condition.Reason == "ConnectorNotReady" || condition.Reason == "NetworkOverlap") {
-			return ctrl.Result{RequeueAfter: time.Minute}, nil
-		}
+		// another advertisement taking or giving up a network; the Connector,
+		// its bindings and the other advertisements are watched, see
+		// advertisementInputWatches.
 	case "connectgateway":
 		tracker := trackWrites(c)
 		c = tracker
@@ -359,10 +385,12 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 				}
 				// The endpoint layer's writes and the hub's scheduling
 				// reach this gateway through watches; see
-				// watchGatewayInputs.
-				return ctrl.Result{RequeueAfter: projectResync}, nil
+				// watchGatewayInputs. Nothing else is waited for.
+				return ctrl.Result{}, nil
 			}
-			return ctrl.Result{RequeueAfter: time.Minute}, nil
+			// Locations are watched (gatewayInputWatches) and placements
+			// are owned, so the gateway is only reconciled when they change.
+			return ctrl.Result{}, nil
 		}
 		if err := reconcileGateway(ctx, c, r.classClient, string(req.ClusterName), &obj, time.Now()); err != nil {
 			logger.Error(err, "reconcile ConnectGateway")
@@ -381,7 +409,8 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 		if err := reconcileConnectionPolicy(ctx, c, &obj, demand); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: time.Minute}, nil
+		// The gateways it resolves are watched; see policyInputWatches.
+		return ctrl.Result{}, nil
 	case "connectnetworkbinding":
 		tracker := trackWrites(c)
 		c = tracker
@@ -421,16 +450,23 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 		var gateway connectv1alpha1.ConnectGateway
 		gatewayErr := c.Get(ctx, types.NamespacedName{Namespace: obj.Namespace, Name: obj.Spec.GatewayRef}, &gateway)
 		if gatewayErr == nil && effectiveGatewayContract(gateway.Spec) == managedGatewayContract {
+			var wakes func() time.Duration
+			ctx, wakes = endpoints.CollectWakes(ctx)
 			if err := reconcileManagedNetworkBinding(ctx, c, &obj, &gateway, r.Endpoints); err != nil {
 				return ctrl.Result{}, err
 			}
 			// The binding follows its inputs through watches; see
-			// watchBindingInputs and bindingInputWatches.
+			// watchBindingInputs and bindingInputWatches. It waits for
+			// the deadlines the reconcile found and no others.
 			now := time.Now()
 			if r.Endpoints != nil {
 				now = demandNow(r.Endpoints)
 			}
-			return ctrl.Result{RequeueAfter: bindingRequeue(&obj, now, r.demand())}, nil
+			after := bindingRequeue(&obj, now, r.demand())
+			if wake := wakes(); wake > 0 && (after == 0 || wake < after) {
+				after = wake
+			}
+			return ctrl.Result{RequeueAfter: after}, nil
 		}
 		if gatewayErr != nil && !apierrors.IsNotFound(gatewayErr) {
 			return ctrl.Result{}, gatewayErr

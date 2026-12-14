@@ -752,6 +752,17 @@ func TestDemandResolverHoldDown(t *testing.T) {
 	if got := routes(); !slices.Equal(got, []string{networkPrefixValue, "fd53::54/128"}) {
 		t.Fatalf("moved resolver not granted at once: %v", got)
 	}
+
+	// While a lost resolver is held, whoever reads it is told when the hold
+	// ends: no object records that, so nothing else wakes them.
+	setDNS(nil)
+	ctx, wake := endpoints.CollectWakes(world.ctx)
+	if _, conflict, err := demandResolver(ctx, world.customer, world.service, world.endpoint(), "default", networkPrefixValue, world.vpc); err != nil || conflict != "" {
+		t.Fatalf("resolver while held: %q, %v", conflict, err)
+	}
+	if left := wake(); left <= 0 || left > demandResolverHoldDown {
+		t.Fatalf("a held resolver asked to be looked at again after %s, want the end of the %s hold", left, demandResolverHoldDown)
+	}
 }
 
 func TestDemandResolverRouteConflict(t *testing.T) {

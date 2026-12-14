@@ -44,8 +44,9 @@ type ConsumerPlacement struct {
 	Project, SourceNamespace, Gateway, Location, Member, Domain string
 	Hub                                                         client.Client
 	// HubCache caches the hub children this controller projects, so a change
-	// to one reaches the source placement at once. Nil leaves the placement
-	// on its resync.
+	// to one reaches the source placement at once. It is set whenever the
+	// placement is enabled; without it the placement can only be finishing
+	// the cleanup of a finalized source, which polls the hub child.
 	HubCache cache.Cache
 }
 
@@ -96,8 +97,8 @@ func (settings ConsumerPlacement) Setup(mgr mcmanager.Manager) error {
 }
 
 // hubChildSource watches one kind of hub child, leniently: a hub identity
-// without the right to watch it leaves the placement on its resync. A resync of a child that did
-// not change wakes nothing.
+// without the right to watch it leaves the placement waiting for other events.
+// A resync of a child that did not change wakes nothing.
 func (settings ConsumerPlacement) hubChildSource(hub cache.Cache, child client.Object, clusters clusterReader) source.TypedSource[mcreconcile.Request] {
 	return lenientRaw(source.TypedKind[client.Object, mcreconcile.Request](hub, child, settings.hubChildHandler(clusters), predicate.TypedResourceVersionChangedPredicate[client.Object]{}))
 }
@@ -105,7 +106,7 @@ func (settings ConsumerPlacement) hubChildSource(hub cache.Cache, child client.O
 // hubChildHandler enqueues the source placement of a changed hub child. The
 // child's label holds the source's UID, which no name can be derived from, so
 // the source is the placement in the enabled project that has that UID. A
-// child of another source is left to the resync.
+// child of another source belongs to another placement and wakes nothing.
 func (settings ConsumerPlacement) hubChildHandler(clusters clusterReader) handler.TypedEventHandler[client.Object, mcreconcile.Request] {
 	return handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, child client.Object) []mcreconcile.Request {
 		uid := child.GetLabels()[projectionUID]
@@ -178,8 +179,10 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 		return ctrl.Result{}, fmt.Errorf("source placement lacks UID")
 	}
 	if active && !tracked {
+		// The update is an event on the source, which runs this again with
+		// the finalizer in place.
 		controllerutil.AddFinalizer(source, projectionFinalizer)
-		return ctrl.Result{RequeueAfter: time.Second}, project.Update(ctx, source)
+		return ctrl.Result{}, project.Update(ctx, source)
 	}
 	if settings.Hub == nil {
 		return ctrl.Result{}, fmt.Errorf("restore --karmada-kubeconfig to reconcile finalized placement %s", key)
@@ -211,10 +214,10 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 					return ctrl.Result{}, err
 				}
 			}
-			return ctrl.Result{RequeueAfter: time.Second}, nil
+			return settings.waitForHubChild(), nil
 		}
 		if current.GetDeletionTimestamp() != nil {
-			return ctrl.Result{RequeueAfter: time.Second}, nil
+			return settings.waitForHubChild(), nil
 		}
 		if repairChild(current, desired) {
 			if current.GetUID() == "" || current.GetResourceVersion() == "" {
@@ -240,8 +243,19 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 		}
 	}
 	// The hub children are watched, so a repair or a loss reaches this
-	// placement at once and the resync only backs up a missed event.
-	return ctrl.Result{RequeueAfter: projectResync}, nil
+	// placement at once.
+	return ctrl.Result{}, nil
+}
+
+// waitForHubChild is the wait for a hub child to finish being deleted. The
+// hub cache announces its removal, so there is nothing to poll. Without the
+// cache, which only a placement that is disabled and finishing its cleanup
+// lacks, the child is looked at once a second.
+func (settings ConsumerPlacement) waitForHubChild() ctrl.Result {
+	if settings.HubCache != nil {
+		return ctrl.Result{}
+	}
+	return ctrl.Result{RequeueAfter: time.Second}
 }
 
 func repairChild(current, desired *unstructured.Unstructured) bool {
