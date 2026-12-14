@@ -107,7 +107,10 @@ type Service struct {
 	PrivateDNS bool
 	// Resolvers holds each demand endpoint's last private DNS resolver
 	// through a brief loss, so its key routes do not flap.
-	Resolvers        networkdns.HoldDown
+	Resolvers networkdns.HoldDown
+	// ResolverWaits bounds the wait for a resolver a new context has not
+	// yet been given.
+	ResolverWaits    networkdns.Settle
 	PresenceNetworks func(context.Context, client.Client, *connect.ConnectGateway) (map[string]string, error)
 	Demand           *KubernetesDriver
 	Reachability     []Reachability
@@ -518,6 +521,7 @@ func (s *Service) syncDemandEndpoint(ctx context.Context, endpoint *connect.Conn
 		}
 		if endpoint.Spec.Lifecycle == "Retired" {
 			s.tracker.forget(endpoint.UID)
+			s.ResolverWaits.Forget(endpoint.Name+"/", "")
 			s.Demand.scheduleRetries.reset(endpoint.Name)
 		}
 		return nil
