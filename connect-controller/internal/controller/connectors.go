@@ -56,9 +56,11 @@ type ConnectReconciler struct {
 	// seen is the last generation of each object this reconciler woke
 	// endpoints for; see kickReason.
 	seen seenGenerations
-	// registered lists every watch SetupWithManager added, as
-	// "controller/watch". A watch is added only through watchSource,
-	// rawSource and ownedBy, so the list is what the controllers watch.
+	// registered lists every watch this reconciler's setup added, as
+	// "controller/watch". The controllers it builds add a watch only through
+	// watchSource, rawSource and ownedBy. The consumer placement controller
+	// (ConsumerPlacement.setup) and the endpoint controller (Service.Watches)
+	// list theirs the same way.
 	registered []string
 }
 
@@ -246,17 +248,26 @@ func (r *ConnectReconciler) watchBindingInputs(bldr *mcbuilder.Builder, controll
 // classes is the cache of the cluster that holds the platform classes. A change
 // to one is an event for the class projected from it in each project.
 func SetupProjectedConnectorClassesWithManager(mgr mcmanager.Manager, classClient client.Client, classes cache.Cache) error {
+	_, err := setupProjectedConnectorClasses(mgr, classClient, classes)
+	return err
+}
+
+// setupProjectedConnectorClasses registers the controller and returns the
+// watches it added.
+func setupProjectedConnectorClasses(mgr mcmanager.Manager, classClient client.Client, classes cache.Cache) ([]string, error) {
+	const name = "connectorclass-projected"
+	r := &ConnectReconciler{mgr: mgr, kind: "connectorclass", classClient: classClient}
 	built, err := mcbuilder.ControllerManagedBy(mgr).
-		Named("connectorclass-projected").
+		Named(name).
 		For(&connectv1alpha1.ConnectorClass{}, mcbuilder.WithEngageWithLocalCluster(false)).
-		Build(&ConnectReconciler{mgr: mgr, kind: "connectorclass", classClient: classClient})
+		Build(r)
 	if err != nil {
-		return fmt.Errorf("register projected ConnectorClass controller: %w", err)
+		return nil, fmt.Errorf("register projected ConnectorClass controller: %w", err)
 	}
-	if err := built.MultiClusterWatch(classSource{classes: classes, requests: projectedClassOf}); err != nil {
-		return fmt.Errorf("watch platform classes for the projected ConnectorClass controller: %w", err)
+	if err := r.watchSource(built, name, "platform classes", classSource{classes: classes, requests: projectedClassOf}); err != nil {
+		return nil, fmt.Errorf("watch platform classes for the projected ConnectorClass controller: %w", err)
 	}
-	return nil
+	return r.registered, nil
 }
 
 func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Request) (result ctrl.Result, err error) {

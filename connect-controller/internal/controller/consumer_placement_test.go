@@ -329,3 +329,67 @@ func TestConsumerPlacementWaitFollowsTheRunningHubWatch(t *testing.T) {
 		})
 	}
 }
+
+// The HubWatchRunning condition does not outlive the wait that set it.
+func TestConsumerPlacementClearsTheWatchConditionWhenTheWaitEnds(t *testing.T) {
+	ctx := t.Context()
+	settings := ConsumerPlacement{Enabled: true, Project: "project", SourceNamespace: "default", Gateway: "gw", Location: "dfw", Member: "member", Domain: "example.test"}
+	gateway := &connect.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gw", UID: "gateway-uid"}}
+	source := &connect.ConnectGatewayPlacement{ObjectMeta: metav1.ObjectMeta{Name: placementName("gw", "dfw"), Namespace: "default", UID: "source-uid", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(gateway, connect.GroupVersion.WithKind("ConnectGateway"))}}, Spec: connect.ConnectGatewayPlacementSpec{GatewayRef: "gw", LocationRef: "dfw"}}
+	scheme := runtime.NewScheme()
+	if err := connect.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	project := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gateway, source).WithStatusSubresource(source).Build()
+	settings.Hub = fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, hub client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		obj.SetUID(types.UID(obj.GetName() + obj.GetObjectKind().GroupVersionKind().Kind))
+		return hub.Create(ctx, obj, opts...)
+	}}).Build()
+	key := client.ObjectKeyFromObject(source)
+	for range 2 {
+		if _, err := settings.sync(ctx, project, "project", key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	children := settings.children("project", source)
+	for _, child := range children {
+		if err := settings.Hub.Get(ctx, client.ObjectKeyFromObject(child), child); err != nil {
+			t.Fatal(err)
+		}
+		child.SetFinalizers([]string{"test/hold"})
+		if err := settings.Hub.Update(ctx, child); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A stopped cache makes the wait report False.
+	settings.Enabled = false
+	settings.HubCache = stoppedHubCache{}
+	if _, err := settings.sync(ctx, project, "project", key); err == nil {
+		t.Fatal("the wait did not fail with a stopped watch")
+	}
+	live := &connect.ConnectGatewayPlacement{}
+	if err := project.Get(ctx, key, live); err != nil || meta.FindStatusCondition(live.Status.Conditions, hubWatchCondition) == nil {
+		t.Fatalf("no %s condition during the wait: %v", hubWatchCondition, err)
+	}
+	// The children finish terminating, and the placement is released.
+	for _, child := range children {
+		if err := settings.Hub.Get(ctx, client.ObjectKeyFromObject(child), child); err != nil {
+			t.Fatal(err)
+		}
+		child.SetFinalizers(nil)
+		if err := settings.Hub.Update(ctx, child); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settings.HubCache = stoppedHubCache{synced: true}
+	for range 4 {
+		if _, err := settings.sync(ctx, project, "project", key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := project.Get(ctx, key, live); err == nil {
+		if condition := meta.FindStatusCondition(live.Status.Conditions, hubWatchCondition); condition != nil {
+			t.Fatalf("%s condition %+v outlived the wait", hubWatchCondition, condition)
+		}
+	}
+}

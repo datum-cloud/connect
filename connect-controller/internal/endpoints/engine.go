@@ -668,39 +668,45 @@ func (s *Service) Watches(sources Sources) ([]source.Source, error) {
 	}
 	s.sources = sources
 	var out []source.Source
+	s.registered = nil
+	add := func(name string, src source.Source) {
+		s.registered = append(s.registered, name)
+		out = append(out, lenient{src})
+	}
 	named := func(c cache.Cache, gvk schema.GroupVersionKind) {
-		out = append(out, lenient{source.Kind(c, metadataOf(gvk), handler.TypedEnqueueRequestsFromMapFunc(s.byName))})
+		add(gvk.Kind+" by name", source.Kind(c, metadataOf(gvk), handler.TypedEnqueueRequestsFromMapFunc(s.byName)))
 	}
 	// The endpoints, and the objects a reconcile creates in the project and
 	// waits on: the certificate request, whose status carries the challenge
 	// record and readiness, and the DNS records.
-	out = append(out, lenient{source.Kind(sources.Project, &connect.ConnectEndpoint{}, handler.TypedEnqueueRequestsFromMapFunc(func(_ context.Context, e *connect.ConnectEndpoint) []reconcile.Request { return s.request(e.Name) }), endpointWoken)})
+	add("endpoints", source.Kind(sources.Project, &connect.ConnectEndpoint{}, handler.TypedEnqueueRequestsFromMapFunc(func(_ context.Context, e *connect.ConnectEndpoint) []reconcile.Request { return s.request(e.Name) }), endpointWoken))
 	// The reconcile reads these two kinds from the same cache. They are
 	// watched as full objects, the type the reads use, so one informer both
 	// wakes the endpoint and serves its reads, and a read after a wake never
 	// sees an older copy than the event announced.
 	for _, gvk := range []schema.GroupVersionKind{certificateGVK, recordGVK} {
-		out = append(out, lenient{source.Kind(sources.Project, object(gvk, "", ""), handler.TypedEnqueueRequestsFromMapFunc(s.byFullName))})
+		add(gvk.Kind+" by full name", source.Kind(sources.Project, object(gvk, "", ""), handler.TypedEnqueueRequestsFromMapFunc(s.byFullName)))
 	}
 	if sources.Hub != nil {
 		hub := sources.Hub.GetCache()
 		named(hub, demandGVK)
 		named(hub, policyGVK)
 		named(hub, authorizedKeyGVK)
-		out = append(out, lenient{source.Kind(hub, &bindingapi.ResourceBinding{}, handler.TypedEnqueueRequestsFromMapFunc(s.byResource))})
+		add("resource bindings", source.Kind(hub, &bindingapi.ResourceBinding{}, handler.TypedEnqueueRequestsFromMapFunc(s.byResource)))
 	}
 	if sources.Presence != nil {
-		out = append(out, lenient{source.Kind(sources.Presence, metadataOf(bindingGVK), handler.TypedEnqueueRequestsFromMapFunc(s.byPlacementOwner))})
+		add("presence bindings", source.Kind(sources.Presence, metadataOf(bindingGVK), handler.TypedEnqueueRequestsFromMapFunc(s.byPlacementOwner)))
 	}
 	if sources.Placements != nil {
 		named(sources.Placements, placementGVK)
 	}
 	if sources.Projects != nil {
-		out = append(out, lenient{source.Kind(sources.Projects, metadataOf(projectGVK), handler.TypedEnqueueRequestsFromMapFunc(s.byProject), projectGoing)})
+		add("projects", source.Kind(sources.Projects, metadataOf(projectGVK), handler.TypedEnqueueRequestsFromMapFunc(s.byProject), projectGoing))
 	}
 	if s.kicks == nil {
 		s.kicks = make(chan event.GenericEvent, 1024)
 	}
+	s.registered = append(s.registered, "kicks", "start")
 	out = append(out, source.Channel(s.kicks, &handler.EnqueueRequestForObject{}), s.enqueueAtStart(sources.Project))
 	return out, nil
 }

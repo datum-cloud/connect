@@ -78,23 +78,34 @@ func (settings ConsumerPlacement) NewHubCache(config *rest.Config, scheme *runti
 }
 
 func (settings ConsumerPlacement) Setup(mgr mcmanager.Manager) error {
-	bldr := mcbuilder.ControllerManagedBy(mgr).Named("consumer-gateway-placement").For(&connect.ConnectGatewayPlacement{}, mcbuilder.WithEngageWithLocalCluster(false))
+	_, err := settings.setup(mgr)
+	return err
+}
+
+// setup registers the controller and returns the watches it added, as
+// "consumer-gateway-placement/watch".
+func (settings ConsumerPlacement) setup(mgr mcmanager.Manager) ([]string, error) {
+	const controllerName = "consumer-gateway-placement"
+	var registered []string
+	bldr := mcbuilder.ControllerManagedBy(mgr).Named(controllerName).For(&connect.ConnectGatewayPlacement{}, mcbuilder.WithEngageWithLocalCluster(false))
 	if settings.HubCache != nil {
 		if err := mgr.GetLocalManager().Add(settings.HubCache); err != nil {
-			return fmt.Errorf("add hub placement cache: %w", err)
+			return nil, fmt.Errorf("add hub placement cache: %w", err)
 		}
 		clusters := managerClusters(mgr)
+		registered = append(registered, controllerName+"/hub placements", controllerName+"/hub policies")
 		bldr = bldr.
 			WatchesRawSource(settings.hubChildSource(settings.HubCache, &connect.ConnectGatewayPlacement{}, clusters)).
 			WatchesRawSource(settings.hubChildSource(settings.HubCache, &policyapi.PropagationPolicy{}, clusters))
 	}
-	return bldr.Complete(mcreconcile.Func(func(ctx context.Context, req mcreconcile.Request) (ctrl.Result, error) {
+	err := bldr.Complete(mcreconcile.Func(func(ctx context.Context, req mcreconcile.Request) (ctrl.Result, error) {
 		cluster, err := mgr.GetCluster(ctx, req.ClusterName)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		return settings.sync(ctx, cluster.GetClient(), string(req.ClusterName), req.NamespacedName)
 	}))
+	return registered, err
 }
 
 // hubChildSource watches one kind of hub child, leniently: a hub identity
@@ -228,6 +239,9 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 		}
 	}
 	if !active {
+		if err := settings.clearHubWatchCondition(ctx, project, source); err != nil {
+			return ctrl.Result{}, err
+		}
 		controllerutil.RemoveFinalizer(source, projectionFinalizer)
 		return ctrl.Result{}, project.Update(ctx, source)
 	}
@@ -245,7 +259,7 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 	}
 	// The hub children are watched, so a repair or a loss reaches this
 	// placement at once.
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, settings.clearHubWatchCondition(ctx, project, source)
 }
 
 // hubWatchCondition is False on a source placement while the watch that would
@@ -267,6 +281,16 @@ func (settings ConsumerPlacement) hubWatchRunning(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// clearHubWatchCondition removes the HubWatchRunning condition once the
+// placement no longer waits on a hub child, so a False left by an earlier wait
+// does not outlive it.
+func (settings ConsumerPlacement) clearHubWatchCondition(ctx context.Context, project client.Client, source *connect.ConnectGatewayPlacement) error {
+	if !meta.RemoveStatusCondition(&source.Status.Conditions, hubWatchCondition) {
+		return nil
+	}
+	return project.Status().Update(ctx, source)
 }
 
 // waitForHubChild is the wait for a hub child to finish being deleted. When

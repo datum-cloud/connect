@@ -979,3 +979,23 @@ func TestKickOverflowIsKeptAndCoalesced(t *testing.T) {
 		t.Fatal("the drain outlived its context")
 	}
 }
+
+// Every object an endpoint reconcile reads or waits on wakes it. A source
+// that is not registered leaves a wait with nothing to end it.
+func TestWatchesRegisterEverySource(t *testing.T) {
+	svc := &Service{Namespace: "service"}
+	if _, err := svc.Watches(Sources{Project: &fakeCache{}, Hub: fakeCluster{cache: &fakeCache{}}, Presence: &fakeCache{}, Placements: &fakeCache{}, Projects: &fakeCache{}}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"endpoints", "TLSCertificate by full name", "DNSRecordSet by full name",
+		"GatewayProvisioningRequest by name", "PropagationPolicy by name", "MASQUEAuthorizedKey by name", "resource bindings",
+		"presence bindings", "ConnectGatewayPlacement by name", "projects", "kicks", "start",
+	}
+	got := slices.Clone(svc.registered)
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("registered sources:\n got %q\nwant %q", got, want)
+	}
+}
