@@ -10,6 +10,7 @@ import (
 	policyapi "github.com/karmada-io/api/policy/v1alpha1"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -214,10 +215,10 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 					return ctrl.Result{}, err
 				}
 			}
-			return settings.waitForHubChild(), nil
+			return settings.waitForHubChild(ctx, project, source)
 		}
 		if current.GetDeletionTimestamp() != nil {
-			return settings.waitForHubChild(), nil
+			return settings.waitForHubChild(ctx, project, source)
 		}
 		if repairChild(current, desired) {
 			if current.GetUID() == "" || current.GetResourceVersion() == "" {
@@ -247,15 +248,49 @@ func (settings ConsumerPlacement) sync(ctx context.Context, project client.Clien
 	return ctrl.Result{}, nil
 }
 
-// waitForHubChild is the wait for a hub child to finish being deleted. The
-// hub cache announces its removal, so there is nothing to poll. Without the
-// cache, which only a placement that is disabled and finishing its cleanup
-// lacks, the child is looked at once a second.
-func (settings ConsumerPlacement) waitForHubChild() ctrl.Result {
-	if settings.HubCache != nil {
-		return ctrl.Result{}
+// hubWatchCondition is False on a source placement while the watch that would
+// wake it when its hub children change is not running, and True once it is.
+const hubWatchCondition = "HubWatchRunning"
+
+// hubWatchRunning reports whether the informers behind the hub child watches
+// exist and have synced. A cache that is configured but not started, or whose
+// watch the hub refuses (a missing list or watch right), never announces a
+// removal.
+func (settings ConsumerPlacement) hubWatchRunning(ctx context.Context) error {
+	for _, child := range []client.Object{&connect.ConnectGatewayPlacement{}, &policyapi.PropagationPolicy{}} {
+		informer, err := settings.HubCache.GetInformer(ctx, child, cache.BlockUntilSynced(false))
+		if err != nil {
+			return fmt.Errorf("hub %T watch is not running: %w", child, err)
+		}
+		if !informer.HasSynced() {
+			return fmt.Errorf("hub %T watch has not synced; check that the hub identity may list and watch it in %s", child, projectionNamespace)
+		}
 	}
-	return ctrl.Result{RequeueAfter: time.Second}
+	return nil
+}
+
+// waitForHubChild is the wait for a hub child to finish being deleted. When
+// the hub cache's watches are running they announce its removal, so there is
+// nothing to poll. When they are not, nothing would wake this placement, so
+// it reports that on the source's HubWatchRunning condition and fails, which
+// runs it again on the controller's error backoff. Without the cache, which
+// only a placement that is disabled and finishing its cleanup lacks, the
+// child is looked at once a second.
+func (settings ConsumerPlacement) waitForHubChild(ctx context.Context, project client.Client, source *connect.ConnectGatewayPlacement) (ctrl.Result, error) {
+	if settings.HubCache == nil {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	err := settings.hubWatchRunning(ctx)
+	condition := metav1.Condition{Type: hubWatchCondition, Status: metav1.ConditionTrue, Reason: "Running", Message: "the hub child watches are running", ObservedGeneration: source.Generation}
+	if err != nil {
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, "NotRunning", err.Error()
+	}
+	if meta.SetStatusCondition(&source.Status.Conditions, condition) {
+		if updateErr := project.Status().Update(ctx, source); updateErr != nil && err == nil {
+			err = updateErr
+		}
+	}
+	return ctrl.Result{}, err
 }
 
 func repairChild(current, desired *unstructured.Unstructured) bool {

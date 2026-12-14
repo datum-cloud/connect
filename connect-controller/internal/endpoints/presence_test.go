@@ -2,6 +2,7 @@ package endpoints
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
@@ -11,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -133,5 +135,96 @@ func TestMappedPresenceWithoutWorkloads(t *testing.T) {
 	}
 	if err := hub.List(ctx, list); err != nil || len(list.Items) != 1 || list.Items[0].GetUID() != "foreign" {
 		t.Fatal("cleanup changed unowned consumer", err)
+	}
+}
+
+// fakePlacementCache stands in for the placements cache. GetInformer fails
+// when the cache was never started, and the informer reports whether it
+// synced.
+type fakePlacementCache struct {
+	cache.Cache
+	err    error
+	synced bool
+}
+
+type syncedInformer struct {
+	cache.Informer
+	synced bool
+}
+
+func (i syncedInformer) HasSynced() bool { return i.synced }
+
+func (c fakePlacementCache) GetInformer(context.Context, client.Object, ...cache.InformerGetOption) (cache.Informer, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	return syncedInformer{synced: c.synced}, nil
+}
+
+// A wait for a hub placement to terminate relies on the placements cache to
+// announce its removal. That holds only while the cache's watch is running;
+// a cache that is configured but never started, or has not synced, announces
+// nothing, so the wait must ask to be rechecked.
+func TestPresenceTeardownWaitFollowsTheRunningWatch(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		placement cache.Cache
+		unwatched bool
+	}{
+		{"no cache", nil, true},
+		{"cache never started", fakePlacementCache{err: errors.New("the cache is not started")}, true},
+		{"cache not synced", fakePlacementCache{}, true},
+		{"cache synced", fakePlacementCache{synced: true}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := context.Background()
+			project := resourceClient(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "tenant-ns"}})
+			location := object(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", "west")
+			location.Object["spec"] = map[string]interface{}{"topology": map[string]interface{}{"region": "selected"}}
+			if err := project.Create(ctx, location); err != nil {
+				t.Fatal(err)
+			}
+			gateway := &connect.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "one", UID: "gateway-one"}, Spec: connect.ConnectGatewaySpec{ContractVersion: "managed-network-v1", Placement: &connect.ConnectGatewayPlacementPolicy{LocationSelector: metav1.LabelSelector{MatchLabels: map[string]string{"region": "selected"}}}}}
+			if err := project.Create(ctx, gateway); err != nil {
+				t.Fatal(err)
+			}
+			hub := resourceClient(t)
+			store := resourceClient(t)
+			svc := &Service{Customer: func(context.Context, string) (client.Client, error) { return project, nil }, Reconciler: &Reconciler{Project: store}, Demand: &KubernetesDriver{Project: store, Karmada: hub, RuntimeNamespace: "runtime"}, PresenceNetworks: func(context.Context, client.Client, *connect.ConnectGateway) (map[string]string, error) {
+				return map[string]string{"shared": "network-uid"}, nil
+			}}
+			svc.sources.Placements = test.placement
+			endpoint, err := reserve(ctx, store, "service", "example.test", connect.ConnectEndpointSpec{CustomerProject: "project", CustomerProjectUID: "p-uid", GatewayName: "one", GatewayNamespace: "default", GatewayUID: "gateway-one", Metro: "west"}, demandScope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.syncPresence(ctx, endpoint); err != nil {
+				t.Fatal(err)
+			}
+			// A finalizer keeps the hub placement terminating.
+			owner := object(placementGVK, "ns-tenant-ns", endpoint.Name)
+			if err := hub.Get(ctx, client.ObjectKeyFromObject(owner), owner); err != nil {
+				t.Fatal(err)
+			}
+			owner.SetFinalizers([]string{"test/hold"})
+			if err := hub.Update(ctx, owner); err != nil {
+				t.Fatal(err)
+			}
+			// The wait for the placement is the pass that deletes it.
+			var wait *waitingError
+			for range 6 {
+				err := svc.removePresence(ctx, endpoint)
+				if errors.As(err, &wait) && wait.message == "waiting for hub placement to terminate" {
+					break
+				}
+				wait = nil
+			}
+			if wait == nil {
+				t.Fatal("teardown never waited for the hub placement")
+			}
+			if wait.unwatched != test.unwatched {
+				t.Fatalf("wait unwatched = %v, want %v", wait.unwatched, test.unwatched)
+			}
+		})
 	}
 }

@@ -33,10 +33,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 	mcbuilder "sigs.k8s.io/multicluster-runtime/pkg/builder"
+	mccontroller "sigs.k8s.io/multicluster-runtime/pkg/controller"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
 	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
 	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
+	mcsource "sigs.k8s.io/multicluster-runtime/pkg/source"
 
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/endpoints"
@@ -53,6 +56,33 @@ type ConnectReconciler struct {
 	// seen is the last generation of each object this reconciler woke
 	// endpoints for; see kickReason.
 	seen seenGenerations
+	// registered lists every watch SetupWithManager added, as
+	// "controller/watch". A watch is added only through watchSource,
+	// rawSource and ownedBy, so the list is what the controllers watch.
+	registered []string
+}
+
+func (r *ConnectReconciler) record(controller, watch string) {
+	r.registered = append(r.registered, controller+"/"+watch)
+}
+
+// ownedBy makes a controller watch the objects it owns.
+func (r *ConnectReconciler) ownedBy(bldr *mcbuilder.Builder, controller string, owned client.Object) *mcbuilder.Builder {
+	r.record(controller, "owns "+reflect.TypeOf(owned).Elem().Name())
+	return bldr.Owns(owned)
+}
+
+// rawSource makes a controller watch a source outside its project clusters.
+func (r *ConnectReconciler) rawSource(bldr *mcbuilder.Builder, controller, name string, src source.TypedSource[mcreconcile.Request]) *mcbuilder.Builder {
+	r.record(controller, name)
+	return bldr.WatchesRawSource(src)
+}
+
+// watchSource makes a built controller watch an object in every engaged
+// project cluster.
+func (r *ConnectReconciler) watchSource(built mccontroller.Controller, controller, name string, src mcsource.TypedSource[client.Object, mcreconcile.Request]) error {
+	r.record(controller, name)
+	return built.MultiClusterWatch(src)
 }
 
 // +kubebuilder:rbac:groups=connect.datumapis.com,resources=connectorclasses;connectgatewayclasses;connectors;connectoradvertisements;connectgateways;connectgatewayplacements;connectconnectionpolicies;connectnetworkbindings,verbs=get;list;watch;create;update;patch;delete
@@ -88,19 +118,19 @@ func (r *ConnectReconciler) SetupWithManager(mgr mcmanager.Manager) error {
 		bldr := mcbuilder.ControllerManagedBy(mgr).Named(item.name).For(item.obj,
 			mcbuilder.WithEngageWithLocalCluster(false))
 		if item.name == "connectgateway" {
-			bldr = bldr.Owns(&connectv1alpha1.ConnectGatewayPlacement{})
+			bldr = r.ownedBy(bldr, item.name, &connectv1alpha1.ConnectGatewayPlacement{})
 		}
 		var inputs []inputWatch
 		var classes []classSource
 		switch item.name {
 		case "connectgateway":
 			if r.Endpoints != nil {
-				bldr = r.watchGatewayInputs(bldr, clusters)
+				bldr = r.watchGatewayInputs(bldr, item.name, clusters)
 			}
 			inputs = gatewayInputWatches()
 		case "connectnetworkbinding":
 			if r.Endpoints != nil {
-				bldr = r.watchBindingInputs(bldr, clusters)
+				bldr = r.watchBindingInputs(bldr, item.name, clusters)
 			}
 			inputs = bindingInputWatches(demand)
 		case "connector":
@@ -118,12 +148,12 @@ func (r *ConnectReconciler) SetupWithManager(mgr mcmanager.Manager) error {
 			return fmt.Errorf("register %s controller: %w", item.name, err)
 		}
 		for _, input := range inputs {
-			if err := built.MultiClusterWatch(input.multicluster()); err != nil {
+			if err := r.watchSource(built, item.name, input.name, input.multicluster()); err != nil {
 				return fmt.Errorf("watch %s for the %s controller: %w", input.name, item.name, err)
 			}
 		}
 		for _, class := range classes {
-			if err := built.MultiClusterWatch(class); err != nil {
+			if err := r.watchSource(built, item.name, "platform classes", class); err != nil {
 				return fmt.Errorf("watch platform classes for the %s controller: %w", item.name, err)
 			}
 		}
@@ -181,14 +211,14 @@ func managerClusters(mgr mcmanager.Manager) clusterReader {
 // layer writes for it in the service project, and the scheduling of their hub
 // requests, instead of polling for them. Its Locations are watched with
 // gatewayInputWatches, and its placements are owned.
-func (r *ConnectReconciler) watchGatewayInputs(bldr *mcbuilder.Builder, clusters clusterReader) *mcbuilder.Builder {
+func (r *ConnectReconciler) watchGatewayInputs(bldr *mcbuilder.Builder, controller string, clusters clusterReader) *mcbuilder.Builder {
 	if r.Watches == nil {
 		return bldr
 	}
 	if r.Watches.ServiceProject != nil {
-		bldr = bldr.WatchesRawSource(r.Watches.endpointGatewaySource(clusters))
+		bldr = r.rawSource(bldr, controller, "endpoints", r.Watches.endpointGatewaySource(clusters))
 		if r.Watches.Hub != nil && r.Endpoints.Demand != nil {
-			bldr = bldr.WatchesRawSource(r.Watches.hubRequestGatewaySource(clusters))
+			bldr = r.rawSource(bldr, controller, "hub requests", r.Watches.hubRequestGatewaySource(clusters))
 		}
 	}
 	return bldr
@@ -198,13 +228,13 @@ func (r *ConnectReconciler) watchGatewayInputs(bldr *mcbuilder.Builder, clusters
 // and, in demand mode, the cell's reflected key status, instead of polling for
 // them. The objects in the project cluster are watched with
 // bindingInputWatches.
-func (r *ConnectReconciler) watchBindingInputs(bldr *mcbuilder.Builder, clusters clusterReader) *mcbuilder.Builder {
+func (r *ConnectReconciler) watchBindingInputs(bldr *mcbuilder.Builder, controller string, clusters clusterReader) *mcbuilder.Builder {
 	if r.Watches == nil || r.Watches.ServiceProject == nil {
 		return bldr
 	}
-	bldr = bldr.WatchesRawSource(r.Watches.endpointBindingSource(clusters))
+	bldr = r.rawSource(bldr, controller, "endpoints", r.Watches.endpointBindingSource(clusters))
 	if r.Watches.Hub != nil && r.Endpoints.Demand != nil {
-		bldr = bldr.WatchesRawSource(r.Watches.hubKeyBindingSource(clusters))
+		bldr = r.rawSource(bldr, controller, "hub keys", r.Watches.hubKeyBindingSource(clusters))
 	}
 	return bldr
 }

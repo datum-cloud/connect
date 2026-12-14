@@ -2,15 +2,19 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -229,5 +233,99 @@ func TestConsumerPlacementIsolation(t *testing.T) {
 	}
 	if err := project.Get(t.Context(), selected, source); err != nil || len(source.Finalizers) != 0 {
 		t.Fatalf("touched stale gateway child: %v", err)
+	}
+}
+
+// stoppedHubCache is a hub cache that is configured but whose watches never
+// run, as when the cache was not started or the hub refuses the watch.
+type stoppedHubCache struct {
+	cache.Cache
+	err    error
+	synced bool
+}
+
+type stoppedInformer struct {
+	cache.Informer
+	synced bool
+}
+
+func (i stoppedInformer) HasSynced() bool { return i.synced }
+
+func (c stoppedHubCache) GetInformer(context.Context, client.Object, ...cache.InformerGetOption) (cache.Informer, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	return stoppedInformer{synced: c.synced}, nil
+}
+
+// A placement waiting for a hub child to finish terminating relies on the hub
+// cache to announce its removal. It may rely on that only while the cache's
+// watches run; otherwise it fails, which runs it again on the controller's
+// error backoff, and reports why on the source placement.
+func TestConsumerPlacementWaitFollowsTheRunningHubWatch(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		cache   cache.Cache
+		wantErr bool
+		wantRun time.Duration
+		running metav1.ConditionStatus
+	}{
+		{"no cache polls", nil, false, time.Second, ""},
+		{"cache never started", stoppedHubCache{err: errors.New("the cache is not started")}, true, 0, metav1.ConditionFalse},
+		{"cache not synced", stoppedHubCache{}, true, 0, metav1.ConditionFalse},
+		{"cache synced", stoppedHubCache{synced: true}, false, 0, metav1.ConditionTrue},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := t.Context()
+			settings := ConsumerPlacement{Enabled: true, Project: "project", SourceNamespace: "default", Gateway: "gw", Location: "dfw", Member: "member", Domain: "example.test"}
+			gateway := &connect.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gw", UID: "gateway-uid"}}
+			source := &connect.ConnectGatewayPlacement{ObjectMeta: metav1.ObjectMeta{Name: placementName("gw", "dfw"), Namespace: "default", UID: "source-uid", OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(gateway, connect.GroupVersion.WithKind("ConnectGateway"))}}, Spec: connect.ConnectGatewayPlacementSpec{GatewayRef: "gw", LocationRef: "dfw"}}
+			scheme := runtime.NewScheme()
+			if err := connect.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			project := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gateway, source).WithStatusSubresource(source).Build()
+			settings.Hub = fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, hub client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				obj.SetUID(types.UID(obj.GetName() + obj.GetObjectKind().GroupVersionKind().Kind))
+				return hub.Create(ctx, obj, opts...)
+			}}).Build()
+			key := client.ObjectKeyFromObject(source)
+			for range 2 {
+				if _, err := settings.sync(ctx, project, "project", key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Finalizers keep the children terminating once the placement is
+			// disabled and asks the hub to delete them.
+			for _, child := range settings.children("project", source) {
+				if err := settings.Hub.Get(ctx, client.ObjectKeyFromObject(child), child); err != nil {
+					t.Fatal(err)
+				}
+				child.SetFinalizers([]string{"test/hold"})
+				if err := settings.Hub.Update(ctx, child); err != nil {
+					t.Fatal(err)
+				}
+			}
+			settings.Enabled = false
+			settings.HubCache = test.cache
+			result, err := settings.sync(ctx, project, "project", key)
+			if (err != nil) != test.wantErr || result.RequeueAfter != test.wantRun {
+				t.Fatalf("wait: result %+v, error %v; want error %v, requeue %s", result, err, test.wantErr, test.wantRun)
+			}
+			live := &connect.ConnectGatewayPlacement{}
+			if err := project.Get(ctx, key, live); err != nil {
+				t.Fatal(err)
+			}
+			condition := meta.FindStatusCondition(live.Status.Conditions, hubWatchCondition)
+			if test.running == "" {
+				if condition != nil {
+					t.Fatalf("a placement without a cache reported %+v", condition)
+				}
+				return
+			}
+			if condition == nil || condition.Status != test.running {
+				t.Fatalf("%s condition %+v, want %s", hubWatchCondition, condition, test.running)
+			}
+		})
 	}
 }
