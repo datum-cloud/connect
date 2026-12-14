@@ -440,3 +440,25 @@ func TestJoinEndsAtOnceOnABadRequestAfterAFailureOfAnotherKind(t *testing.T) {
 		t.Fatal("a 400 did not end the longer wait")
 	}
 }
+
+func TestJoinAtTheDeadlineAnswersWithTheLastFailureWhenItIsNotRetryable(t *testing.T) {
+	e, _, iface := locatorEnv(t)
+	e.d.joinWait, e.d.joinRefusedWait = 100*time.Millisecond, 500*time.Millisecond
+	_, done, _ := joinWhileRefused(t, e, iface, releasingError{})
+	time.Sleep(200 * time.Millisecond) // past the ordinary wait, in the longer one
+	e.tunnels.config(iface).Notify(tunnel.Update{Err: &masque.StatusError{Code: http.StatusNotFound}})
+
+	var err error
+	select {
+	case err = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the join did not end at its deadline")
+	}
+	var apiErr *localapi.Error
+	if !errors.As(err, &apiErr) || apiErr.Status != http.StatusBadGateway {
+		t.Fatalf("Join = %v, want a 502", err)
+	}
+	if !strings.Contains(apiErr.Message, "404") || strings.Contains(apiErr.Message, "still releasing") {
+		t.Errorf("the message %q should carry the 404 and not the release text", apiErr.Message)
+	}
+}
