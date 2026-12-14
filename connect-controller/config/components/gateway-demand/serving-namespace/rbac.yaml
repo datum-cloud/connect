@@ -1,0 +1,47 @@
+# What the hub identity needs in the serving namespace. Opt-in: install it
+# with the serving namespace, never in the default install. The namespace name
+# must match --serving-certificate-namespace and the admission policy's
+# servingNamespace variable.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: connect-gateway-demand-serving
+  namespace: masque-certificates
+rules:
+  # Secrets are immutable once created, so no update. get reads before create
+  # and confirms deletion; no list or watch, which would return every private
+  # key in the namespace. Admission limits writes.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, create, delete]
+  # The controller's cache lists and watches these in every namespace it
+  # covers, to wake an endpoint when its policy or a Secret's binding changes.
+  # Requests and authorized keys never live here; the cache still lists them
+  # per namespace, so read access is needed. Admission allows writes of
+  # policies only.
+  - apiGroups: [policy.karmada.io]
+    resources: [propagationpolicies]
+    verbs: [get, list, watch, create, update, delete]
+  - apiGroups: [connect.datumapis.com]
+    resources: [gatewayprovisioningrequests]
+    verbs: [list, watch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [masqueauthorizedkeys]
+    verbs: [list, watch]
+  - apiGroups: [work.karmada.io]
+    resources: [resourcebindings]
+    verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: connect-gateway-demand-serving
+  namespace: masque-certificates
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: connect-gateway-demand-serving
+subjects:
+  - kind: ServiceAccount
+    name: connect-gateway-demand
+    namespace: masque-system

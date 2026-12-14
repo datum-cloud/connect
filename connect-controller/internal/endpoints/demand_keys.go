@@ -251,7 +251,7 @@ func (s *Service) healKeyPlacement(ctx context.Context, endpoint *connect.Connec
 		if receipt == nil || receipt.State != "Created" || receipt.UID == "" {
 			continue
 		}
-		placement, _, _ := driver.placedWithRequest(endpoint, bindings, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, name, types.UID(receipt.UID))
+		placement, _, _ := driver.placedWithRequest(endpoint, bindings, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, driver.RuntimeNamespace, name, types.UID(receipt.UID))
 		if placement == placementMismatched {
 			// The key is about to be deleted and delivered again, so the
 			// API server, not a cache that may lag, has to agree.
@@ -261,7 +261,7 @@ func (s *Service) healKeyPlacement(ctx context.Context, endpoint *connect.Connec
 					continue
 				}
 			}
-			placement, _, _ = driver.placedWithRequest(endpoint, live, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, name, types.UID(receipt.UID))
+			placement, _, _ = driver.placedWithRequest(endpoint, live, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, driver.RuntimeNamespace, name, types.UID(receipt.UID))
 		}
 		switch placement {
 		case placementMatched:
@@ -828,7 +828,7 @@ func (s *Service) authorizedKeyState(ctx context.Context, endpoint *connect.Conn
 	if err != nil {
 		return KeyState{}, err
 	}
-	placement, binding, requestCell := s.Demand.placedWithRequest(endpoint, bindings, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, name, current.GetUID())
+	placement, binding, requestCell := s.Demand.placedWithRequest(endpoint, bindings, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, s.Demand.RuntimeNamespace, name, current.GetUID())
 	switch {
 	case placement == placementMismatched:
 		return KeyState{Reason: ReasonPlacementMismatch, Message: fmt.Sprintf("the authorized key was placed away from the gateway's cell %s and is being re-delivered", requestCell)}, nil

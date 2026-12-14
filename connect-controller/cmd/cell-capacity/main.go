@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 
 	"go.datum.net/connect-controller/internal/endpoints"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -40,6 +41,9 @@ type options struct {
 	leaderElect    bool
 	probeAddress   string
 	metricsAddress string
+	// servingNamespace is where the certificate Secrets are read from; empty
+	// reads them from the cell namespace.
+	servingNamespace string
 }
 
 func parseOptions(args []string) (options, error) {
@@ -53,6 +57,7 @@ func parseOptions(args []string) (options, error) {
 	flags.BoolVar(&parsed.leaderElect, "leader-elect", true, "hold a Lease in the cell namespace so only one replica runs rounds")
 	flags.StringVar(&parsed.probeAddress, "health-probe-bind-address", defaultProbeAddress, "address of the /healthz and /readyz endpoints; 0 disables them")
 	flags.StringVar(&parsed.metricsAddress, "metrics-bind-address", defaultMetricsAddr, "address of the metrics endpoint; 0 disables it")
+	flags.StringVar(&parsed.servingNamespace, "serving-certificate-namespace", "", "namespace the certificate Secrets are read from, instead of the cell namespace; empty keeps the cell namespace")
 	if err := flags.Parse(args); err != nil {
 		return options{}, err
 	}
@@ -61,6 +66,14 @@ func parseOptions(args []string) (options, error) {
 	}
 	if parsed.qps <= 0 || parsed.burst <= 0 {
 		return options{}, fmt.Errorf("--kube-api-qps and --kube-api-burst must be positive")
+	}
+	if parsed.servingNamespace != "" {
+		if problems := validation.IsDNS1123Label(parsed.servingNamespace); len(problems) != 0 {
+			return options{}, fmt.Errorf("--serving-certificate-namespace %q is not a namespace name: %s", parsed.servingNamespace, strings.Join(problems, "; "))
+		}
+		if parsed.servingNamespace == endpoints.CellNamespace {
+			return options{}, fmt.Errorf("--serving-certificate-namespace must differ from the cell namespace %s; leave it empty to keep it", endpoints.CellNamespace)
+		}
 	}
 	return parsed, nil
 }
@@ -87,6 +100,7 @@ func main() {
 	if err = endpoints.ValidateAssignment(config.Assignment); err != nil {
 		log.Fatal(err)
 	}
+	config.ServingCertificateNamespace = opts.servingNamespace
 	kube, err := rest.InClusterConfig()
 	if err != nil {
 		log.Fatal(err)
@@ -97,7 +111,7 @@ func main() {
 	// provider, service and listener only the pinned objects.
 	// Unstructured reads go through it too.
 	mgr, err := ctrl.NewManager(kube, ctrl.Options{
-		Cache:                   endpoints.CellCacheOptions(config.Assignment),
+		Cache:                   endpoints.CellCacheOptionsFor(config.Assignment, opts.servingNamespace),
 		Client:                  client.Options{Cache: &client.CacheOptions{Unstructured: true}},
 		Metrics:                 metricsserver.Options{BindAddress: opts.metricsAddress},
 		HealthProbeBindAddress:  opts.probeAddress,
@@ -118,7 +132,7 @@ func main() {
 	if opts.leaderElect {
 		leaseName = leaderElectionID
 	}
-	access := &endpoints.AccessCheck{Client: mgr.GetClient(), Required: endpoints.RequiredAccess(config.Assignment, leaseName)}
+	access := &endpoints.AccessCheck{Client: mgr.GetClient(), Required: endpoints.RequiredAccessFor(config.Assignment, leaseName, opts.servingNamespace)}
 	// Permissions are confirmed at start, and again only when a round is
 	// refused.
 	reconciler.AccessRecheck = access.Recheck

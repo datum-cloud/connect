@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	policyapi "github.com/karmada-io/api/policy/v1alpha1"
@@ -20,6 +21,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -45,6 +47,7 @@ type endpointFlags struct {
 	OrdinaryDNS01        bool
 	CertificateNamespace string
 	RuntimeNamespace     string
+	ServingNamespace     string
 	ConfigFile           string
 	ProbeCA              string
 	ProbeCertificate     string
@@ -72,12 +75,34 @@ func (options *endpointFlags) register(set *flag.FlagSet) {
 	set.BoolVar(&options.OrdinaryDNS01, "endpoint-ordinary-dns01", false, "request ordinary DNS01 certificates instead of writer-bound certificates; incompatible with certificate-writer-uid")
 	set.StringVar(&options.CertificateNamespace, "certificate-namespace", "", "stored certificate namespace")
 	set.StringVar(&options.RuntimeNamespace, "endpoint-runtime-namespace", "masque-system", "existing shared provider namespace")
+	set.StringVar(&options.ServingNamespace, "serving-certificate-namespace", "", "gateway-demand only: hub namespace for endpoint TLS Secrets, instead of the runtime namespace; empty keeps them in the runtime namespace")
 	set.IntVar(&options.Workers, "endpoint-workers", endpoints.DefaultWorkers, "endpoints reconciled at once")
 	set.DurationVar(&options.Resync, "endpoint-resync", time.Minute, "deprecated and ignored: endpoints are reconciled when something they depend on changes, never on a timer; accepted so existing deployments start")
 	set.StringVar(&options.ConfigFile, "endpoint-config", "", "operator capacity, cell readers and external probe JSON configuration")
 }
 
+// validateServingNamespace checks --serving-certificate-namespace. Managed
+// endpoints deliver through the shared runtime namespace and do not support it.
+func (options endpointFlags) validateServingNamespace() error {
+	if options.ServingNamespace == "" {
+		return nil
+	}
+	if !options.Demand {
+		return fmt.Errorf("serving-certificate-namespace requires gateway-demand")
+	}
+	if problems := validation.IsDNS1123Label(options.ServingNamespace); len(problems) != 0 {
+		return fmt.Errorf("serving-certificate-namespace %q is not a namespace name: %s", options.ServingNamespace, strings.Join(problems, "; "))
+	}
+	if options.ServingNamespace == options.RuntimeNamespace {
+		return fmt.Errorf("serving-certificate-namespace must differ from the runtime namespace %s", options.RuntimeNamespace)
+	}
+	return nil
+}
+
 func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, projectConfig *rest.Config, projects cache.Cache) (*endpoints.Service, error) {
+	if err := options.validateServingNamespace(); err != nil {
+		return nil, err
+	}
 	if options.Demand {
 		if options.Enabled || options.ConfigFile != "" {
 			return nil, fmt.Errorf("gateway-demand cannot use legacy managed endpoints or endpoint-config")
@@ -110,7 +135,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		if err != nil {
 			return nil, err
 		}
-		hub, err := demandHubCluster(hubConfig, hubTypes, options.RuntimeNamespace)
+		hub, err := demandHubCluster(hubConfig, hubTypes, options.RuntimeNamespace, options.ServingNamespace)
 		if err != nil {
 			return nil, err
 		}
@@ -122,7 +147,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		if err != nil {
 			return nil, err
 		}
-		driver := &endpoints.KubernetesDriver{Project: project, Karmada: hub.GetClient(), KarmadaReader: hub.GetAPIReader(), Certificates: certificates, CertificateNamespace: options.CertificateNamespace, RuntimeNamespace: options.RuntimeNamespace, Zone: options.Zone, Domain: options.Domain, Now: time.Now}
+		driver := &endpoints.KubernetesDriver{Project: project, Karmada: hub.GetClient(), KarmadaReader: hub.GetAPIReader(), Certificates: certificates, CertificateNamespace: options.CertificateNamespace, RuntimeNamespace: options.RuntimeNamespace, ServingNamespace: options.ServingNamespace, Zone: options.Zone, Domain: options.Domain, Now: time.Now}
 		service := &endpoints.Service{Workers: options.Workers, Demand: driver, Reconciler: &endpoints.Reconciler{Project: project, Now: time.Now, ExpiryMargin: 5 * time.Minute}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Provision: options.Provision}
 		service.PresenceNetworks = controller.GatewayPresenceNetworks
 		service.PrivateDNS = options.PrivateDNS
@@ -241,20 +266,34 @@ func demandHubScheme() (*runtime.Scheme, error) {
 	return hub, nil
 }
 
+// demandHubNamespaces are the namespaces the hub cache holds: the runtime
+// namespace, plus the serving namespace when one is configured. The serving
+// namespace holds the certificate Secrets, their placement policy and
+// Karmada's bindings for them, whose scheduling wakes the endpoint. Every
+// watched kind is listed there too, since a namespace is cached for all of
+// them.
+func demandHubNamespaces(runtimeNamespace, servingNamespace string) map[string]cache.Config {
+	namespaces := map[string]cache.Config{runtimeNamespace: {}}
+	if servingNamespace != "" {
+		namespaces[servingNamespace] = cache.Config{}
+	}
+	return namespaces
+}
+
 // demandHubCluster is the Karmada hub as the demand identity sees it. Its
 // cache holds only what that identity may list and watch: the runtime
-// namespace. The cluster's client reads typed ResourceBindings from that
-// cache and sends every other read to the API server, since it does not cache
+// namespace, plus the serving namespace when one is configured. The cluster's
+// client reads typed ResourceBindings from that cache and sends every other read to the API server, since it does not cache
 // unstructured objects. The driver does not read through that client for the
 // gateway request, its policy and the authorized keys: it reads them from the
 // cache directly (see endpoints.KubernetesDriver.HubCache). Secrets, which
 // carry private keys, and Namespaces are always read live, because the
 // identity has no list or watch on them. Building the cluster makes no request
 // to the hub, so an unreachable hub does not stop the controller from starting.
-func demandHubCluster(config *rest.Config, types *runtime.Scheme, runtimeNamespace string) (cluster.Cluster, error) {
+func demandHubCluster(config *rest.Config, types *runtime.Scheme, runtimeNamespace, servingNamespace string) (cluster.Cluster, error) {
 	return cluster.New(config, func(o *cluster.Options) {
 		o.Scheme = types
-		o.Cache.DefaultNamespaces = map[string]cache.Config{runtimeNamespace: {}}
+		o.Cache.DefaultNamespaces = demandHubNamespaces(runtimeNamespace, servingNamespace)
 		o.Cache.DefaultTransform = cache.TransformStripManagedFields()
 		o.Client.Cache = &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}, &corev1.Namespace{}}}
 	})

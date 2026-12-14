@@ -451,3 +451,58 @@ func TestCellAgentReleasesDeletingEndpoint(t *testing.T) {
 		})
 	}
 }
+
+// With a serving namespace the agent reads the request's Secret there, and
+// not from the cell namespace; without one it reads the cell namespace.
+func TestCellAgentReadsCertificateFromServingNamespace(t *testing.T) {
+	for name, test := range map[string]struct {
+		configured string
+		stored     string
+		want       string
+	}{
+		"unset, cell namespace":           {"", CellNamespace, ""},
+		"unset, serving namespace":        {"", "masque-certificates", ReasonCertificateMissing},
+		"set, serving namespace":          {"masque-certificates", "masque-certificates", ""},
+		"set, old copy in cell namespace": {"masque-certificates", CellNamespace, ReasonCertificateMissing},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newAgentFixture(t, false)
+			f.config.ServingCertificateNamespace = test.configured
+			secret, digest := tlsFixture(t, f.request.Object["spec"].(map[string]any)["hostname"].(string), f.now)
+			secret.Name, secret.Namespace = DemandSecretName(f.request.GetName(), digest), test.stored
+			secret.Annotations = map[string]string{certificateRevisionAnnotation: digest}
+			if err := f.cell.Create(t.Context(), secret); err != nil {
+				t.Fatal(err)
+			}
+			f.point(1, digest)
+			if err := f.round(); err != nil {
+				t.Fatal(err)
+			}
+			if reason, _ := f.status()["reason"].(string); test.want != "" && reason != test.want || test.want == "" && reason == ReasonCertificateMissing {
+				t.Fatalf("reason = %q, want %q", reason, test.want)
+			}
+		})
+	}
+}
+
+// The agent's cache and its permission check follow the serving namespace.
+func TestCellAgentSecretAccessFollowsServingNamespace(t *testing.T) {
+	assignment := newAgentFixture(t, false).config.Assignment
+	options := CellCacheOptionsFor(assignment, "masque-certificates")
+	for object, by := range options.ByObject {
+		if _, secret := object.(*corev1.Secret); secret {
+			if _, ok := by.Namespaces["masque-certificates"]; !ok || len(by.Namespaces) != 1 || by.Namespaces["masque-certificates"].LabelSelector == nil {
+				t.Fatalf("Secret cache namespaces: %v", by.Namespaces)
+			}
+		}
+	}
+	secrets := map[string]int{}
+	for _, access := range RequiredAccessFor(assignment, "", "masque-certificates") {
+		if access.Resource == "secrets" {
+			secrets[access.Namespace+" "+access.Verb]++
+		}
+	}
+	if len(secrets) != 3 || secrets["masque-certificates get"] != 1 || secrets["masque-certificates list"] != 1 || secrets["masque-certificates watch"] != 1 {
+		t.Fatalf("Secret access: %v", secrets)
+	}
+}

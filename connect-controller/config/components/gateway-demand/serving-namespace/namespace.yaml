@@ -1,0 +1,12 @@
+# The hub namespace for endpoint TLS Secrets (--serving-certificate-namespace).
+# It holds nothing else. The skip label keeps Karmada from propagating the
+# namespace to members: members create their own, and deleting this one on the
+# hub must never delete the member's Secrets with it. Karmada still propagates
+# the Secrets into a member namespace of the same name, which must exist there
+# first.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: masque-certificates
+  labels:
+    namespace.karmada.io/skip-auto-propagation: "true"

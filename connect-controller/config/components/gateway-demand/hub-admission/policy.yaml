@@ -36,6 +36,12 @@ spec:
     # Must match --endpoint-runtime-namespace, the Role namespace and the account namespace.
     - name: runtimeNamespace
       expression: "'masque-system'"
+    # Must match --serving-certificate-namespace and the Role namespace that
+    # grants it. Empty keeps endpoint TLS Secrets and their placement policy in
+    # the runtime namespace; anything else lets the identity write only those
+    # two kinds there.
+    - name: servingNamespace
+      expression: "''"
     - name: target
       expression: request.resource.group + '/' + request.resource.resource
     - name: subresource
@@ -87,6 +93,8 @@ spec:
         variables.target == '/namespaces' ||
         (variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', '/secrets', variables.authorizedKeys] &&
           request.namespace == variables.runtimeNamespace) ||
+        (variables.target in ['policy.karmada.io/propagationpolicies', '/secrets'] &&
+          variables.servingNamespace != '' && request.namespace == variables.servingNamespace) ||
         (variables.target in ['connect.datumapis.com/connectgatewayplacements', 'networking.datumapis.com/networkbindings'] &&
           request.namespace.matches('^ns-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'))
 
@@ -215,16 +223,19 @@ spec:
           has(variables.obj.spec.resourceSelectors) &&
           variables.obj.spec.resourceSelectors.all(s,
             s.all(k, k in ['apiVersion', 'kind', 'namespace', 'name']) &&
-            has(s.name) && (!has(s.namespace) || s.namespace == variables.runtimeNamespace)) &&
+            has(s.name) && (!has(s.namespace) || s.namespace == request.namespace)) &&
           (variables.obj.metadata.name.matches(variables.keyName) ? (
+            request.namespace == variables.runtimeNamespace &&
             variables.obj.spec.resourceSelectors.size() == 1 &&
             variables.obj.spec.resourceSelectors.all(s,
               s.apiVersion == 'galactic.datumapis.com/v1alpha1' && s.kind == 'MASQUEAuthorizedKey' &&
               s.name == variables.obj.metadata.name)) : (
             variables.obj.spec.resourceSelectors.size() >= 1 && variables.obj.spec.resourceSelectors.size() <= 8 &&
-            variables.obj.spec.resourceSelectors.exists_one(s, s.kind == 'GatewayProvisioningRequest') &&
+            (request.namespace != variables.runtimeNamespace ||
+              variables.obj.spec.resourceSelectors.exists_one(s, s.kind == 'GatewayProvisioningRequest')) &&
             variables.obj.spec.resourceSelectors.all(s,
-              (s.apiVersion == 'connect.datumapis.com/v1alpha1' && s.kind == 'GatewayProvisioningRequest' &&
+              (request.namespace == variables.runtimeNamespace &&
+                s.apiVersion == 'connect.datumapis.com/v1alpha1' && s.kind == 'GatewayProvisioningRequest' &&
                 s.name == variables.obj.metadata.name) ||
               (s.apiVersion == 'v1' && s.kind == 'Secret' &&
                 s.name.matches('^ce-[0-9a-f]{40}-[0-9a-f]{64}$') &&

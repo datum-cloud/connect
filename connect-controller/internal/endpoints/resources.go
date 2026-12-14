@@ -60,12 +60,22 @@ type KubernetesDriver struct {
 	CertificateWriterUID string
 	CertificateNamespace string
 	RuntimeNamespace     string
-	Zone                 string
-	Domain               string
-	Now                  func() time.Time
-	secretRetries        retryBackoff
-	scheduleRetries      retryBackoff
-	ProbeEndpoint        func(context.Context, *connect.ConnectEndpoint, ListenerObservation, bool) error
+	// ServingNamespace, when set, is the hub namespace that holds certificate
+	// Secrets for demand endpoints, apart from the runtime namespace. New
+	// Secrets and their placement policy go there; Secrets already delivered
+	// to the runtime namespace stay until removed separately. Empty keeps
+	// every Secret in the runtime namespace.
+	ServingNamespace string
+	Zone             string
+	Domain           string
+	Now              func() time.Time
+	secretRetries    retryBackoff
+	scheduleRetries  retryBackoff
+	copyRetries      retryBackoff
+	// copyPending holds the endpoints whose current Secret is not yet in the
+	// serving namespace and that were logged as such.
+	copyPending   sync.Map
+	ProbeEndpoint func(context.Context, *connect.ConnectEndpoint, ListenerObservation, bool) error
 
 	// TrustReportedState makes readiness depend on what providers report
 	// (instance state, applied revisions, forwardingStopped, a lease holder),

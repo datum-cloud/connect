@@ -128,13 +128,22 @@ func CachesSynced(ctx context.Context, informers cache.Cache) error {
 // and the election's event recorder is best effort), so they are not required.
 // A leaseName of "" leaves out leader election.
 func RequiredAccess(assignment connect.EndpointAssignment, leaseName string) []authorizationv1.ResourceAttributes {
+	return RequiredAccessFor(assignment, leaseName, "")
+}
+
+// RequiredAccessFor is RequiredAccess with the certificate Secrets read from
+// secretNamespace instead of the cell namespace when it is not empty.
+func RequiredAccessFor(assignment connect.EndpointAssignment, leaseName, secretNamespace string) []authorizationv1.ResourceAttributes {
+	if secretNamespace == "" {
+		secretNamespace = CellNamespace
+	}
 	at := func(namespace, verb, group, resource, subresource, name string) authorizationv1.ResourceAttributes {
 		return authorizationv1.ResourceAttributes{Namespace: namespace, Verb: verb, Group: group, Resource: resource, Subresource: subresource, Name: name}
 	}
 	demand, galactic, listener := demandGVK.Group, registrationGVK.Group, assignment.ListenerRef
 	required := []authorizationv1.ResourceAttributes{
 		at(CellNamespace, "update", demand, "gatewayprovisioningrequests", "status", ""),
-		at(CellNamespace, "get", "", "secrets", "", ""),
+		at(secretNamespace, "get", "", "secrets", "", ""),
 		at(CellNamespace, "create", galactic, "masqueendpoints", "", ""),
 		at(CellNamespace, "update", galactic, "masqueendpoints", "", ""),
 		at(CellNamespace, "delete", galactic, "masqueendpoints", "", ""),
@@ -145,7 +154,7 @@ func RequiredAccess(assignment connect.EndpointAssignment, leaseName string) []a
 			at(CellNamespace, verb, demand, "gatewayprovisioningrequests", "", ""),
 			at(CellNamespace, verb, galactic, "masqueendpoints", "", ""),
 			at(CellNamespace, verb, galactic, "edgeinstances", "", ""),
-			at(CellNamespace, verb, "", "secrets", "", ""),
+			at(secretNamespace, verb, "", "secrets", "", ""),
 			at(CellNamespace, verb, "coordination.k8s.io", "leases", "", ""),
 			at(CellNamespace, verb, galactic, "edgeattachments", "", ""),
 			at("", verb, galactic, "edgeproviders", "", assignment.Provider),

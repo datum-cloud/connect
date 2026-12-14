@@ -1,0 +1,20 @@
+# What the cell agent needs to read certificate Secrets from the serving
+# namespace (--serving-certificate-namespace). Opt-in: install it on each
+# member with the namespace, which must already exist there. The name must
+# match the flag. The agent only reads Secrets and creates none.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: connect-cell-capacity-certificates, namespace: masque-certificates}
+rules:
+  # get serves a Secret the cache does not hold. list and watch feed the
+  # cache, which keeps only Secrets carrying the Karmada permanent-id label;
+  # RBAC cannot restrict by label.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: connect-cell-capacity-certificates, namespace: masque-certificates}
+subjects: [{kind: ServiceAccount, namespace: masque-system, name: connect-cell-capacity}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: connect-cell-capacity-certificates}

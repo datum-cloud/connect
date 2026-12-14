@@ -161,7 +161,8 @@ func (d *KubernetesDriver) retryUnscheduled(ctx context.Context, endpoint *conne
 // secretPlacement compares the Secret's binding with the request's. Matched
 // means the Secret binding names exactly the request's single cluster.
 func (d *KubernetesDriver) secretPlacement(ctx context.Context, endpoint *connect.ConnectEndpoint, name string, live bool) (secretPlacement, error) {
-	receipt := deliveryReceipt(endpoint, hubSecret(d.RuntimeNamespace, name))
+	namespace := d.secretNamespace()
+	receipt := deliveryReceipt(endpoint, hubSecret(namespace, name))
 	if receipt == nil || receipt.State != "Created" {
 		return placementPending, nil
 	}
@@ -169,14 +170,14 @@ func (d *KubernetesDriver) secretPlacement(ctx context.Context, endpoint *connec
 	if err != nil {
 		return placementPending, err
 	}
-	placement, _, _ := d.placedWithRequest(endpoint, bindings, "v1", "Secret", name, types.UID(receipt.UID))
+	placement, _, _ := d.placedWithRequest(endpoint, bindings, "v1", "Secret", namespace, name, types.UID(receipt.UID))
 	return placement, nil
 }
 
 // placedWithRequest compares the binding of a hub object the endpoint
 // delivered with its request's binding. It returns the object's binding and
 // the request's single cluster when both are scheduled.
-func (d *KubernetesDriver) placedWithRequest(endpoint *connect.ConnectEndpoint, bindings []bindingapi.ResourceBinding, apiVersion, kind, name string, uid types.UID) (secretPlacement, *bindingapi.ResourceBinding, string) {
+func (d *KubernetesDriver) placedWithRequest(endpoint *connect.ConnectEndpoint, bindings []bindingapi.ResourceBinding, apiVersion, kind, namespace, name string, uid types.UID) (secretPlacement, *bindingapi.ResourceBinding, string) {
 	request, _ := demandChildren(endpoint, d.RuntimeNamespace)
 	receipt := deliveryReceipt(endpoint, request)
 	if receipt == nil || receipt.State != "Created" {
@@ -186,7 +187,7 @@ func (d *KubernetesDriver) placedWithRequest(endpoint *connect.ConnectEndpoint, 
 	if !ok || len(requestClusters) != 1 || requestClusters[0] == "" {
 		return placementPending, nil, ""
 	}
-	binding, clusters, ok := scheduledClusters(bindings, apiVersion, kind, d.RuntimeNamespace, name, uid)
+	binding, clusters, ok := scheduledClusters(bindings, apiVersion, kind, namespace, name, uid)
 	if !ok {
 		return placementPending, nil, requestClusters[0]
 	}
@@ -204,12 +205,13 @@ func (d *KubernetesDriver) placedWithRequest(endpoint *connect.ConnectEndpoint, 
 // Re-delivery of one Secret backs off from 5 seconds to 5 minutes.
 func (d *KubernetesDriver) deliverPlacedSecret(ctx context.Context, endpoint *connect.ConnectEndpoint, certificate Certificate) (bool, error) {
 	name := DemandSecretName(endpoint.Name, certificate.Revision)
+	namespace := d.secretNamespace()
 	// A delete confirmed in an earlier round leaves a Created receipt for an
 	// absent Secret; close it so the Secret can be created again.
-	if receipt := deliveryReceipt(endpoint, hubSecret(d.RuntimeNamespace, name)); receipt != nil && receipt.State == "Created" {
-		err := d.Karmada.Get(ctx, client.ObjectKey{Namespace: d.RuntimeNamespace, Name: name}, hubSecret(d.RuntimeNamespace, name))
+	if receipt := deliveryReceipt(endpoint, hubSecret(namespace, name)); receipt != nil && receipt.State == "Created" {
+		err := d.Karmada.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, hubSecret(namespace, name))
 		if apierrors.IsNotFound(err) {
-			err = d.markRemoved(ctx, endpoint, hubSecret(d.RuntimeNamespace, name))
+			err = d.markRemoved(ctx, endpoint, hubSecret(namespace, name))
 		}
 		if err != nil {
 			return false, err
@@ -219,7 +221,7 @@ func (d *KubernetesDriver) deliverPlacedSecret(ctx context.Context, endpoint *co
 	if err != nil {
 		return false, err
 	}
-	secret := hubSecret(d.RuntimeNamespace, name)
+	secret := hubSecret(namespace, name)
 	secret.Annotations = map[string]string{certificateRevisionAnnotation: certificate.Revision}
 	secret.Type = corev1.SecretTypeTLS
 	secret.Data = map[string][]byte{corev1.TLSCertKey: stored.Data[corev1.TLSCertKey], corev1.TLSPrivateKeyKey: stored.Data[corev1.TLSPrivateKeyKey]}
@@ -252,7 +254,7 @@ func (d *KubernetesDriver) deliverPlacedSecret(ctx context.Context, endpoint *co
 	// The Secret has no finalizer, so the second pass normally confirms the
 	// delete and closes the receipt in this round.
 	for range 2 {
-		done, err := d.removeHubSecret(ctx, endpoint, hubSecret(d.RuntimeNamespace, name))
+		done, err := d.removeHubSecret(ctx, endpoint, hubSecret(namespace, name))
 		if err != nil {
 			return false, err
 		}

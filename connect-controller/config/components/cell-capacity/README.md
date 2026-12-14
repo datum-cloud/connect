@@ -119,3 +119,11 @@ Without a verified binding/transport the hub must leave provisioning pending.
 Private-key sourcing and Secret delivery remain with the hub controller.
 `Serving` covers in-cell provider acknowledgements only; external TLS/protocol
 probes and DNS readiness are separate checks, and capacity is not authorization.
+
+## Reading certificate Secrets from another namespace (opt-in)
+
+`--serving-certificate-namespace=<name>` makes the agent read the request's certificate Secret, and cache and watch Secrets, in that namespace instead of `masque-system`. The default (empty) is unchanged. It must be a namespace name other than `masque-system`, and must match the hub controller's flag of the same name: the controller writes the Secrets on the hub in that namespace and Karmada delivers them to the same namespace on the member. Requests, `MASQUEEndpoint`s and leases stay in `masque-system`. The agent only reads Secrets and creates none. Start it with the flag only after the hub controller has copied every served endpoint's Secret to the new namespace (the controller logs when each copy is made; see the gateway demand README), or an endpoint that has no copy reports `CertificateMissing` until its next certificate arrives.
+
+Today's Secret RBAC, from `observer.yaml`, is `get`, `list` and `watch` on Secrets in `masque-system` only. With the flag, install the `serving-namespace` component (`kustomize build config/components/cell-capacity/serving-namespace`) on the member: a Role and RoleBinding granting the same three verbs in the new namespace (rename the namespace in it to match the flag). `get` serves a Secret the cache does not hold; `list` and `watch` feed the cache, which keeps only Secrets carrying the Karmada permanent-id label. Then drop the Secret rule from `observer.yaml`'s Role, since the agent no longer reads in `masque-system`.
+
+`/readyz` depends on that grant. At start and after a refused round the agent asks the API server whether it holds every permission it uses, and with the flag set that list names the new namespace. Without the Role and RoleBinding every replica stays not ready and no round runs, so install them before starting the agent with the flag. The namespace must exist on the member before Karmada can deliver into it; create it there rather than letting it propagate from the hub (see the gateway demand README).

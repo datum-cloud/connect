@@ -9,6 +9,7 @@ import (
 
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -180,6 +181,7 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 	if certificateErr == nil && certificate.Revision != endpoint.Status.CertificateRevision && !certificate.NotAfter.After(now.Add(s.Reconciler.ExpiryMargin)) {
 		certificateErr = fmt.Errorf("issued certificate is inside the expiry margin")
 	}
+	s.ensureServingCopy(ctx, endpoint, certificate, certificateErr)
 	if certificateErr == nil {
 		if err := s.pruneDemandSecrets(ctx, endpoint, certificate.Revision); err != nil {
 			return err
@@ -448,12 +450,89 @@ func (s *Service) deliverDemandCertificate(ctx context.Context, endpoint *connec
 	return true, driver.syncDemand(ctx, endpoint)
 }
 
+// ensureServingCopy makes sure the Secret the request already names is also
+// in the serving namespace. It is how an endpoint that was served before the
+// serving namespace was configured gets its current Secret there; every later
+// revision is written there by deliverDemandCertificate. It runs on the first
+// reconcile after the controller starts with the option set, and once a
+// Secret is recorded there it does nothing, with no read.
+//
+// A copy that fails must not hold up the rest of the reconcile (serving
+// evidence, DNS, reassignment, readiness): the endpoint is served from the
+// old Secret meanwhile. The failure is logged and the copy tried again after
+// a capped backoff, or sooner when something else wakes the endpoint. The
+// first time an endpoint is found without a copy it is logged, and again when
+// the copy is made, so the operator can tell when no endpoint lacks one and
+// the cell agent may read the new namespace.
+func (s *Service) ensureServingCopy(ctx context.Context, endpoint *connect.ConnectEndpoint, certificate Certificate, certificateErr error) {
+	driver := s.Demand
+	if driver.ServingNamespace == "" || driver.ServingNamespace == driver.RuntimeNamespace || endpoint.Status.CertificateRevision == "" {
+		return
+	}
+	name := DemandSecretName(endpoint.Name, endpoint.Status.CertificateRevision)
+	if receipt := deliveryReceipt(endpoint, hubSecret(driver.ServingNamespace, name)); receipt != nil && receipt.State == "Created" {
+		return
+	}
+	logger := log.FromContext(ctx).WithValues("endpoint", endpoint.Name, "namespace", driver.ServingNamespace)
+	if _, logged := driver.copyPending.LoadOrStore(endpoint.Name, true); !logged {
+		logger.Info("endpoint has no certificate Secret in the serving namespace yet")
+	}
+	if !driver.copyRetries.due(endpoint.Name, driver.Now()) {
+		requeueIn(ctx, driver.copyRetries.until(endpoint.Name, driver.Now()))
+		return
+	}
+	if err := driver.copyServingSecret(ctx, endpoint, certificate, certificateErr); err != nil {
+		logger.Error(err, "copying the current certificate Secret to the serving namespace failed; the endpoint keeps serving from the old one")
+		requeueIn(ctx, driver.copyRetries.until(endpoint.Name, driver.Now()))
+		return
+	}
+	driver.copyRetries.reset(endpoint.Name)
+	driver.copyPending.Delete(endpoint.Name)
+	logger.Info("copied the current certificate Secret to the serving namespace")
+}
+
+// copyServingSecret writes the Secret the request names into the serving
+// namespace. The Secret the member serves from, in the runtime namespace, is
+// the source, so a certificate the store has since renewed is no obstacle.
+// Without it the store's certificate is used when it is still the one the
+// request names. The old copy is not touched.
+func (d *KubernetesDriver) copyServingSecret(ctx context.Context, endpoint *connect.ConnectEndpoint, certificate Certificate, certificateErr error) error {
+	revision := endpoint.Status.CertificateRevision
+	name := DemandSecretName(endpoint.Name, revision)
+	live := hubSecret(d.RuntimeNamespace, name)
+	if receipt := deliveryReceipt(endpoint, live); receipt != nil && receipt.State == "Created" && receipt.UID != "" {
+		err := d.Karmada.Get(ctx, client.ObjectKeyFromObject(live), live)
+		switch {
+		case err == nil:
+			if string(live.UID) != receipt.UID || live.DeletionTimestamp != nil || live.Type != corev1.SecretTypeTLS || live.Annotations[certificateRevisionAnnotation] != revision || len(live.Data[corev1.TLSCertKey]) == 0 || len(live.Data[corev1.TLSPrivateKeyKey]) == 0 {
+				return fmt.Errorf("the Secret in the runtime namespace is not the one delivered for this endpoint")
+			}
+			secret := hubSecret(d.ServingNamespace, name)
+			secret.Annotations = map[string]string{certificateRevisionAnnotation: revision}
+			secret.Type = corev1.SecretTypeTLS
+			secret.Data = map[string][]byte{corev1.TLSCertKey: live.Data[corev1.TLSCertKey], corev1.TLSPrivateKeyKey: live.Data[corev1.TLSPrivateKeyKey]}
+			return d.ensureDeliverySecret(ctx, endpoint, secret)
+		case !apierrors.IsNotFound(err):
+			return err
+		}
+	}
+	if certificateErr == nil && certificate.Revision == revision {
+		_, err := d.deliverPlacedSecret(ctx, endpoint, certificate)
+		return err
+	}
+	return fmt.Errorf("the Secret in the runtime namespace is gone and the stored certificate has been renewed")
+}
+
 // pruneDemandSecrets keeps at most three certificate Secrets on the hub: the
 // one the request points at, the newest issued candidate, and the last one
 // reported Serving (or, before any report, the newest other one). Hub
 // admission caps a policy at eight selectors, so repeated rotations that never
 // serve must not accumulate Secrets.
 func (s *Service) pruneDemandSecrets(ctx context.Context, endpoint *connect.ConnectEndpoint, candidate string) error {
+	// Only the namespace new Secrets go to is pruned. Copies an earlier
+	// configuration left in another namespace stay until removed separately,
+	// or until the endpoint is deleted.
+	namespace := s.Demand.secretNamespace()
 	keep := map[string]bool{DemandSecretName(endpoint.Name, candidate): true}
 	if endpoint.Status.CertificateRevision != "" {
 		keep[DemandSecretName(endpoint.Name, endpoint.Status.CertificateRevision)] = true
@@ -462,8 +541,8 @@ func (s *Service) pruneDemandSecrets(ctx context.Context, endpoint *connect.Conn
 	if served != nil && served.CertificateRevision != "" && served.Revision <= endpoint.Status.Revision {
 		keep[DemandSecretName(endpoint.Name, served.CertificateRevision)] = true
 	} else {
-		// secretNames lists the newest receipt first.
-		for _, name := range secretNames(endpoint) {
+		// secretsIn lists the newest receipt first.
+		for _, name := range secretsIn(endpoint, namespace) {
 			if !keep[name] {
 				keep[name] = true
 				break
@@ -471,11 +550,11 @@ func (s *Service) pruneDemandSecrets(ctx context.Context, endpoint *connect.Conn
 		}
 	}
 	removed := false
-	for _, name := range secretNames(endpoint) {
+	for _, name := range secretsIn(endpoint, namespace) {
 		if keep[name] {
 			continue
 		}
-		done, err := s.Demand.removeHubSecret(ctx, endpoint, hubSecret(s.Demand.RuntimeNamespace, name))
+		done, err := s.Demand.removeHubSecret(ctx, endpoint, hubSecret(namespace, name))
 		if err != nil {
 			return err
 		}

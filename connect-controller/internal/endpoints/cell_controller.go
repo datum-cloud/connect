@@ -323,6 +323,15 @@ const DeliveredSecretLabel = "work.karmada.io/permanent-id"
 // and watch on exactly those objects (the cache sends a metadata.name field
 // selector, which the API server authorizes against resourceNames).
 func CellCacheOptions(assignment connect.EndpointAssignment) cache.Options {
+	return CellCacheOptionsFor(assignment, "")
+}
+
+// CellCacheOptionsFor is CellCacheOptions with the delivered Secrets read from
+// secretNamespace instead of the cell namespace when it is not empty.
+func CellCacheOptionsFor(assignment connect.EndpointAssignment, secretNamespace string) cache.Options {
+	if secretNamespace == "" {
+		secretNamespace = CellNamespace
+	}
 	delivered, err := labels.NewRequirement(DeliveredSecretLabel, selection.Exists, nil)
 	if err != nil {
 		panic(err) // the key is a constant
@@ -332,7 +341,7 @@ func CellCacheOptions(assignment connect.EndpointAssignment) cache.Options {
 	return cache.Options{
 		DefaultNamespaces: map[string]cache.Config{CellNamespace: {}},
 		ByObject: map[client.Object]cache.ByObject{
-			&corev1.Secret{}: {Namespaces: map[string]cache.Config{CellNamespace: {LabelSelector: labels.NewSelector().Add(*delivered)}}},
+			&corev1.Secret{}: {Namespaces: map[string]cache.Config{secretNamespace: {LabelSelector: labels.NewSelector().Add(*delivered)}}},
 			unstructuredOf(galacticKind("EdgeProvider")): {Field: named(assignment.Provider)},
 			unstructuredOf(galacticKind("EdgeService")):  {Namespaces: map[string]cache.Config{ref.ServiceRef.Namespace: {FieldSelector: named(ref.ServiceRef.Name)}}},
 			unstructuredOf(galacticKind("EdgeListener")): {Namespaces: map[string]cache.Config{ref.Namespace: {FieldSelector: named(ref.Name)}}},
