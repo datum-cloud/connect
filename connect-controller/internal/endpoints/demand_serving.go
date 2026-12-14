@@ -2,6 +2,7 @@ package endpoints
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -208,6 +209,17 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 				}
 			}
 			return s.demandNotReadyMessage(ctx, endpoint, ReasonLocationNotServed, locationNotServedMessage, nil)
+		}
+		var refused *certificateRefused
+		if errors.As(certificateErr, &refused) && !hasServed(endpoint) {
+			// The certificates controller will not issue, so the records
+			// published ahead of the certificate lead nowhere. They return
+			// when the request is accepted again, which is an event on the
+			// certificate request.
+			if err := s.Demand.publishRoutes(ctx, endpoint, false); err != nil {
+				return s.demandNotReady(ctx, endpoint, "DNSWithdrawalPending", err)
+			}
+			return s.demandNotReady(ctx, endpoint, "CertificateRefused", certificateErr)
 		}
 		// DNS does not wait for the certificate: the cell's authenticated
 		// capacity report names the addresses before any certificate exists.

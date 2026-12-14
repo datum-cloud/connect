@@ -437,3 +437,86 @@ func TestDemandPendingPublishNeedsCapacityInTheReport(t *testing.T) {
 		t.Fatalf("assignment taken from a report without capacity: %+v", assignment)
 	}
 }
+
+// acceptance writes the certificate request's Accepted condition, as the
+// certificates controller does.
+func (world *demandWorld) acceptance(status, reason string) {
+	world.t.Helper()
+	world.certificateConditions(map[string]any{"type": "Accepted", "status": status, "reason": reason, "message": "from the certificates controller"})
+}
+
+func (world *demandWorld) certificateConditions(conditions ...map[string]any) {
+	world.t.Helper()
+	certificate := unstructuredObject(demandCertificateGVK, "service", world.name)
+	if err := world.store.Get(world.ctx, client.ObjectKeyFromObject(certificate), certificate); err != nil {
+		world.t.Fatal(err)
+	}
+	items := make([]any, 0, len(conditions))
+	for _, condition := range conditions {
+		if _, set := condition["observedGeneration"]; !set {
+			condition["observedGeneration"] = certificate.GetGeneration()
+		}
+		items = append(items, condition)
+	}
+	certificate.Object["status"] = map[string]any{"conditions": items}
+	if err := world.store.Update(world.ctx, certificate); err != nil {
+		world.t.Fatal(err)
+	}
+}
+
+func (world *demandWorld) requirePublished(want bool, context string) {
+	world.t.Helper()
+	records := world.records()
+	if published := records["route-a"] != "" && records["route-aaaa"] != ""; published != want {
+		world.t.Fatalf("%s: records published = %v, want %v (%v)", context, published, want, records)
+	}
+}
+
+// The certificates controller declining to issue leaves the records published
+// ahead of the certificate pointing at a gateway that will not get one. A
+// lasting refusal withdraws them, a transient one or a failing issuance does
+// not, and the request being accepted again publishes them again.
+func TestDemandWithdrawsPendingRecordsWhenTheCertificateIsRefused(t *testing.T) {
+	for _, test := range []struct {
+		name, reason string
+		withdrawn    bool
+	}{
+		{"invalid spec", "InvalidSpec", true},
+		{"denied authorization", "ManagedAuthorizationDenied", true},
+		{"conflict", "CertificateConflict", true},
+		{"issuer mode", "DNS01NotConfigured", true},
+		{"authorization unavailable", "ManagedAuthorizationUnavailable", false},
+		{"authorization evaluation failed", "ManagedAuthorizationEvaluationFailed", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			world := pendingWithRecords(t)
+			world.acceptance("False", test.reason)
+			world.sweep(2)
+			world.requirePublished(!test.withdrawn, test.reason)
+			if test.withdrawn {
+				world.acceptance("True", "Accepted")
+				world.sweep(2)
+				world.requirePublished(true, "accepted again")
+			}
+		})
+	}
+	t.Run("issuance failed", func(t *testing.T) {
+		world := pendingWithRecords(t)
+		world.certificateConditions(
+			map[string]any{"type": "Accepted", "status": "True", "reason": "Accepted"},
+			map[string]any{"type": "Issuing", "status": "False", "reason": "IssuanceFailed"},
+		)
+		world.sweep(2)
+		world.requirePublished(true, "issuance failed")
+	})
+	t.Run("a refusal of an older generation is ignored", func(t *testing.T) {
+		world := pendingWithRecords(t)
+		certificate := unstructuredObject(demandCertificateGVK, "service", world.name)
+		if err := world.store.Get(world.ctx, client.ObjectKeyFromObject(certificate), certificate); err != nil {
+			t.Fatal(err)
+		}
+		world.certificateConditions(map[string]any{"type": "Accepted", "status": "False", "reason": "InvalidSpec", "observedGeneration": certificate.GetGeneration() - 1})
+		world.sweep(2)
+		world.requirePublished(true, "older generation")
+	})
+}

@@ -183,6 +183,42 @@ func removeRead(ctx context.Context, reader client.Reader, target client.Client,
 	return false, nil
 }
 
+// certificateRefused is the certificates controller declining to issue: the
+// request has Accepted=False for its current generation, for a reason that
+// does not clear by itself.
+type certificateRefused struct{ reason, message string }
+
+func (e *certificateRefused) Error() string {
+	return fmt.Sprintf("the certificate request is not accepted (%s): %s", e.reason, e.message)
+}
+
+// transientAcceptance are the Accepted=False reasons the certificates
+// controller rechecks on its own: its access review was unavailable or failed
+// to evaluate. Every other reason (InvalidSpec, CertificateConflict,
+// ManagedAuthorizationDenied, the issuer-mode reasons) stays until the
+// request or its surroundings change. Issuing=False/IssuanceFailed is
+// cert-manager's retried failure and is not read here.
+var transientAcceptance = map[string]bool{"ManagedAuthorizationUnavailable": true, "ManagedAuthorizationEvaluationFailed": true}
+
+// certificateRefusal returns the refusal when the request carries
+// Accepted=False for its current generation with a lasting reason.
+func certificateRefusal(request *unstructured.Unstructured) *certificateRefused {
+	conditions, _, _ := unstructured.NestedSlice(request.Object, "status", "conditions")
+	for _, item := range conditions {
+		condition, ok := item.(map[string]interface{})
+		if !ok || condition["type"] != "Accepted" || condition["status"] != "False" || condition["observedGeneration"] != request.GetGeneration() {
+			continue
+		}
+		reason, _ := condition["reason"].(string)
+		if transientAcceptance[reason] {
+			return nil
+		}
+		message, _ := condition["message"].(string)
+		return &certificateRefused{reason: reason, message: message}
+	}
+	return nil
+}
+
 func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.ConnectEndpoint) (Certificate, error) {
 	request := object(certificateGVK, endpoint.Namespace, endpoint.Status.CertificateRef.Name)
 	spec := map[string]interface{}{"dnsNames": []interface{}{endpoint.Spec.Hostname}, "issuance": "DNS01"}
@@ -204,6 +240,9 @@ func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.Co
 	}
 	if endpoint.Status.CertificateRef.UID != string(request.GetUID()) {
 		return Certificate{}, fmt.Errorf("certificate UID changed")
+	}
+	if refused := certificateRefusal(request); refused != nil {
+		return Certificate{}, refused
 	}
 	records, _, err := unstructured.NestedSlice(request.Object, "status", "requiredDNSRecords")
 	if err != nil {
