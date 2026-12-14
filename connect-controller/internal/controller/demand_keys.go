@@ -229,20 +229,24 @@ func demandResolver(ctx context.Context, customer client.Client, service *endpoi
 	endpoints.WakeAfter(ctx, holdLeft)
 	// Only a resolver that would be granted can conflict. A context that
 	// yields none leaves the baseline route as it is.
+	if candidate != nil {
+		service.ResolverWaits.Done(held)
+	}
 	if candidate == nil {
 		if holdLeft == 0 {
 			// A context that yields no resolver is young while the operator
 			// may still write it, and an endpoint is young while the
 			// context for its Location may still be created. The creation
 			// time is the deadline, so the wait is known and the resolver's
-			// arrival is a watch event. A creation time in the future, from
-			// clock skew, never stretches the wait past the settle period.
+			// arrival is a watch event. The wait also ends one period after
+			// this process first waited, so a creation time ahead of the
+			// clock cannot stretch it.
 			created := endpoint.CreationTimestamp
 			if observation != nil {
 				created = observation.GetCreationTimestamp()
 			}
 			if !created.IsZero() {
-				if left := min(demandResolverSettle-now.Sub(created.Time), demandResolverSettle); left > 0 {
+				if left := service.ResolverWaits.Left(held, created.Time, now, demandResolverSettle); left > 0 {
 					endpoints.WakeAfter(ctx, left)
 					return nil, "waiting for the NetworkContext resolver", "", nil
 				}

@@ -94,6 +94,12 @@ func TestDemandResolverWaitIsCappedAtTheSettlePeriod(t *testing.T) {
 	if pending == "" || left <= 0 || left > demandResolverSettle {
 		t.Fatalf("pending %q, wake %s; want a wake within %s", pending, left, demandResolverSettle)
 	}
+	// The whole wait is capped too: one settle period after it began, the
+	// grant goes ahead whatever the creation time says.
+	world.clock = world.clock.Add(demandResolverSettle + time.Second)
+	if _, pending, left = world.resolve(world.clock); pending != "" || left != 0 {
+		t.Fatalf("a creation time in the future kept the grant waiting: pending %q, wake %s", pending, left)
+	}
 }
 
 // A context that does not exist yet is waited for as long as a young one,
@@ -129,6 +135,9 @@ func TestDemandPendingResolverHoldsDeliveredKeys(t *testing.T) {
 	if err := world.customer.Delete(world.ctx, obj); err != nil {
 		t.Fatal(err)
 	}
+	// A pass while the context is gone runs the lost resolver's hold-down
+	// out, so the recreated context below meets no hold.
+	world.sweep(1)
 	world.clock = world.clock.Add(demandResolverHoldDown + time.Second)
 	world.networkContext(world.clock, nil)
 	world.sweep(2)
