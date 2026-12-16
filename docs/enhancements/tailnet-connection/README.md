@@ -22,12 +22,15 @@ latest-milestone: "v0.x"
   - [Validation](#validation)
   - [One location, one connection](#one-location-one-connection)
   - [Interaction with internet egress](#interaction-with-internet-egress)
+  - [Auth key rotation](#auth-key-rotation)
+  - [Credential handling](#credential-handling)
   - [Deletion](#deletion)
   - [Platform integration](#platform-integration)
 - [Dependencies](#dependencies)
 - [Rollout plan](#rollout-plan)
 - [Drawbacks](#drawbacks)
 - [Alternatives](#alternatives)
+- [Open questions](#open-questions)
 - [Resolved questions](#resolved-questions)
 - [References](#references)
 
@@ -67,14 +70,15 @@ follow-up. This document is that API.
 - Status tells the customer the next action on their side, such as a rejected key or
   unapproved routes, in their terms. It never names nodes, cells or Datum-internal objects.
 - Access is bounded on Datum's side as well as by the tailnet ACL.
-- Rotating the auth key is a Secret update.
+- Rotating the auth key is a Secret update. The new key takes effect when a router next
+  registers ([Auth key rotation](#auth-key-rotation)).
 
 ### Non-goals
 
 - **More than one location per connection, or more than one connection per network.** See
   [One location, one connection](#one-location-one-connection).
-- **Overlapping tailnets** (Galactic's `Translated` mode). A follow-up; see
-  [Alternatives](#alternatives).
+- **Overlapping tailnets.** Galactic ships `Translated` mode, but NSO does not expose it in
+  this version; see [Alternatives](#alternatives).
 - **Hosted tailnets**, where Datum runs the control server (Galactic `Tailnet`). A separate
   API. This design keeps the name `Tailnet` free for it.
 - **Other control servers, OAuth client credentials, IPv4, DNS** (split DNS for network
@@ -109,9 +113,9 @@ spec:
       name: corp-tailnet-key
       key: authkey
     tags: [tag:datum]            # 1 to 16; the key must carry them
-  access:
+  access:                        # required; no defaults
     fromTailnet:                 # connections tailnet devices open to workloads
-      mode: Allow                # Allow or Deny; default Allow
+      mode: Allow                # Allow or Deny
       rules:                     # optional; when set, only matching traffic passes
         - protocol: TCP
           destinationPorts: [{start: 5432, end: 5432}]
@@ -139,13 +143,14 @@ The user guide documents these. NSO cannot check them.
 status:
   observedGeneration: 3
   tailnetPrefix: fd7a:115c:a1e0::/48
+  authKeyObservedTime: "2026-10-01T09:00:00Z"     # when NSO first saw the current key
   locations:
     - name: location-a
       advertisedPrefixes: ["2001:db8:7:1::/65"]   # what to put in autoApprovers
       routers:                                     # nodes in the customer's own tailnet
-        - hostname: datum-default-location-a-0
+        - hostname: datum-<vpc>-0                  # <vpc> is the cell's VPC name
           primary: true
-        - hostname: datum-default-location-a-1
+        - hostname: datum-<vpc>-1
   conditions: [...]
 ```
 
@@ -164,6 +169,7 @@ status:
 |                  | `False` `LocationNotSupported`    | The location does not offer tailnet connections yet; recreate the connection in one that does |
 |                  | `False` `PlatformError`           | None; operators are alerted                         |
 |                  | `Unknown` `Pending`               | The location has not reported yet                   |
+| `AuthKeyRotationDue` | `True` `KeyAging`             | Rotate the key; it has been in the Secret 80 days or more |
 
 `Registered`, `RoutesApproved` and `Ready` mirror the `ExternalTailnet` conditions, with
 messages rewritten for customers. Reasons only an operator can act on (`ServiceNameTaken`,
@@ -181,6 +187,19 @@ network spans locations does not have to debug silent drops.
 console, which they need when approving routes. These are nodes of the customer's own
 tailnet, not Datum's data-plane nodes, so publishing them does not conflict with the
 convention that NSO statuses hide Datum's nodes.
+
+Galactic names each router `datum-<VPC name>-<slot>`, where the VPC name is the one NSO's
+cell controller writes for the network context, not the network's name. The hostname
+therefore does not name the network, and the status is how a customer matches a router in
+their admin console to a connection. `ExternalTailnet.status.instances` does not carry the
+hostname today, so Galactic adds it there and NSO copies it
+([Dependencies](#dependencies)). NSO does not rebuild the name itself, because the
+derivation is Galactic's to change.
+
+NSO cannot see a key's expiry. It records in `authKeyObservedTime` when it first saw the
+Secret's current value and sets `AuthKeyRotationDue` 80 days later. That time is when the
+key reached the Secret, not when Tailscale issued it, so the warning can come late for a
+key that sat unused before the customer stored it.
 
 ## Design details
 
@@ -206,13 +225,16 @@ convention that NSO statuses hide Datum's nodes.
    serving the location. This follows the network load balancer's cell intent: it carries
    only what the cell needs (network name, tags, advertise selection, compiled access
    rules, Secret name), all in `spec`. One intent per (connection, location) pair means
-   multi-location later is a matter of writing more intents.
+   multi-location later is a matter of writing more intents. The controller writes an
+   intent only for the connection that holds its network
+   ([Validation](#validation)).
 4. The referenced Secret is labelled for sync, mirrored to the hub and propagated with the
    intent, the mechanism `SecurityPolicy` Secrets already use. Several connections, on
    different networks, can reference one Secret, so the label is reference-counted
-   ([Deletion](#deletion)). Connections use their own sync label, not the gateway's,
-   because the `SecurityPolicy` reconciler strips its label from any Secret no policy
-   references.
+   ([Deletion](#deletion)). Connections use their own sync label and annotation, not the
+   gateway's. The `SecurityPolicy` reconciler removes its label from every Secret carrying
+   its managed annotation that no policy references, so a Secret both reconcilers marked
+   would stop syncing when the last policy referencing it went away.
 5. The cell controller resolves the `NetworkContext`'s VPC name and UID, computes the
    advertised prefixes, and writes the two `TrafficPolicy`s and then the
    `ExternalTailnet`, all owned by the intent.
@@ -245,16 +267,28 @@ advertised.
 - `from: Location`, the default. NSO advertises the lower half of the location's `/64`,
   one `/65`.
 - `from: Prefixes`. The customer lists 1 to 16 prefixes. Each must be inside the network's
-  allocation in that location, or the connection reports `PrefixOutsideLocation`.
+  allocation in that location, or the connection reports `PrefixOutsideLocation`. Any
+  prefix inside that allocation is allowed, including ones that cover workloads the
+  customer did not mean to expose. This is intended: the customer can reach only their
+  own network's workloads, and `access` and the tailnet ACL still apply.
 
 The lower `/65` works because interface addresses fill the location's `/64` from the
-bottom. NSO requests them from IPAM with no allocation strategy, and IPAM's default is
-first fit. The `/65` therefore covers every interface address the location will hand
-out, and the upper half stays free for Galactic's client pool. The prefix never changes,
-so the tailnet approves it once and a new workload never waits on route approval.
+bottom. IPAM claims carry no allocation strategy; a pool's
+`spec.allocation.strategy` decides it. The pool a location's interface addresses come from
+is provisioned by IPAM through the subnet class's chain, and IPAM writes that pool with
+no strategy, which its allocator reads as `FirstFit`. No `IPClass` field sets the
+strategy of a pool it provisions, and `IPClass.spec.strategy` only chooses between pools.
+So the `/65` covers every interface address the location hands out, the upper half stays
+free for Galactic's client pool, and the tailnet approves the prefix once.
 
-That reasoning holds only while interface allocation stays first fit. NSO should request
-`FirstFit` explicitly on interface address claims rather than rely on IPAM's default.
+The connection controller does not own that pool, so it checks rather than assumes. Before
+writing the `ExternalTailnet`, and whenever the pool changes, the cell controller reads the
+provisioned pool's `spec.allocation.strategy`. Any value other than empty or `FirstFit`
+reports `Ready=False` `PlatformError`, and operators are alerted. IPAM's proposed
+`NextFit` strategy ([milo-os/ipam `241-next-address-order.md`](https://github.com/milo-os/ipam/blob/main/docs/enhancements/241-next-address-order.md))
+keeps `FirstFit` as the default and applies only to a pool that names it, so it does not
+reach provisioned interface pools unless IPAM changes how it provisions them; the check
+catches that case.
 
 The chosen set is published as `status.locations[].advertisedPrefixes`.
 
@@ -293,8 +327,11 @@ destination ports, rather than accept a setting that denies nothing. A rule for 
 without ports, such as ICMPv6, therefore rules out `Deny` in the other direction in this
 version.
 
-The default is `Allow` with no rules in both directions. A one-way `Deny` needs port rules
-on the other side, so a default of `Deny` in either direction would be refused. The
+`access` has no default, and both directions need an explicit `mode`. `Allow` with no rules
+exposes the whole advertised prefix, every workload interface in the location, to any
+tailnet device the ACL admits, and that is too wide to apply silently. A default of `Deny`
+does not work either: a one-way `Deny` needs port rules on the other side, so a `Deny`
+default in either direction would be refused unless the customer wrote rules anyway. The
 customer's tailnet ACL also gates both directions, and the rules narrow access further on
 Datum's side.
 
@@ -305,7 +342,12 @@ Datum's side.
 - `tags` match `tag:<name>`, 1 to 16 of them. `prefixes` are masked, canonical IPv6 CIDRs
   that do not overlap `fd7a:115c:a1e0::/48`. These repeat Galactic's own rules, so a bad
   spec fails at admission rather than in a cell.
-- At most one `TailnetConnection` per network.
+- At most one `TailnetConnection` per network. Admission refuses a second connection it
+  can see, but two concurrent creates can both pass a list-based check. The control-plane
+  controller is the guard: for each network it treats the oldest connection (by
+  `creationTimestamp`, then name) as the holder, and sets every other connection on the
+  network to `Accepted=False` `NetworkAlreadyConnected` without writing a binding or cell
+  intent for it. When the holder is deleted, the next oldest takes over.
 - `mode: Deny` in one direction requires the other direction to be `Deny`, or `Allow` with
   rules that all name destination ports ([Access rules](#access-rules)).
 - The network's IPv6 range must not overlap `fd7a:115c:a1e0::/48`. Networks from the
@@ -313,7 +355,10 @@ Datum's side.
 - The requester must be allowed to `get` the referenced Secret, checked with a
   SubjectAccessReview on create and on every update that changes `authKeySecretRef`.
   Permission to create or update connections alone therefore cannot borrow, or repoint a
-  connection at, another team's tailnet key.
+  connection at, another team's tailnet key. The check does not repeat on reconcile, so a
+  requester who later loses `get` keeps a running connection and the key keeps syncing.
+  This is accepted, as it is for a Pod that mounts a Secret: deleting the connection, or
+  revoking the key in Tailscale, is what ends access.
 
 ### One location, one connection
 
@@ -353,6 +398,38 @@ An edge route's SID is the provider node's, never a NAT shard's, so tailnet traf
 `Private`. A network with internet access `Disabled`
 ([Internet access for a network](https://github.com/datum-cloud/network-services-operator/blob/main/docs/enhancements/internet-egress.md)) keeps its tailnet.
 
+### Auth key rotation
+
+Rotating is a Secret update, but it does not move running routers to the new key. Tagged
+tailnet nodes do not expire, and a revoked auth key does not remove the nodes it
+registered. Galactic leaves a registered router running on its node and uses the new key
+only when a router registers again: after a restart, after a tag change, or once the
+tailnet stops serving its node. So after a rotation the customer sees no change, and
+`Registered` stays `True`. The customer can revoke the old key once the Secret holds the
+new one.
+
+What a stale key breaks is the next registration. A router that restarts after its key
+expired reports `CredentialsRejected`, and the other router keeps the link up if it is
+still registered. `AuthKeyRotationDue` warns before that point
+([What the customer reads back](#what-the-customer-reads-back)).
+
+### Credential handling
+
+The customer's key is stored in four places:
+
+| Copy                         | Where                                         | Who can read it                                          |
+| ---------------------------- | --------------------------------------------- | -------------------------------------------------------- |
+| Source Secret                | the customer's project                        | the customer's principals with `get`; NSO's control plane |
+| Mirrored Secret              | the project's hub namespace                   | NSO's control plane and replicator; hub operators        |
+| Propagated Secret            | the cell namespace serving the network        | NSO's cell controller; Galactic's `tailnet-control`, which reads Secrets in every namespace; cell operators |
+| Galactic's copy              | the cell's `tailnet-external` namespace       | every `tailnet-provider` pod; `tailnet-control`; cell operators |
+
+Galactic copies every link's key into the one `tailnet-external` namespace, and every
+provider pod can read all of them. The keys of every project with a connection in a cell
+therefore share one blast radius: a compromised provider pod or `tailnet-control` exposes
+all of them. This version accepts that for staging. Whether production needs per-project
+or per-link isolation is an [open question](#open-questions) that blocks production.
+
 ### Deletion
 
 Deleting the connection deletes its cell intent, which garbage-collects the
@@ -383,16 +460,22 @@ revoke the key in Tailscale once no connection uses it.
 
 ## Dependencies
 
-1. **Galactic external mode in each serving cell.** Packaging and docs are the last open
-   task of the Galactic epic. A cell without it reports `PlatformError`, and operators are
-   alerted.
+1. **Galactic external mode adopted in each serving cell.** Galactic ships the packaging
+   (`config/tailnet/external`, `components/external-control`) and its operations guide.
+   What is missing is each cell's overlay including them and approving the
+   `tailnet-external` provider. A cell without it reports `Ready=False`
+   `LocationNotSupported`.
 2. **Cell-to-hub acknowledgment**, shared with network load balancers. Until it exists,
    `Registered`, `RoutesApproved` and `Ready` stay `Unknown` in the project, so the feature
    ships only to staging.
 3. **Secret propagation to cells.** Sync-labelled Secrets must reach the cell namespaces that
    serve networks, not only the edge gateways.
-4. **First-fit interface allocation.** NSO requests `FirstFit` on interface address claims
+4. **First-fit interface pools.** IPAM keeps provisioning the pools interface addresses come
+   from with no strategy, which it reads as `FirstFit`. The cell controller checks this
    ([Advertised prefixes](#advertised-prefixes)).
+5. **Router hostnames in Galactic status.** `ExternalTailnet.status.instances` gains each
+   router's tailnet hostname ([What the customer reads back](#what-the-customer-reads-back)).
+   Until it does, `status.locations[].routers` is empty.
 
 Multi-location also depends on a Galactic change
 ([One location, one connection](#one-location-one-connection)). This version does not.
@@ -402,11 +485,13 @@ Multi-location also depends on a Galactic change
 1. Ship the CRD, webhook and control-plane controller behind a feature flag. Cells opt in
    with `tailnet.enabled` in cell controller config. An intent for a cell without it
    reports `Ready=False` `LocationNotSupported`.
-2. Enable it in the staging lab once Galactic external mode is packaged. Check against a
-   real test tailnet: reach in both directions, ACL denial, route approval, key rotation,
-   router failover and deletion.
-3. Turn on status return once the acknowledgment lands. Then enable production cells one at
-   a time.
+2. Enable it in the staging lab once a staging cell adopts Galactic external mode. Check
+   against a real test tailnet: reach in both directions, ACL denial, route approval, key
+   rotation, router failover and deletion.
+3. Turn on status return once the acknowledgment lands. Production stays off until then:
+   without it a customer cannot see a rejected key or unapproved routes. Production also
+   waits on every [open question](#open-questions) marked as blocking it. Then enable
+   production cells one at a time.
 
 Testing: envtest covers admission, rule compilation, prefix computation and the rendered
 `ExternalTailnet`. The e2e environment asserts the rendered cell objects but cannot reach
@@ -418,11 +503,15 @@ tests and the staging check.
 - One location per connection is a real limit for customers whose workloads span
   locations.
 - Auth keys expire after at most 90 days, and a router that restarts after expiry cannot
-  rejoin. Rotation is the customer's job until OAuth clients are supported, and NSO cannot
-  see the expiry to warn ahead of it.
+  rejoin. Rotation is the customer's job until OAuth clients are supported. NSO cannot see
+  the expiry; `AuthKeyRotationDue` warns from the time the key reached the Secret, which is
+  only an estimate.
 - The customer's tailnet must have network flow logs off.
 - A customer credential reaches a Datum cell. It goes only to the cell serving the
-  location, and Galactic copies it into a namespace only the provider reads.
+  location, but there Galactic keeps it in one namespace with every other project's keys,
+  readable by every provider pod ([Credential handling](#credential-handling)).
+- Admission's `get` check runs only when the key reference changes, so losing access to the
+  Secret does not end a running connection.
 
 ## Alternatives
 
@@ -441,6 +530,16 @@ tests and the staging check.
   are. That works for one location but has no per-location shape. A cell intent matches the
   network load balancer and extends to several locations.
 
+## Open questions
+
+| Question | Blocks production |
+| -------- | ----------------- |
+| When does the cell-to-hub acknowledgment land, and does it carry `ExternalTailnet` status as this design needs? | Yes |
+| How do sync-labelled Secrets reach the cell namespaces that serve networks, not only the edge gateways? | Yes |
+| Does production need per-project or per-link isolation of auth keys in the cell, instead of one shared `tailnet-external` namespace? | Yes |
+| Will Galactic add router hostnames to `ExternalTailnet.status.instances`? | No; `routers` stays empty without it |
+| Which Galactic change lifts the one-location limit: local tailnet routes, or advertising every location's prefixes? | No; multi-location only |
+
 ## Resolved questions
 
 Answered from Galactic, NSO and IPAM source. Each answer is folded into the section it
@@ -452,13 +551,13 @@ affects.
    network-wide, which confirms the one-connection limit and makes multi-location a
    Galactic change. See [One location, one connection](#one-location-one-connection).
 3. **Is there a stable prefix to advertise that leaves Galactic's client pool free?** Yes,
-   the lower `/65` of the location's `/64`, given first-fit interface allocation. See
+   the lower `/65` of the location's `/64`, while IPAM provisions the interface pool as
+   first fit, which the cell controller checks. See
    [Advertised prefixes](#advertised-prefixes).
-4. **Should `toTailnet` default to `Deny`?** No. Traffic policy is stateless, so the
-   default `fromTailnet` (`Allow`, no rules) writes an unconditional reply rule into the
-   workload-to-tailnet policy, and a `toTailnet: Deny` beside it would deny nothing.
-   Admission refuses that combination; a one-way `Deny` needs port rules on the other side.
-   See [Access rules](#access-rules).
+4. **What should `access` default to?** Nothing; the customer sets both directions. `Allow`
+   with no rules exposes every workload in the location, and a `Deny` default is refused
+   because traffic policy is stateless: an `Allow` without port rules writes a reply rule
+   that a `Deny` beside it cannot override. See [Access rules](#access-rules).
 5. **Should `status.locations[].routers` publish router hostnames?** Yes. They are nodes of the
    customer's own tailnet. See [What the customer reads back](#what-the-customer-reads-back).
 
