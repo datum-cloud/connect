@@ -65,7 +65,7 @@ func buildAllControllers() ([]string, error) {
 		return nil, err
 	}
 	all := slices.Clone(r.registered)
-	projected, err := setupProjectedConnectorClasses(mgr, local.GetClient(), local.GetCache())
+	projected, err := setupProjectedConnectorClasses(mgr)
 	if err != nil {
 		return nil, err
 	}

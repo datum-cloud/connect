@@ -184,8 +184,11 @@ private implementation parameters such as the gateway image and Compute
 instance type. `Connector`, `ConnectorAdvertisement`, and `ConnectGateway` are
 project resources and carry Milo's
 `discovery.miloapis.com/parent-contexts=Project` annotation. The controller
-uses `go.miloapis.com/milo/pkg/multicluster-runtime/milo` and registers these
-project controllers with `WithEngageWithLocalCluster(false)`.
+engages a project only while it has an active Connect `ServiceConsumer` in the
+provider project (`--provider-project`), through service-catalog's consumer
+provider (`go.miloapis.com/service-catalog/pkg/multicluster-runtime/consumer`).
+It registers every project controller on that one manager with
+`WithEngageWithLocalCluster(false)`.
 
 The legacy controller provisions the first single-project CONNECT-IP gateway slice:
 
@@ -253,8 +256,8 @@ make test manifests build deploy-render
 ```
 
 For local single-cluster development, run with a kubeconfig that can read
-Milo's Project and ProjectControlPlane discovery resources and access project
-control planes:
+Milo's Projects, Services and the Connect `ServiceConsumer` records in the
+provider project, and access project control planes:
 
 ```sh
 go run ./cmd/controller --discovery-kubeconfig ~/.kube/config \
@@ -266,9 +269,9 @@ For a cluster deployment, set the tag of a published controller image in
 ghcr.io/datum-cloud/connect-controller:TAG`) and apply `config/default`. The service
 account needs Milo project discovery permissions in the management cluster;
 project kubeconfig credentials must also authorize Connect resource watches,
-status updates, and Lease creation/renewal in each project control plane. Set
-`--internal-service-discovery=true` only when ProjectControlPlane resources
-provide internal service addresses.
+status updates, and Lease creation/renewal in each project control plane. The
+controller reaches each project through the Milo API server's project
+control-plane path. It accepts and ignores `--internal-service-discovery`.
 
 The liveness/readiness endpoints use port 8081. The metrics endpoint uses port
 8080 and should be scraped only inside the cluster. The controller runs as a

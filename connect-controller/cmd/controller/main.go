@@ -1,12 +1,10 @@
 package main
 
 import (
-	"context"
 	"flag"
 	"fmt"
 	"os"
 
-	milo "go.miloapis.com/milo/pkg/multicluster-runtime/milo"
 	servicesv1alpha1 "go.miloapis.com/service-catalog/api/v1alpha1"
 	consumer "go.miloapis.com/service-catalog/pkg/multicluster-runtime/consumer"
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -24,7 +22,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
-	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
 
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/controller"
@@ -43,7 +40,6 @@ func main() {
 	var managedEndpoints endpointFlags
 	managedEndpoints.register(flag.CommandLine)
 	var discoveryKubeconfig, projectKubeconfig, providerProject string
-	var internalServiceDiscovery bool
 	var placement controller.ConsumerPlacement
 	flag.BoolVar(&placement.Enabled, "consumer-gateway-placement", false, "project selected placements; disabling drains existing projections using --karmada-kubeconfig")
 	flag.StringVar(&placement.Project, "placement-project", "", "exact consumer project enabled for placement delivery")
@@ -54,7 +50,7 @@ func main() {
 	flag.StringVar(&discoveryKubeconfig, "discovery-kubeconfig", "", "kubeconfig for Milo project discovery (defaults to in-cluster credentials)")
 	flag.StringVar(&projectKubeconfig, "project-kubeconfig", "", "kubeconfig template for project control planes (defaults to in-cluster credentials)")
 	flag.StringVar(&providerProject, "provider-project", "datum-cloud", "project that owns the Connect ServiceConsumer records")
-	flag.BoolVar(&internalServiceDiscovery, "internal-service-discovery", false, "use internal project control-plane service addresses")
+	registerRetiredFlags(flag.CommandLine)
 	flag.Parse()
 	ctrl.SetLogger(zap.New(zap.UseDevMode(false)))
 	if err := exclusiveHubWriters(managedEndpoints.Demand, placement.Enabled); err != nil {
@@ -82,61 +78,9 @@ func main() {
 		ctrl.Log.Error(err, "create Milo discovery manager")
 		os.Exit(1)
 	}
-	provider, err := milo.New(discoveryMgr, milo.Options{
-		InternalServiceDiscovery: internalServiceDiscovery,
-		ProjectRestConfig:        projectConfig,
-		ClusterOptions: []cluster.Option{func(o *cluster.Options) {
-			o.Scheme = scheme
-			o.Cache.DefaultTransform = cache.TransformStripManagedFields()
-		}},
-	})
-	if err != nil {
-		ctrl.Log.Error(err, "create Milo project provider")
-		os.Exit(1)
-	}
-
-	// Do not let multicluster-runtime leader-gate per-process project discovery.
-	// Milo cluster engagement is local watch/cache setup and must run on each pod.
-	mcProvider := struct{ multicluster.Provider }{provider}
-	mgr, err := mcmanager.New(ctrl.GetConfigOrDie(), mcProvider, ctrl.Options{
-		Scheme:                 scheme,
-		Metrics:                server.Options{BindAddress: ":8080"},
-		HealthProbeBindAddress: ":8081",
-		LeaderElection:         true,
-		LeaderElectionID:       "connect-controller.connect.datumapis.com",
-	})
-	if err != nil {
-		ctrl.Log.Error(err, "create controller manager")
-		os.Exit(1)
-	}
-	if err := mgr.GetLocalManager().Add(discoveryMgr); err != nil {
-		ctrl.Log.Error(err, "add discovery manager")
-		os.Exit(1)
-	}
-	if err := mgr.GetLocalManager().Add(nonLeaderElectionRunnable{Runnable: manager.RunnableFunc(func(ctx context.Context) error { return provider.Start(ctx, mgr) })}); err != nil {
-		ctrl.Log.Error(err, "add Milo provider")
-		os.Exit(1)
-	}
-	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
-		ctrl.Log.Error(err, "add health check")
-		os.Exit(1)
-	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
-		ctrl.Log.Error(err, "add readiness check")
-		os.Exit(1)
-	}
 	rootClient, err := client.New(discoveryConfig, client.Options{Scheme: scheme})
 	if err != nil {
 		ctrl.Log.Error(err, "create Milo root client")
-		os.Exit(1)
-	}
-	endpointService, err := managedEndpoints.setup(mgr, rootClient, projectConfig, discoveryMgr.GetCache())
-	if err != nil {
-		ctrl.Log.Error(err, "setup managed endpoints")
-		os.Exit(1)
-	}
-	if err := (&controller.ConnectReconciler{Endpoints: endpointService, Watches: managedEndpoints.externalWatches(endpointService)}).SetupWithManager(mgr); err != nil {
-		ctrl.Log.Error(err, "setup Connect controllers")
 		os.Exit(1)
 	}
 	providerProjectConfig, err := consumer.ProjectRestConfig(projectConfig, providerProject)
@@ -153,29 +97,31 @@ func main() {
 		ctrl.Log.Error(err, "create Connect provider-project manager", "providerProject", providerProject)
 		os.Exit(1)
 	}
-	consumerProvider, err := consumer.New(providerProjectManager, connectConsumerProviderOptions(rootClient))
+	mgr, err := newManager(ctrl.GetConfigOrDie(), ctrl.Options{
+		Scheme:                 scheme,
+		Metrics:                server.Options{BindAddress: ":8080"},
+		HealthProbeBindAddress: ":8081",
+		LeaderElection:         true,
+		LeaderElectionID:       "connect-controller.connect.datumapis.com",
+	}, providerProjectManager, rootClient)
 	if err != nil {
-		ctrl.Log.Error(err, "create Connect consumer-project provider")
+		ctrl.Log.Error(err, "create controller manager")
 		os.Exit(1)
 	}
-	consumerManager, err := mcmanager.New(ctrl.GetConfigOrDie(), consumerProvider, ctrl.Options{
-		Scheme:           scheme,
-		Metrics:          server.Options{BindAddress: "0"},
-		LeaderElection:   true,
-		LeaderElectionID: "connect-consumer-projection.connect.datumapis.com",
-	})
-	if err != nil {
-		ctrl.Log.Error(err, "create Connect consumer-project manager")
+	if err := mgr.GetLocalManager().Add(discoveryMgr); err != nil {
+		ctrl.Log.Error(err, "add discovery manager")
 		os.Exit(1)
 	}
-	if err := controller.SetupProjectedConnectorClassesWithManager(consumerManager, mgr.GetLocalManager().GetClient(), mgr.GetLocalManager().GetCache()); err != nil {
-		ctrl.Log.Error(err, "setup projected ConnectorClass controller")
+	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
+		ctrl.Log.Error(err, "add health check")
 		os.Exit(1)
 	}
-
-	placement.Domain = managedEndpoints.Domain
-	if err := registerConsumerPlacement(placement, managedEndpoints.KarmadaConfig, func(configured controller.ConsumerPlacement) error { return configured.Setup(consumerManager) }); err != nil {
-		ctrl.Log.Error(err, "setup consumer gateway placements")
+	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+		ctrl.Log.Error(err, "add readiness check")
+		os.Exit(1)
+	}
+	if err := setupProjectControllers(mgr, managedEndpoints, placement, rootClient, projectConfig, discoveryMgr.GetCache()); err != nil {
+		ctrl.Log.Error(err, "setup project controllers")
 		os.Exit(1)
 	}
 	ctx := ctrl.SetupSignalHandler()
@@ -190,7 +136,7 @@ func main() {
 		select {
 		case <-ctx.Done():
 			return
-		case <-consumerManager.Elected():
+		case <-mgr.Elected():
 		}
 		if err := providerProjectManager.Start(ctx); err != nil {
 			if ctx.Err() == nil {
@@ -199,19 +145,49 @@ func main() {
 			}
 		}
 	}()
-	go func() {
-		if err := consumerManager.Start(ctx); err != nil {
-			if ctx.Err() == nil {
-				ctrl.Log.Error(err, "run Connect consumer-project manager")
-				os.Exit(1)
-			}
-		}
-	}()
-
 	if err := mgr.Start(ctx); err != nil {
 		ctrl.Log.Error(err, "run manager")
 		os.Exit(1)
 	}
+}
+
+// newManager builds the controller's one multicluster manager. Its provider
+// is service-catalog's consumer provider, which reads the Connect
+// ServiceConsumers through providerProjectManager. It engages a project only
+// while that project has an active Connect ServiceConsumer.
+func newManager(config *rest.Config, options ctrl.Options, providerProjectManager manager.Manager, rootClient client.Client) (mcmanager.Manager, error) {
+	provider, err := consumer.New(providerProjectManager, connectConsumerProviderOptions(rootClient))
+	if err != nil {
+		return nil, fmt.Errorf("create Connect consumer-project provider: %w", err)
+	}
+	return mcmanager.New(config, provider, options)
+}
+
+// setupProjectControllers registers every controller that reads a project on
+// mgr: the endpoint service, the Connect controllers, the projected
+// ConnectorClass controller and the consumer gateway placement.
+func setupProjectControllers(mgr mcmanager.Manager, managedEndpoints endpointFlags, placement controller.ConsumerPlacement, rootClient client.Client, projectConfig *rest.Config, projects cache.Cache) error {
+	endpointService, err := managedEndpoints.setup(mgr, rootClient, projectConfig, projects)
+	if err != nil {
+		return fmt.Errorf("setup managed endpoints: %w", err)
+	}
+	if err := (&controller.ConnectReconciler{Endpoints: endpointService, Watches: managedEndpoints.externalWatches(endpointService)}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup Connect controllers: %w", err)
+	}
+	if err := controller.SetupProjectedConnectorClassesWithManager(mgr); err != nil {
+		return fmt.Errorf("setup projected ConnectorClass controller: %w", err)
+	}
+	placement.Domain = managedEndpoints.Domain
+	if err := registerConsumerPlacement(placement, managedEndpoints.KarmadaConfig, func(configured controller.ConsumerPlacement) error { return configured.Setup(mgr) }); err != nil {
+		return fmt.Errorf("setup consumer gateway placements: %w", err)
+	}
+	return nil
+}
+
+// registerRetiredFlags accepts the flags that no longer do anything, so
+// existing deployments start.
+func registerRetiredFlags(set *flag.FlagSet) {
+	set.Bool("internal-service-discovery", false, "deprecated and ignored: the controller reaches each project through the Milo API server; accepted so existing deployments start")
 }
 
 const connectServiceName = "connect.datumapis.com"
@@ -227,10 +203,6 @@ func connectConsumerProviderOptions(rootClient client.Client) consumer.Options {
 		}},
 	}
 }
-
-type nonLeaderElectionRunnable struct{ manager.Runnable }
-
-func (nonLeaderElectionRunnable) NeedLeaderElection() bool { return false }
 
 func restConfig(path string) (*rest.Config, error) {
 	if path == "" {

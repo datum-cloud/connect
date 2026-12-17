@@ -7,5 +7,4 @@ rules:
   - resourcemanager.miloapis.com
   resources:
   - projects
-  - projectcontrolplanes
   verbs: ["get", "list", "watch"]

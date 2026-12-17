@@ -29,7 +29,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -261,18 +260,19 @@ func (r *ConnectReconciler) watchBindingInputs(bldr *mcbuilder.Builder, controll
 // reconciliation on an entitlement-scoped multicluster manager. The caller is
 // responsible for engaging only projects with an active Connect entitlement.
 //
-// classes is the cache of the cluster that holds the platform classes. A change
-// to one is an event for the class projected from it in each project.
-func SetupProjectedConnectorClassesWithManager(mgr mcmanager.Manager, classClient client.Client, classes cache.Cache) error {
-	_, err := setupProjectedConnectorClasses(mgr, classClient, classes)
+// It reads the platform classes from mgr's local cluster. A change to one is an
+// event for the class projected from it in each project.
+func SetupProjectedConnectorClassesWithManager(mgr mcmanager.Manager) error {
+	_, err := setupProjectedConnectorClasses(mgr)
 	return err
 }
 
 // setupProjectedConnectorClasses registers the controller and returns the
 // watches it added.
-func setupProjectedConnectorClasses(mgr mcmanager.Manager, classClient client.Client, classes cache.Cache) ([]string, error) {
+func setupProjectedConnectorClasses(mgr mcmanager.Manager) ([]string, error) {
 	const name = "connectorclass-projected"
-	r := &ConnectReconciler{mgr: mgr, kind: "connectorclass", classClient: classClient}
+	local := mgr.GetLocalManager()
+	r := &ConnectReconciler{mgr: mgr, kind: "connectorclass", classClient: local.GetClient()}
 	built, err := mcbuilder.ControllerManagedBy(mgr).
 		Named(name).
 		For(&connectv1alpha1.ConnectorClass{}, mcbuilder.WithEngageWithLocalCluster(false)).
@@ -280,7 +280,7 @@ func setupProjectedConnectorClasses(mgr mcmanager.Manager, classClient client.Cl
 	if err != nil {
 		return nil, fmt.Errorf("register projected ConnectorClass controller: %w", err)
 	}
-	if err := r.watchSource(built, name, "platform classes", classSource{classes: classes, requests: projectedClassOf}); err != nil {
+	if err := r.watchSource(built, name, "platform classes", classSource{classes: local.GetCache(), requests: projectedClassOf}); err != nil {
 		return nil, fmt.Errorf("watch platform classes for the projected ConnectorClass controller: %w", err)
 	}
 	return r.registered, nil

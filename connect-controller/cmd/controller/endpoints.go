@@ -389,7 +389,13 @@ func registerEndpointService(mgr mcmanager.Manager, service *endpoints.Service, 
 		}
 		sources.Hub, sources.Presence, sources.Placements = hub, presence, placements
 	}
-	service.Customer = func(ctx context.Context, name string) (client.Client, error) {
+	service.Customer = customerClient(mgr)
+	return service.SetupWithManager(local, sources)
+}
+
+// customerClient reads a customer project through mgr.
+func customerClient(mgr mcmanager.Manager) func(context.Context, string) (client.Client, error) {
+	return func(ctx context.Context, name string) (client.Client, error) {
 		cluster, err := mgr.GetCluster(ctx, multicluster.ClusterName(name))
 		if err != nil {
 			return nil, err
@@ -400,7 +406,6 @@ func registerEndpointService(mgr mcmanager.Manager, service *endpoints.Service, 
 		// and watch every Namespace of the project.
 		return liveNamespaces{Client: cluster.GetClient(), reader: cluster.GetAPIReader()}, nil
 	}
-	return service.SetupWithManager(local, sources)
 }
 
 // liveNamespaces reads Namespaces from the API server and everything else
