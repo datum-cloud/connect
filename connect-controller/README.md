@@ -188,7 +188,9 @@ engages a project only while it has an active Connect `ServiceConsumer` in the
 provider project (`--provider-project`), through service-catalog's consumer
 provider (`go.miloapis.com/service-catalog/pkg/multicluster-runtime/consumer`).
 It registers every project controller on that one manager with
-`WithEngageWithLocalCluster(false)`.
+`WithEngageWithLocalCluster(false)`. When the provider releases a project, the
+controller deletes the project's gateway Workloads and moves its endpoints to
+`Deleting`. service-catalog holds the consumer's deletion until both succeed.
 
 The legacy controller provisions the first single-project CONNECT-IP gateway slice:
 

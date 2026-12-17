@@ -18,6 +18,7 @@ import (
 	"go.datum.net/connect-controller/internal/controller"
 	"go.datum.net/connect-controller/internal/endpointprobe"
 	"go.datum.net/connect-controller/internal/endpoints"
+	consumer "go.miloapis.com/service-catalog/pkg/multicluster-runtime/consumer"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -97,6 +98,24 @@ func (options endpointFlags) validateServingNamespace() error {
 		return fmt.Errorf("serving-certificate-namespace must differ from the runtime namespace %s", options.RuntimeNamespace)
 	}
 	return nil
+}
+
+// teardowns are the endpoint service's consumer teardowns. With gateway
+// demand or managed endpoints, Release moves a released project's endpoints
+// to Deleting, with the identity and namespace of the endpoint service.
+func (options endpointFlags) teardowns() ([]consumer.Teardown, error) {
+	if !options.Demand && !options.Enabled {
+		return nil, nil
+	}
+	writerConfig, err := serviceProjectWriterConfig(options.ProjectConfig, options.Namespace)
+	if err != nil {
+		return nil, fmt.Errorf("service Project writer configuration: %w", err)
+	}
+	project, err := client.New(writerConfig, client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, err
+	}
+	return []consumer.Teardown{&endpoints.Release{Project: project, Namespace: options.Namespace, Demand: options.Demand}}, nil
 }
 
 func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, projectConfig *rest.Config, projects cache.Cache) (*endpoints.Service, error) {

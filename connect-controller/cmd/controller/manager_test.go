@@ -55,7 +55,7 @@ func TestManagerEngagesOnlyConnectConsumers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgr, err := newManager(unreachable, ctrl.Options{Scheme: scheme, Metrics: server.Options{BindAddress: "0"}}, providerProject, fake.NewClientBuilder().WithScheme(scheme).Build())
+	mgr, err := newManager(unreachable, ctrl.Options{Scheme: scheme, Metrics: server.Options{BindAddress: "0"}}, providerProject, fake.NewClientBuilder().WithScheme(scheme).Build(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

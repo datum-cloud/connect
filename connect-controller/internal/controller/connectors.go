@@ -1130,6 +1130,14 @@ func validateGatewaySpec(spec connectv1alpha1.ConnectGatewaySpec) error {
 	return nil
 }
 
+// ServiceName is Connect's canonical service name in service-catalog.
+const ServiceName = "connect.datumapis.com"
+
+// serviceNameLabel, valued ServiceName, marks the gateway Workload for the
+// consumer provider, which deletes it when the project stops using Connect.
+// service-catalog does not export the key.
+const serviceNameLabel = "services.miloapis.com/service-name"
+
 func reconcileGatewayResources(ctx context.Context, c client.Client, project string, gateway *connectv1alpha1.ConnectGateway, class gatewayClassConfig, now time.Time) error {
 	scheme := schemeForGateway()
 	secretName := gatewayChildName(gateway.Name, "identity")
@@ -1226,7 +1234,7 @@ func reconcileGatewayResources(ctx context.Context, c client.Client, project str
 		if err := controllerutil.SetControllerReference(gateway, workload, scheme); err != nil {
 			return err
 		}
-		workload.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "connect-controller", "connect.datumapis.com/gateway": gateway.Name})
+		workload.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "connect-controller", "connect.datumapis.com/gateway": gateway.Name, serviceNameLabel: ServiceName})
 		return unstructured.SetNestedMap(workload.Object, desired, "spec")
 	})
 	if err != nil {

@@ -10,6 +10,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -97,13 +98,18 @@ func main() {
 		ctrl.Log.Error(err, "create Connect provider-project manager", "providerProject", providerProject)
 		os.Exit(1)
 	}
+	teardowns, err := managedEndpoints.teardowns()
+	if err != nil {
+		ctrl.Log.Error(err, "build endpoint teardown")
+		os.Exit(1)
+	}
 	mgr, err := newManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                server.Options{BindAddress: ":8080"},
 		HealthProbeBindAddress: ":8081",
 		LeaderElection:         true,
 		LeaderElectionID:       "connect-controller.connect.datumapis.com",
-	}, providerProjectManager, rootClient)
+	}, providerProjectManager, rootClient, teardowns)
 	if err != nil {
 		ctrl.Log.Error(err, "create controller manager")
 		os.Exit(1)
@@ -154,9 +160,10 @@ func main() {
 // newManager builds the controller's one multicluster manager. Its provider
 // is service-catalog's consumer provider, which reads the Connect
 // ServiceConsumers through providerProjectManager. It engages a project only
-// while that project has an active Connect ServiceConsumer.
-func newManager(config *rest.Config, options ctrl.Options, providerProjectManager manager.Manager, rootClient client.Client) (mcmanager.Manager, error) {
-	provider, err := consumer.New(providerProjectManager, connectConsumerProviderOptions(rootClient))
+// while that project has an active Connect ServiceConsumer, and runs
+// teardowns when the project stops using Connect.
+func newManager(config *rest.Config, options ctrl.Options, providerProjectManager manager.Manager, rootClient client.Client, teardowns []consumer.Teardown) (mcmanager.Manager, error) {
+	provider, err := consumer.New(providerProjectManager, connectConsumerProviderOptions(rootClient, teardowns))
 	if err != nil {
 		return nil, fmt.Errorf("create Connect consumer-project provider: %w", err)
 	}
@@ -190,17 +197,21 @@ func registerRetiredFlags(set *flag.FlagSet) {
 	set.Bool("internal-service-discovery", false, "deprecated and ignored: the controller reaches each project through the Milo API server; accepted so existing deployments start")
 }
 
-const connectServiceName = "connect.datumapis.com"
-
-func connectConsumerProviderOptions(rootClient client.Client) consumer.Options {
+// connectConsumerProviderOptions selects the projects with an active Connect
+// ServiceConsumer. When a project stops using Connect, the provider deletes
+// its gateway Workloads, which carry the service-name label, then runs
+// teardowns. service-catalog removes the classes it provisions.
+func connectConsumerProviderOptions(rootClient client.Client, teardowns []consumer.Teardown) consumer.Options {
 	return consumer.Options{
 		RootClient:   rootClient,
 		Scheme:       scheme,
-		ServiceNames: []string{connectServiceName},
+		ServiceNames: []string{controller.ServiceName},
 		ClusterOptions: []cluster.Option{func(o *cluster.Options) {
 			o.Scheme = scheme
 			o.Cache.DefaultTransform = cache.TransformStripManagedFields()
 		}},
+		ManagedResources: []schema.GroupVersionKind{{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"}},
+		Teardowns:        teardowns,
 	}
 }
 
