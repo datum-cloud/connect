@@ -759,22 +759,24 @@ func TestGatewayWorkloadCarriesServiceNameLabel(t *testing.T) {
 		name    string
 		objects []client.Object
 	}{{"new Workload", nil}, {"Workload without the label", []client.Object{unlabelled}}} {
-		gateway := &connectv1alpha1.ConnectGateway{
-			ObjectMeta: metav1.ObjectMeta{Name: "vpc-gateway", Namespace: "project", UID: types.UID("gateway-uid")},
-			Spec:       connectv1alpha1.ConnectGatewaySpec{GatewayClassRef: "standard", NetworkRef: "private-net", LocationRef: "us-central-1", Routes: []string{"fd20:db8:27::/48"}},
-		}
-		c := testClient(t).WithObjects(append([]client.Object{gateway.DeepCopy()}, tc.objects...)...).Build()
-		if err := reconcileGatewayResources(ctx, c, "project-id", gateway, gatewayClassConfig{image: "gateway:dev", instanceType: "datumcloud/d1-standard-2", mode: "AlwaysOn"}, time.Now()); err != nil {
-			t.Fatal(err)
-		}
-		workload := &unstructured.Unstructured{}
-		workload.SetGroupVersionKind(workloadKind)
-		if err := c.Get(ctx, types.NamespacedName{Name: gatewayChildName(gateway.Name, "workload"), Namespace: gateway.Namespace}, workload); err != nil {
-			t.Fatal(err)
-		}
-		if got := workload.GetLabels()["services.miloapis.com/service-name"]; got != "connect.datumapis.com" {
-			t.Fatalf("%s: labels=%v, want services.miloapis.com/service-name=connect.datumapis.com", tc.name, workload.GetLabels())
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			gateway := &connectv1alpha1.ConnectGateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "vpc-gateway", Namespace: "project", UID: types.UID("gateway-uid")},
+				Spec:       connectv1alpha1.ConnectGatewaySpec{GatewayClassRef: "standard", NetworkRef: "private-net", LocationRef: "us-central-1", Routes: []string{"fd20:db8:27::/48"}},
+			}
+			c := testClient(t).WithObjects(append([]client.Object{gateway.DeepCopy()}, tc.objects...)...).Build()
+			if err := reconcileGatewayResources(ctx, c, "project-id", gateway, gatewayClassConfig{image: "gateway:dev", instanceType: "datumcloud/d1-standard-2", mode: "AlwaysOn"}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			workload := &unstructured.Unstructured{}
+			workload.SetGroupVersionKind(workloadKind)
+			if err := c.Get(ctx, types.NamespacedName{Name: gatewayChildName(gateway.Name, "workload"), Namespace: gateway.Namespace}, workload); err != nil {
+				t.Fatal(err)
+			}
+			if got := workload.GetLabels()["services.miloapis.com/service-name"]; got != "connect.datumapis.com" {
+				t.Fatalf("labels=%v, want services.miloapis.com/service-name=connect.datumapis.com", workload.GetLabels())
+			}
+		})
 	}
 }
 

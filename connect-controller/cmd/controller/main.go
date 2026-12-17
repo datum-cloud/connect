@@ -98,9 +98,9 @@ func main() {
 		ctrl.Log.Error(err, "create Connect provider-project manager", "providerProject", providerProject)
 		os.Exit(1)
 	}
-	teardowns, err := managedEndpoints.teardowns()
+	writer, err := managedEndpoints.projectWriter()
 	if err != nil {
-		ctrl.Log.Error(err, "build endpoint teardown")
+		ctrl.Log.Error(err, "configure the endpoint service project")
 		os.Exit(1)
 	}
 	mgr, err := newManager(ctrl.GetConfigOrDie(), ctrl.Options{
@@ -109,7 +109,7 @@ func main() {
 		HealthProbeBindAddress: ":8081",
 		LeaderElection:         true,
 		LeaderElectionID:       "connect-controller.connect.datumapis.com",
-	}, providerProjectManager, rootClient, teardowns)
+	}, providerProjectManager, rootClient, managedEndpoints.teardowns(writer))
 	if err != nil {
 		ctrl.Log.Error(err, "create controller manager")
 		os.Exit(1)
@@ -126,7 +126,7 @@ func main() {
 		ctrl.Log.Error(err, "add readiness check")
 		os.Exit(1)
 	}
-	if err := setupProjectControllers(mgr, managedEndpoints, placement, rootClient, projectConfig, discoveryMgr.GetCache()); err != nil {
+	if err := setupProjectControllers(mgr, managedEndpoints, writer, placement, rootClient, discoveryMgr.GetCache()); err != nil {
 		ctrl.Log.Error(err, "setup project controllers")
 		os.Exit(1)
 	}
@@ -173,8 +173,8 @@ func newManager(config *rest.Config, options ctrl.Options, providerProjectManage
 // setupProjectControllers registers every controller that reads a project on
 // mgr: the endpoint service, the Connect controllers, the projected
 // ConnectorClass controller and the consumer gateway placement.
-func setupProjectControllers(mgr mcmanager.Manager, managedEndpoints endpointFlags, placement controller.ConsumerPlacement, rootClient client.Client, projectConfig *rest.Config, projects cache.Cache) error {
-	endpointService, err := managedEndpoints.setup(mgr, rootClient, projectConfig, projects)
+func setupProjectControllers(mgr mcmanager.Manager, managedEndpoints endpointFlags, writer *projectWriter, placement controller.ConsumerPlacement, rootClient client.Client, projects cache.Cache) error {
+	endpointService, err := managedEndpoints.setup(mgr, writer, rootClient, projects)
 	if err != nil {
 		return fmt.Errorf("setup managed endpoints: %w", err)
 	}
@@ -210,7 +210,7 @@ func connectConsumerProviderOptions(rootClient client.Client, teardowns []consum
 			o.Scheme = scheme
 			o.Cache.DefaultTransform = cache.TransformStripManagedFields()
 		}},
-		ManagedResources: []schema.GroupVersionKind{{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"}},
+		ManagedResources: []schema.GroupVersionKind{controller.WorkloadGVK},
 		Teardowns:        teardowns,
 	}
 }

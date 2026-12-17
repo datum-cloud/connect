@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -100,52 +101,102 @@ func (options endpointFlags) validateServingNamespace() error {
 	return nil
 }
 
-// teardowns are the endpoint service's consumer teardowns. With gateway
-// demand or managed endpoints, Release moves a released project's endpoints
-// to Deleting, with the identity and namespace of the endpoint service.
-func (options endpointFlags) teardowns() ([]consumer.Teardown, error) {
+// validate checks every precondition of the endpoint flags. It reads no file,
+// so a missing flag fails with its own message before any step reads the
+// files that the flags name.
+func (options endpointFlags) validate() error {
+	if err := options.validateServingNamespace(); err != nil {
+		return err
+	}
+	if options.Demand {
+		return options.validateDemand()
+	}
+	if options.Enabled {
+		return options.validateManaged()
+	}
+	return nil
+}
+
+func (options endpointFlags) validateDemand() error {
+	if options.Enabled || options.ConfigFile != "" {
+		return fmt.Errorf("gateway-demand cannot use legacy managed endpoints or endpoint-config")
+	}
+	if options.ProbeCA+options.ProbeCertificate+options.ProbeKey+options.CertificateWriterUID != "" {
+		return fmt.Errorf("gateway-demand cannot use probe or writer-bound certificate flags")
+	}
+	if !options.OrdinaryDNS01 {
+		return fmt.Errorf("gateway-demand requires endpoint-ordinary-dns01")
+	}
+	if options.RuntimeNamespace != endpoints.CellNamespace {
+		return fmt.Errorf("gateway-demand requires runtime namespace %s, the only namespace the cell agent serves", endpoints.CellNamespace)
+	}
+	if slices.Contains([]string{options.ProjectConfig, options.Namespace, options.Domain, options.Zone, options.KarmadaConfig, options.CertificateConfig, options.CertificateNamespace}, "") {
+		return fmt.Errorf("gateway-demand requires the service Project, namespace, domain, zone, Karmada hub, and certificate store flags")
+	}
+	return nil
+}
+
+func (options endpointFlags) validateManaged() error {
+	if options.OrdinaryDNS01 == (options.CertificateWriterUID != "") {
+		return fmt.Errorf("select exactly one of endpoint-ordinary-dns01 and certificate-writer-uid")
+	}
+	if options.observeWithdrawal == nil {
+		return fmt.Errorf("managed endpoints require an authoritative DNS withdrawal observer; none is configured")
+	}
+	if slices.Contains([]string{options.ProjectConfig, options.Namespace, options.Domain, options.Zone, options.KarmadaConfig, options.CertificateConfig, options.CertificateNamespace, options.ConfigFile}, "") {
+		return fmt.Errorf("managed endpoints require explicit project, certificate, Karmada and configuration flags")
+	}
+	return nil
+}
+
+// projectWriter is the endpoint service's identity in the service project:
+// its configuration and its live client. The endpoint service and its
+// teardown share it.
+type projectWriter struct {
+	config *rest.Config
+	client client.Client
+}
+
+// projectWriter checks the endpoint flags, then builds the service-project
+// writer. It is the first step that reads a file the flags name. It returns
+// nil without gateway demand or managed endpoints.
+func (options endpointFlags) projectWriter() (*projectWriter, error) {
+	if err := options.validate(); err != nil {
+		return nil, err
+	}
 	if !options.Demand && !options.Enabled {
 		return nil, nil
 	}
-	writerConfig, err := serviceProjectWriterConfig(options.ProjectConfig, options.Namespace)
+	config, err := serviceProjectWriterConfig(options.ProjectConfig, options.Namespace)
 	if err != nil {
 		return nil, fmt.Errorf("service Project writer configuration: %w", err)
 	}
-	project, err := client.New(writerConfig, client.Options{Scheme: scheme})
+	project, err := client.New(config, client.Options{Scheme: scheme})
 	if err != nil {
 		return nil, err
 	}
-	return []consumer.Teardown{&endpoints.Release{Project: project, Namespace: options.Namespace, Demand: options.Demand}}, nil
+	return &projectWriter{config: config, client: project}, nil
 }
 
-func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, projectConfig *rest.Config, projects cache.Cache) (*endpoints.Service, error) {
-	if err := options.validateServingNamespace(); err != nil {
-		return nil, err
+// teardowns are the endpoint service's consumer teardowns. With a writer,
+// Release moves the endpoints of a project that stops using Connect to
+// Deleting, with the identity and namespace of the endpoint service.
+func (options endpointFlags) teardowns(writer *projectWriter) []consumer.Teardown {
+	if writer == nil {
+		return nil
 	}
+	return []consumer.Teardown{&endpoints.Release{Project: writer.client, Namespace: options.Namespace, Demand: options.Demand}}
+}
+
+// setup builds the endpoint service on writer and registers it on mgr. The
+// flags passed projectWriter's checks. A nil writer means no endpoint
+// service.
+func (options endpointFlags) setup(mgr mcmanager.Manager, writer *projectWriter, root client.Client, projects cache.Cache) (*endpoints.Service, error) {
+	if writer == nil {
+		return nil, nil
+	}
+	project := writer.client
 	if options.Demand {
-		if options.Enabled || options.ConfigFile != "" {
-			return nil, fmt.Errorf("gateway-demand cannot use legacy managed endpoints or endpoint-config")
-		}
-		if options.ProbeCA != "" || options.ProbeCertificate != "" || options.ProbeKey != "" || options.CertificateWriterUID != "" {
-			return nil, fmt.Errorf("gateway-demand cannot use probe or writer-bound certificate flags")
-		}
-		if !options.OrdinaryDNS01 {
-			return nil, fmt.Errorf("gateway-demand requires endpoint-ordinary-dns01")
-		}
-		if options.RuntimeNamespace != endpoints.CellNamespace {
-			return nil, fmt.Errorf("gateway-demand requires runtime namespace %s, the only namespace the cell agent serves", endpoints.CellNamespace)
-		}
-		if options.ProjectConfig == "" || options.Namespace == "" || options.Domain == "" || options.Zone == "" || options.KarmadaConfig == "" || options.CertificateConfig == "" || options.CertificateNamespace == "" {
-			return nil, fmt.Errorf("gateway-demand requires the service Project, namespace, domain, zone, Karmada hub, and certificate store flags")
-		}
-		writerConfig, err := serviceProjectWriterConfig(options.ProjectConfig, options.Namespace)
-		if err != nil {
-			return nil, err
-		}
-		project, err := client.New(writerConfig, client.Options{Scheme: scheme})
-		if err != nil {
-			return nil, err
-		}
 		hubConfig, err := restConfig(options.KarmadaConfig)
 		if err != nil {
 			return nil, err
@@ -173,22 +224,10 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		service.AuthorizedKeys = func(ctx context.Context, customer client.Client, endpoint *connect.ConnectEndpoint) (endpoints.DesiredKeys, error) {
 			return controller.DemandAuthorizedKeys(ctx, customer, service, endpoint)
 		}
-		if err := registerEndpointService(mgr, service, writerConfig, options.Namespace, hub, hubConfig, projects); err != nil {
+		if err := registerEndpointService(mgr, service, writer.config, options.Namespace, hub, hubConfig, projects); err != nil {
 			return nil, err
 		}
 		return service, nil
-	}
-	if !options.Enabled {
-		return nil, nil
-	}
-	if options.OrdinaryDNS01 == (options.CertificateWriterUID != "") {
-		return nil, fmt.Errorf("select exactly one of endpoint-ordinary-dns01 and certificate-writer-uid")
-	}
-	if options.observeWithdrawal == nil {
-		return nil, fmt.Errorf("managed endpoints require an authoritative DNS withdrawal observer; none is configured")
-	}
-	if options.ProjectConfig == "" || options.Namespace == "" || options.Domain == "" || options.Zone == "" || options.KarmadaConfig == "" || options.CertificateConfig == "" || options.CertificateNamespace == "" || options.ConfigFile == "" {
-		return nil, fmt.Errorf("managed endpoints require explicit project, certificate, Karmada and configuration flags")
 	}
 	encoded, err := os.ReadFile(options.ConfigFile)
 	if err != nil {
@@ -209,14 +248,6 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 			return nil, err
 		}
 		return client.New(rest, client.Options{Scheme: scheme})
-	}
-	writerConfig, err := serviceProjectWriterConfig(options.ProjectConfig, options.Namespace)
-	if err != nil {
-		return nil, fmt.Errorf("service Project writer configuration: %w", err)
-	}
-	project, err := client.New(writerConfig, client.Options{Scheme: scheme})
-	if err != nil {
-		return nil, err
 	}
 	certificates, err := makeClient(options.CertificateConfig)
 	if err != nil {
@@ -266,7 +297,7 @@ func (options endpointFlags) setup(mgr mcmanager.Manager, root client.Client, pr
 		}
 	}
 	service := &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: project, Driver: driver, Now: time.Now, ExpiryMargin: 5 * time.Minute, DNSDrain: 2 * time.Minute, ObserveWithdrawal: options.observeWithdrawal}, Root: root, Namespace: options.Namespace, Domain: options.Domain, Capacity: config.Capacity, Reachability: config.Reachability, Provision: options.Provision, Workers: options.Workers}
-	if err := registerEndpointService(mgr, service, writerConfig, options.Namespace, nil, nil, projects); err != nil {
+	if err := registerEndpointService(mgr, service, writer.config, options.Namespace, nil, nil, projects); err != nil {
 		return nil, err
 	}
 	return service, nil

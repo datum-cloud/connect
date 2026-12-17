@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"testing"
 
+	connect "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/controller"
 	"go.datum.net/connect-controller/internal/endpoints"
 	consumer "go.miloapis.com/service-catalog/pkg/multicluster-runtime/consumer"
@@ -39,13 +41,42 @@ clusters: [{name: hub, cluster: {server: https://hub.invalid}}]
 
 func TestManagedEndpointStartupRequiresWithdrawalEvidence(t *testing.T) {
 	for _, options := range []endpointFlags{{Enabled: true, OrdinaryDNS01: true}, {Enabled: true, CertificateWriterUID: "writer-uid"}} {
-		if _, err := options.setup(nil, nil, nil, nil); err == nil || err.Error() != "managed endpoints require an authoritative DNS withdrawal observer; none is configured" {
+		if err := options.validate(); err == nil || err.Error() != "managed endpoints require an authoritative DNS withdrawal observer; none is configured" {
 			t.Fatalf("ordinary=%v: startup error: %v", options.OrdinaryDNS01, err)
 		}
 	}
-	if _, err := (endpointFlags{}).setup(nil, nil, nil, nil); err != nil {
-		t.Fatal(err)
+	if writer, err := (endpointFlags{}).projectWriter(); writer != nil || err != nil {
+		t.Fatalf("no endpoint flags: writer=%v err=%v, want no writer and no error", writer, err)
 	}
+}
+
+// The endpoint flags are checked before any step reads a file that they
+// name. Without --endpoint-project-kubeconfig, startup fails with the flag's
+// own message, not with a failed read of an empty path.
+func TestEndpointFlagsAreCheckedBeforeAnyFileRead(t *testing.T) {
+	for name, test := range map[string]struct {
+		flags endpointFlags
+		want  string
+	}{
+		"gateway demand": {
+			endpointFlags{Demand: true, OrdinaryDNS01: true, RuntimeNamespace: endpoints.CellNamespace, Namespace: "service", Domain: "connect.example.test", Zone: "shared", KarmadaConfig: "hub", CertificateConfig: "certificates", CertificateNamespace: "certificate-store"},
+			"gateway-demand requires the service Project, namespace, domain, zone, Karmada hub, and certificate store flags",
+		},
+		"managed endpoints": {
+			endpointFlags{Enabled: true, OrdinaryDNS01: true, observeWithdrawal: unusedObserver, Namespace: "service", Domain: "connect.example.test", Zone: "shared", KarmadaConfig: "hub", CertificateConfig: "certificates", CertificateNamespace: "certificate-store", ConfigFile: "config.json"},
+			"managed endpoints require explicit project, certificate, Karmada and configuration flags",
+		},
+	} {
+		if writer, err := test.flags.projectWriter(); writer != nil || err == nil || err.Error() != test.want {
+			t.Fatalf("%s without the service project kubeconfig: writer=%v err=%v, want %q", name, writer, err, test.want)
+		}
+	}
+}
+
+// unusedObserver is a DNS withdrawal observer for a test that never
+// reconciles an endpoint.
+func unusedObserver(context.Context, *connect.ConnectEndpoint) (endpoints.WithdrawalObservation, error) {
+	panic("startup must not observe a withdrawal")
 }
 
 func TestConnectConsumerProviderOptionsScopesEntitledDiscovery(t *testing.T) {
@@ -63,37 +94,42 @@ func TestConnectConsumerProviderOptionsScopesEntitledDiscovery(t *testing.T) {
 // the classes that service-catalog provisions.
 func TestConnectConsumerProviderTearsDownReleasedProjects(t *testing.T) {
 	workload := schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"}
-	writer := writerKubeconfig(t, "service")
+	kubeconfig := writerKubeconfig(t, "service")
 	for _, tc := range []struct {
 		name  string
 		flags endpointFlags
 		want  string
 	}{
 		{"no endpoint flags", endpointFlags{}, "none"},
-		{"gateway demand", endpointFlags{Demand: true, ProjectConfig: writer, Namespace: "service"}, "Release namespace=service demand=true writer=true"},
-		{"managed endpoints", endpointFlags{Enabled: true, ProjectConfig: writer, Namespace: "service"}, "Release namespace=service demand=false writer=true"},
+		{"gateway demand", endpointFlags{Demand: true, OrdinaryDNS01: true, RuntimeNamespace: endpoints.CellNamespace, ProjectConfig: kubeconfig, Namespace: "service", Domain: "connect.example.test", Zone: "shared", KarmadaConfig: "hub", CertificateConfig: "certificates", CertificateNamespace: "certificate-store"}, "Release namespace=service demand=true client=writer"},
+		{"managed endpoints", endpointFlags{Enabled: true, OrdinaryDNS01: true, observeWithdrawal: unusedObserver, ProjectConfig: kubeconfig, Namespace: "service", Domain: "connect.example.test", Zone: "shared", KarmadaConfig: "hub", CertificateConfig: "certificates", CertificateNamespace: "certificate-store", ConfigFile: "config.json"}, "Release namespace=service demand=false client=writer"},
 	} {
-		teardowns, err := tc.flags.teardowns()
+		writer, err := tc.flags.projectWriter()
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
-		opts := connectConsumerProviderOptions(nil, teardowns)
+		opts := connectConsumerProviderOptions(nil, tc.flags.teardowns(writer))
 		if !slices.Equal(opts.ManagedResources, []schema.GroupVersionKind{workload}) {
 			t.Fatalf("%s: managed resources=%v, want only %v; service-catalog removes the classes it provisions", tc.name, opts.ManagedResources, workload)
 		}
-		if got := describeTeardowns(opts.Teardowns); got != tc.want {
+		if got := describeTeardowns(opts.Teardowns, writer); got != tc.want {
 			t.Fatalf("%s: teardowns %s, want %s", tc.name, got, tc.want)
 		}
 	}
 }
 
-// describeTeardowns names teardowns: "none", or the one Release they hold.
-func describeTeardowns(teardowns []consumer.Teardown) string {
+// describeTeardowns names teardowns: "none", or the one Release they hold
+// and whether it writes with the endpoint service's client.
+func describeTeardowns(teardowns []consumer.Teardown, writer *projectWriter) string {
 	if len(teardowns) == 0 {
 		return "none"
 	}
 	if release, ok := teardowns[0].(*endpoints.Release); ok && len(teardowns) == 1 {
-		return fmt.Sprintf("Release namespace=%s demand=%t writer=%t", release.Namespace, release.Demand, release.Project != nil)
+		owner := "other"
+		if writer != nil && release.Project == writer.client {
+			owner = "writer"
+		}
+		return fmt.Sprintf("Release namespace=%s demand=%t client=%s", release.Namespace, release.Demand, owner)
 	}
 	return fmt.Sprintf("%#v", teardowns)
 }

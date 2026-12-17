@@ -124,7 +124,7 @@ func buildProjectControllers() {
 		return
 	}
 	recorded := &addedControllers{Manager: mgr}
-	if result.err = setupProjectControllers(recorded, endpointFlags{}, controller.ConsumerPlacement{}, nil, unreachable, nil); result.err != nil {
+	if result.err = setupProjectControllers(recorded, endpointFlags{}, nil, controller.ConsumerPlacement{}, nil, nil); result.err != nil {
 		return
 	}
 	logged.Reset()

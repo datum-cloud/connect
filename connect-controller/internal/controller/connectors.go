@@ -1047,7 +1047,7 @@ func reconcileGateway(ctx context.Context, c, parameterClient client.Client, pro
 			status, reason, message = metav1.ConditionFalse, "GatewayDormant", "gateway has no live attached Connectors and its Compute Workload is stopped"
 		} else {
 			workload := &unstructured.Unstructured{}
-			workload.SetGroupVersionKind(schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"})
+			workload.SetGroupVersionKind(WorkloadGVK)
 			if err := c.Get(ctx, types.NamespacedName{Name: obj.Status.WorkloadRef, Namespace: obj.Namespace}, workload); err != nil {
 				return err
 			}
@@ -1138,6 +1138,10 @@ const ServiceName = "connect.datumapis.com"
 // service-catalog does not export the key.
 const serviceNameLabel = "services.miloapis.com/service-name"
 
+// WorkloadGVK is the kind of the gateway Workload. The consumer provider
+// deletes the objects of this kind that carry serviceNameLabel.
+var WorkloadGVK = schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"}
+
 func reconcileGatewayResources(ctx context.Context, c client.Client, project string, gateway *connectv1alpha1.ConnectGateway, class gatewayClassConfig, now time.Time) error {
 	scheme := schemeForGateway()
 	secretName := gatewayChildName(gateway.Name, "identity")
@@ -1193,7 +1197,7 @@ func reconcileGatewayResources(ctx context.Context, c client.Client, project str
 		return err
 	}
 	workload := &unstructured.Unstructured{}
-	workload.SetGroupVersionKind(schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"})
+	workload.SetGroupVersionKind(WorkloadGVK)
 	workload.SetName(gatewayChildName(gateway.Name, "workload"))
 	workload.SetNamespace(gateway.Namespace)
 	workloadExists := true
@@ -1246,7 +1250,7 @@ func reconcileGatewayResources(ctx context.Context, c client.Client, project str
 	legacyWorkloadName := legacyGatewayWorkloadName(gateway.Name)
 	if legacyWorkloadName != workload.GetName() {
 		legacy := &unstructured.Unstructured{}
-		legacy.SetGroupVersionKind(schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"})
+		legacy.SetGroupVersionKind(WorkloadGVK)
 		legacy.SetName(legacyWorkloadName)
 		legacy.SetNamespace(gateway.Namespace)
 		if err := c.Get(ctx, types.NamespacedName{Name: legacyWorkloadName, Namespace: gateway.Namespace}, legacy); err == nil {
@@ -1328,7 +1332,7 @@ func reconcileNetworkBinding(ctx context.Context, c client.Client, project strin
 			binding.Status.RelayURLs = append([]string(nil), gateway.Spec.RelayURLs...)
 			if !capacityExceeded {
 				workload := &unstructured.Unstructured{}
-				workload.SetGroupVersionKind(schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"})
+				workload.SetGroupVersionKind(WorkloadGVK)
 				if gateway.Status.WorkloadRef == "" {
 					status, reason, message = metav1.ConditionUnknown, "GatewayProvisioning", "waiting for the gateway Workload to be created"
 				} else if err := c.Get(ctx, types.NamespacedName{Name: gateway.Status.WorkloadRef, Namespace: gateway.Namespace}, workload); err != nil {

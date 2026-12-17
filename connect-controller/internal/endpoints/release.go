@@ -35,7 +35,7 @@ func (r *Release) TeardownConsumer(ctx context.Context, project string, _ client
 	}
 	for index := range endpoints.Items {
 		endpoint := &endpoints.Items[index]
-		if endpoint.Spec.CustomerProject != project || endpoint.Spec.Lifecycle != "Active" || (endpoint.Annotations[allocationScopeAnnotation] == demandScope) != r.Demand {
+		if endpoint.Spec.CustomerProject != project || endpoint.Spec.Lifecycle != "Active" || !inMode(endpoint, r.Demand) {
 			continue
 		}
 		endpoint.Spec.Lifecycle = "Deleting"

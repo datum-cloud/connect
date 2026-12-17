@@ -231,7 +231,7 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 	}
 	for index := range existing.Items {
 		endpoint := &existing.Items[index]
-		if (endpoint.Annotations[allocationScopeAnnotation] == demandScope) != (s.Demand != nil) {
+		if !inMode(endpoint, s.Demand != nil) {
 			continue
 		}
 		if endpoint.Spec.CustomerProjectUID == string(project.GetUID()) && endpoint.Spec.GatewayUID == string(gateway.UID) && endpoint.Spec.Lifecycle == "Active" && !slices.Contains(metros, endpoint.Spec.Metro) {
@@ -460,7 +460,7 @@ func (s *Service) reconcileEndpoint(ctx context.Context, key client.ObjectKey) (
 		return failed, 0
 	}
 	demand := s.Demand != nil
-	if (endpoint.Annotations[allocationScopeAnnotation] == demandScope) != demand {
+	if !inMode(endpoint, demand) {
 		return false, 0
 	}
 	if endpoint.Spec.Lifecycle != "Active" {

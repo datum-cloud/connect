@@ -81,18 +81,52 @@ func TestReleaseMovesTheProjectEndpointsToDeleting(t *testing.T) {
 }
 
 // A failed read or write of the endpoints fails the teardown, so the consumer
-// provider retries it.
+// provider retries it. Release stops at the first failed write; the retry
+// finds the endpoints that are still Active and moves them.
 func TestReleaseReturnsTheFirstError(t *testing.T) {
+	ctx := context.Background()
 	lost := errors.New("service project unavailable")
-	for name, funcs := range map[string]interceptor.Funcs{
-		"list": {List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error { return lost }},
-		"update": {Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
-			return lost
-		}},
-	} {
-		project := releaseFixture(t, funcs, releaseEndpoint("a-active", "project-a", "Active", locationScope))
-		if err := (&Release{Project: project, Namespace: "service"}).TeardownConsumer(context.Background(), "project-a", nil, nil); !errors.Is(err, lost) {
-			t.Fatalf("failed %s: release error=%v, want %v", name, err, lost)
+	for _, step := range []string{"list", "update"} {
+		store := &failingStore{step: step, err: lost, failing: true}
+		project := releaseFixture(t, store.funcs(), releaseEndpoint("a-first", "project-a", "Active", locationScope), releaseEndpoint("a-second", "project-a", "Active", locationScope))
+		release := &Release{Project: project, Namespace: "service"}
+		want := map[string]int{"list": 0, "update": 1}[step]
+		if err := release.TeardownConsumer(ctx, "project-a", nil, nil); !errors.Is(err, lost) || store.updates != want {
+			t.Fatalf("failed %s: error=%v after %d updates, want %v after %d", step, err, store.updates, lost, want)
 		}
+		store.failing = false
+		if err := release.TeardownConsumer(ctx, "project-a", nil, nil); err != nil {
+			t.Fatalf("retry after a failed %s: %v", step, err)
+		}
+		if got, want := releaseLifecycles(t, project), map[string]string{"a-first": "Deleting", "a-second": "Deleting"}; !maps.Equal(got, want) {
+			t.Fatalf("retry after a failed %s: lifecycles=%v, want %v", step, got, want)
+		}
+	}
+}
+
+// failingStore fails its step, "list" or "update", with err while failing is
+// true. It counts the updates.
+type failingStore struct {
+	step    string
+	err     error
+	failing bool
+	updates int
+}
+
+func (store *failingStore) funcs() interceptor.Funcs {
+	return interceptor.Funcs{
+		List: func(ctx context.Context, target client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if store.failing && store.step == "list" {
+				return store.err
+			}
+			return target.List(ctx, list, opts...)
+		},
+		Update: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			store.updates++
+			if store.failing && store.step == "update" {
+				return store.err
+			}
+			return target.Update(ctx, obj, opts...)
+		},
 	}
 }

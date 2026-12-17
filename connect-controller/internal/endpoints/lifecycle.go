@@ -54,6 +54,13 @@ func Name(projectUID, gatewayUID, metro string) string {
 const allocationScopeAnnotation = "connect.datum.net/allocation-scope"
 const locationScope = "location-v1"
 
+// inMode reports whether the endpoint belongs to the controller's mode: gateway
+// demand when demand is true, managed endpoints otherwise. Sync, the endpoint
+// reconcile and Release each act only on the endpoints of their mode.
+func inMode(endpoint *connect.ConnectEndpoint, demand bool) bool {
+	return (endpoint.Annotations[allocationScopeAnnotation] == demandScope) == demand
+}
+
 func Reserve(ctx context.Context, project client.Client, namespace, domain string, spec connect.ConnectEndpointSpec) (*connect.ConnectEndpoint, error) {
 	return reserve(ctx, project, namespace, domain, spec, locationScope)
 }
