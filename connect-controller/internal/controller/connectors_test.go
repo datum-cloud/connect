@@ -744,6 +744,42 @@ func TestGatewayGrantPersistsWhenConnectorIsTemporarilyOffline(t *testing.T) {
 	}
 }
 
+// The gateway Workload carries service-catalog's service-name label, so the
+// consumer provider deletes it when the project stops using Connect. A
+// Workload made before the label gets it at the next reconcile.
+func TestGatewayWorkloadCarriesServiceNameLabel(t *testing.T) {
+	ctx := context.Background()
+	workloadKind := schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"}
+	unlabelled := &unstructured.Unstructured{}
+	unlabelled.SetGroupVersionKind(workloadKind)
+	unlabelled.SetName(gatewayChildName("vpc-gateway", "workload"))
+	unlabelled.SetNamespace("project")
+	unlabelled.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "connect-controller", "connect.datumapis.com/gateway": "vpc-gateway"})
+	for _, tc := range []struct {
+		name    string
+		objects []client.Object
+	}{{"new Workload", nil}, {"Workload without the label", []client.Object{unlabelled}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			gateway := &connectv1alpha1.ConnectGateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "vpc-gateway", Namespace: "project", UID: types.UID("gateway-uid")},
+				Spec:       connectv1alpha1.ConnectGatewaySpec{GatewayClassRef: "standard", NetworkRef: "private-net", LocationRef: "us-central-1", Routes: []string{"fd20:db8:27::/48"}},
+			}
+			c := testClient(t).WithObjects(append([]client.Object{gateway.DeepCopy()}, tc.objects...)...).Build()
+			if err := reconcileGatewayResources(ctx, c, "project-id", gateway, gatewayClassConfig{image: "gateway:dev", instanceType: "datumcloud/d1-standard-2", mode: "AlwaysOn"}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			workload := &unstructured.Unstructured{}
+			workload.SetGroupVersionKind(workloadKind)
+			if err := c.Get(ctx, types.NamespacedName{Name: gatewayChildName(gateway.Name, "workload"), Namespace: gateway.Namespace}, workload); err != nil {
+				t.Fatal(err)
+			}
+			if got := workload.GetLabels()["services.miloapis.com/service-name"]; got != "connect.datumapis.com" {
+				t.Fatalf("labels=%v, want services.miloapis.com/service-name=connect.datumapis.com", workload.GetLabels())
+			}
+		})
+	}
+}
+
 func TestPeerRoutingIsDisabledByDefault(t *testing.T) {
 	ctx := context.Background()
 	first := &connectv1alpha1.Connector{ObjectMeta: metav1.ObjectMeta{Name: "first", Namespace: "project"}, Spec: connectv1alpha1.ConnectorSpec{PublicKey: strings.Repeat("1", 64)}, Status: connectv1alpha1.ConnectorStatus{Conditions: []metav1.Condition{{Type: "Accepted", Status: metav1.ConditionTrue}, {Type: "Ready", Status: metav1.ConditionTrue}}}}

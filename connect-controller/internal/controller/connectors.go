@@ -29,7 +29,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -261,18 +260,19 @@ func (r *ConnectReconciler) watchBindingInputs(bldr *mcbuilder.Builder, controll
 // reconciliation on an entitlement-scoped multicluster manager. The caller is
 // responsible for engaging only projects with an active Connect entitlement.
 //
-// classes is the cache of the cluster that holds the platform classes. A change
-// to one is an event for the class projected from it in each project.
-func SetupProjectedConnectorClassesWithManager(mgr mcmanager.Manager, classClient client.Client, classes cache.Cache) error {
-	_, err := setupProjectedConnectorClasses(mgr, classClient, classes)
+// It reads the platform classes from mgr's local cluster. A change to one is an
+// event for the class projected from it in each project.
+func SetupProjectedConnectorClassesWithManager(mgr mcmanager.Manager) error {
+	_, err := setupProjectedConnectorClasses(mgr)
 	return err
 }
 
 // setupProjectedConnectorClasses registers the controller and returns the
 // watches it added.
-func setupProjectedConnectorClasses(mgr mcmanager.Manager, classClient client.Client, classes cache.Cache) ([]string, error) {
+func setupProjectedConnectorClasses(mgr mcmanager.Manager) ([]string, error) {
 	const name = "connectorclass-projected"
-	r := &ConnectReconciler{mgr: mgr, kind: "connectorclass", classClient: classClient}
+	local := mgr.GetLocalManager()
+	r := &ConnectReconciler{mgr: mgr, kind: "connectorclass", classClient: local.GetClient()}
 	built, err := mcbuilder.ControllerManagedBy(mgr).
 		Named(name).
 		For(&connectv1alpha1.ConnectorClass{}, mcbuilder.WithEngageWithLocalCluster(false)).
@@ -280,7 +280,7 @@ func setupProjectedConnectorClasses(mgr mcmanager.Manager, classClient client.Cl
 	if err != nil {
 		return nil, fmt.Errorf("register projected ConnectorClass controller: %w", err)
 	}
-	if err := r.watchSource(built, name, "platform classes", classSource{classes: classes, requests: projectedClassOf}); err != nil {
+	if err := r.watchSource(built, name, "platform classes", classSource{classes: local.GetCache(), requests: projectedClassOf}); err != nil {
 		return nil, fmt.Errorf("watch platform classes for the projected ConnectorClass controller: %w", err)
 	}
 	return r.registered, nil
@@ -1047,7 +1047,7 @@ func reconcileGateway(ctx context.Context, c, parameterClient client.Client, pro
 			status, reason, message = metav1.ConditionFalse, "GatewayDormant", "gateway has no live attached Connectors and its Compute Workload is stopped"
 		} else {
 			workload := &unstructured.Unstructured{}
-			workload.SetGroupVersionKind(schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"})
+			workload.SetGroupVersionKind(WorkloadGVK)
 			if err := c.Get(ctx, types.NamespacedName{Name: obj.Status.WorkloadRef, Namespace: obj.Namespace}, workload); err != nil {
 				return err
 			}
@@ -1130,6 +1130,18 @@ func validateGatewaySpec(spec connectv1alpha1.ConnectGatewaySpec) error {
 	return nil
 }
 
+// ServiceName is Connect's canonical service name in service-catalog.
+const ServiceName = "connect.datumapis.com"
+
+// serviceNameLabel, valued ServiceName, marks the gateway Workload for the
+// consumer provider, which deletes it when the project stops using Connect.
+// service-catalog does not export the key.
+const serviceNameLabel = "services.miloapis.com/service-name"
+
+// WorkloadGVK is the kind of the gateway Workload. The consumer provider
+// deletes the objects of this kind that carry serviceNameLabel.
+var WorkloadGVK = schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"}
+
 func reconcileGatewayResources(ctx context.Context, c client.Client, project string, gateway *connectv1alpha1.ConnectGateway, class gatewayClassConfig, now time.Time) error {
 	scheme := schemeForGateway()
 	secretName := gatewayChildName(gateway.Name, "identity")
@@ -1185,7 +1197,7 @@ func reconcileGatewayResources(ctx context.Context, c client.Client, project str
 		return err
 	}
 	workload := &unstructured.Unstructured{}
-	workload.SetGroupVersionKind(schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"})
+	workload.SetGroupVersionKind(WorkloadGVK)
 	workload.SetName(gatewayChildName(gateway.Name, "workload"))
 	workload.SetNamespace(gateway.Namespace)
 	workloadExists := true
@@ -1226,7 +1238,7 @@ func reconcileGatewayResources(ctx context.Context, c client.Client, project str
 		if err := controllerutil.SetControllerReference(gateway, workload, scheme); err != nil {
 			return err
 		}
-		workload.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "connect-controller", "connect.datumapis.com/gateway": gateway.Name})
+		workload.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "connect-controller", "connect.datumapis.com/gateway": gateway.Name, serviceNameLabel: ServiceName})
 		return unstructured.SetNestedMap(workload.Object, desired, "spec")
 	})
 	if err != nil {
@@ -1238,7 +1250,7 @@ func reconcileGatewayResources(ctx context.Context, c client.Client, project str
 	legacyWorkloadName := legacyGatewayWorkloadName(gateway.Name)
 	if legacyWorkloadName != workload.GetName() {
 		legacy := &unstructured.Unstructured{}
-		legacy.SetGroupVersionKind(schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"})
+		legacy.SetGroupVersionKind(WorkloadGVK)
 		legacy.SetName(legacyWorkloadName)
 		legacy.SetNamespace(gateway.Namespace)
 		if err := c.Get(ctx, types.NamespacedName{Name: legacyWorkloadName, Namespace: gateway.Namespace}, legacy); err == nil {
@@ -1320,7 +1332,7 @@ func reconcileNetworkBinding(ctx context.Context, c client.Client, project strin
 			binding.Status.RelayURLs = append([]string(nil), gateway.Spec.RelayURLs...)
 			if !capacityExceeded {
 				workload := &unstructured.Unstructured{}
-				workload.SetGroupVersionKind(schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"})
+				workload.SetGroupVersionKind(WorkloadGVK)
 				if gateway.Status.WorkloadRef == "" {
 					status, reason, message = metav1.ConditionUnknown, "GatewayProvisioning", "waiting for the gateway Workload to be created"
 				} else if err := c.Get(ctx, types.NamespacedName{Name: gateway.Status.WorkloadRef, Namespace: gateway.Namespace}, workload); err != nil {

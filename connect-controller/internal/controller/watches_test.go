@@ -278,8 +278,8 @@ func TestEndpointChangedFiltersWhatReadinessIgnores(t *testing.T) {
 	}
 }
 
-// A project this process does not engage is reported by the Milo provider with
-// a plain error. Its events must not enqueue requests that retry forever.
+// A project this process does not engage has no cluster. Its events must not
+// enqueue requests that retry forever.
 func TestExternalSourcesSkipProjectsThatAreNotEngaged(t *testing.T) {
 	world := newDemandWorld(t)
 	if err := world.service.Sync(t.Context(), world.customer, "customer", world.gateway, map[string]string{"dfw": "dfw"}); err != nil {

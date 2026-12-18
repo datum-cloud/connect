@@ -4,7 +4,6 @@ resources:
 - gateway-parameters.yaml
 - deployment.yaml
 - metrics_service.yaml
-- config.yaml
 # The tag is a placeholder. A published bundle carries the tag of the image
 # built with it; when applying this directory yourself, set the tag of a
 # published image first, for example with `kustomize edit set image`.

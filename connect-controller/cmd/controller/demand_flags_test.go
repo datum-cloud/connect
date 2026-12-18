@@ -28,20 +28,21 @@ func TestGatewayDemandFlags(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			options := complete()
 			test.change(&options)
-			if _, err := options.setup(nil, nil, nil, nil); err == nil || !strings.Contains(err.Error(), test.want) {
-				t.Fatalf("setup error = %v, want %q", err, test.want)
+			if err := options.validate(); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("validate error = %v, want %q", err, test.want)
 			}
 		})
 	}
 }
 
-// The reachability check flag is accepted so existing deployments start, but
-// it does nothing: reachability is left to external monitoring.
-func TestGatewayDemandReachabilityFlagIsAcceptedAndIgnored(t *testing.T) {
+// A retired flag is accepted so existing deployments start, but it does
+// nothing.
+func TestRetiredFlagsAreAcceptedAndIgnored(t *testing.T) {
 	var options endpointFlags
 	set := flag.NewFlagSet("test", flag.ContinueOnError)
 	options.register(set)
-	for _, name := range []string{"gateway-demand-reachability-check", "endpoint-resync"} {
+	registerRetiredFlags(set)
+	for _, name := range []string{"gateway-demand-reachability-check", "endpoint-resync", "internal-service-discovery"} {
 		registered := set.Lookup(name)
 		if registered == nil || !strings.Contains(registered.Usage, "deprecated and ignored") {
 			t.Fatalf("flag %s = %+v, want it registered and documented as deprecated and ignored", name, registered)

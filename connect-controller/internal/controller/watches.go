@@ -125,8 +125,8 @@ func engagedRequest(ctx context.Context, clusters clusterReader, project, namesp
 		return nil
 	}
 	if _, err := clusters(ctx, multicluster.ClusterName(project)); err != nil {
-		// The Milo provider reports a project it does not engage with a plain
-		// error, so any failure to find the cluster counts.
+		// Any failure to find the project's cluster means this process cannot
+		// serve it.
 		return nil
 	}
 	return []mcreconcile.Request{{ClusterName: multicluster.ClusterName(project), Request: reconcile.Request{NamespacedName: types.NamespacedName{Namespace: namespace, Name: name}}}}

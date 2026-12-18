@@ -26,16 +26,9 @@ spec:
         image: ghcr.io/datum-cloud/connect-controller:latest
         imagePullPolicy: IfNotPresent
         args:
-        - --internal-service-discovery=$(INTERNAL_SERVICE_DISCOVERY)
         - --discovery-kubeconfig=/etc/kubernetes/projects/auth/milo-kubeconfig.yaml
         - --project-kubeconfig=/etc/kubernetes/projects/auth/milo-kubeconfig.yaml
         - --provider-project=datum-cloud
-        env:
-        - name: INTERNAL_SERVICE_DISCOVERY
-          valueFrom:
-            configMapKeyRef:
-              name: connect-controller-config
-              key: INTERNAL_SERVICE_DISCOVERY
         ports:
         - name: metrics
           containerPort: 8080
