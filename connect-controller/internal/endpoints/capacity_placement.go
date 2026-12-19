@@ -18,7 +18,11 @@ import (
 )
 
 type capacityReaders struct {
-	reservations, locations, hub client.Reader
+	reservations, hub client.Reader
+	// locations gets the reader of the customer project's Locations. Only an
+	// active reservation calls it, so a drain never needs the customer
+	// project.
+	locations func(context.Context) (client.Reader, error)
 	// deleting also resolves reservations that are draining, so cleanup can
 	// read the member's report on the disabled revision.
 	deleting bool
@@ -91,7 +95,8 @@ func (readers capacityReaders) read(ctx context.Context, key client.ObjectKey) (
 	if err := readers.reservations.Get(ctx, key, endpoint); err != nil {
 		return nil, err
 	}
-	active := endpoint.Spec.Lifecycle == "Active" || (readers.deleting && endpoint.Spec.Lifecycle == "Deleting")
+	draining := readers.deleting && endpoint.Spec.Lifecycle == "Deleting"
+	active := endpoint.Spec.Lifecycle == "Active" || draining
 	if endpoint.UID == "" || endpoint.DeletionTimestamp != nil || !active || endpoint.Annotations[allocationScopeAnnotation] != demandScope || endpoint.Name != Name(endpoint.Spec.CustomerProjectUID, endpoint.Spec.GatewayUID, endpoint.Spec.Metro) {
 		return nil, fmt.Errorf("inactive demand reservation")
 	}
@@ -151,12 +156,9 @@ func (readers capacityReaders) read(ctx context.Context, key client.ObjectKey) (
 	if cell == "" || bindingID == "" {
 		return nil, fmt.Errorf("missing binding identity")
 	}
-	location := object(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", endpoint.Spec.Metro)
-	if err := readers.locations.Get(ctx, client.ObjectKeyFromObject(location), location); err != nil {
+	locationUID, locationVersion, err := readers.location(ctx, endpoint, draining)
+	if err != nil {
 		return nil, err
-	}
-	if location.GetUID() == "" || location.GetResourceVersion() == "" || location.GetDeletionTimestamp() != nil {
-		return nil, fmt.Errorf("inactive Location")
 	}
 	// Karmada's binding status controller copies each live Work's reflected
 	// manifest status (the interpreter's ReflectStatus output) into
@@ -177,13 +179,36 @@ func (readers capacityReaders) read(ctx context.Context, key client.ObjectKey) (
 	}
 	snapshot := &placementSnapshot{
 		epoch: placementEpoch{
-			reservation: endpoint.UID, source: source.GetUID(), policy: policy.GetUID(), binding: binding.UID, location: location.GetUID(),
+			reservation: endpoint.UID, source: source.GetUID(), policy: policy.GetUID(), binding: binding.UID, location: locationUID,
 			reservationGeneration: endpoint.Generation, sourceGeneration: source.GetGeneration(), policyGeneration: policy.GetGeneration(), bindingGeneration: binding.Generation,
-			cluster: cell, locationVersion: location.GetResourceVersion(), policyID: policyID, bindingID: bindingID,
+			cluster: cell, locationVersion: locationVersion, policyID: policyID, bindingID: bindingID,
 			incarnation: incarnation(identity.WorkID, identity.MemberUID),
 		},
 		endpoint: endpoint, source: source, reflection: reflection,
-		selected: capacityPlacement{Cell: cell, Location: location.GetName(), BindingID: bindingID, WorkID: identity.WorkID},
+		selected: capacityPlacement{Cell: cell, Location: endpoint.Spec.Metro, BindingID: bindingID, WorkID: identity.WorkID},
 	}
 	return snapshot, nil
+}
+
+// location returns the UID and resourceVersion of the reservation's active
+// Location. A draining reservation reads nothing from the customer project
+// and gets neither. The consumer provider can release the project, or the
+// Location can go, before the drain ends. The reservation's metro names the
+// Location, and the report must name the same one (verifyReflectedState).
+func (readers capacityReaders) location(ctx context.Context, endpoint *connect.ConnectEndpoint, draining bool) (types.UID, string, error) {
+	if draining {
+		return "", "", nil
+	}
+	reader, err := readers.locations(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	location := object(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", endpoint.Spec.Metro)
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(location), location); err != nil {
+		return "", "", err
+	}
+	if location.GetUID() == "" || location.GetResourceVersion() == "" || location.GetDeletionTimestamp() != nil {
+		return "", "", fmt.Errorf("inactive Location")
+	}
+	return location.GetUID(), location.GetResourceVersion(), nil
 }

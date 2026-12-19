@@ -51,7 +51,7 @@ func TestDemandStaleAssignmentReassigns(t *testing.T) {
 			svc := &Service{
 				Demand:     &KubernetesDriver{Project: store, Karmada: readers.hub.(client.Client), RuntimeNamespace: CellNamespace},
 				Reconciler: &Reconciler{Project: store, Now: func() time.Time { return clock }},
-				Customer:   func(context.Context, string) (client.Client, error) { return readers.locations.(client.Client), nil },
+				Customer:   func(context.Context, string) (client.Client, error) { return resourceClient(t, fixture.location), nil },
 			}
 
 			// The first observation already counts: a report is judged by its
