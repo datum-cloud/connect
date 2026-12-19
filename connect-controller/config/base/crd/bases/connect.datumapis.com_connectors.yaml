@@ -27,7 +27,7 @@ spec:
       openAPIV3Schema:
         description: |-
           Connector represents one Connect installation in one project. The public key
-          is the stable iroh identity; private material must never be stored in the API.
+          is the stable transport identity; private material must never be stored in the API.
         properties:
           apiVersion:
             description: |-
@@ -53,16 +53,21 @@ spec:
                   management cluster.
                 type: string
               endpoint:
-                description: Endpoint is the optional serialized iroh endpoint address
-                  for dialing.
+                description: |-
+                  Deprecated: nothing reads Endpoint. It was the address a peer dialed
+                  directly, which the MASQUE transport does not use. It is kept so stored
+                  objects and older clients that set it keep working.
                 type: string
               publicKey:
-                description: PublicKey is the lowercase or uppercase hex-encoded 32-byte
-                  iroh public key.
+                description: |-
+                  PublicKey is the lowercase or uppercase hex-encoded 32-byte public key. The
+                  gateway authenticates the Connector with it.
                 pattern: ^[a-fA-F0-9]{64}$
                 type: string
               relayURLs:
-                description: RelayURLs are optional relay URLs published by the Connector.
+                description: |-
+                  Deprecated: nothing reads RelayURLs on a Connector. It is kept so stored
+                  objects and older clients that set it keep working.
                 items:
                   type: string
                 type: array

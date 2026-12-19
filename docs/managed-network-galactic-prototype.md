@@ -1,7 +1,7 @@
 # Managed-network Galactic prototype
 
 This prototype adds an implementation-neutral logical gateway contract while
-leaving the preview iroh gateway on `contractVersion: legacy-v1`. New native
+leaving the preview gateway on `contractVersion: legacy-v1`. New native
 provider gateways explicitly set `managed-network-v1`; transport is never
 inferred from legacy endpoint fields. The logical gateway does not name
 Galactic, a pod, a workload image, a credential, a VPC selector, or an endpoint.
@@ -59,7 +59,7 @@ exact equality with the descriptor, selects the first host `/128`, and creates
 the native interface only after verification. Packets are then bridged between
 the native adapter and HTTP Datagrams or HTTP/2 DATAGRAM capsules. A 401 causes
 one remint; application responses and TLS or plan failures never trigger a
-transport fallback. The legacy iroh attachment remains selected only by the
+transport fallback. The legacy attachment remains selected only by the
 legacy contract.
 
 ## Local validation

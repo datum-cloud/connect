@@ -143,8 +143,10 @@ spec:
                 - locationSelector
                 type: object
               relayURLs:
-                description: RelayURLs pins the gateway to operator-managed iroh relays
-                  when set.
+                description: |-
+                  Deprecated: RelayURLs applies only to the legacy-v1 contract, where it is
+                  passed to the gateway workload and published on bindings. The
+                  managed-network-v1 contract ignores it.
                 items:
                   type: string
                 type: array

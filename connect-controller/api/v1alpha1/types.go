@@ -61,6 +61,7 @@ type ConnectGatewayClassSpec struct {
 	// a gateway automatically. At most one Ready class should be marked default.
 	Default bool `json:"default,omitempty"`
 	// RelayURLs pins gateways created from this class to operator-managed relays.
+	// Deprecated: it applies only to the legacy-v1 contract.
 	// +kubebuilder:validation:MaxItems=5
 	RelayURLs []string `json:"relayURLs,omitempty"`
 	// ParametersRef selects an operator-owned ConfigMap. Its image key is
@@ -100,7 +101,7 @@ type ConnectGatewayClassList struct {
 }
 
 // Connector represents one Connect installation in one project. The public key
-// is the stable iroh identity; private material must never be stored in the API.
+// is the stable transport identity; private material must never be stored in the API.
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:metadata:annotations="discovery.miloapis.com/parent-contexts=Project"
@@ -117,12 +118,16 @@ type ConnectorSpec struct {
 	// ClassRef names a cluster-scoped ConnectorClass in the management cluster.
 	// +kubebuilder:validation:Required
 	ClassRef string `json:"classRef"`
-	// PublicKey is the lowercase or uppercase hex-encoded 32-byte iroh public key.
+	// PublicKey is the lowercase or uppercase hex-encoded 32-byte public key. The
+	// gateway authenticates the Connector with it.
 	// +kubebuilder:validation:Pattern=`^[a-fA-F0-9]{64}$`
 	PublicKey string `json:"publicKey"`
-	// Endpoint is the optional serialized iroh endpoint address for dialing.
+	// Deprecated: nothing reads Endpoint. It was the address a peer dialed
+	// directly, which the MASQUE transport does not use. It is kept so stored
+	// objects and older clients that set it keep working.
 	Endpoint string `json:"endpoint,omitempty"`
-	// RelayURLs are optional relay URLs published by the Connector.
+	// Deprecated: nothing reads RelayURLs on a Connector. It is kept so stored
+	// objects and older clients that set it keep working.
 	RelayURLs []string `json:"relayURLs,omitempty"`
 }
 
@@ -248,7 +253,9 @@ type ConnectGatewaySpec struct {
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=32
 	Routes []string `json:"routes,omitempty"`
-	// RelayURLs pins the gateway to operator-managed iroh relays when set.
+	// Deprecated: RelayURLs applies only to the legacy-v1 contract, where it is
+	// passed to the gateway workload and published on bindings. The
+	// managed-network-v1 contract ignores it.
 	RelayURLs []string `json:"relayURLs,omitempty"`
 	// PeerRouting allows Connectors attached to this gateway to route directly
 	// to the assigned addresses of the other attached Connectors. It is disabled

@@ -49,7 +49,7 @@ Two fields are added to `Connector`. Both are optional.
 
 ```yaml
 spec:
-  publicKey: <hex iroh key>          # unchanged: the transport key
+  publicKey: <hex public key>        # unchanged: the transport key
   authentication:
     publicKey: <PEM RSA public key>  # new: the API signing key
 status:
