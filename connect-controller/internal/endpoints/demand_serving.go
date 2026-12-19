@@ -94,11 +94,9 @@ func (s *Service) observeDemand(ctx context.Context, endpoint *connect.ConnectEn
 		log.FromContext(ctx).V(1).Info("gateway demand evidence unavailable", "endpoint", endpoint.Name, "reason", err.Error())
 		return nil, ""
 	}
-	customer, err := s.Customer(ctx, endpoint.Spec.CustomerProject)
-	if err != nil {
-		return reset(err)
-	}
-	readers := capacityReaders{reservations: s.Reconciler.Project, locations: customer, hub: s.Demand.Karmada, deleting: true, bindings: func(ctx context.Context) ([]bindingapi.ResourceBinding, error) {
+	readers := capacityReaders{reservations: s.Reconciler.Project, hub: s.Demand.Karmada, deleting: true, locations: func(ctx context.Context) (client.Reader, error) {
+		return s.Customer(ctx, endpoint.Spec.CustomerProject)
+	}, bindings: func(ctx context.Context) ([]bindingapi.ResourceBinding, error) {
 		return s.Demand.listBindings(ctx, false)
 	}}
 	snapshot, err := readers.read(ctx, client.ObjectKeyFromObject(endpoint))
