@@ -86,6 +86,18 @@ func TestEndpointCRDSchema(t *testing.T) {
 	if err := project.Create(ctx, legacy); !apierrors.IsInvalid(err) {
 		t.Fatal("legacy gateway lost required network scope", err)
 	}
+	// A hand-written managed gateway that leaves out contractVersion is
+	// defaulted to legacy-v1. The refusal has to name the value it needs.
+	unversioned := &ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: "unversioned"}, Spec: ConnectGatewaySpec{NetworkRef: "one", Placement: &ConnectGatewayPlacementPolicy{LocationSelector: metav1.LabelSelector{}}}}
+	err = project.Create(ctx, unversioned)
+	if !apierrors.IsInvalid(err) {
+		t.Fatal("gateway without a contract version or legacy fields accepted", err)
+	}
+	for _, want := range []string{"the default when contractVersion is left out", "sets contractVersion to managed-network-v1 with placement instead"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal does not say %q: %v", want, err)
+		}
+	}
 	binding := &ConnectNetworkBinding{ObjectMeta: metav1.ObjectMeta{Namespace: "service", Name: "one"}, Spec: ConnectNetworkBindingSpec{GatewayRef: "shared", ConnectorRef: "laptop", NetworkRef: "one"}}
 	if err := project.Create(ctx, binding); err != nil {
 		t.Fatal(err)

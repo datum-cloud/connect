@@ -73,6 +73,11 @@ spec:
           status:
             properties:
               assignedAddress:
+                description: |-
+                  AssignedAddress is the Connector's address in the network. On a demand
+                  gateway it is the IPv6 /96 the Connector's address is taken from, set
+                  while the binding is Ready: the gateway does not report which address
+                  of the range a connected client holds.
                 type: string
               conditions:
                 items:
@@ -190,6 +195,10 @@ spec:
                   type: string
                 type: array
               routes:
+                description: |-
+                  Routes are the prefixes the Connector reaches through the gateway. On
+                  a demand gateway they are the network's routes, set while the binding
+                  is Ready.
                 items:
                   type: string
                 type: array

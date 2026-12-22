@@ -232,11 +232,13 @@ type ConnectGateway struct {
 }
 
 // +kubebuilder:validation:XValidation:message="managed-network-v1 requires placement and forbids legacy gateway implementation fields",rule="self.contractVersion != 'managed-network-v1' || (has(self.placement) && !has(self.gatewayClassRef) && !has(self.locationRef) && !has(self.routes) && !has(self.relayURLs) && !has(self.peerRouting))"
-// +kubebuilder:validation:XValidation:message="legacy-v1 requires networkRef, gatewayClassRef, locationRef, and routes",rule="self.contractVersion != 'legacy-v1' || (has(self.networkRef) && has(self.gatewayClassRef) && has(self.locationRef) && has(self.routes))"
+// +kubebuilder:validation:XValidation:message="legacy-v1, the default when contractVersion is left out, requires networkRef, gatewayClassRef, locationRef, and routes. A new gateway sets contractVersion to managed-network-v1 with placement instead",rule="self.contractVersion != 'legacy-v1' || (has(self.networkRef) && has(self.gatewayClassRef) && has(self.locationRef) && has(self.routes))"
 type ConnectGatewaySpec struct {
 	// ContractVersion selects the reconciliation contract without exposing the
-	// gateway provider. Existing preview objects default to legacy-v1; new
-	// managed-network objects must set managed-network-v1 explicitly.
+	// gateway provider. Set managed-network-v1 on a new gateway: it serves the
+	// network in networkRef from every Location that placement selects. The
+	// default, legacy-v1, keeps existing preview gateways working and requires
+	// networkRef, gatewayClassRef, locationRef and routes.
 	// +kubebuilder:validation:Enum=legacy-v1;managed-network-v1
 	// +kubebuilder:default=legacy-v1
 	ContractVersion string `json:"contractVersion,omitempty"`
@@ -328,10 +330,17 @@ type ConnectNetworkBindingSpec struct {
 }
 
 type ConnectNetworkBindingStatus struct {
-	ObservedGeneration      int64                      `json:"observedGeneration,omitempty"`
-	EndpointID              string                     `json:"endpointID,omitempty"`
-	AssignedAddress         string                     `json:"assignedAddress,omitempty"`
-	PeerAddress             string                     `json:"peerAddress,omitempty"`
+	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
+	EndpointID         string `json:"endpointID,omitempty"`
+	// AssignedAddress is the Connector's address in the network. On a demand
+	// gateway it is the IPv6 /96 the Connector's address is taken from, set
+	// while the binding is Ready: the gateway does not report which address
+	// of the range a connected client holds.
+	AssignedAddress string `json:"assignedAddress,omitempty"`
+	PeerAddress     string `json:"peerAddress,omitempty"`
+	// Routes are the prefixes the Connector reaches through the gateway. On
+	// a demand gateway they are the network's routes, set while the binding
+	// is Ready.
 	Routes                  []string                   `json:"routes,omitempty"`
 	RelayURLs               []string                   `json:"relayURLs,omitempty"`
 	Conditions              []metav1.Condition         `json:"conditions,omitempty"`
