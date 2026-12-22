@@ -16,8 +16,9 @@ import (
 // has them, before the member reports Serving.
 func TestDemandPublishesRecordsBeforeServing(t *testing.T) {
 	world := newDemandWorld(t)
-	world.serve()
-	world.sweep(2)
+	world.gatewayReady()
+	world.sweep(4)
+	world.hostname = world.endpoint().Spec.Hostname
 	if records := world.records(); records["route-a"] != "" {
 		t.Fatalf("records published before the cell reported: %v", records)
 	}
@@ -29,6 +30,8 @@ func TestDemandPublishesRecordsBeforeServing(t *testing.T) {
 	if records := world.records(); records["route-a"] != "A 192.0.2.10" || records["route-aaaa"] != "AAAA 2001:db8::10" {
 		t.Fatalf("records before Serving: %v", records)
 	}
+	world.issue()
+	world.sweep(2)
 	world.requireReady(false, "published but not serving")
 	world.observe("Serving", "", nil)
 	world.requireReady(true, "serving")
@@ -106,9 +109,11 @@ func TestDemandReadyFromTheReportThatCarriedTheAssignment(t *testing.T) {
 
 // The same when the pass that persisted the assignment could not publish the
 // records: the retry has the new generation and no new report, and still
-// counts the report that carried the assignment.
+// counts the report that carried the assignment. The certificate is ordered
+// first, so that the Serving report is the one that carries the assignment.
 func TestDemandRetryAfterTheAssignmentNeedsNoNewReport(t *testing.T) {
 	world := newDemandWorld(t)
+	world.orderedBeforeAnyReport()
 	world.serve()
 	world.sweep(2)
 	world.place()

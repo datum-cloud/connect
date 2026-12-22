@@ -1,12 +1,15 @@
 package controller
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/endpoints"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -279,5 +282,118 @@ func TestDemandBindingReadFailureKeepsPlacementsPending(t *testing.T) {
 	}
 	if got := reason(world.placement); got != endpoints.ReasonLocationNotServed {
 		t.Fatalf("placement reason once the hub is readable: %q", got)
+	}
+}
+
+// certificateRequested reports whether the endpoint's certificate request
+// exists, which is what orders a certificate.
+func (world *demandWorld) certificateRequested() bool {
+	world.t.Helper()
+	err := world.store.Get(world.ctx, client.ObjectKey{Namespace: "service", Name: world.name}, unstructuredObject(demandCertificateGVK, "service", world.name))
+	if err != nil && !apierrors.IsNotFound(err) {
+		world.t.Fatal(err)
+	}
+	return err == nil
+}
+
+// orderedBeforeAnyReport makes the endpoint one whose certificate was ordered
+// before its cell reported anything, as controllers did before the order
+// waited for the report.
+func (world *demandWorld) orderedBeforeAnyReport() {
+	world.t.Helper()
+	world.gatewayReady()
+	world.sweep(4)
+	world.hostname = world.endpoint().Spec.Hostname
+	endpoint := world.endpoint()
+	endpoint.Status.CertificateRef.Name = endpoint.Name
+	if err := world.store.Status().Update(world.ctx, endpoint); err != nil {
+		world.t.Fatal(err)
+	}
+	world.sweep(1)
+}
+
+// A certificate is ordered only once the Location's cell reports that it can
+// serve, whether or not the request is scheduled.
+func TestDemandOrdersNoCertificateBeforeACapacityReport(t *testing.T) {
+	for name, noCell := range map[string]bool{"no cell": true, "cell has not reported": false} {
+		t.Run(name, func(t *testing.T) {
+			world := newDemandWorld(t)
+			world.noCell = noCell
+			world.gatewayReady()
+			for range 6 {
+				world.sweep(1)
+				if world.certificateRequested() {
+					t.Fatal("a certificate was ordered for a Location that has not reported it can serve")
+				}
+			}
+			endpoint := world.endpoint()
+			if endpoint.Status.CertificateRef.Name != "" {
+				t.Fatalf("certificate reference %+v recorded without an order", endpoint.Status.CertificateRef)
+			}
+			want := endpoints.ReasonCapacityPending
+			if noCell {
+				want = endpoints.ReasonLocationNotServed
+			}
+			if ready := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready"); ready == nil || ready.Reason != want {
+				t.Fatalf("endpoint Ready = %+v, want %s", ready, want)
+			}
+
+			// The Location becomes able to serve; the order follows by itself.
+			world.noCell = false
+			world.clock = world.clock.Add(5 * time.Minute)
+			world.sweep(2)
+			world.observe("CapacityVerified", "ProviderPending", nil)
+			world.sweep(1)
+			if !world.certificateRequested() {
+				t.Fatal("no certificate was ordered after the cell reported capacity")
+			}
+		})
+	}
+}
+
+// The cell writes its report once, so a pass that could not read it is run
+// again without another event. A Location that has not reported is not polled.
+func TestDemandRetriesAFailedReportRead(t *testing.T) {
+	world := newDemandWorld(t)
+	world.gatewayReady()
+	world.sweep(4)
+	world.place()
+	world.sweep(1)
+	if result := world.reconcileEndpoint(); result.RequeueAfter != 0 {
+		t.Fatalf("a Location with no report is rechecked after %s", result.RequeueAfter)
+	}
+	world.report("CapacityVerified", "ProviderPending", nil)
+	working, calls := world.service.Customer, 0
+	world.service.Customer = func(ctx context.Context, project string) (client.Client, error) {
+		// The first call is the ownership check; the report's read follows.
+		if calls++; calls > 1 {
+			return nil, errors.New("customer project unavailable")
+		}
+		return working(ctx, project)
+	}
+	if result := world.reconcileEndpoint(); result.RequeueAfter <= 0 || calls < 2 {
+		t.Fatalf("a failed read of the report is not retried: %+v after %d reads", result, calls)
+	}
+	if world.certificateRequested() {
+		t.Fatal("a certificate was ordered without reading the report")
+	}
+	world.service.Customer = working
+	world.reconcileEndpoint()
+	if !world.certificateRequested() {
+		t.Fatal("no certificate was ordered once the report could be read")
+	}
+}
+
+// Once ordered, a certificate no longer depends on the cell's report.
+func TestDemandKeepsAnOrderedCertificateWithoutACapacityReport(t *testing.T) {
+	world := newDemandWorld(t)
+	world.orderedBeforeAnyReport()
+	if !world.certificateRequested() {
+		t.Fatal("the recorded certificate request was not kept")
+	}
+	revision := world.issue()
+	world.sweep(3)
+	if got := world.endpoint().Status.CertificateRevision; got != revision {
+		t.Fatalf("delivered certificate revision %q, want %q", got, revision)
 	}
 }

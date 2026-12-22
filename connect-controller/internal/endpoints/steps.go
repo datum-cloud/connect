@@ -233,6 +233,8 @@ func certificateStep(endpoint *connect.ConnectEndpoint, sources stepSources) ste
 	switch {
 	case request == nil && sources.unread:
 		return stepUnread
+	case request == nil && readyReason(endpoint) == ReasonCapacityPending:
+		return notDone(StepReasonPending, capacityPendingMessage)
 	case request == nil:
 		return notDone(StepReasonPending, "the certificate is not requested yet")
 	}

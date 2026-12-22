@@ -71,6 +71,13 @@ func scheduledClusters(bindings []bindingapi.ResourceBinding, apiVersion, kind, 
 // clears on its own when one becomes eligible.
 const ReasonLocationNotServed = "LocationNotServed"
 
+// ReasonCapacityPending is the endpoint Ready reason until the Location's
+// cell reports that it can serve the gateway. No certificate is ordered
+// before that.
+const ReasonCapacityPending = "CapacityPending"
+
+const capacityPendingMessage = "waiting for the Location to report that it can serve the gateway"
+
 // requestUnscheduled reports true only when the request's own ResourceBinding,
 // among the runtime namespace's bindings, belongs to the delivered request,
 // carries the current policy's placement, and Karmada's scheduler finished at

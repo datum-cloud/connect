@@ -43,6 +43,13 @@ including a missing or stale scheduling result or a failed read, leaves the
 placement `EndpointPending`. The placement's endpoint reports the same reason
 instead of a pending certificate.
 
+Connect orders a placement's first certificate only after the Location's cell
+reports that it can serve the gateway. Until then the endpoint reports
+`CapacityPending`, or `LocationNotServed` as above. A new placement at a
+Location that cannot serve orders no certificate, so it uses none of the
+certificate authority's rate limit. Renewals, and certificates that an earlier
+version already ordered, do not wait for the report.
+
 Karmada records `NoClusterFit` once and does not schedule the request again
 when a cluster starts to fit, for example a cell that installs the request
 type after the request was created. While the result holds, the controller
@@ -96,7 +103,8 @@ controller already fills, so they need no new permission.
 on a placement show where a slow start spent its time. The controller also
 exports `connect_gateway_step_duration_seconds`, a histogram by `step`: how
 long a placement's step was reported not done before it completed. The
-certificate and the DNS records proceed together, and delivery and serving
+certificate and the DNS records both start when the Location reports that it
+can serve the gateway and then proceed together, and delivery and serving
 wait for the certificate, so the steps overlap and the largest value is the
 step the placement waited on.
 
