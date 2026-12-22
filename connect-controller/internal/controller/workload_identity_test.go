@@ -219,6 +219,8 @@ type wiFixture struct {
 	hubLists, serviceLists error
 	// networkGets, networkListings and ruleGets count project-a's requests.
 	networkGets, networkListings, ruleGets int
+	// serviceListings counts the listings of every project's endpoints.
+	serviceListings int
 	// ruleWrites are the rules whose status was written, in order.
 	ruleWrites []string
 	// pending is whether the last report on placements left one waiting.
@@ -341,6 +343,7 @@ func newWIFixture(t *testing.T, change func(placement *connectv1alpha1.ConnectGa
 	service := fake.NewClientBuilder().WithScheme(serviceScheme).WithObjects(endpoint).WithInterceptorFuncs(
 		interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList,
 			opts ...client.ListOption) error {
+			f.serviceListings++
 			if f.serviceLists != nil {
 				return f.serviceLists
 			}

@@ -144,7 +144,7 @@ func main() {
 			os.Exit(1)
 		}
 	}
-	if err := setupProjectControllers(mgr, managedEndpoints, writer, placement, rootClient, discoveryMgr.GetCache()); err != nil {
+	if err := setupProjectControllers(mgr, managedEndpoints, writer, placement, rootClient, discoveryMgr.GetCache(), renderer); err != nil {
 		ctrl.Log.Error(err, "setup project controllers")
 		os.Exit(1)
 	}
@@ -189,12 +189,16 @@ func newManager(config *rest.Config, options ctrl.Options, providerProjectManage
 }
 
 // setupProjectControllers registers every controller that reads a project on
-// mgr: the endpoint service, the Connect controllers, the projected
+// mgr: the endpoint service, whose cache also serves the workload identity
+// renderer when there is one, the Connect controllers, the projected
 // ConnectorClass controller and the consumer gateway placement.
-func setupProjectControllers(mgr mcmanager.Manager, managedEndpoints endpointFlags, writer *projectWriter, placement controller.ConsumerPlacement, rootClient client.Client, projects cache.Cache) error {
+func setupProjectControllers(mgr mcmanager.Manager, managedEndpoints endpointFlags, writer *projectWriter, placement controller.ConsumerPlacement, rootClient client.Client, projects cache.Cache, renderer *controller.WorkloadIdentityRenderer) error {
 	endpointService, err := managedEndpoints.setup(mgr, writer, rootClient, projects)
 	if err != nil {
 		return fmt.Errorf("setup managed endpoints: %w", err)
+	}
+	if renderer != nil && endpointService != nil {
+		renderer.Reservations = endpointService.GatewayReservations
 	}
 	if err := (&controller.ConnectReconciler{Endpoints: endpointService, Watches: managedEndpoints.externalWatches(endpointService)}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup Connect controllers: %w", err)

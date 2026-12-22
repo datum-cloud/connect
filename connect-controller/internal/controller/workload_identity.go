@@ -89,6 +89,11 @@ type WorkloadIdentityRenderer struct {
 	// Service reads the service project's endpoint reservations, through
 	// Service.Reconciler.Project in Service.Namespace.
 	Service *endpoints.Service
+	// Reservations returns the endpoint reservations of a gateway, by its UID,
+	// from a cache, and false when that isn't ready. They are then read from
+	// Service, whose client the endpoints of connectors share and which lists
+	// every project's. Nil means always.
+	Reservations func(ctx context.Context, gatewayUID string) ([]connectv1alpha1.ConnectEndpoint, bool)
 	// Hub is the Karmada hub, which Writer writes.
 	Hub    client.Client
 	Writer *workloadidentity.Writer
@@ -1078,8 +1083,15 @@ func (r *WorkloadIdentityRenderer) hosts(ctx context.Context, c client.Client, n
 		if err != nil {
 			return nil, "", err
 		}
+		if len(metros) == 0 {
+			continue
+		}
+		reservations, err := r.reservations(ctx, gateway)
+		if err != nil {
+			return nil, "", err
+		}
 		for _, metro := range metros {
-			endpoint, err := demandEndpoint(ctx, r.Service, gateway, metro)
+			endpoint, err := activeEndpoint(reservations, gateway, metro)
 			if err != nil {
 				return nil, "", err
 			}
@@ -1091,6 +1103,22 @@ func (r *WorkloadIdentityRenderer) hosts(ctx context.Context, c client.Client, n
 		}
 	}
 	return hosts, projectUID, nil
+}
+
+// reservations returns gateway's endpoint reservations, and perhaps others'. A
+// cached copy may be behind. One that isn't there yet delivers nothing new, and
+// the sweep withdraws from a Location only once it has had none for
+// WorkloadIdentityWithdrawAfter.
+func (r *WorkloadIdentityRenderer) reservations(ctx context.Context, gateway *connectv1alpha1.ConnectGateway) (
+	[]connectv1alpha1.ConnectEndpoint, error) {
+	if r.Reservations != nil {
+		if cached, ready := r.Reservations(ctx, string(gateway.UID)); ready {
+			return cached, nil
+		}
+	}
+	var list connectv1alpha1.ConnectEndpointList
+	err := r.Service.Reconciler.Project.List(ctx, &list, client.InNamespace(r.Service.Namespace))
+	return list.Items, err
 }
 
 // readyMetros returns the metros of gateway's ready placements.

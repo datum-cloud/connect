@@ -303,9 +303,15 @@ func demandEndpoint(ctx context.Context, service *endpoints.Service, gateway *co
 	if err := service.Reconciler.Project.List(ctx, &reservations, client.InNamespace(service.Namespace)); err != nil {
 		return nil, err
 	}
+	return activeEndpoint(reservations.Items, gateway, metro)
+}
+
+// activeEndpoint returns the one of reservations that is the active demand
+// reservation serving the gateway in metro, or nil when there is none.
+func activeEndpoint(reservations []connectv1alpha1.ConnectEndpoint, gateway *connectv1alpha1.ConnectGateway, metro string) (*connectv1alpha1.ConnectEndpoint, error) {
 	var selected *connectv1alpha1.ConnectEndpoint
-	for index := range reservations.Items {
-		endpoint := &reservations.Items[index]
+	for index := range reservations {
+		endpoint := &reservations[index]
 		if endpoint.Spec.GatewayUID != string(gateway.UID) || endpoint.Spec.GatewayName != gateway.Name || endpoint.Spec.GatewayNamespace != gateway.Namespace || endpoint.Spec.Metro != metro {
 			continue
 		}
