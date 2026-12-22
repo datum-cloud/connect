@@ -328,10 +328,17 @@ type ConnectNetworkBindingSpec struct {
 }
 
 type ConnectNetworkBindingStatus struct {
-	ObservedGeneration      int64                      `json:"observedGeneration,omitempty"`
-	EndpointID              string                     `json:"endpointID,omitempty"`
-	AssignedAddress         string                     `json:"assignedAddress,omitempty"`
-	PeerAddress             string                     `json:"peerAddress,omitempty"`
+	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
+	EndpointID         string `json:"endpointID,omitempty"`
+	// AssignedAddress is the Connector's address in the network. On a demand
+	// gateway it is the IPv6 /96 the Connector's address is taken from, set
+	// while the binding is Ready: the gateway does not report which address
+	// of the range a connected client holds.
+	AssignedAddress string `json:"assignedAddress,omitempty"`
+	PeerAddress     string `json:"peerAddress,omitempty"`
+	// Routes are the prefixes the Connector reaches through the gateway. On
+	// a demand gateway they are the network's routes, set while the binding
+	// is Ready.
 	Routes                  []string                   `json:"routes,omitempty"`
 	RelayURLs               []string                   `json:"relayURLs,omitempty"`
 	Conditions              []metav1.Condition         `json:"conditions,omitempty"`

@@ -508,7 +508,7 @@ func reconcileManagedNetworkBinding(ctx context.Context, c client.Client, bindin
 		}
 	}
 	if len(services) > 0 && services[0] != nil && services[0].Demand != nil {
-		return reconcileDemandNetworkBinding(ctx, c, binding, gateway, services[0])
+		return reconcileDemandNetworkBinding(ctx, c, binding, before, gateway, services[0])
 	}
 	var connector connectv1alpha1.Connector
 	if err := c.Get(ctx, types.NamespacedName{Namespace: binding.Namespace, Name: binding.Spec.ConnectorRef}, &connector); err != nil {
