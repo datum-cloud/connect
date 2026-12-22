@@ -420,6 +420,13 @@ func hasServed(endpoint *connect.ConnectEndpoint) bool {
 	return endpoint.Status.PreviousServing != nil || programmed(endpoint)
 }
 
+// CanServe reports whether a cell reported that it can serve the endpoint. An
+// endpoint that served stays true while it has no assignment, as when it moves
+// to another cell; one that never served does not.
+func CanServe(endpoint *connect.ConnectEndpoint) bool {
+	return endpoint.Spec.Assignment.Cell != "" || hasServed(endpoint)
+}
+
 // programmed reports whether the endpoint's persisted Ready=True/Serving
 // was written for its current generation: the controller saw Serving evidence
 // for the current revision and certificate.

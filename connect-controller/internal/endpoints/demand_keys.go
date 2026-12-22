@@ -196,6 +196,9 @@ func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.Conn
 	if err != nil {
 		return err
 	}
+	if !CanServe(endpoint) {
+		return errors.Join(desired.Err, s.dropAuthorizedKeys(ctx, endpoint))
+	}
 	now := s.now()
 	keep := map[string]bool{}
 	for _, name := range desired.Held {
@@ -220,6 +223,23 @@ func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.Conn
 	s.keyRetries.retain(endpoint.Name, keep)
 	s.keyPending.retain(endpoint.Name, keep)
 	return errors.Join(result, err, s.revocationCondition(ctx, endpoint, revoking), s.healKeyPlacement(ctx, endpoint, placed, now))
+}
+
+// dropAuthorizedKeys deletes the keys of an endpoint no cell can serve. Unlike
+// a revocation it does not wait for a cell to report them disabled: a cluster
+// without the gateway stack never would.
+func (s *Service) dropAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	var result error
+	for _, name := range s.Demand.unwantedKeys(endpoint, nil) {
+		result = errors.Join(result, s.Demand.removeAuthorizedKey(ctx, endpoint, name))
+	}
+	s.keyRetries.retain(endpoint.Name, nil)
+	s.keyPending.retain(endpoint.Name, nil)
+	left := s.Demand.unwantedKeys(endpoint, nil)
+	if len(left) > 0 {
+		markUnwatched(ctx)
+	}
+	return errors.Join(result, s.revocationCondition(ctx, endpoint, left))
 }
 
 // ConditionRevocationPending is the endpoint condition that is True while a

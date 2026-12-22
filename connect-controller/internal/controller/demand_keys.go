@@ -320,8 +320,8 @@ func demandEndpoint(ctx context.Context, service *endpoints.Service, gateway *co
 	return selected, nil
 }
 
-// demandLocations returns the Locations the gateway has an active demand
-// endpoint at.
+// demandLocations returns the Locations where the gateway's Connectors keep
+// addresses: those with an active demand endpoint that a cell can serve.
 func demandLocations(ctx context.Context, service *endpoints.Service, gateway *connectv1alpha1.ConnectGateway) (map[string]bool, error) {
 	var reservations connectv1alpha1.ConnectEndpointList
 	if err := service.Reconciler.Project.List(ctx, &reservations, client.InNamespace(service.Namespace)); err != nil {
@@ -330,7 +330,7 @@ func demandLocations(ctx context.Context, service *endpoints.Service, gateway *c
 	locations := map[string]bool{}
 	for index := range reservations.Items {
 		endpoint := &reservations.Items[index]
-		if endpoint.Spec.GatewayUID == string(gateway.UID) && endpoint.Spec.Lifecycle == "Active" && endpoint.DeletionTimestamp.IsZero() {
+		if endpoint.Spec.GatewayUID == string(gateway.UID) && endpoint.Spec.Lifecycle == "Active" && endpoint.DeletionTimestamp.IsZero() && endpoints.CanServe(endpoint) {
 			locations[endpoint.Spec.Metro] = true
 		}
 	}
@@ -363,10 +363,12 @@ func uniqueDNSOwners(connectors []connectv1alpha1.Connector) map[string]client.O
 // DemandAuthorizedKeys lists the keys pushed for a demand endpoint: one for
 // each Ready Connector with a valid public key and a binding to the gateway's
 // own Network, at the endpoint's Location. Deleting the binding revokes the
-// key. Connection policies are not consulted yet. A bound Connector whose
-// address claim cannot be read or written, or is not bound right now, has
-// its key held: whatever was delivered for it stays as it is, and every
-// other key is still delivered or revoked.
+// key. An endpoint no cell has reported it can serve gets no key and claims
+// no addresses, which count against the project's quota. Connection policies
+// are not consulted yet. A bound Connector whose address claim cannot be read
+// or written, or is not bound right now, has its key held: whatever was
+// delivered for it stays as it is, and every other key is still delivered or
+// revoked.
 func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint) (endpoints.DesiredKeys, error) {
 	gateway := &connectv1alpha1.ConnectGateway{}
 	if err := customer.Get(ctx, client.ObjectKey{Namespace: endpoint.Spec.GatewayNamespace, Name: endpoint.Spec.GatewayName}, gateway); apierrors.IsNotFound(err) {
@@ -406,6 +408,7 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		return endpoints.DesiredKeys{}, err
 	}
 	var desired endpoints.DesiredKeys
+	canServe := endpoints.CanServe(endpoint)
 	bound := map[client.ObjectKey]bool{}
 	for index := range bindings.Items {
 		binding := &bindings.Items[index]
@@ -419,7 +422,7 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 	}
 	for index := range connectors.Items {
 		connector := &connectors.Items[index]
-		if !bound[client.ObjectKeyFromObject(connector)] {
+		if !canServe || !bound[client.ObjectKeyFromObject(connector)] {
 			continue
 		}
 		publicKey, reason, _ := connectorKey(connector)

@@ -203,9 +203,10 @@ func listDemandAddresses(ctx context.Context, customer client.Client, gateway *c
 // pruneDemandAddresses deletes those of claims the gateway no longer needs:
 // for a public key no Connector in the project holds, for a Network other
 // than the gateway's, or for a Location the gateway has no active endpoint
-// at. A Connector that is merely not Ready keeps its ranges, so it returns
-// to the same addresses. claims must have been listed before connectors, so
-// a claim made for a Connector that appeared in between is not in it.
+// at that a cell can serve. A Connector that is merely not Ready keeps its
+// ranges, so it returns to the same addresses. claims must have been listed
+// before connectors, so a claim made for a Connector that appeared in between
+// is not in it.
 func pruneDemandAddresses(ctx context.Context, customer client.Client, claims []unstructured.Unstructured, connectors []connectv1alpha1.Connector, network string, locations map[string]bool) error {
 	held := map[string]bool{}
 	for index := range connectors {

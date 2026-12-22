@@ -50,6 +50,11 @@ Location that cannot serve orders no certificate, so it uses none of the
 certificate authority's rate limit. Renewals, and certificates that an earlier
 version already ordered, do not wait for the report.
 
+A Connector's address claims and its key at a Location wait for the same
+report, so a Location that cannot serve uses none of the project's address
+quota. Claims that an earlier version made at such a Location are released. A
+Location that has served keeps its Connectors' addresses when it loses its cell.
+
 Karmada records `NoClusterFit` once and does not schedule the request again
 when a cluster starts to fit, for example a cell that installs the request
 type after the request was created. While the result holds, the controller
