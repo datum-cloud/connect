@@ -353,6 +353,29 @@ type ConnectNetworkBindingStatus struct {
 	// parse the placement name. Demand mode sets it with selectedPlacementRef.
 	// It says where the binding is served only while the binding is Ready.
 	Location string `json:"location,omitempty"`
+	// Session is the open connection of a client holding the Connector's key
+	// to the gateway, as the gateway reports it. It is absent while no client
+	// is connected, and the Connected condition says the same. The gateway
+	// reports a client that closes its connection within seconds, and one
+	// that stops responding about two minutes after it was last heard from.
+	// Demand mode sets it; bindings that share a Connector, gateway and
+	// Network share one key and report the same session.
+	// +optional
+	Session *ConnectNetworkBindingSession `json:"session,omitempty"`
+}
+
+// ConnectNetworkBindingSession describes a client's open connection to the
+// gateway.
+type ConnectNetworkBindingSession struct {
+	// Transport is the HTTP version the client connected with: h3 (QUIC) or
+	// h2 (TCP). It is omitted when the gateway did not report it.
+	// +optional
+	// +kubebuilder:validation:Enum=h3;h2
+	Transport string `json:"transport,omitempty"`
+	// Since is when the gateway admitted the connection. It is omitted when
+	// the gateway did not report it.
+	// +optional
+	Since *metav1.Time `json:"since,omitempty"`
 }
 
 // ConnectTransportSummary mirrors the credential broker descriptor's

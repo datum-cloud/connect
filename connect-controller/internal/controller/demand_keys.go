@@ -7,12 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -531,6 +531,21 @@ func demandRoutesChanging(before *connectv1alpha1.ConnectNetworkBindingStatus, r
 	return ready.Reason == reasonRoutesChanging || (ready.Status == metav1.ConditionTrue && before.EffectivePolicyRevision != revision)
 }
 
+// ConditionConnected is the binding condition that says whether a client
+// holding the Connector's key is connected to the gateway.
+const ConditionConnected = "Connected"
+
+// connectedCondition is the Connected condition for the binding's session.
+// The session comes from the key's reflected cell status, which reaches the
+// binding through the hub key watch (hubKeyBindingSource), so the condition
+// follows a connect or disconnect without a timer.
+func connectedCondition(binding *connectv1alpha1.ConnectNetworkBinding) metav1.Condition {
+	if binding.Status.Session == nil {
+		return metav1.Condition{Type: ConditionConnected, Status: metav1.ConditionFalse, Reason: "NoSession", Message: "the gateway reports no open session for this Connector's key", ObservedGeneration: binding.Generation}
+	}
+	return metav1.Condition{Type: ConditionConnected, Status: metav1.ConditionTrue, Reason: "SessionOpen", Message: "the gateway reports an open session for this Connector's key", ObservedGeneration: binding.Generation}
+}
+
 // reconcileDemandNetworkBinding publishes, once the cell reports the binding's
 // key Ready for its current generation, everything a client needs to connect
 // except a credential: the client signs its own token with its Connector key.
@@ -540,13 +555,15 @@ func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding
 	setCondition := func(status metav1.ConditionStatus, reason, message string) error {
 		binding.Status.ObservedGeneration = binding.Generation
 		meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, Reason: reason, Message: message, ObservedGeneration: binding.Generation})
-		if reflect.DeepEqual(before, &binding.Status) {
+		meta.SetStatusCondition(&binding.Status.Conditions, connectedCondition(binding))
+		if equality.Semantic.DeepEqual(before, &binding.Status) {
 			return nil
 		}
 		return c.Status().Update(ctx, binding)
 	}
 	binding.Status.NetworkPlan = nil
 	binding.Status.Transport = nil
+	binding.Status.Session = nil
 	target, current, ready, err := selectDemandPlacements(ctx, c, binding, gateway)
 	if err != nil {
 		return err
@@ -620,6 +637,9 @@ func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding
 	// range alone, so the range is what the binding can show for the address.
 	binding.Status.AssignedAddress = state.Prefix
 	binding.Status.Routes = slices.Clone(grant.key.Routes)
+	if session := state.Session; session != nil {
+		binding.Status.Session = &connectv1alpha1.ConnectNetworkBindingSession{Transport: session.Transport, Since: session.Since}
+	}
 	binding.Status.Transport = &connectv1alpha1.ConnectTransportSummary{Type: DemandTransportType, Authority: grant.endpoint.Spec.Hostname, VPCSelector: grant.key.VPC.Selector(), Transports: endpoints.AdvertisedTransports(grant.endpoint.Spec.Assignment.ListenerRef)}
 	return setCondition(metav1.ConditionTrue, "Authorized", "the gateway accepts this Connector's key for the network")
 }
