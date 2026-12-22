@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -76,14 +77,95 @@ func TestRevokeWaitsForEveryCellToReportDisabled(t *testing.T) {
 	}
 }
 
-func TestRevokeDeletesAnObjectPlacedNowhere(t *testing.T) {
-	f := newHubFixture(t)
-	name := f.write(testTarget(t, "first")).Name
-	if f.revoke(name) {
-		t.Fatal("deleted without being disabled first")
+// A binding shows that the settings are withdrawn only when it is the object's
+// own, schedules it somewhere and evicts it from nowhere. Otherwise a cell that
+// can't be reached may still use them, so the object is kept, and its network's
+// addresses with it, until no session can be left.
+func TestRevokeWaitsOutWhatNoCellConfirms(t *testing.T) {
+	change := func(value any, fields ...string) func(binding *unstructured.Unstructured) {
+		return func(binding *unstructured.Unstructured) { mustSet(binding, value, fields...) }
 	}
-	if !f.revoke(name) || !f.gone(name) {
-		t.Fatal("an object no cluster holds was kept")
+	for name, tc := range map[string]struct {
+		bound  bool
+		reason string
+		change func(binding *unstructured.Unstructured)
+		// waits says the object is kept until its settings are old enough, and
+		// held that it is kept even then.
+		waits, held bool
+	}{
+		"disabled in its cell":                     {true, "Disabled", nil, false, false},
+		"never bound":                              {false, "", nil, true, false},
+		"scheduled nowhere":                        {true, "Disabled", change([]any{}, "spec", "clusters"), true, false},
+		"being evicted from another cell":          {true, "Disabled", change([]any{map[string]any{"fromCluster": "cell-b"}}, "spec", "gracefulEvictionTasks"), true, false},
+		"another object's binding":                 {true, "Disabled", change("earlier-uid", "spec", "resource", "uid"), true, false},
+		"applied in its cell":                      {true, "Applied", nil, true, true},
+		"applied in its cell, evicted from others": {true, "Applied", change([]any{map[string]any{"fromCluster": "cell-b"}}, "spec", "gracefulEvictionTasks"), true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newHubFixture(t)
+			object := f.write(testTarget(t, "first")).Name
+			if tc.bound {
+				f.bind(object, tc.reason)
+			}
+			if tc.change != nil {
+				binding := &unstructured.Unstructured{}
+				binding.SetGroupVersionKind(resourceBindingGVK)
+				key := client.ObjectKey{Namespace: hubNamespace, Name: object + "-networkworkloadidentity"}
+				if err := f.hub.Get(context.Background(), key, binding); err != nil {
+					t.Fatal(err)
+				}
+				tc.change(binding)
+				if err := f.hub.Update(context.Background(), binding); err != nil {
+					t.Fatal(err)
+				}
+			}
+			released := 0
+			revoke := func() bool {
+				done, err := f.w.Revoke(context.Background(), object, func(context.Context) error { released++; return nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+				return done
+			}
+			if revoke() {
+				t.Fatal("deleted without being disabled first")
+			}
+			f.now = f.now.Add(SettledAfter - time.Second)
+			if done := revoke(); done == tc.waits || (released == 1) == tc.waits || f.gone(object) == tc.waits {
+				t.Fatalf("a second early: done %t, released %d times; want it to wait: %t", done, released, tc.waits)
+			}
+			f.now = f.now.Add(time.Second)
+			if done := revoke(); done == tc.held || f.gone(object) == tc.held || (released == 1) == tc.held {
+				t.Fatalf("once settled: done %t, released %d times; want it held: %t", done, released, tc.held)
+			}
+		})
+	}
+}
+
+// A revocation that has begun is finished before the network is delivered again,
+// under a new object. Enabled again, the old one would keep its cell's earlier
+// Disabled report, and pass for withdrawn the next time it is disabled.
+func TestWriteFinishesARevocationFirst(t *testing.T) {
+	f := newHubFixture(t)
+	target := testTarget(t, "first")
+	name := f.write(target).Name
+	f.bind(name, "Applied")
+	f.revoke(name)
+	for range 2 {
+		if result := f.write(target); !result.Revoking || result.Written {
+			t.Fatalf("result %+v while the cell still applies the settings", result)
+		}
+		u, _, _ := f.delivered(name)
+		if enabled, _, _ := unstructured.NestedBool(u.Object, "spec", "enabled"); enabled {
+			t.Fatal("enabled again before its revocation ended")
+		}
+	}
+	f.bind(name, "Disabled")
+	if result := f.write(target); !result.Revoking || !f.gone(name) {
+		t.Fatalf("result %+v; want the old object gone once its cell is done with it", result)
+	}
+	if result := f.write(target); !result.Written || result.Revoking || result.Revision != 1 {
+		t.Fatalf("result %+v; want the network delivered anew", result)
 	}
 }
 

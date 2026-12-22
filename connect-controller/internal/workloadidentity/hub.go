@@ -11,6 +11,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -106,8 +107,8 @@ type Result struct {
 	// Waiting is true when there is nothing to deliver yet: no object exists,
 	// and the target admits no one or has no addresses.
 	Waiting bool
-	// Revoking says the object delivers a re-created network's predecessor,
-	// and is being revoked; the new network is delivered once it is gone.
+	// Revoking says the object delivers a re-created network's predecessor, or
+	// was already being revoked. The network is delivered once it is gone.
 	Revoking bool
 	// LeftOut names the gateway rules of the issuers left out of the
 	// network's settings because they don't fit in them (Fit).
@@ -118,7 +119,10 @@ type Result struct {
 // changes, so a restart never lowers it; renderedAt is stamped again once it
 // is RefreshAfter old. An object for a network re-created under the same name
 // is never rewritten in place: its network UID differs, so it is revoked
-// first, and the cell removes what it wrote for the old network. An object of
+// first, and the cell removes what it wrote for the old network. One already
+// being revoked is never enabled again either, but revoked to its end: a cell's
+// Disabled report then always describes the one time the object was disabled,
+// and never stands for a later one. An object of
 // t's name that delivers another network is never written or revoked. Issuers
 // the settings can't hold are left out (Fit), those the delivered settings
 // list kept first, so what fits, and every withdrawal, is still delivered.
@@ -148,7 +152,8 @@ func (w *Writer) Write(ctx context.Context, t Target) (Result, error) {
 			return Result{}, fmt.Errorf("%s/%s delivers %q, not %q", w.Namespace, name, delivers, t.key())
 		}
 		uid, _, _ := unstructured.NestedString(current.Object, "spec", "networkUID")
-		if uid != t.NetworkUID {
+		enabled, _, _ := unstructured.NestedBool(current.Object, "spec", "enabled")
+		if uid != t.NetworkUID || !enabled {
 			_, err := w.Revoke(ctx, name, nil)
 			return Result{Name: name, Revoking: true}, err
 		}
@@ -313,13 +318,12 @@ func covers(have, want any) bool {
 }
 
 // Revoke ends a delivered network's admission and removes its object, as an
-// authorized key is revoked: it sets enabled false, waits until every cell the
-// object is placed on reports Disabled (the cell's authority has removed the
-// pool and the configuration by then), and only then deletes the object and
-// its policy. It reports whether both are gone; call it again until they are.
-// Gateways end the network's sessions within seconds of that. release, when
-// set, gives back what the network held once every cell has removed its
-// settings, and before the object goes, so a failure is tried again.
+// authorized key is revoked: it sets enabled false, waits until the settings are
+// withdrawn everywhere (withdrawn), and only then deletes the object and its
+// policy. It reports whether both are gone; call it again until they are.
+// Gateways end the network's sessions within seconds of a cell's removing its
+// settings. release, when set, gives back what the network held once the settings
+// are withdrawn, and before the object goes, so a failure is tried again.
 func (w *Writer) Revoke(ctx context.Context, name string, release func(context.Context) error) (bool, error) {
 	current := &unstructured.Unstructured{}
 	current.SetGroupVersionKind(NetworkWorkloadIdentityGVK)
@@ -335,8 +339,8 @@ func (w *Writer) Revoke(ctx context.Context, name string, release func(context.C
 		}
 		return false, w.Hub.Update(ctx, current)
 	}
-	disabled, err := w.disabledEverywhere(ctx, name)
-	if err != nil || !disabled {
+	withdrawn, err := w.withdrawn(ctx, current)
+	if err != nil || !withdrawn {
 		return false, err
 	}
 	if release != nil {
@@ -351,18 +355,25 @@ func (w *Writer) Revoke(ctx context.Context, name string, release func(context.C
 	return true, w.deletePolicy(ctx, name)
 }
 
-// disabledEverywhere reports whether every cluster the object is scheduled
-// to reports Ready with reason Disabled (cells). An object placed nowhere is
-// disabled everywhere.
-func (w *Writer) disabledEverywhere(ctx context.Context, name string) (bool, error) {
-	_, cells, err := w.cells(ctx, name)
+// withdrawn reports whether no cell holds object's settings, which are disabled.
+// Every cluster its binding schedules it to must report Ready with reason
+// Disabled, by which the cell's authority has removed the pool and the
+// configuration. That isn't enough when the binding schedules it nowhere, is
+// missing or another object's, or evicts it: a cell Karmada can't reach leaves
+// the binding, yet goes on using what it was given. The settings are then
+// withdrawn only once they are too old to have a session left (Settled).
+func (w *Writer) withdrawn(ctx context.Context, object *unstructured.Unstructured) (bool, error) {
+	at, err := w.placement(ctx, object.GetName())
 	if err != nil {
 		return false, err
 	}
-	for _, cell := range cells {
+	for _, cell := range at.cells {
 		if cell.reason != "Disabled" {
 			return false, nil
 		}
+	}
+	if len(at.cells) == 0 || at.evicting || at.object != object.GetUID() {
+		return Settled(object, w.Now()), nil
 	}
 	return true, nil
 }
@@ -370,14 +381,14 @@ func (w *Writer) disabledEverywhere(ctx context.Context, name string) (bool, err
 // Applied reports whether every cell the object name is placed on applies its
 // settings at revision, and why not.
 func (w *Writer) Applied(ctx context.Context, name string, revision int64) (bool, string, error) {
-	placed, cells, err := w.cells(ctx, name)
+	at, err := w.placement(ctx, name)
 	if err != nil {
 		return false, "", err
 	}
-	if !placed || len(cells) == 0 {
+	if len(at.cells) == 0 {
 		return false, "the settings aren't placed at the Location yet", nil
 	}
-	for _, cell := range cells {
+	for _, cell := range at.cells {
 		switch {
 		case !cell.ready && cell.reason != "":
 			return false, "the Location's gateway reports " + cell.reason, nil
@@ -396,21 +407,33 @@ type cell struct {
 	revision int64
 }
 
-// cells reads the object name's ResourceBinding, into which Karmada reflects
-// each cell's status: whether it has one, and what each cluster it schedules
-// the object to says. The binding is listed by name: the hub identity may list
-// and watch bindings, not get one.
-func (w *Writer) cells(ctx context.Context, name string) (bool, []cell, error) {
+// placement is what an object's ResourceBinding says of it.
+type placement struct {
+	// object is the UID of the object the binding is for.
+	object types.UID
+	// cells are what each cluster the object is scheduled to says.
+	cells []cell
+	// evicting says Karmada is taking the object off another cluster.
+	evicting bool
+}
+
+// placement reads the object name's ResourceBinding, into which Karmada
+// reflects each cell's status, and is empty when there is none. The binding is
+// listed by name: the hub identity may list and watch bindings, not get one.
+func (w *Writer) placement(ctx context.Context, name string) (placement, error) {
 	var bindings unstructured.UnstructuredList
 	bindings.SetGroupVersionKind(resourceBindingGVK.GroupVersion().WithKind(resourceBindingGVK.Kind + "List"))
 	if err := w.Hub.List(ctx, &bindings, client.InNamespace(w.Namespace), client.MatchingFields{
 		"metadata.name": name + "-" + strings.ToLower(NetworkWorkloadIdentityGVK.Kind)}); err != nil {
-		return false, nil, err
+		return placement{}, err
 	}
 	if len(bindings.Items) == 0 {
-		return false, nil, nil
+		return placement{}, nil
 	}
 	binding := &bindings.Items[0]
+	uid, _, _ := unstructured.NestedString(binding.Object, "spec", "resource", "uid")
+	evictions, _, _ := unstructured.NestedSlice(binding.Object, "spec", "gracefulEvictionTasks")
+	at := placement{object: types.UID(uid), evicting: len(evictions) > 0}
 	reported := map[string]cell{}
 	aggregated, _, _ := unstructured.NestedSlice(binding.Object, "status", "aggregatedStatus")
 	for _, raw := range aggregated {
@@ -427,15 +450,14 @@ func (w *Writer) cells(ctx context.Context, name string) (bool, []cell, error) {
 		}
 		reported[cluster] = says
 	}
-	var scheduled []cell
 	clusters, _, _ := unstructured.NestedSlice(binding.Object, "spec", "clusters")
 	for _, raw := range clusters {
 		target, _ := raw.(map[string]any)
 		if cluster, _ := target["name"].(string); cluster != "" {
-			scheduled = append(scheduled, reported[cluster])
+			at.cells = append(at.cells, reported[cluster])
 		}
 	}
-	return true, scheduled, nil
+	return at, nil
 }
 
 // deletePolicy deletes the object's policy, pinned to the UID and
