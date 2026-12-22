@@ -29,6 +29,17 @@ func issuerObject(name string) unstructured.Unstructured {
 	return u
 }
 
+// setKeySource says where u's keys come from: asked in its spec, recorded in its
+// status with the URL they were fetched from. An empty one is absent.
+func setKeySource(u *unstructured.Unstructured, asked, recorded, url string) {
+	for value, fields := range map[*string][]string{&asked: {"spec", "oidc", "jwks", "source"},
+		&recorded: {"status", "keySetSource"}, &url: {"status", "jwksUri"}} {
+		if *value != "" {
+			mustSet(u, *value, fields...)
+		}
+	}
+}
+
 func setReady(u *unstructured.Unstructured, status string) {
 	mustSet(u, []any{map[string]any{"type": "Ready", "status": status}}, "status", "conditions")
 }
@@ -67,6 +78,54 @@ func TestSelect(t *testing.T) {
 		"required claims that aren't a map": {func(u *unstructured.Unstructured) {
 			mustSet(u, "tenant", "status", "requiredClaims")
 		}, ReasonNonStringRequiredClaim},
+		"keys its discovery document names, on another host": {func(u *unstructured.Unstructured) {
+			setKeySource(u, "Discovery", "Discovery", "https://keys.example.net/jwks")
+		}, ReasonUsable},
+		"keys pasted in": {func(u *unstructured.Unstructured) { setKeySource(u, "Inline", "", "") }, ReasonUsable},
+		// The API allows it, though its controller doesn't record it today.
+		"keys pasted in, and recorded so": {func(u *unstructured.Unstructured) { setKeySource(u, "Inline", "Inline", "") }, ReasonUsable},
+		"keys from another address": {func(u *unstructured.Unstructured) {
+			setKeySource(u, "ExplicitURL", "ExplicitURL", "https://keys.example.net/jwks")
+		}, ReasonUnsupportedKeySource},
+		// Its source is what the project must change, so Ready isn't the reason.
+		"keys from another address, not fetched": {func(u *unstructured.Unstructured) {
+			setKeySource(u, "ExplicitURL", "", "")
+			mustSet(u, "", "status", "keySet")
+			setReady(u, "False")
+		}, ReasonUnsupportedKeySource},
+		// Until keys from the new source are fetched, status is the old one's.
+		"changed to another address, its status behind": {func(u *unstructured.Unstructured) {
+			setKeySource(u, "ExplicitURL", "Discovery", "https://idp.example.com/jwks")
+			u.SetGeneration(2)
+		}, ReasonUnsupportedKeySource},
+		"changed from another address to discovery, its status behind": {func(u *unstructured.Unstructured) {
+			setKeySource(u, "Discovery", "ExplicitURL", "https://keys.example.net/jwks")
+			u.SetGeneration(2)
+		}, ReasonUnsupportedKeySource},
+		"changed from another address to pasted keys, its status behind": {func(u *unstructured.Unstructured) {
+			setKeySource(u, "Inline", "ExplicitURL", "https://keys.example.net/jwks")
+			u.SetGeneration(2)
+		}, ReasonUnsupportedKeySource},
+		"changed from discovery to pasted keys, its status behind": {func(u *unstructured.Unstructured) {
+			setKeySource(u, "Inline", "Discovery", "https://idp.example.com/jwks")
+			u.SetGeneration(2)
+		}, ReasonLaggingStatusKept},
+		"changed from pasted keys to discovery, its status behind": {func(u *unstructured.Unstructured) {
+			setKeySource(u, "Discovery", "", "")
+			u.SetGeneration(2)
+		}, ReasonLaggingStatusKept},
+		"keys from a URL, its source not recorded": {func(u *unstructured.Unstructured) {
+			setKeySource(u, "Discovery", "", "https://idp.example.com/jwks")
+		}, ReasonUnsupportedKeySource},
+		"a source that isn't known": {func(u *unstructured.Unstructured) { setKeySource(u, "DNS", "", "") }, ReasonUnsupportedKeySource},
+		"a record that isn't known": {func(u *unstructured.Unstructured) { setKeySource(u, "", "DNS", "") }, ReasonUnsupportedKeySource},
+		"a source that isn't text":  {func(u *unstructured.Unstructured) { mustSet(u, int64(1), "spec", "oidc", "jwks", "source") }, ReasonUnsupportedKeySource},
+		"a record that isn't text":  {func(u *unstructured.Unstructured) { mustSet(u, true, "status", "keySetSource") }, ReasonUnsupportedKeySource},
+		"a key URL that isn't text": {func(u *unstructured.Unstructured) { mustSet(u, int64(1), "status", "jwksUri") }, ReasonUnsupportedKeySource},
+		"disabled, from an address": {func(u *unstructured.Unstructured) {
+			setKeySource(u, "ExplicitURL", "", "")
+			mustSet(u, true, "spec", "disabled")
+		}, ReasonDisabled},
 		// Longer than a day: the gateway would refuse the whole configuration.
 		"what the gateway refuses": {func(u *unstructured.Unstructured) {
 			mustSet(u, "25h0m0s", "status", "maxTokenLifetime")
@@ -78,7 +137,8 @@ func TestSelect(t *testing.T) {
 			tc.change(&u)
 			selected, verdicts := Select([]unstructured.Unstructured{u, other}, false)
 			use := tc.reason == ReasonUsable || tc.reason == ReasonLaggingStatusKept
-			if v := verdicts[0]; v.Reason != tc.reason || v.Use != use || (v.Detail != "") != (tc.reason == ReasonRefused) {
+			explained := tc.reason == ReasonRefused || tc.reason == ReasonUnsupportedKeySource
+			if v := verdicts[0]; v.Reason != tc.reason || v.Use != use || (v.Detail != "") != explained {
 				t.Fatalf("verdict %+v, want %s", v, tc.reason)
 			}
 			if !verdicts[1].Use || len(selected) != map[bool]int{true: 2, false: 1}[use] {
@@ -105,5 +165,10 @@ func TestSelectLeavesOutIssuersThatShareAnAddress(t *testing.T) {
 	setReady(&b, "False")
 	if selected, _ := Select([]unstructured.Unstructured{a, b}, false); len(selected) != 1 || selected[0].Name != "a" {
 		t.Fatalf("one not ready: %+v", selected)
+	}
+	setReady(&b, "True")
+	setKeySource(&b, "ExplicitURL", "ExplicitURL", "https://keys.example.net/jwks")
+	if selected, _ := Select([]unstructured.Unstructured{a, b}, false); len(selected) != 1 || selected[0].Name != "a" {
+		t.Fatalf("one with keys from another address: %+v", selected)
 	}
 }

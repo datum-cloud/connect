@@ -39,6 +39,9 @@ const (
 	// RuleIssuerNotUsable and RuleIssuerReplaced say the same of its issuer.
 	RuleIssuerNotUsable = "IssuerNotUsable"
 	RuleIssuerReplaced  = "IssuerReplaced"
+	// RuleUnsupportedKeySource is a rule whose issuer's keys come, or came, from
+	// an address of the project's choosing, which can change hands.
+	RuleUnsupportedKeySource = ReasonUnsupportedKeySource
 	// RuleIssuerStatusBehind is a new or edited rule whose issuer's status
 	// doesn't describe the issuer's current spec yet.
 	RuleIssuerStatusBehind = "IssuerStatusBehind"
@@ -187,9 +190,10 @@ type DeliveredClaims map[string]map[string]string
 // that admits there, its issuer with the rule's claims merged into its own
 // required claims, and Rule naming the gateway rule after the network rule and
 // its UID, so an edit keeps the name and another rule never has it. issuers
-// are the project's usable issuers (Select). An issuer no rule names
-// on the network isn't listed there, so a network with no rule admits no one.
-// Only rules that name this network get a verdict.
+// are the project's usable issuers, and judged the verdict on every issuer,
+// which explains a rule on one left out (Select). An issuer no rule names on the
+// network isn't listed there, so a network with no rule admits no one. Only
+// rules that name this network get a verdict.
 //
 // A rule is compiled when it isn't being deleted or disabled, the network and
 // the issuer it names have the UIDs it pins, the network isn't being deleted
@@ -202,11 +206,17 @@ type DeliveredClaims map[string]map[string]string
 // its spec, a rule is compiled only with the claims delivered already. Two such
 // rules for one issuer address are both left out (RuleConflicting), and one
 // left alone since is until it changes (Held).
-func CompileRules(rules []unstructured.Unstructured, issuers []Issuer, network NetworkIdentity,
+func CompileRules(rules []unstructured.Unstructured, issuers []Issuer, judged []Verdict, network NetworkIdentity,
 	delivered DeliveredClaims) ([]Issuer, []RuleVerdict) {
 	byName := make(map[string]Issuer, len(issuers))
 	for _, issuer := range issuers {
 		byName[issuer.Name] = issuer
+	}
+	leftOut := map[string]Verdict{}
+	for _, v := range judged {
+		if !v.Use {
+			leftOut[v.Name] = v
+		}
 	}
 	var verdicts []RuleVerdict
 	byURL := map[string][]candidate{}
@@ -215,7 +225,7 @@ func CompileRules(rules []unstructured.Unstructured, issuers []Issuer, network N
 		if !namesNetwork(u, network) {
 			continue
 		}
-		c, reason, detail := judgeRule(u, byName, network, delivered)
+		c, reason, detail := judgeRule(u, byName, leftOut, network, delivered)
 		if reason != "" {
 			if Held(u) && reason != RuleDeleting && reason != RuleDisabled {
 				// Another reason would forget the conflict.
@@ -406,8 +416,8 @@ func AdmittingRules(rules []unstructured.Unstructured, network NetworkIdentity, 
 
 // judgeRule returns u as a candidate for network, or why it is left out. That
 // it is held is on the candidate, not a reason: it still counts against others.
-func judgeRule(u *unstructured.Unstructured, issuers map[string]Issuer, network NetworkIdentity,
-	delivered DeliveredClaims) (candidate, string, string) {
+func judgeRule(u *unstructured.Unstructured, issuers map[string]Issuer, leftOut map[string]Verdict,
+	network NetworkIdentity, delivered DeliveredClaims) (candidate, string, string) {
 	out := func(reason, detail string) (candidate, string, string) { return candidate{}, reason, detail }
 	reason, detail := JudgeReference(u, network, true)
 	if reason == RuleConflicting {
@@ -419,6 +429,9 @@ func judgeRule(u *unstructured.Unstructured, issuers map[string]Issuer, network 
 	issuerName := issuerOf(u)
 	issuer, ok := issuers[issuerName]
 	if !ok {
+		if v := leftOut[issuerName]; v.Reason == ReasonUnsupportedKeySource {
+			return out(RuleUnsupportedKeySource, "issuer "+issuerName+": "+v.Detail)
+		}
 		return out(RuleIssuerNotUsable, "issuer "+issuerName+" is missing, not Ready, disabled or shares its address")
 	}
 	if uid, _, _ := unstructured.NestedString(u.Object, "spec", "issuerRef", "uid"); uid == "" || uid != issuer.UID {

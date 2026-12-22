@@ -123,6 +123,17 @@ func (f *wiFixture) disableIssuer() {
 	})
 }
 
+// setIssuerKeys sets where project-a's issuer says its keys come from, and where
+// its status says those it holds came from.
+func (f *wiFixture) setIssuerKeys(asked, recorded string) {
+	f.t.Helper()
+	f.change(workloadIdentityIssuerGVK, "idp", func(u *unstructured.Unstructured) {
+		mustSet(f.t, u, asked, "spec", "oidc", "jwks", "source")
+		mustSet(f.t, u, recorded, "status", "keySetSource")
+		mustSet(f.t, u, "https://keys.example.net/jwks", "status", "jwksUri")
+	})
+}
+
 // suspend suspends project-a.
 func (f *wiFixture) suspend() {
 	f.t.Helper()
@@ -242,7 +253,8 @@ func TestWorkloadIdentityRendererOnlyWithdrawsWhileUnreadable(t *testing.T) {
 			"the rule for another workload": {changeRule(func(t *testing.T, u *unstructured.Unstructured) {
 				mustSet(t, u, []any{map[string]any{"path": "/sub", "operator": "In", "values": []any{"app-2"}}}, "spec", "claims")
 			}), 1},
-			"the issuer disabled": {(*wiFixture).disableIssuer, 1},
+			"the issuer disabled":                    {(*wiFixture).disableIssuer, 1},
+			"the issuer's keys from another address": {func(f *wiFixture) { f.setIssuerKeys("ExplicitURL", "Discovery") }, 1},
 			"the issuer deleted": {func(f *wiFixture) {
 				if err := f.project.Delete(context.Background(), usableIssuer()); err != nil {
 					f.t.Fatal(err)
@@ -428,6 +440,32 @@ func TestWorkloadIdentityRendererReportsOnEachRule(t *testing.T) {
 	f.disableIssuer()
 	if f.deliver(); f.accepted("join") != "False IssuerNotUsable@3" {
 		t.Fatalf("with its issuer disabled and no gateway ready: %s", f.accepted("join"))
+	}
+}
+
+// A network lets in no one by an issuer whose keys come from an address of the
+// project's choosing, from the moment it is set until keys from a sound source
+// replace those fetched from it. The rule says so throughout.
+func TestWorkloadIdentityRendererRefusesKeysFromAnotherAddress(t *testing.T) {
+	f := newWIFixture(t, nil)
+	f.deliver()
+	for _, step := range []struct {
+		name, asked, recorded, says string
+		rules                       int
+	}{
+		{"found by discovery", "Discovery", "Discovery", "True Accepted@1", 1},
+		{"another address asked for", "ExplicitURL", "Discovery", "False UnsupportedKeySource@1", 0},
+		{"its keys fetched", "ExplicitURL", "ExplicitURL", "False UnsupportedKeySource@1", 0},
+		{"discovery asked for again", "Discovery", "ExplicitURL", "False UnsupportedKeySource@1", 0},
+		{"its keys found again", "Discovery", "Discovery", "True Accepted@1", 1},
+	} {
+		f.setIssuerKeys(step.asked, step.recorded)
+		f.deliver()
+		s := settingsOf(t, f.at(wiMetro))
+		if len(s.Rules) != step.rules || len(s.Issuers) != step.rules || f.accepted("join") != step.says {
+			t.Fatalf("%s: %d rules, %d issuers, the rule says %s; want %d and %s", step.name, len(s.Rules), len(s.Issuers),
+				f.accepted("join"), step.rules, step.says)
+		}
 	}
 }
 

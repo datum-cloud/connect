@@ -100,7 +100,7 @@ func requiredClaimsOf(t *testing.T, issuer Issuer) map[string]string {
 func TestCompileRulesMergesTheRulesClaimsIntoItsIssuer(t *testing.T) {
 	issuer := testRuleIssuer(t, map[string]string{"env": "a"})
 	compiled, verdicts := CompileRules([]unstructured.Unstructured{
-		testRule("join", issuer, in("/sub", "cust-1"), in("/env", "a"))}, []Issuer{issuer}, testRuleNetwork, nil)
+		testRule("join", issuer, in("/sub", "cust-1"), in("/env", "a"))}, []Issuer{issuer}, nil, testRuleNetwork, nil)
 	if len(compiled) != 1 || len(verdicts) != 1 || !verdicts[0].Compiled || verdicts[0].Reason != RuleAccepted ||
 		verdicts[0].Generation != 2 || verdicts[0].UID != "uid-join" {
 		t.Fatalf("compiled %d, verdicts %+v", len(compiled), verdicts)
@@ -195,12 +195,42 @@ func TestCompileRulesLeavesOutARuleThatFailsACheck(t *testing.T) {
 			issuer := testRuleIssuer(t, map[string]string{"env": "a"})
 			u := testRule("join", issuer, in("/sub", "cust-1"))
 			tc.change(&u)
-			compiled, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, testRuleNetwork, nil)
+			compiled, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, nil, testRuleNetwork, nil)
 			if got := reasons(verdicts)["join"]; got != tc.reason || (len(compiled) == 1) != (tc.reason == RuleAccepted) {
 				t.Fatalf("reason %q, %d compiled; want %q (%+v)", got, len(compiled), tc.reason, verdicts)
 			}
 			if tc.reason != RuleAccepted && tc.reason != RuleDeleting && verdicts[0].Detail == "" {
 				t.Fatal("no explanation")
+			}
+		})
+	}
+}
+
+// A rule on an issuer whose keys come from another address says what to change.
+// Any other issuer left out is only said not to be usable.
+func TestCompileRulesSaysWhyAnIssuersKeysDontCount(t *testing.T) {
+	issuer := testRuleIssuer(t, nil)
+	rules := []unstructured.Unstructured{testRule("join", issuer, in("/sub", "cust-1"))}
+	for name, tc := range map[string]struct {
+		change         func(u *unstructured.Unstructured)
+		reason, detail string
+	}{
+		"asked for": {func(u *unstructured.Unstructured) {
+			setKeySource(u, "ExplicitURL", "ExplicitURL", "https://keys.example.net/jwks")
+		}, RuleUnsupportedKeySource, "set its spec.oidc.jwks.source to Discovery or Inline"},
+		"published still": {func(u *unstructured.Unstructured) {
+			setKeySource(u, "Discovery", "ExplicitURL", "https://keys.example.net/jwks")
+		}, RuleUnsupportedKeySource, "once keys from the source it names now replace them"},
+		"not ready": {func(u *unstructured.Unstructured) { setReady(u, "False") }, RuleIssuerNotUsable, "not Ready"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := issuerObject("idp")
+			tc.change(&u)
+			usable, judged := Select([]unstructured.Unstructured{issuerObject("other"), u}, false)
+			compiled, verdicts := CompileRules(rules, usable, judged, testRuleNetwork, nil)
+			if len(compiled) != 0 || len(verdicts) != 1 || verdicts[0].Reason != tc.reason ||
+				!strings.HasPrefix(verdicts[0].Detail, "issuer idp") || !strings.Contains(verdicts[0].Detail, tc.detail) {
+				t.Fatalf("%d compiled, %+v", len(compiled), verdicts)
 			}
 		})
 	}
@@ -214,13 +244,13 @@ func TestCompileRulesTakesOnlyTheNetworksRules(t *testing.T) {
 	elsewhere.SetNamespace("team")
 	mustSet(&other, "net-2", "spec", "networkRef", "name")
 	rules := []unstructured.Unstructured{elsewhere, other, testRule("join", issuer, in("/sub", "v"))}
-	compiled, verdicts := CompileRules(rules, []Issuer{issuer}, testRuleNetwork, nil)
+	compiled, verdicts := CompileRules(rules, []Issuer{issuer}, nil, testRuleNetwork, nil)
 	if len(compiled) != 1 || !maps.Equal(reasons(verdicts), map[string]string{"join": RuleAccepted}) {
 		t.Fatalf("%d compiled, %+v", len(compiled), verdicts)
 	}
 	deleting := testRuleNetwork
 	deleting.Deleting = true
-	if compiled, verdicts := CompileRules(rules, []Issuer{issuer}, deleting, nil); len(compiled) != 0 ||
+	if compiled, verdicts := CompileRules(rules, []Issuer{issuer}, nil, deleting, nil); len(compiled) != 0 ||
 		reasons(verdicts)["join"] != RuleNetworkDeleting {
 		t.Fatalf("%d compiled into a network being deleted, %+v", len(compiled), verdicts)
 	}
@@ -232,13 +262,13 @@ func TestCompileRulesAdmitsNeitherOfTwoRulesForOneIssuer(t *testing.T) {
 	issuer := testRuleIssuer(t, nil)
 	a, b := testRule("a", issuer, in("/sub", "1")), testRule("b", issuer, in("/sub", "2"))
 	b.SetCreationTimestamp(metav1.NewTime(ruleCreated.Add(time.Hour)))
-	compiled, verdicts := CompileRules([]unstructured.Unstructured{a, b}, []Issuer{issuer}, testRuleNetwork, nil)
+	compiled, verdicts := CompileRules([]unstructured.Unstructured{a, b}, []Issuer{issuer}, nil, testRuleNetwork, nil)
 	if len(compiled) != 0 || !maps.Equal(reasons(verdicts), map[string]string{"a": RuleConflicting, "b": RuleConflicting}) ||
 		!strings.Contains(verdicts[0].Detail, "a, b") {
 		t.Fatalf("%d compiled, %+v", len(compiled), verdicts)
 	}
 	mustSet(&b, true, "spec", "disabled")
-	if compiled, verdicts = CompileRules([]unstructured.Unstructured{a, b}, []Issuer{issuer}, testRuleNetwork,
+	if compiled, verdicts = CompileRules([]unstructured.Unstructured{a, b}, []Issuer{issuer}, nil, testRuleNetwork,
 		nil); len(compiled) != 1 || reasons(verdicts)["a"] != RuleAccepted {
 		t.Fatalf("beside a disabled rule never in conflict: %+v", verdicts)
 	}
@@ -262,7 +292,7 @@ func TestCompileRulesKeepsASurvivorOutUntilItIsEdited(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			u := testRule("a", issuer, in("/sub", "1"))
 			setAccepted(&u, tc.status, tc.reason, tc.generation)
-			_, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, testRuleNetwork, nil)
+			_, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, nil, testRuleNetwork, nil)
 			if got := reasons(verdicts)["a"]; got != tc.want {
 				t.Fatalf("reason %q, want %q", got, tc.want)
 			}
@@ -271,14 +301,14 @@ func TestCompileRulesKeepsASurvivorOutUntilItIsEdited(t *testing.T) {
 	// Accepted in status admits no rule that fails a check.
 	u := testRule("a", issuer, in("/sub", "1", "2"))
 	setAccepted(&u, "True", RuleAccepted, 2)
-	if compiled, _ := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, testRuleNetwork, nil); len(compiled) != 0 {
+	if compiled, _ := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, nil, testRuleNetwork, nil); len(compiled) != 0 {
 		t.Fatal("a status let a rule in")
 	}
 	// A rule that fails a check of its own still says it is kept out over the
 	// conflict: another reason would forget it.
 	unusable := testRule("a", issuer, in("/sub", "1", "2"))
 	setAccepted(&unusable, "False", RuleConflicting, 2)
-	if _, verdicts := CompileRules([]unstructured.Unstructured{unusable}, []Issuer{issuer}, testRuleNetwork, nil); reasons(verdicts)["a"] != RuleConflicting {
+	if _, verdicts := CompileRules([]unstructured.Unstructured{unusable}, []Issuer{issuer}, nil, testRuleNetwork, nil); reasons(verdicts)["a"] != RuleConflicting {
 		t.Fatalf("%+v", verdicts)
 	}
 }
@@ -296,13 +326,13 @@ func TestCompileRulesAdmitsNoRivalOfARuleKeptOut(t *testing.T) {
 				setAccepted(&rules[i], "False", RuleConflicting, 2)
 			}
 		}
-		compiled, verdicts := CompileRules(rules, []Issuer{issuer}, testRuleNetwork, nil)
+		compiled, verdicts := CompileRules(rules, []Issuer{issuer}, nil, testRuleNetwork, nil)
 		if len(compiled) != 0 || !maps.Equal(reasons(verdicts), map[string]string{"a": RuleConflicting, "b": RuleConflicting}) {
 			t.Errorf("on record for %s: %d compiled, %v", name, len(compiled), reasons(verdicts))
 		}
 		// The other retired, one with nothing on record admits; one kept out doesn't.
 		mustSet(&rules[0], true, "spec", "disabled")
-		compiled, _ = CompileRules(rules, []Issuer{issuer}, testRuleNetwork, nil)
+		compiled, _ = CompileRules(rules, []Issuer{issuer}, nil, testRuleNetwork, nil)
 		if (len(compiled) == 1) == recorded[1] {
 			t.Errorf("on record for %s, a disabled: %d compiled", name, len(compiled))
 		}
@@ -317,7 +347,7 @@ func TestCompileRulesIgnoresARuleKeptOutOfAnotherNetwork(t *testing.T) {
 	mustSet(&earlier, "uid-net-old", "spec", "networkRef", "uid")
 	setAccepted(&earlier, "False", RuleConflicting, 2)
 	_, verdicts := CompileRules([]unstructured.Unstructured{earlier, testRule("b", issuer, in("/sub", "2"))},
-		[]Issuer{issuer}, testRuleNetwork, nil)
+		[]Issuer{issuer}, nil, testRuleNetwork, nil)
 	if !maps.Equal(reasons(verdicts), map[string]string{"a": RuleConflicting, "b": RuleAccepted}) {
 		t.Fatalf("%v", reasons(verdicts))
 	}
@@ -331,12 +361,12 @@ func TestCompileRulesBoundsWhatAConflictSays(t *testing.T) {
 	for i := range 140 {
 		rules = append(rules, testRule(fmt.Sprintf("r%03d-", i)+strings.Repeat("a", 248), issuer, in("/sub", "1")))
 	}
-	_, verdicts := CompileRules(rules, []Issuer{issuer}, testRuleNetwork, nil)
+	_, verdicts := CompileRules(rules, []Issuer{issuer}, nil, testRuleNetwork, nil)
 	if n := len(verdicts[0].Detail); len(verdicts) != 140 || n > 2048 || !strings.Contains(verdicts[0].Detail, "140 rules") ||
 		!strings.Contains(verdicts[0].Detail, "and 135 more") {
 		t.Fatalf("%d verdicts, %d characters: %.200s", len(verdicts), n, verdicts[0].Detail)
 	}
-	_, verdicts = CompileRules(rules[:2], []Issuer{issuer}, testRuleNetwork, nil)
+	_, verdicts = CompileRules(rules[:2], []Issuer{issuer}, nil, testRuleNetwork, nil)
 	if strings.Contains(verdicts[0].Detail, "more") || !strings.Contains(verdicts[0].Detail, rules[1].GetName()) {
 		t.Fatalf("two rules: %s", verdicts[0].Detail)
 	}
@@ -358,7 +388,7 @@ func TestCompileRulesAddsNothingOnALaggingIssuer(t *testing.T) {
 		"delivered with others":          {DeliveredClaims{name: {"env": "a", "sub": "2"}}, RuleIssuerStatusBehind},
 		"another rule delivered":         {DeliveredClaims{"NetworkAccessRule/join/uid-old": {"env": "a", "sub": "1"}}, RuleIssuerStatusBehind},
 	} {
-		_, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, testRuleNetwork, tc.delivered)
+		_, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, nil, testRuleNetwork, tc.delivered)
 		if got := reasons(verdicts)["join"]; got != tc.want {
 			t.Errorf("%s: reason %q, want %q", state, got, tc.want)
 		}
@@ -444,7 +474,7 @@ func TestCompileRulesNeedsAnIssuerOfOneCustomer(t *testing.T) {
 		issuer := testRuleIssuer(t, nil)
 		issuer.URL = tc.address
 		u := testRule("join", issuer, tc.claims...)
-		compiled, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, testRuleNetwork, nil)
+		compiled, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, nil, testRuleNetwork, nil)
 		if got := reasons(verdicts)["join"]; got != tc.want || (len(compiled) == 1) != (tc.want == RuleAccepted) {
 			t.Errorf("%s: reason %q, %d compiled; want %q", name, got, len(compiled), tc.want)
 		}
@@ -458,12 +488,12 @@ func TestSharedIssuersAreAlwaysPinned(t *testing.T) {
 		issuer := testRuleIssuer(t, nil)
 		issuer.URL = address
 		u := testRule("join", issuer, in("/some_name", "acme"))
-		if _, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, testRuleNetwork, nil); reasons(verdicts)["join"] != RuleSharedIssuerNeedsPin {
+		if _, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, nil, testRuleNetwork, nil); reasons(verdicts)["join"] != RuleSharedIssuerNeedsPin {
 			t.Errorf("%s: a rule that pins no customer: %+v", address, verdicts)
 		}
 		for _, claim := range claims {
 			u := testRule("join", issuer, in(claim, "42"))
-			if compiled, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, testRuleNetwork, nil); len(compiled) != 1 {
+			if compiled, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, nil, testRuleNetwork, nil); len(compiled) != 1 {
 				t.Errorf("%s: a rule on %s: %+v", address, claim, verdicts)
 			}
 		}
