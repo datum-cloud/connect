@@ -187,7 +187,12 @@ func falseDetail(obj *unstructured.Unstructured, kinds ...string) string {
 			details = append(details, reason+message)
 		}
 	}
-	detail := strings.Join(details, "; ")
+	return capDetail(strings.Join(details, "; "))
+}
+
+// capDetail cuts text taken from another service to maxStepDetail bytes,
+// never mid-rune.
+func capDetail(detail string) string {
 	if len(detail) > maxStepDetail {
 		detail = strings.ToValidUTF8(detail[:maxStepDetail], "")
 	}
@@ -232,7 +237,7 @@ func certificateStep(endpoint *connect.ConnectEndpoint, sources stepSources) ste
 		return notDone(StepReasonPending, "the certificate is not requested yet")
 	}
 	if refused := certificateRefusal(request); refused != nil {
-		return notDone(StepReasonRefused, refused.Error())
+		return notDone(StepReasonRefused, capDetail(refused.Error()))
 	}
 	if certificateIssued(request) {
 		return done("Issued", "the certificate is issued")
@@ -259,6 +264,10 @@ func dnsStep(endpoint *connect.ConnectEndpoint, sources stepSources) step {
 		switch {
 		case record == nil && sources.unread:
 			return stepUnread
+		case record == nil && (readyReason(endpoint) == "CertificateRefused" || readyReason(endpoint) == ReasonLocationNotServed):
+			// The records are held back on purpose; the step that says
+			// why is the certificate's or the delivery's.
+			return notDone(StepReasonWithdrawn, "the hostname's records are held back until the certificate can be issued and the Location can serve the gateway")
 		case record == nil:
 			return notDone(StepReasonPending, fmt.Sprintf("the hostname's %s record is not created yet", family.kind))
 		case !conditionTrue(record, "Programmed"):
@@ -300,7 +309,7 @@ func cellReason(endpoint *connect.ConnectEndpoint) string {
 		return ""
 	}
 	reason, _, _ := strings.Cut(strings.TrimPrefix(condition.Message, notServingPrefix), ":")
-	return reason
+	return capDetail(reason)
 }
 
 // servingStep derives Serving from the endpoint's readiness, which follows

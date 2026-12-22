@@ -151,6 +151,7 @@ func TestDNSStep(t *testing.T) {
 	}{
 		{name: "no assignment", endpoint: stepEndpoint("CertificatePending", "CertificatePending", nil), status: metav1.ConditionFalse, reason: StepReasonPending, contains: []string{"addresses"}},
 		{name: "no record yet", endpoint: stepEndpoint("CertificatePending", "CertificatePending", stepAssigned), status: metav1.ConditionFalse, reason: StepReasonPending, contains: []string{"A record is not created"}},
+		{name: "held back while the certificate is refused", endpoint: stepEndpoint("CertificateRefused", "CertificateRefused", stepAssigned), status: metav1.ConditionFalse, reason: StepReasonWithdrawn, contains: []string{"held back"}},
 		{name: "records unread", endpoint: stepEndpoint("CertificatePending", "CertificatePending", stepAssigned), sources: stepSources{unread: true}, status: metav1.ConditionUnknown, reason: StepReasonUnknown},
 		{name: "one family missing", endpoint: stepEndpoint("CertificatePending", "CertificatePending", stepAssigned), sources: stepSources{routes: stepRoutes(programmed(), nil)}, status: metav1.ConditionFalse, reason: StepReasonPending, contains: []string{"AAAA record is not created"}},
 		{name: "not programmed", endpoint: stepEndpoint("CertificatePending", "CertificatePending", stepAssigned), sources: stepSources{routes: stepRoutes(stepObject(recordGVK), programmed())}, status: metav1.ConditionFalse, reason: StepReasonPending, contains: []string{"A record is not programmed"}},
@@ -238,6 +239,21 @@ func TestServingStep(t *testing.T) {
 				t.Fatalf("step message %q repeats the provider's message", got.message)
 			}
 		})
+	}
+}
+
+// Text another service wrote is cut wherever a step repeats it.
+func TestStepMessagesFromOtherServicesAreBounded(t *testing.T) {
+	long := strings.Repeat("x", 4*maxStepDetail)
+	refused := certificateStep(stepEndpoint("CertificateRefused", "CertificateRefused", nil), stepSources{certificate: stepObject(certificateGVK, stepCondition("Accepted", "False", "InvalidSpec", long))})
+	requireStep(t, refused, metav1.ConditionFalse, StepReasonRefused, "InvalidSpec")
+	if len(refused.message) > maxStepDetail {
+		t.Fatalf("refusal message is %d bytes, want at most %d", len(refused.message), maxStepDetail)
+	}
+	notServing := servingStep(stepEndpoint("NotServing", notServingPrefix+long, stepDelivered), stepClock, 5*time.Minute)
+	requireStep(t, notServing, metav1.ConditionFalse, "NotServing")
+	if len(notServing.message) > 2*maxStepDetail {
+		t.Fatalf("not-serving message is %d bytes", len(notServing.message))
 	}
 }
 
