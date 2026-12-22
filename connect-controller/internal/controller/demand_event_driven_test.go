@@ -109,8 +109,8 @@ func TestDemandReadyFromTheReportThatCarriedTheAssignment(t *testing.T) {
 
 // The same when the pass that persisted the assignment could not publish the
 // records: the retry has the new generation and no new report, and still
-// counts the report that carried the assignment. Only an endpoint whose
-// certificate was ordered before any report can take both from one report.
+// counts the report that carried the assignment. The certificate is ordered
+// first, so that the Serving report is the one that carries the assignment.
 func TestDemandRetryAfterTheAssignmentNeedsNoNewReport(t *testing.T) {
 	world := newDemandWorld(t)
 	world.orderedBeforeAnyReport()

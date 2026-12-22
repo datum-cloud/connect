@@ -92,6 +92,11 @@ func (tracker *demandTracker) forget(uid types.UID) {
 func (s *Service) observeDemand(ctx context.Context, endpoint *connect.ConnectEndpoint) (*reflectedState, string) {
 	reset := func(err error) (*reflectedState, string) {
 		log.FromContext(ctx).V(1).Info("gateway demand evidence unavailable", "endpoint", endpoint.Name, "reason", err.Error())
+		// The cell reports a change once, so a pass that could not read the
+		// report has to run again by itself.
+		if _, failed := errors.AsType[*evidenceReadError](err); failed {
+			markUnwatched(ctx)
+		}
 		return nil, ""
 	}
 	readers := capacityReaders{reservations: s.Reconciler.Project, hub: s.Demand.Karmada, deleting: true, locations: func(ctx context.Context) (client.Reader, error) {
@@ -166,8 +171,7 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		s.unscheduled.set(endpoint.Name, unscheduled)
 	}
 	if endpoint.Status.CertificateRef.Name == "" {
-		// The first certificate is ordered only once a cell reports that it
-		// can serve. NoClusterFit is no substitute: it is unknown on the first
+		// NoClusterFit cannot replace the report: it is unknown on the first
 		// pass, and a cluster can fit without the gateway stack.
 		if state, _ := s.observeDemand(ctx, endpoint); state == nil {
 			if unscheduled {

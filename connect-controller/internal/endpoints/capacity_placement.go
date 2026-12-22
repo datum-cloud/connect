@@ -9,6 +9,7 @@ import (
 	policyapi "github.com/karmada-io/api/policy/v1alpha1"
 	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -28,6 +29,20 @@ type capacityReaders struct {
 	deleting bool
 	// bindings lists the hub's ResourceBindings; nil lists them from hub.
 	bindings func(context.Context) ([]bindingapi.ResourceBinding, error)
+}
+
+// evidenceReadError is a read of the evidence that failed. It does not say
+// that there is none, and no watch announces that the read works again.
+type evidenceReadError struct{ error }
+
+func (e *evidenceReadError) Unwrap() error { return e.error }
+
+// readFailure marks err as a failed read, unless the object does not exist.
+func readFailure(err error) error {
+	if apierrors.IsNotFound(err) {
+		return err
+	}
+	return &evidenceReadError{err}
 }
 
 type placementEpoch struct {
@@ -93,7 +108,7 @@ func uniqueTrueCondition(conditions []metav1.Condition, conditionType string) bo
 func (readers capacityReaders) read(ctx context.Context, key client.ObjectKey) (*placementSnapshot, error) {
 	endpoint := new(connect.ConnectEndpoint)
 	if err := readers.reservations.Get(ctx, key, endpoint); err != nil {
-		return nil, err
+		return nil, readFailure(err)
 	}
 	draining := readers.deleting && endpoint.Spec.Lifecycle == "Deleting"
 	active := endpoint.Spec.Lifecycle == "Active" || draining
@@ -104,7 +119,7 @@ func (readers capacityReaders) read(ctx context.Context, key client.ObjectKey) (
 	for _, child := range []*unstructured.Unstructured{source, policy} {
 		desired := child.DeepCopy()
 		if err := readers.hub.Get(ctx, client.ObjectKeyFromObject(desired), child); err != nil {
-			return nil, err
+			return nil, readFailure(err)
 		}
 		receipt := deliveryReceipt(endpoint, child)
 		digest, err := deliveryDigest(child)
@@ -123,12 +138,12 @@ func (readers capacityReaders) read(ctx context.Context, key client.ObjectKey) (
 	if readers.bindings != nil {
 		var err error
 		if bindings, err = readers.bindings(ctx); err != nil {
-			return nil, err
+			return nil, readFailure(err)
 		}
 	} else {
 		list := new(bindingapi.ResourceBindingList)
 		if err := readers.hub.List(ctx, list, client.InNamespace(source.GetNamespace())); err != nil {
-			return nil, err
+			return nil, readFailure(err)
 		}
 		bindings = list.Items
 	}
@@ -201,11 +216,11 @@ func (readers capacityReaders) location(ctx context.Context, endpoint *connect.C
 	}
 	reader, err := readers.locations(ctx)
 	if err != nil {
-		return "", "", err
+		return "", "", readFailure(err)
 	}
 	location := object(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", endpoint.Spec.Metro)
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(location), location); err != nil {
-		return "", "", err
+		return "", "", readFailure(err)
 	}
 	if location.GetUID() == "" || location.GetResourceVersion() == "" || location.GetDeletionTimestamp() != nil {
 		return "", "", fmt.Errorf("inactive Location")

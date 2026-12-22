@@ -45,10 +45,10 @@ instead of a pending certificate.
 
 Connect orders a placement's first certificate only after the Location's cell
 reports that it can serve the gateway. Until then the endpoint reports
-`CapacityPending`, or `LocationNotServed` as above. A Location that cannot
-serve orders no certificate, so it uses none of the certificate authority's
-rate limit. Renewals, and certificates already ordered, do not wait for the
-report.
+`CapacityPending`, or `LocationNotServed` as above. A new placement at a
+Location that cannot serve orders no certificate, so it uses none of the
+certificate authority's rate limit. Renewals, and certificates that an earlier
+version already ordered, do not wait for the report.
 
 Karmada records `NoClusterFit` once and does not schedule the request again
 when a cluster starts to fit, for example a cell that installs the request
