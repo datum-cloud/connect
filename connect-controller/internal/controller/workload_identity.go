@@ -112,6 +112,11 @@ type WorkloadIdentityRenderer struct {
 	reported   map[string]string
 	// pendingSince is when each gateway that is waiting (recheckAfter) began to.
 	pendingSince map[string]time.Time
+
+	// strays are the stray address claims found, by project and network
+	// (releaseStrays). They live in memory, as unserved does.
+	straysMu sync.Mutex
+	strays   map[string]strayAddresses
 }
 
 // SetupWithManager registers the renderer for every project's gateways, and
@@ -160,7 +165,7 @@ func (r *WorkloadIdentityRenderer) SetupWithManager(mgr mcmanager.Manager) error
 			return err
 		}
 	}
-	return nil
+	return deletedNetworks{r}.setup(mgr)
 }
 
 // issuerInputWatch maps a change to any of a project's issuers to every
@@ -799,14 +804,6 @@ func (r *WorkloadIdentityRenderer) plan(ctx context.Context, project string, c c
 	return plan, nil
 }
 
-// kindUnserved reports whether err is what listing a kind its API server
-// doesn't serve answers: a NoKindMatch from a client that hasn't read the kind
-// before, or a NotFound from one that has, since a client keeps a kind's REST
-// mapping. Listing a kind that is served answers neither.
-func kindUnserved(err error) bool {
-	return meta.IsNoMatchError(err) || apierrors.IsNotFound(err)
-}
-
 // reportHeld logs at the default level when key's network can no longer be
 // read, or can again, and not on the passes between.
 func (r *WorkloadIdentityRenderer) reportHeld(logger logr.Logger, key, reason string) {
@@ -985,7 +982,9 @@ func confirmedGone(ctx context.Context, c client.Reader, gvk schema.GroupVersion
 // endpoint for WorkloadIdentityWithdrawAfter. A network whose prefix or pool
 // is missing for now keeps its object, since revoking it would end live
 // sessions; so does one whose project's control plane can't be read while the
-// project still exists, and one whose absence a listing doesn't confirm.
+// project still exists, and one whose absence a listing doesn't confirm. A cell
+// that never answers holds an object, but its addresses only until no session can
+// be left on them.
 func (r *WorkloadIdentityRenderer) Sweep(ctx context.Context) error {
 	var objects unstructured.UnstructuredList
 	objects.SetGroupVersionKind(workloadidentity.NetworkWorkloadIdentityGVK.GroupVersion().
@@ -1031,14 +1030,23 @@ func (r *WorkloadIdentityRenderer) Sweep(ctx context.Context) error {
 				continue
 			}
 		}
-		done, err := r.Writer.Revoke(ctx, name, func(ctx context.Context) error {
+		release := func(ctx context.Context) error {
 			c, err := r.ProjectClient(ctx, parts[0])
 			if err != nil {
-				// The project's control plane is gone, and its claims with it.
+				if decision, err := r.unreadable(ctx, parts[0], err); err != nil || decision != revokeAtOnce {
+					return fmt.Errorf("project %s: its addresses can't be given back: %w", parts[0], err)
+				}
+				// The project is gone, and its claims with it.
 				return nil
 			}
 			return releaseAddresses(ctx, c, object, parts[1], parts[2], parts[3])
-		})
+		}
+		done, err := r.Writer.Revoke(ctx, name, release)
+		if err == nil && !done && workloadidentity.Settled(object, now) {
+			// A listed cell that never answers holds the object, for it to follow
+			// once it is back, but not the addresses: no session is left on them.
+			err = release(ctx)
+		}
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -1057,24 +1065,21 @@ func (r *WorkloadIdentityRenderer) Sweep(ctx context.Context) error {
 }
 
 // releaseAddresses gives back, through c, the project's client, the addresses
-// claimed for a network's sessions at location, once every cell has removed
-// object's settings there.
+// claimed for a network's sessions at location, once none can be using them.
 func releaseAddresses(ctx context.Context, c client.Client, object *unstructured.Unstructured, namespace, network,
 	location string) error {
 	uid, _, _ := unstructured.NestedString(object.Object, "spec", "networkUID")
-	err := releaseWorkloadAddresses(ctx, c, namespace, network, uid, location)
-	if kindUnserved(err) {
-		return nil
-	}
-	return err
+	return releaseWorkloadAddresses(ctx, c, namespace, network, uid, location)
 }
 
 // TeardownConsumer withdraws the settings of every network of a project that
 // stopped using Connect, and gives its addresses back through c, the project's
 // client. The sweep can't: it no longer reads such a project, and keeps what
 // belongs to one it can't read. It fails until every cell has removed the
-// networks' settings, so the provider calls it again, and keeps the project's
-// ServiceConsumer, until then. A cell that never answers holds the project
+// networks' settings and their sessions have ended, so the provider calls it
+// again, and keeps the project's ServiceConsumer, until then. Claims nothing on
+// the hub names go too (releaseStrays), since nothing of Connect's follows the
+// project's networks afterwards. A cell that never answers holds the project
 // only until no session can be left (workloadidentity.Settled): its disabled
 // object then stays on the hub, for the cell to follow once it is back.
 func (r *WorkloadIdentityRenderer) TeardownConsumer(ctx context.Context, project string, c client.Client,
@@ -1105,7 +1110,14 @@ func (r *WorkloadIdentityRenderer) TeardownConsumer(ctx context.Context, project
 		}
 		errs = append(errs, err)
 	}
-	return errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	left, err := r.releaseStrays(ctx, project, c, "", "")
+	if err == nil && left > 0 {
+		err = fmt.Errorf("%d address claims are still being given back", left)
+	}
+	return err
 }
 
 // unservedSince is when the sweep first found an object's Location unserved,

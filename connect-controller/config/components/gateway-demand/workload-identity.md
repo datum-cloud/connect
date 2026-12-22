@@ -22,9 +22,9 @@ In this order:
 4. In each project, the access the controller's identity needs: to get, list and watch `workloadidentityissuers` and `networkaccessrules`, and to get, update and patch `networkaccessrules/status`. They are in `config/base/rbac/role.yaml`.
 5. The controller, with the flags above.
 
-To turn a Location off, take it off `--workload-identity-locations` and wait until its `NetworkWorkloadIdentity` objects have left the hub. That takes a little over two minutes, or up to 26 hours if no cell confirms that it removed the settings. Only then turn the cell off.
+To turn a Location off, take it off `--workload-identity-locations` and wait until its `NetworkWorkloadIdentity` objects have left the hub. That takes about 12 minutes, or up to 26 hours if the hub lists no cell for them. If a listed cell never answers, they stay until it does. Only then turn the cell off.
 
-Turning the renderer off removes nothing. Gateways stop admitting workloads an hour later, and sessions already open run until their tokens expire.
+Turning the renderer off removes nothing. Gateways stop admitting workloads an hour later, and sessions already open run until their tokens expire. A network that has addresses can't be deleted while the renderer is off, since nothing gives them back. Turn it on again, or, once 26 hours have passed, delete the network's claims by hand.
 
 ## What it reports
 
@@ -35,7 +35,17 @@ Two rules that would otherwise count for one issuer and network are both left ou
 
 ## Addresses
 
-Each network that admits someone gets two `/96`s at each Location, claimed from the IPAM service in the class workloads already use: one for the workloads' sessions, one for the gateway. They are given back once every cell the settings were placed in has removed them. If the hub lists no cell, or is moving the settings between cells, one it can't reach may still use them, so the addresses are kept for 26 hours after the settings were last refreshed, when no session can be left. A network created again under the same name, or served again at the Location, waits for that too. The last sessions end within seconds of a cell's removing the settings, and the IPAM service holds each range for its class's retention lease, so no other new claim gets it meanwhile. Set a retention lease on that class, or on its pool: over a class that deletes its blocks, the service refuses the claims without one. If a claim is replaced by one the controller didn't make, the network keeps its settings, but gateways stop admitting within the hour.
+Each network that admits someone gets two `/96`s at each Location, claimed from the IPAM service in the class workloads already use: one for the workloads' sessions, one for the gateway. The controller gives them back itself, 10 minutes after every cell the settings were placed in has removed them, so that the last sessions have ended. If a cell never answers, or the hub lists none, or is moving the settings between cells, one it can't reach may still use them. The addresses are then kept for 26 hours after the settings were last refreshed, when no session can be left.
+
+So deleting a network that workloads could join takes at least 10 minutes, and up to 26 hours if a cell can't be reached: NSO keeps the network until its range is free. A network created again under the same name waits for its predecessor's addresses to go back.
+
+Three things give addresses back while sessions may still use them. Avoid each while workloads are connected:
+
+- deleting the claims by hand, which carry the label `connect.datum.net/workload-network-uid`
+- deleting the network's namespace
+- replacing a Location's gateway cell. Turn the Location off first, and leave Karmada's `Failover` feature off, as it is by default: once the settings are in another cell, nothing on the hub names the first one
+
+If a claim is replaced by one unlike the controller's, the network keeps its settings, but gateways stop admitting within the hour.
 
 ## When something can't be read
 
@@ -43,7 +53,7 @@ The controller goes on taking away what it can see is no longer allowed, and add
 
 ## When a project stops using Connect
 
-Its settings are withdrawn and its addresses given back before the project is let go. A cell that never answers can hold that up for at most 26 hours, when no session can be left. The disabled object then stays on the hub until the cell returns. Settings that can't be read hold it until an operator deletes the object.
+Its settings are withdrawn and its addresses given back before the project is let go, which takes at least 10 minutes. A cell that never answers can hold that up for at most 26 hours, when no session can be left. The disabled object then stays on the hub until the cell returns. Settings that can't be read hold it until an operator deletes the object. Do that only once 26 hours have passed since the settings were withdrawn, since it also gives their addresses back.
 
 ## Which issuers a rule can use
 

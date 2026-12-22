@@ -149,16 +149,18 @@ func byName(builder *fake.ClientBuilder, gvk schema.GroupVersionKind) *fake.Clie
 }
 
 // fakeIPAM binds address claims as the IPAM service does: at once, to a /96 no
-// other claim holds, and to the same block again for a claim made under a name
-// whose claim was deleted, since its block is retained.
+// other claim holds or held.
 type fakeIPAM struct {
-	next     int
-	retained map[string]string
+	next int
+	// made counts the claims ever made, whose UIDs all differ.
+	made int
 	// pending leaves new claims unbound; err answers every read and write of a
 	// claim; block, when set, is what new claims are bound to.
 	pending bool
 	err     error
 	block   string
+	// lists, when set, answers every listing of claims.
+	lists error
 }
 
 func (i *fakeIPAM) create(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
@@ -169,17 +171,14 @@ func (i *fakeIPAM) create(ctx context.Context, c client.WithWatch, obj client.Ob
 	if i.err != nil {
 		return i.err
 	}
-	claim.SetUID(types.UID("uid-" + claim.GetName()))
+	i.made++
+	claim.SetUID(types.UID(fmt.Sprintf("uid-%d", i.made)))
 	if !i.pending {
 		block := i.block
-		if block == "" {
-			block = i.retained[claim.GetName()]
-		}
 		if block == "" {
 			i.next++
 			block = fmt.Sprintf("2001:db8:1:10:0:%x::/96", i.next)
 		}
-		i.retained[claim.GetName()] = block
 		claim.Object["status"] = map[string]any{"phase": "Bound", "allocatedCIDR": block}
 	}
 	return c.Create(ctx, claim, opts...)
@@ -229,8 +228,8 @@ type wiFixture struct {
 func newWIFixture(t *testing.T, change func(placement *connectv1alpha1.ConnectGatewayPlacement,
 	network *unstructured.Unstructured)) *wiFixture {
 	t.Helper()
-	f := &wiFixture{t: t, ipam: &fakeIPAM{retained: map[string]string{}}}
-	project := byName(fake.NewClientBuilder().WithScheme(wiProjectScheme(t)), networkGVK).
+	f := &wiFixture{t: t, ipam: &fakeIPAM{}}
+	project := byName(byName(fake.NewClientBuilder().WithScheme(wiProjectScheme(t)), networkGVK), ipClaimGVK).
 		WithStatusSubresource(unstructuredOf(workloadidentity.NetworkRuleGVK), &connectv1alpha1.ConnectGatewayPlacement{}).
 		WithObjects(wiProjectObjects(t, "", change)...).
 		WithInterceptorFuncs(interceptor.Funcs{
@@ -256,6 +255,8 @@ func newWIFixture(t *testing.T, change func(placement *connectv1alpha1.ConnectGa
 			},
 			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 				switch kind := list.GetObjectKind().GroupVersionKind(); {
+				case f.ipam.lists != nil && kind == ipClaimGVK.GroupVersion().WithKind("IPClaimList"):
+					return f.ipam.lists
 				case f.ruleLists != nil && kind == networkRuleListGVK:
 					return f.ruleLists
 				case f.networkLists != nil && kind == networkGVK.GroupVersion().WithKind("NetworkList"):
@@ -358,7 +359,7 @@ func newWIFixture(t *testing.T, change func(placement *connectv1alpha1.ConnectGa
 func (f *wiFixture) addProject(name string) client.Client {
 	f.t.Helper()
 	const suffix = "-b"
-	project := byName(fake.NewClientBuilder().WithScheme(wiProjectScheme(f.t)), networkGVK).
+	project := byName(byName(fake.NewClientBuilder().WithScheme(wiProjectScheme(f.t)), networkGVK), ipClaimGVK).
 		WithStatusSubresource(unstructuredOf(workloadidentity.NetworkRuleGVK), &connectv1alpha1.ConnectGatewayPlacement{}).
 		WithObjects(wiProjectObjects(f.t, suffix, nil)...).
 		WithInterceptorFuncs(interceptor.Funcs{Create: f.ipam.create}).Build()

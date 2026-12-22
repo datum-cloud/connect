@@ -181,6 +181,10 @@ func TestWorkloadIdentityRendererTearsDownAProject(t *testing.T) {
 	for _, metro := range []string{wiMetro, "location-b"} {
 		f.bind(f.at(metro).GetName(), "Disabled")
 	}
+	if err := teardown(); err == nil || f.claimed() != 4 {
+		t.Fatalf("with sessions that may still be ending: %v, %d claims", err, f.claimed())
+	}
+	f.clock = f.clock.Add(workloadidentity.ReleaseAfter)
 	f.ipam.err = errors.New("no addresses service")
 	if err := teardown(); err == nil || len(f.objects()) != 3 {
 		t.Fatalf("with its addresses not given back: %v, %d objects", err, len(f.objects()))
@@ -195,6 +199,25 @@ func TestWorkloadIdentityRendererTearsDownAProject(t *testing.T) {
 	}
 	if err := teardown(); err != nil {
 		t.Fatalf("run again: %v", err)
+	}
+}
+
+// A project that leaves Connect also gives back claims nothing was delivered on:
+// nothing would find them later.
+func TestWorkloadIdentityRendererTearsDownUndeliveredClaims(t *testing.T) {
+	ctx := context.Background()
+	f := newWIFixture(t, nil)
+	f.ipam.pending = true
+	f.deliver()
+	if len(f.objects()) != 0 || f.claimed() != 2 {
+		t.Fatalf("before: %d objects, %d claims", len(f.objects()), f.claimed())
+	}
+	if err := f.renderer.TeardownConsumer(ctx, "project-a", f.project, nil); err == nil || f.claimed() != 2 {
+		t.Fatalf("at first: %v, %d claims", err, f.claimed())
+	}
+	f.clock = f.clock.Add(workloadidentity.ReleaseAfter)
+	if err := f.renderer.TeardownConsumer(ctx, "project-a", f.project, nil); err != nil || f.claimed() != 0 {
+		t.Fatalf("after the wait: %v, %d claims", err, f.claimed())
 	}
 }
 

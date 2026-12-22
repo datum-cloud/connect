@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/workloadidentity"
@@ -47,8 +48,9 @@ func (f *wiFixture) pool() (sessions, gateway string) {
 	return sessions, gateway
 }
 
-// A network that admits someone gets two /96s, claimed for it alone and kept
-// for it when a claim is deleted.
+// A network that admits someone gets two /96s, claimed for it alone. Nothing owns
+// the claims, so deleting the network doesn't delete them, and their blocks go
+// back when they are deleted.
 func TestWorkloadAddressesAreClaimedForTheNetwork(t *testing.T) {
 	f := newWIFixture(t, nil)
 	f.deliver()
@@ -57,14 +59,13 @@ func TestWorkloadAddressesAreClaimedForTheNetwork(t *testing.T) {
 		t.Fatalf("%d claims, want 2", len(claims))
 	}
 	for role, claim := range claims {
-		owner := metav1.GetControllerOf(claim)
 		class, _, _ := unstructured.NestedString(claim.Object, "spec", "className")
 		policy, _, _ := unstructured.NestedString(claim.Object, "spec", "reclaimPolicy")
 		network, _, _ := unstructured.NestedString(claim.Object, "spec", "scope", "network", "name")
 		location, _, _ := unstructured.NestedString(claim.Object, "spec", "scope", "location", "name")
-		if owner == nil || owner.UID != "network-uid" || owner.Kind != "Network" || class != "datum-endpoint-ipv6" ||
-			policy != "Retain" || network != "net" || location != wiMetro {
-			t.Fatalf("%s claim: owner %v, spec %v", role, owner, claim.Object["spec"])
+		if len(claim.GetOwnerReferences()) != 0 || class != "datum-endpoint-ipv6" || policy != "Delete" || network != "net" ||
+			location != wiMetro {
+			t.Fatalf("%s claim: owners %v, spec %v", role, claim.GetOwnerReferences(), claim.Object["spec"])
 		}
 	}
 	sessions, gateway := f.pool()
@@ -100,23 +101,19 @@ func TestWorkloadAddressesRefuseWhatConnectDidNotClaim(t *testing.T) {
 		}
 	}
 	for name, plant := range map[string]func(claim *unstructured.Unstructured){
-		"no owner": func(claim *unstructured.Unstructured) { claim.SetOwnerReferences(nil) },
-		"another network's UID": func(claim *unstructured.Unstructured) {
-			owners := claim.GetOwnerReferences()
-			owners[0].UID = "another-uid"
-			claim.SetOwnerReferences(owners)
+		"an owner": func(claim *unstructured.Unstructured) {
+			owner := &unstructured.Unstructured{}
+			owner.SetName("net")
+			owner.SetUID("network-uid")
+			claim.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(owner, networkGVK)})
 		},
-		"an owner of another kind": func(claim *unstructured.Unstructured) {
-			owners := claim.GetOwnerReferences()
-			owners[0].Kind = "ConnectGateway"
-			claim.SetOwnerReferences(owners)
-		},
+		"another network's UID":    set("another-uid", "metadata", "labels", workloadAddressNetworkLabel),
 		"another Location's label": set("elsewhere", "metadata", "labels", workloadAddressLocationLabel),
 		"another network's scope":  set("other", "spec", "scope", "network", "name"),
 		"another class":            set("datum-vpc-ipv6", "spec", "className"),
 		"a block of its choosing":  set("2001:db8:1:10:0:99::/96", "spec", "address"),
 		"a length of its choosing": set(int64(80), "spec", "prefixLength"),
-		"released on deletion":     set("Delete", "spec", "reclaimPolicy"),
+		"retained on deletion":     set("Retain", "spec", "reclaimPolicy"),
 		"not bound":                set("Pending", "status", "phase"),
 		"outside the network":      set("2001:db8:2:10:0:1::/96", "status", "allocatedCIDR"),
 		"larger than a /96":        set("2001:db8:1:10::/80", "status", "allocatedCIDR"),
@@ -216,33 +213,24 @@ func TestWorkloadAddressesNeverHoldBackAWithdrawal(t *testing.T) {
 	}
 }
 
-// A claim deleted under a delivered network is made again and gets the same
-// block, so nothing changes; were it given another, that one is delivered and
-// the old is not used again.
+// A claim deleted under a delivered network is made again, and the block it then
+// gets is delivered: the old one is not used again.
 func TestWorkloadAddressesSurviveADeletedClaim(t *testing.T) {
 	f := newWIFixture(t, nil)
 	f.deliver()
-	before := f.at(wiMetro)
-	remove := func() {
-		if err := f.project.Delete(context.Background(), f.claims()[workloadAddressSessions]); err != nil {
-			t.Fatal(err)
-		}
+	old, gateway := f.pool()
+	if err := f.project.Delete(context.Background(), f.claims()[workloadAddressSessions]); err != nil {
+		t.Fatal(err)
 	}
-	remove()
-	if f.deliver(); f.at(wiMetro).GetResourceVersion() != before.GetResourceVersion() {
-		t.Fatal("a claim made again changed the settings")
-	}
-	old, _ := f.pool()
-	remove()
-	clear(f.ipam.retained)
 	f.deliver()
-	if sessions, _ := f.pool(); sessions == old {
-		t.Fatalf("still delivering %s, which the claim no longer holds", old)
+	if sessions, same := f.pool(); sessions == old || same != gateway {
+		t.Fatalf("delivering %s and %s, where the claim for %s is gone and the one for %s isn't", sessions, same, old, gateway)
 	}
 }
 
-// The claims outlast the settings: they go once every cell reports the
-// settings disabled, not before.
+// The claims outlast the settings, and the sessions: they go ReleaseAfter after
+// every cell reports the settings disabled, not before, and the settings' object
+// with them.
 func TestWorkloadAddressesAreReleasedLast(t *testing.T) {
 	f := newWIFixture(t, nil)
 	f.deliver()
@@ -257,8 +245,14 @@ func TestWorkloadAddressesAreReleasedLast(t *testing.T) {
 		t.Fatalf("enabled %t, %d claims; want disabled, and its claims kept", f.enabled(name), len(f.claims()))
 	}
 	f.bind(name, "Disabled")
-	if f.sweep(); len(f.claims()) != 0 {
-		t.Fatalf("%d claims kept after the cell withdrew the settings", len(f.claims()))
+	f.sweep()
+	f.clock = f.clock.Add(workloadidentity.ReleaseAfter - time.Second)
+	if f.sweep(); len(f.claims()) != 2 || len(f.objects()) != 1 {
+		t.Fatalf("%d claims and %d objects while sessions may still be ending", len(f.claims()), len(f.objects()))
+	}
+	f.clock = f.clock.Add(time.Second)
+	if f.sweep(); len(f.claims()) != 0 || len(f.objects()) != 0 {
+		t.Fatalf("%d claims and %d objects kept after the sessions ended", len(f.claims()), len(f.objects()))
 	}
 }
 
@@ -283,8 +277,8 @@ func TestWorkloadIdentityRendererKeepsToItsLocations(t *testing.T) {
 	}
 }
 
-// IPAM gives a retained block to any claim of the same name. When someone
-// else's claim holds the network's, withdrawals still go through, but the
+// Someone who can write claims can replace the network's by another under its
+// name. While that one isn't as Connect makes it, withdrawals still go through, but the
 // settings are never stamped as fresh again, so cells stop admitting into a
 // block the network may no longer hold within the hour. So it is while IPAM can't
 // be read.
@@ -292,7 +286,7 @@ func TestWorkloadAddressesTakenOverAreNeverFreshAgain(t *testing.T) {
 	for name, begin := range map[string]func(f *wiFixture){
 		"a planted claim": func(f *wiFixture) {
 			claim := f.claims()[workloadAddressSessions]
-			claim.SetOwnerReferences(nil)
+			claim.SetLabels(nil)
 			if err := f.project.Update(context.Background(), claim); err != nil {
 				f.t.Fatal(err)
 			}
@@ -351,6 +345,203 @@ func TestWorkloadAddressesUnreadAddNothing(t *testing.T) {
 	}
 }
 
+// deleteNetwork deletes project-a's network "net", which a finalizer holds, as
+// NSO's does until the network's range is free.
+func (f *wiFixture) deleteNetwork() {
+	f.t.Helper()
+	network := &unstructured.Unstructured{}
+	f.change(networkGVK, "net", func(u *unstructured.Unstructured) {
+		u.SetFinalizers([]string{"example.com/range"})
+		network = u
+	})
+	if err := f.project.Delete(context.Background(), network); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// A cell the hub still lists but that never answers holds the addresses only until
+// no session can be left. The disabled object stays, for the cell to follow once
+// it is back, and goes when it does.
+func TestWorkloadAddressesOutlastASilentCellByADay(t *testing.T) {
+	f := newWIFixture(t, nil)
+	f.deliver()
+	name := f.at(wiMetro).GetName()
+	f.bind(name, "Applied")
+	f.deleteNetwork()
+	f.sweep()
+	f.clock = settingsOf(t, f.at(wiMetro)).RenderedAt.Add(workloadidentity.SettledAfter - time.Second)
+	if f.sweep(); len(f.claims()) != 2 || f.enabled(name) {
+		t.Fatalf("%d claims, enabled %t, while a session may be left", len(f.claims()), f.enabled(name))
+	}
+	f.clock = f.clock.Add(time.Second)
+	for range 2 {
+		if f.sweep(); len(f.claims()) != 0 || len(f.objects()) != 1 {
+			t.Fatalf("%d claims, %d objects; want only the object kept", len(f.claims()), len(f.objects()))
+		}
+	}
+	f.bind(name, "Disabled")
+	if f.sweep(); len(f.objects()) != 0 {
+		t.Fatal("the object stays once its cell is back and done with it")
+	}
+}
+
+// Claims nothing on the hub names go back once their network is being deleted,
+// also with no gateway left. They hold the network's range, so it would never
+// go. Nothing is released while the hub can't be read, or before sessions of
+// something delivered on them have ended.
+func TestWorkloadAddressesOfADeletedNetworkGoBack(t *testing.T) {
+	ctx := context.Background()
+	key := client.ObjectKey{Namespace: "default", Name: "net"}
+	for name, tc := range map[string]struct {
+		// undelivered leaves the claims unbound, so nothing is delivered.
+		undelivered bool
+		begin       func(f *wiFixture)
+		deleted     bool
+		// left are the claims left once ReleaseAfter has passed.
+		left int
+	}{
+		"nothing delivered": {true, func(*wiFixture) {}, true, 0},
+		"nothing delivered, and the gateway gone": {true, func(f *wiFixture) {
+			if err := f.project.DeleteAllOf(ctx, &connectv1alpha1.ConnectGateway{}, client.InNamespace("default")); err != nil {
+				f.t.Fatal(err)
+			}
+		}, true, 0},
+		"delivered, which the sweep ends": {false, func(*wiFixture) {}, true, 2},
+		"the network still there":         {true, func(*wiFixture) {}, false, 2},
+		"a claim not as Connect makes it": {true, func(f *wiFixture) {
+			claim := f.claims()[workloadAddressGateway]
+			mustSet(f.t, claim, "Retain", "spec", "reclaimPolicy")
+			if err := f.project.Update(ctx, claim); err != nil {
+				f.t.Fatal(err)
+			}
+		}, true, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newWIFixture(t, nil)
+			f.ipam.pending = tc.undelivered
+			f.deliver()
+			if (len(f.objects()) == 0) != tc.undelivered || len(f.claims()) != 2 {
+				t.Fatalf("before: %d objects, %d claims", len(f.objects()), len(f.claims()))
+			}
+			tc.begin(f)
+			if tc.deleted {
+				f.deleteNetwork()
+			}
+			release := func() {
+				result, err := deletedNetworks{f.renderer}.release(ctx, "project-a", f.project, key)
+				if err != nil || (result.RequeueAfter != 0) != tc.deleted {
+					t.Fatalf("result %+v, %v; want another look while the network is being deleted: %t", result, err, tc.deleted)
+				}
+			}
+			release()
+			f.clock = f.clock.Add(workloadidentity.ReleaseAfter - time.Second)
+			if release(); len(f.claims()) != 2 {
+				t.Fatalf("%d claims before the wait is over", len(f.claims()))
+			}
+			f.clock = f.clock.Add(time.Second)
+			if release(); len(f.claims()) != tc.left {
+				t.Fatalf("%d claims left, want %d", len(f.claims()), tc.left)
+			}
+		})
+	}
+	t.Run("the hub unreadable", func(t *testing.T) {
+		f := newWIFixture(t, nil)
+		f.deliver()
+		f.deleteNetwork()
+		f.hubLists = errors.New("the hub is unavailable")
+		for range 2 {
+			if _, err := (deletedNetworks{f.renderer}).release(ctx, "project-a", f.project, key); err == nil || len(f.claims()) != 2 {
+				t.Fatalf("%v, %d claims", err, len(f.claims()))
+			}
+			f.clock = f.clock.Add(2 * workloadidentity.ReleaseAfter)
+		}
+	})
+}
+
+// A network created again under the same name waits until its predecessor's
+// addresses have gone back, and then gets its own.
+func TestWorkloadAddressesOfAReCreatedNetworksPredecessorGoBack(t *testing.T) {
+	f := newWIFixture(t, nil)
+	f.deliver()
+	name, old := f.at(wiMetro).GetName(), f.claims()[workloadAddressSessions].GetName()
+	f.change(networkGVK, "net", func(u *unstructured.Unstructured) { u.SetUID("network-uid-2") })
+	f.change(workloadidentity.NetworkRuleGVK, "join", func(u *unstructured.Unstructured) {
+		mustSet(f.t, u, "network-uid-2", "spec", "networkRef", "uid")
+		u.SetGeneration(2)
+	})
+	held := func() bool {
+		claim := &unstructured.Unstructured{}
+		claim.SetGroupVersionKind(ipClaimGVK)
+		return f.project.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: old}, claim) == nil
+	}
+	f.deliver()
+	f.bind(name, "Disabled")
+	f.deliver()
+	f.sweep()
+	if f.enabled(name) || !held() {
+		t.Fatalf("enabled %t, the predecessor's claim held %t", f.enabled(name), held())
+	}
+	f.clock = f.clock.Add(workloadidentity.ReleaseAfter)
+	if f.sweep(); held() || len(f.objects()) != 0 {
+		t.Fatalf("the predecessor's claim held %t, %d objects", held(), len(f.objects()))
+	}
+	f.deliver()
+	if uid, _, _ := unstructured.NestedString(f.at(wiMetro).Object, "spec", "networkUID"); uid != "network-uid-2" {
+		t.Fatalf("delivering network %s", uid)
+	}
+}
+
+// An address service that doesn't serve claims for a moment answers a read as if
+// they were missing. That gives nothing back, so the release is tried again.
+func TestWorkloadAddressesReleaseNeedsAnAnswer(t *testing.T) {
+	for name, lists := range map[string]error{"read as missing, yet listed": nil, "neither read nor listed": staleMapping} {
+		t.Run(name, func(t *testing.T) {
+			f := newWIFixture(t, nil)
+			f.deliver()
+			f.bind(f.at(wiMetro).GetName(), "Disabled")
+			f.deleteNetwork()
+			f.sweep()
+			f.sweep()
+			f.clock = f.clock.Add(workloadidentity.ReleaseAfter)
+			f.ipam.err, f.ipam.lists = staleMapping, lists
+			if err := f.renderer.Sweep(context.Background()); err == nil || len(f.objects()) != 1 {
+				t.Fatalf("%v, %d objects; want the release to fail", err, len(f.objects()))
+			}
+			f.ipam.err, f.ipam.lists = nil, nil
+			if f.sweep(); len(f.objects()) != 0 || len(f.claims()) != 0 {
+				t.Fatalf("%d objects, %d claims", len(f.objects()), len(f.claims()))
+			}
+		})
+	}
+}
+
+// Addresses that can't be given back, since the project's client failed, aren't
+// taken for gone with the project.
+func TestWorkloadAddressesReleaseNeedsTheProject(t *testing.T) {
+	f := newWIFixture(t, nil)
+	f.deliver()
+	name := f.at(wiMetro).GetName()
+	f.bind(name, "Disabled")
+	f.deleteNetwork()
+	f.sweep()
+	f.sweep()
+	f.clock = f.clock.Add(workloadidentity.ReleaseAfter)
+	projectClient, calls := f.renderer.ProjectClient, 0
+	f.renderer.ProjectClient = func(ctx context.Context, project string) (client.Client, error) {
+		if calls++; calls > 1 {
+			return nil, errors.New("the project's client failed")
+		}
+		return projectClient(ctx, project)
+	}
+	if err := f.renderer.Sweep(context.Background()); err == nil || len(f.objects()) != 1 || len(f.claims()) != 2 {
+		t.Fatalf("%v, %d objects, %d claims; want both kept", err, len(f.objects()), len(f.claims()))
+	}
+	f.renderer.ProjectClient = projectClient
+	if f.sweep(); len(f.objects()) != 0 || len(f.claims()) != 0 {
+		t.Fatalf("%d objects, %d claims", len(f.objects()), len(f.claims()))
+	}
+}
+
 // A release that fails is tried again: the settings' object stays until it
 // succeeds.
 func TestWorkloadAddressesReleaseIsRetried(t *testing.T) {
@@ -362,6 +553,8 @@ func TestWorkloadAddressesReleaseIsRetried(t *testing.T) {
 	f.sweep()
 	f.clock = f.clock.Add(WorkloadIdentityWithdrawAfter)
 	f.sweep()
+	f.sweep()
+	f.clock = f.clock.Add(workloadidentity.ReleaseAfter)
 	f.ipam.err = errors.New("IPAM is unavailable")
 	if err := f.renderer.Sweep(context.Background()); err == nil || len(f.objects()) != 1 {
 		t.Fatalf("a failed release: %v, %d objects", err, len(f.objects()))

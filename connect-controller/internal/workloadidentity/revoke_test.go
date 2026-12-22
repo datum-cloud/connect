@@ -89,8 +89,8 @@ func TestRevokeWaitsOutWhatNoCellConfirms(t *testing.T) {
 		bound  bool
 		reason string
 		change func(binding *unstructured.Unstructured)
-		// waits says the object is kept until its settings are old enough, and
-		// held that it is kept even then.
+		// waits says the object is kept until its settings are old enough, not
+		// only until sessions have ended, and held that it is kept even then.
 		waits, held bool
 	}{
 		"disabled in its cell":                     {true, "Disabled", nil, false, false},
@@ -130,13 +130,93 @@ func TestRevokeWaitsOutWhatNoCellConfirms(t *testing.T) {
 			if revoke() {
 				t.Fatal("deleted without being disabled first")
 			}
-			f.now = f.now.Add(SettledAfter - time.Second)
+			revoke()
+			f.now = f.now.Add(ReleaseAfter - time.Second)
+			if revoke() || released != 0 || f.gone(object) {
+				t.Fatalf("released %d times while sessions may still be ending", released)
+			}
+			f.now = f.now.Add(time.Second)
 			if done := revoke(); done == tc.waits || (released == 1) == tc.waits || f.gone(object) == tc.waits {
-				t.Fatalf("a second early: done %t, released %d times; want it to wait: %t", done, released, tc.waits)
+				t.Fatalf("once sessions ended: done %t, released %d times; want it to wait: %t", done, released, tc.waits)
+			}
+			f.now = testRenderedAt.Add(SettledAfter - time.Second)
+			if done := revoke(); done == tc.waits || f.gone(object) == tc.waits {
+				t.Fatalf("a second early: done %t; want it to wait: %t", done, tc.waits)
 			}
 			f.now = f.now.Add(time.Second)
 			if done := revoke(); done == tc.held || f.gone(object) == tc.held || (released == 1) == tc.held {
 				t.Fatalf("once settled: done %t, released %d times; want it held: %t", done, released, tc.held)
+			}
+		})
+	}
+}
+
+// The wait for sessions to end starts when a cell is first seen to have removed
+// the settings, whatever its report was before. It starts over when the cell
+// reports otherwise, for another object, and after a restart.
+func TestRevokeCountsFromWhatItSaw(t *testing.T) {
+	for name, tc := range map[string]struct {
+		between func(f *hubFixture, name string)
+		again   bool
+	}{
+		"nothing between": {func(*hubFixture, string) {}, false},
+		"not disabled between": {func(f *hubFixture, name string) {
+			f.bind(name, "ConfigurationRefused")
+			f.revoke(name)
+			f.bind(name, "Disabled")
+		}, true},
+		"another object since": {func(f *hubFixture, name string) {
+			u, _, _ := f.delivered(name)
+			u.SetUID("uid-2")
+			if err := f.hub.Update(context.Background(), u); err != nil {
+				f.t.Fatal(err)
+			}
+			binding := &unstructured.Unstructured{}
+			binding.SetGroupVersionKind(resourceBindingGVK)
+			key := client.ObjectKey{Namespace: hubNamespace, Name: name + "-networkworkloadidentity"}
+			if err := f.hub.Get(context.Background(), key, binding); err != nil {
+				f.t.Fatal(err)
+			}
+			mustSet(binding, "uid-2", "spec", "resource", "uid")
+			if err := f.hub.Update(context.Background(), binding); err != nil {
+				f.t.Fatal(err)
+			}
+		}, true},
+		"a restart between": {func(f *hubFixture, _ string) {
+			f.w = &Writer{Hub: f.hub, Namespace: hubNamespace, Provider: "masque", Now: func() time.Time { return f.now }}
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newHubFixture(t)
+			object := f.write(testTarget(t, "first")).Name
+			f.bind(object, "ConfigurationRefused")
+			revoke := func() bool {
+				done, err := f.w.Revoke(context.Background(), object, func(context.Context) error { return nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+				return done
+			}
+			revoke()
+			// Longer than ReleaseAfter with the pool still in the cell.
+			f.now = f.now.Add(2 * ReleaseAfter)
+			f.bind(object, "Disabled")
+			if revoke() {
+				t.Fatal("released as soon as the cell removed the settings")
+			}
+			f.now = f.now.Add(ReleaseAfter - time.Second)
+			tc.between(f, object)
+			revoke()
+			f.now = f.now.Add(time.Second)
+			if done := revoke(); done == tc.again {
+				t.Fatalf("done %t, want the wait to start over: %t", done, tc.again)
+			}
+			f.now = f.now.Add(ReleaseAfter)
+			if !tc.again {
+				return
+			}
+			if !revoke() {
+				t.Fatal("never released")
 			}
 		})
 	}
