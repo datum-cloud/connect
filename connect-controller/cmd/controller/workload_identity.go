@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"go.datum.net/connect-controller/internal/controller"
@@ -47,9 +48,30 @@ func (options workloadIdentityFlags) locations() (map[string]bool, error) {
 	return allowed, nil
 }
 
+// The requests a second the renderer may make of one kind, to the hub and to
+// Milo's root, and how many at once before that. Every 30 seconds a check makes
+// two listings on the hub for each Location of its network, so 1,500 pairs of a
+// network and a Location need this much, and client-go's default of 5, which a
+// client built from a file has otherwise, is enough for 75. One worker that
+// waits for each answer stays below it. It is a limit all the same, since the
+// hub is shared.
+const (
+	rendererQPS   = 100
+	rendererBurst = 200
+)
+
+// rendererConfig is config with the renderer's own limits, for clients that no
+// one else uses.
+func rendererConfig(config *rest.Config) *rest.Config {
+	own := rest.CopyConfig(config)
+	own.QPS, own.Burst = rendererQPS, rendererBurst
+	return own
+}
+
 // renderer builds the renderer the flags ask for, or nil. It is built before
-// the manager, which runs its teardown when a project stops using Connect.
-func (options workloadIdentityFlags) renderer(endpointOptions endpointFlags, writer *projectWriter, root client.Client) (*controller.WorkloadIdentityRenderer, error) {
+// the manager, which runs its teardown when a project stops using Connect. root
+// reaches Milo's root.
+func (options workloadIdentityFlags) renderer(endpointOptions endpointFlags, writer *projectWriter, root *rest.Config) (*controller.WorkloadIdentityRenderer, error) {
 	if !options.Enabled {
 		return nil, nil
 	}
@@ -64,7 +86,11 @@ func (options workloadIdentityFlags) renderer(endpointOptions endpointFlags, wri
 	if err != nil {
 		return nil, err
 	}
-	hub, err := client.New(hubConfig, client.Options{})
+	hub, err := client.New(rendererConfig(hubConfig), client.Options{})
+	if err != nil {
+		return nil, err
+	}
+	rootClient, err := client.New(rendererConfig(root), client.Options{Scheme: scheme})
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +99,7 @@ func (options workloadIdentityFlags) renderer(endpointOptions endpointFlags, wri
 		return nil, err
 	}
 	return &controller.WorkloadIdentityRenderer{
-		Root:      root,
+		Root:      rootClient,
 		Service:   &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: writer.client}, Namespace: endpointOptions.Namespace},
 		Hub:       hub,
 		HubNames:  names,

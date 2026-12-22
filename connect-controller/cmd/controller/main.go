@@ -105,7 +105,7 @@ func main() {
 		ctrl.Log.Error(err, "configure the endpoint service project")
 		os.Exit(1)
 	}
-	renderer, err := workloadIdentity.renderer(managedEndpoints, writer, rootClient)
+	renderer, err := workloadIdentity.renderer(managedEndpoints, writer, discoveryConfig)
 	if err != nil {
 		ctrl.Log.Error(err, "configure the workload identity renderer")
 		os.Exit(1)
