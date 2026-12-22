@@ -42,6 +42,7 @@ func TestDemandHubRoles(t *testing.T) {
 		rule("", "secrets", "get", "create", "delete"),
 		rule("galactic.datumapis.com", "masqueauthorizedkeys", "get", "list", "watch", "create", "update", "delete"),
 		rule("work.karmada.io", "resourcebindings", "list", "watch"),
+		rule("galactic.datumapis.com", "networkworkloadidentities", "get", "list", "watch", "create", "update", "delete"),
 	}) {
 		t.Fatalf("unexpected runtime permissions: %+v", runtime)
 	}

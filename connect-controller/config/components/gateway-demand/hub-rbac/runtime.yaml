@@ -29,3 +29,10 @@ rules:
   - apiGroups: [work.karmada.io]
     resources: [resourcebindings]
     verbs: [list, watch]
+  # Each network's workload identity settings at one Location, for Galactic's
+  # cells: get reads before create and revoke, update changes the
+  # configuration and enabled, delete follows a revocation, and list feeds the
+  # sweep. Admission limits writes.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [networkworkloadidentities]
+    verbs: [get, list, watch, create, update, delete]
