@@ -120,6 +120,15 @@ func (world *keyWorld) at(location string, fn func()) {
 // endpoint, as another Location of the same gateway.
 func (world *keyWorld) addLocation(location string) *connectv1alpha1.ConnectGatewayPlacement {
 	world.t.Helper()
+	placement := world.matchLocation(location)
+	world.serveLocation(location, placement)
+	return placement
+}
+
+// matchLocation gives the gateway a placement and an endpoint at location,
+// whose cell has reported nothing.
+func (world *keyWorld) matchLocation(location string) *connectv1alpha1.ConnectGatewayPlacement {
+	world.t.Helper()
 	gateway := &connectv1alpha1.ConnectGateway{}
 	if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(world.gateway), gateway); err != nil {
 		world.t.Fatal(err)
@@ -144,6 +153,16 @@ func (world *keyWorld) addLocation(location string) *connectv1alpha1.ConnectGate
 		world.t.Fatal(err)
 	}
 	world.syncPlacements(gateway)
+	return placement
+}
+
+// serveLocation has the cell at location serve the gateway's endpoint.
+func (world *keyWorld) serveLocation(location string, placement *connectv1alpha1.ConnectGatewayPlacement) {
+	world.t.Helper()
+	gateway := &connectv1alpha1.ConnectGateway{}
+	if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(world.gateway), gateway); err != nil {
+		world.t.Fatal(err)
+	}
 	world.at(location, func() {
 		world.sweep(2)
 		world.hostname = world.endpoint().Spec.Hostname
@@ -160,7 +179,6 @@ func (world *keyWorld) addLocation(location string) *connectv1alpha1.ConnectGate
 	if !meta.IsStatusConditionTrue(placement.Status.Conditions, "Ready") || placement.Status.Metro != location {
 		world.t.Fatalf("placement at %s not Ready: %+v", location, placement.Status)
 	}
-	return placement
 }
 
 func (world *keyWorld) syncPlacements(gateway *connectv1alpha1.ConnectGateway) {
