@@ -562,9 +562,21 @@ func TestDisconnectClearsAndDeletes(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Done never closed")
 	}
-	status, err := h.client.Inspect(context.Background())
-	if err != nil || len(status.Active) != 0 {
-		t.Fatalf("after disconnect: active %+v, %v", status.Active, err)
+	// The helper drops the session from its active set after it deletes the
+	// interface, so the set is read until it is empty rather than once.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		status, err := h.client.Inspect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(status.Active) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("after disconnect: still active %+v", status.Active)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

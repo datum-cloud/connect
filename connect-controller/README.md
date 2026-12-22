@@ -61,6 +61,45 @@ ready could still become ready, False (`Complete`) when every placement is
 ready, and False (`LocationsNotServed`) when the only placements not ready are
 `LocationNotServed`.
 
+A gateway in demand mode also says which step of becoming Ready it is on.
+Each `ConnectGatewayPlacement` carries four more conditions, and the gateway
+carries the same four summed over its placements:
+
+| Condition | True once |
+| --- | --- |
+| `CertificateIssued` | the TLS certificate for the placement's hostname is issued |
+| `DNSPublished` | the hostname's A and AAAA records are programmed |
+| `Delivered` | the gateway request and its certificate are placed at the Location |
+| `Serving` | the Location reports that it serves the gateway |
+
+Read them in that order: the first that is not True is the step the gateway
+is on. Its reason is `Pending` while it waits, and its message says what for.
+When another service holds a step up, the message repeats that service's
+reason and message: the certificate request's `Accepted`, `Issuing` and
+`Ready` conditions, and the DNS records' `Accepted` and `Programmed`
+conditions. A certificate the certificates service will not issue reports
+`Refused`, a Location that reports it is not serving reports `NotServing`
+with the Location's reason, and a Location with no eligible gateway cluster
+reports `LocationNotServed` on `Delivered`. On the gateway a step is True
+once every placement has done it. Until then it carries the reason and
+message of the first placement, by Location name, that has not, and with
+several placements the message starts with the count and that Location's
+name. A `LocationNotServed` placement is left out while another placement can
+still progress.
+
+The steps follow watches, not a timer: the gateway is reconciled when its
+endpoint, the endpoint's certificate request or one of its DNS records gets a
+new condition. Those watches read the service project cache the endpoint
+controller already fills, so they need no new permission.
+
+`lastTransitionTime` on each step is when it last changed, so the four times
+on a placement show where a slow start spent its time. The controller also
+exports `connect_gateway_step_duration_seconds`, a histogram by `step`: how
+long a placement's step was reported not done before it completed. The
+certificate and the DNS records proceed together, and delivery and serving
+wait for the certificate, so the steps overlap and the largest value is the
+step the placement waited on.
+
 Legacy managed bindings without `spec.networkRef` inherit only their gateway's
 nonempty `spec.networkRef`; reconciliation pins that name on the binding. A
 policy without `spec.networkRefs` is evaluated against each matching gateway's

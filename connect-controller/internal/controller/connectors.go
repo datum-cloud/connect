@@ -237,6 +237,13 @@ func (r *ConnectReconciler) watchGatewayInputs(bldr *mcbuilder.Builder, controll
 		if r.Watches.Hub != nil && r.Endpoints.Demand != nil {
 			bldr = r.rawSource(bldr, controller, "hub requests", r.Watches.hubRequestGatewaySource(clusters))
 		}
+		if r.Endpoints.Demand != nil {
+			// The placements' certificate and DNS steps are read from
+			// these; see endpoints.StepKinds.
+			for _, kind := range endpoints.StepKinds() {
+				bldr = r.rawSource(bldr, controller, strings.ToLower(kind.Kind)+" conditions", r.Watches.stepSourceGatewaySource(clusters, kind))
+			}
+		}
 	}
 	return bldr
 }
