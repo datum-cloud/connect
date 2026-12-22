@@ -17,11 +17,16 @@ var testRuleNetwork = NetworkIdentity{Namespace: "default", Name: "net", UID: "u
 
 var ruleCreated = time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
 
-// testRuleIssuer is a usable issuer with a UID and required claims of its own.
+// testCluster is a cluster's own issuer.
+const testCluster = "https://oidc.eks.us-west-2.amazonaws.com/id/0123456789ABCDEF0123456789ABCDEF"
+
+// testRuleIssuer is a cluster's usable issuer, with a UID and required claims of
+// its own.
 func testRuleIssuer(t *testing.T, claims map[string]string) Issuer {
 	t.Helper()
 	u := issuerObject("idp")
 	u.SetUID("uid-iss")
+	mustSet(&u, testCluster, "status", "issuer")
 	if err := unstructured.SetNestedStringMap(u.Object, claims, "status", "requiredClaims"); err != nil {
 		t.Fatal(err)
 	}
@@ -95,16 +100,16 @@ func requiredClaimsOf(t *testing.T, issuer Issuer) map[string]string {
 func TestCompileRulesMergesTheRulesClaimsIntoItsIssuer(t *testing.T) {
 	issuer := testRuleIssuer(t, map[string]string{"env": "a"})
 	compiled, verdicts := CompileRules([]unstructured.Unstructured{
-		testRule("join", issuer, in("/tenant_id", "cust-1"), in("/env", "a"))}, []Issuer{issuer}, testRuleNetwork, nil)
+		testRule("join", issuer, in("/sub", "cust-1"), in("/env", "a"))}, []Issuer{issuer}, testRuleNetwork, nil)
 	if len(compiled) != 1 || len(verdicts) != 1 || !verdicts[0].Compiled || verdicts[0].Reason != RuleAccepted ||
 		verdicts[0].Generation != 2 || verdicts[0].UID != "uid-join" {
 		t.Fatalf("compiled %d, verdicts %+v", len(compiled), verdicts)
 	}
-	want := map[string]string{"env": "a", "tenant_id": "cust-1"}
+	want := map[string]string{"env": "a", "sub": "cust-1"}
 	if got := requiredClaimsOf(t, compiled[0]); !maps.Equal(got, want) || !maps.Equal(compiled[0].Claims, want) {
 		t.Fatalf("required claims %v (Claims %v), want %v", got, compiled[0].Claims, want)
 	}
-	if issuer.Claims["tenant_id"] != "" {
+	if issuer.Claims["sub"] != "" {
 		t.Fatal("compiling changed the usable issuer's own claims")
 	}
 	data, err := Render(testNetwork, compiled, 1, testRenderedAt)
@@ -118,8 +123,8 @@ func TestCompileRulesMergesTheRulesClaimsIntoItsIssuer(t *testing.T) {
 // one.
 func TestCompileRulesLeavesOutARuleThatFailsACheck(t *testing.T) {
 	many := func(n int) []any {
-		claims := []any{}
-		for i := range n {
+		claims := []any{in("/sub", "v")}
+		for i := range n - 1 {
 			claims = append(claims, in(fmt.Sprintf("/c%d", i), "v"))
 		}
 		return claims
@@ -154,19 +159,19 @@ func TestCompileRulesLeavesOutARuleThatFailsACheck(t *testing.T) {
 		"no claims":      {func(u *unstructured.Unstructured) { mustSet(u, []any{}, "spec", "claims") }, RuleUnsupportedClaims},
 		"claims missing": {func(u *unstructured.Unstructured) { unstructured.RemoveNestedField(u.Object, "spec", "claims") }, RuleUnsupportedClaims},
 		"several values": {func(u *unstructured.Unstructured) {
-			mustSet(u, []any{in("/tenant_id", "a", "b")}, "spec", "claims")
+			mustSet(u, []any{in("/sub", "a", "b")}, "spec", "claims")
 		}, RuleUnsupportedClaims},
 		"no value": {func(u *unstructured.Unstructured) {
-			mustSet(u, []any{in("/tenant_id")}, "spec", "claims")
+			mustSet(u, []any{in("/sub")}, "spec", "claims")
 		}, RuleUnsupportedClaims},
 		"a value that isn't text": {func(u *unstructured.Unstructured) {
-			mustSet(u, []any{in("/tenant_id", int64(1))}, "spec", "claims")
+			mustSet(u, []any{in("/sub", int64(1))}, "spec", "claims")
 		}, RuleUnsupportedClaims},
 		"another operator": {func(u *unstructured.Unstructured) {
-			mustSet(u, []any{map[string]any{"path": "/tenant_id", "operator": "Exists"}}, "spec", "claims")
+			mustSet(u, []any{map[string]any{"path": "/sub", "operator": "Exists"}}, "spec", "claims")
 		}, RuleUnsupportedClaims},
 		"another operator, one value": {func(u *unstructured.Unstructured) {
-			mustSet(u, []any{map[string]any{"path": "/tenant_id", "operator": "NotIn", "values": []any{"a"}}}, "spec", "claims")
+			mustSet(u, []any{map[string]any{"path": "/sub", "operator": "NotIn", "values": []any{"a"}}}, "spec", "claims")
 		}, RuleUnsupportedClaims},
 		"a nested claim": {func(u *unstructured.Unstructured) {
 			mustSet(u, []any{in("/a/b", "v")}, "spec", "claims")
@@ -175,20 +180,20 @@ func TestCompileRulesLeavesOutARuleThatFailsACheck(t *testing.T) {
 			mustSet(u, []any{in("/a~1b", "v")}, "spec", "claims")
 		}, RuleUnsupportedClaims},
 		"one claim, two values": {func(u *unstructured.Unstructured) {
-			mustSet(u, []any{in("/tenant_id", "a"), in("/tenant_id", "b")}, "spec", "claims")
+			mustSet(u, []any{in("/sub", "a"), in("/sub", "b")}, "spec", "claims")
 		}, RuleUnsupportedClaims},
 		"another value than the issuer's": {func(u *unstructured.Unstructured) {
-			mustSet(u, []any{in("/env", "test")}, "spec", "claims")
+			mustSet(u, []any{in("/sub", "v"), in("/env", "test")}, "spec", "claims")
 		}, RuleConflictsWithIssuerClaims},
 		"16 claims with the issuer's": {func(u *unstructured.Unstructured) { mustSet(u, many(15), "spec", "claims") }, RuleAccepted},
 		"17 claims with the issuer's": {func(u *unstructured.Unstructured) { mustSet(u, many(16), "spec", "claims") }, RuleTooManyClaims},
 		"a claim the gateway refuses": {func(u *unstructured.Unstructured) {
-			mustSet(u, []any{in("/iss", "v")}, "spec", "claims")
+			mustSet(u, []any{in("/sub", "v"), in("/iss", "v")}, "spec", "claims")
 		}, RuleRefused},
 	} {
 		t.Run(name, func(t *testing.T) {
 			issuer := testRuleIssuer(t, map[string]string{"env": "a"})
-			u := testRule("join", issuer, in("/tenant_id", "cust-1"))
+			u := testRule("join", issuer, in("/sub", "cust-1"))
 			tc.change(&u)
 			compiled, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, testRuleNetwork, nil)
 			if got := reasons(verdicts)["join"]; got != tc.reason || (len(compiled) == 1) != (tc.reason == RuleAccepted) {
@@ -205,10 +210,10 @@ func TestCompileRulesLeavesOutARuleThatFailsACheck(t *testing.T) {
 // neither compiles nor gets a verdict. A network being deleted takes none.
 func TestCompileRulesTakesOnlyTheNetworksRules(t *testing.T) {
 	issuer := testRuleIssuer(t, nil)
-	elsewhere, other := testRule("elsewhere", issuer, in("/a", "v")), testRule("other", issuer, in("/a", "v"))
+	elsewhere, other := testRule("elsewhere", issuer, in("/sub", "v")), testRule("other", issuer, in("/sub", "v"))
 	elsewhere.SetNamespace("team")
 	mustSet(&other, "net-2", "spec", "networkRef", "name")
-	rules := []unstructured.Unstructured{elsewhere, other, testRule("join", issuer, in("/a", "v"))}
+	rules := []unstructured.Unstructured{elsewhere, other, testRule("join", issuer, in("/sub", "v"))}
 	compiled, verdicts := CompileRules(rules, []Issuer{issuer}, testRuleNetwork, nil)
 	if len(compiled) != 1 || !maps.Equal(reasons(verdicts), map[string]string{"join": RuleAccepted}) {
 		t.Fatalf("%d compiled, %+v", len(compiled), verdicts)
@@ -225,7 +230,7 @@ func TestCompileRulesTakesOnlyTheNetworksRules(t *testing.T) {
 // fails a check of its own is no contender.
 func TestCompileRulesAdmitsNeitherOfTwoRulesForOneIssuer(t *testing.T) {
 	issuer := testRuleIssuer(t, nil)
-	a, b := testRule("a", issuer, in("/tenant_id", "1")), testRule("b", issuer, in("/tenant_id", "2"))
+	a, b := testRule("a", issuer, in("/sub", "1")), testRule("b", issuer, in("/sub", "2"))
 	b.SetCreationTimestamp(metav1.NewTime(ruleCreated.Add(time.Hour)))
 	compiled, verdicts := CompileRules([]unstructured.Unstructured{a, b}, []Issuer{issuer}, testRuleNetwork, nil)
 	if len(compiled) != 0 || !maps.Equal(reasons(verdicts), map[string]string{"a": RuleConflicting, "b": RuleConflicting}) ||
@@ -255,7 +260,7 @@ func TestCompileRulesKeepsASurvivorOutUntilItIsEdited(t *testing.T) {
 		"accepted":                       {"True", RuleAccepted, 2, RuleAccepted},
 	} {
 		t.Run(name, func(t *testing.T) {
-			u := testRule("a", issuer, in("/tenant_id", "1"))
+			u := testRule("a", issuer, in("/sub", "1"))
 			setAccepted(&u, tc.status, tc.reason, tc.generation)
 			_, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, testRuleNetwork, nil)
 			if got := reasons(verdicts)["a"]; got != tc.want {
@@ -264,14 +269,14 @@ func TestCompileRulesKeepsASurvivorOutUntilItIsEdited(t *testing.T) {
 		})
 	}
 	// Accepted in status admits no rule that fails a check.
-	u := testRule("a", issuer, in("/tenant_id", "1", "2"))
+	u := testRule("a", issuer, in("/sub", "1", "2"))
 	setAccepted(&u, "True", RuleAccepted, 2)
 	if compiled, _ := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, testRuleNetwork, nil); len(compiled) != 0 {
 		t.Fatal("a status let a rule in")
 	}
 	// A rule that fails a check of its own still says it is kept out over the
 	// conflict: another reason would forget it.
-	unusable := testRule("a", issuer, in("/tenant_id", "1", "2"))
+	unusable := testRule("a", issuer, in("/sub", "1", "2"))
 	setAccepted(&unusable, "False", RuleConflicting, 2)
 	if _, verdicts := CompileRules([]unstructured.Unstructured{unusable}, []Issuer{issuer}, testRuleNetwork, nil); reasons(verdicts)["a"] != RuleConflicting {
 		t.Fatalf("%+v", verdicts)
@@ -285,7 +290,7 @@ func TestCompileRulesAdmitsNoRivalOfARuleKeptOut(t *testing.T) {
 	issuer := testRuleIssuer(t, nil)
 	for name, recorded := range map[string][]bool{"neither": {false, false}, "one": {true, false}, "the other": {false, true},
 		"both": {true, true}} {
-		rules := []unstructured.Unstructured{testRule("a", issuer, in("/tenant_id", "1")), testRule("b", issuer, in("/tenant_id", "2"))}
+		rules := []unstructured.Unstructured{testRule("a", issuer, in("/sub", "1")), testRule("b", issuer, in("/sub", "2"))}
 		for i := range rules {
 			if recorded[i] {
 				setAccepted(&rules[i], "False", RuleConflicting, 2)
@@ -308,10 +313,10 @@ func TestCompileRulesAdmitsNoRivalOfARuleKeptOut(t *testing.T) {
 // network of this name, counts against no other.
 func TestCompileRulesIgnoresARuleKeptOutOfAnotherNetwork(t *testing.T) {
 	issuer := testRuleIssuer(t, nil)
-	earlier := testRule("a", issuer, in("/tenant_id", "1"))
+	earlier := testRule("a", issuer, in("/sub", "1"))
 	mustSet(&earlier, "uid-net-old", "spec", "networkRef", "uid")
 	setAccepted(&earlier, "False", RuleConflicting, 2)
-	_, verdicts := CompileRules([]unstructured.Unstructured{earlier, testRule("b", issuer, in("/tenant_id", "2"))},
+	_, verdicts := CompileRules([]unstructured.Unstructured{earlier, testRule("b", issuer, in("/sub", "2"))},
 		[]Issuer{issuer}, testRuleNetwork, nil)
 	if !maps.Equal(reasons(verdicts), map[string]string{"a": RuleConflicting, "b": RuleAccepted}) {
 		t.Fatalf("%v", reasons(verdicts))
@@ -324,7 +329,7 @@ func TestCompileRulesBoundsWhatAConflictSays(t *testing.T) {
 	issuer := testRuleIssuer(t, nil)
 	var rules []unstructured.Unstructured
 	for i := range 140 {
-		rules = append(rules, testRule(fmt.Sprintf("r%03d-", i)+strings.Repeat("a", 248), issuer, in("/tenant_id", "1")))
+		rules = append(rules, testRule(fmt.Sprintf("r%03d-", i)+strings.Repeat("a", 248), issuer, in("/sub", "1")))
 	}
 	_, verdicts := CompileRules(rules, []Issuer{issuer}, testRuleNetwork, nil)
 	if n := len(verdicts[0].Detail); len(verdicts) != 140 || n > 2048 || !strings.Contains(verdicts[0].Detail, "140 rules") ||
@@ -342,16 +347,16 @@ func TestCompileRulesBoundsWhatAConflictSays(t *testing.T) {
 func TestCompileRulesAddsNothingOnALaggingIssuer(t *testing.T) {
 	issuer := testRuleIssuer(t, map[string]string{"env": "a"})
 	issuer.lagging = true
-	u := testRule("join", issuer, in("/tenant_id", "1"))
+	u := testRule("join", issuer, in("/sub", "1"))
 	name := GatewayRuleName("join", "uid-join")
 	for state, tc := range map[string]struct {
 		delivered DeliveredClaims
 		want      string
 	}{
 		"not delivered":                  {nil, RuleIssuerStatusBehind},
-		"delivered with the same claims": {DeliveredClaims{name: {"env": "a", "tenant_id": "1"}}, RuleAccepted},
-		"delivered with others":          {DeliveredClaims{name: {"env": "a", "tenant_id": "2"}}, RuleIssuerStatusBehind},
-		"another rule delivered":         {DeliveredClaims{"NetworkAccessRule/join/uid-old": {"env": "a", "tenant_id": "1"}}, RuleIssuerStatusBehind},
+		"delivered with the same claims": {DeliveredClaims{name: {"env": "a", "sub": "1"}}, RuleAccepted},
+		"delivered with others":          {DeliveredClaims{name: {"env": "a", "sub": "2"}}, RuleIssuerStatusBehind},
+		"another rule delivered":         {DeliveredClaims{"NetworkAccessRule/join/uid-old": {"env": "a", "sub": "1"}}, RuleIssuerStatusBehind},
 	} {
 		_, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, testRuleNetwork, tc.delivered)
 		if got := reasons(verdicts)["join"]; got != tc.want {
@@ -360,24 +365,88 @@ func TestCompileRulesAddsNothingOnALaggingIssuer(t *testing.T) {
 	}
 }
 
-// A rule on an issuer that signs for many customers needs a condition, with a
-// value, on a claim that names one of them.
-func TestCompileRulesNeedsACustomerOnASharedIssuer(t *testing.T) {
-	const github = "https://token.actions.githubusercontent.com"
-	issuer := testRuleIssuer(t, nil)
-	issuer.URL = github
+// A rule compiles only on an issuer known to sign for one customer, with an exact
+// subject, or on a shared one, with a claim that names the customer. An address
+// that only resembles such an issuer's is neither.
+func TestCompileRulesNeedsAnIssuerOfOneCustomer(t *testing.T) {
+	const (
+		github = "https://token.actions.githubusercontent.com"
+		aks    = "https://eastus.oic.prod-aks.azure.com/00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000002/"
+		gke    = "https://container.googleapis.com/v1/projects/example-project/locations/us-central1-a/clusters/example"
+		okta   = "https://example.okta.com/oauth2/aus1a2B3c4D5e6F7g8H9"
+		auth0  = "https://example.eu.auth0.com/"
+		aws    = "https://00000000-0000-0000-0000-000000000003.tokens.sts.global.api.aws"
+	)
+	subject := in("/sub", "system:serviceaccount:default:app")
 	for name, tc := range map[string]struct {
-		claims []any
-		pinned bool
+		address string
+		claims  []any
+		want    string
 	}{
-		"its owner's ID": {[]any{in("/repository_owner_id", "42"), in("/ref", "main")}, true},
-		"no such claim":  {[]any{in("/repository", "acme/app")}, false},
-		"an empty value": {[]any{in("/repository_owner_id", "")}, false},
+		"a shared issuer, its owner's ID": {github, []any{in("/repository_owner_id", "42"), in("/ref", "main")}, RuleAccepted},
+		"a shared issuer, no such claim":  {github, []any{in("/repository", "acme/app")}, RuleSharedIssuerNeedsPin},
+		"a shared issuer, its subject":    {github, []any{subject}, RuleSharedIssuerNeedsPin},
+		"a shared issuer, an empty value": {github, []any{in("/repository_owner_id", "")}, RuleSharedIssuerNeedsPin},
+
+		"Terraform in Europe, a branch":  {"https://app.eu.terraform.io", []any{in("/ref", "refs/heads/main")}, RuleSharedIssuerNeedsPin},
+		"Terraform in Europe, its owner": {"https://app.eu.terraform.io", []any{in("/terraform_organization_id", "org-1")}, RuleAccepted},
+		"Bitrise, a branch":              {"https://token.builds.bitrise.io", []any{in("/ref", "refs/heads/main")}, RuleSharedIssuerNeedsPin},
+		"Bitrise, its workspace":         {"https://token.builds.bitrise.io", []any{in("/workspace_id", "1")}, RuleAccepted},
+
+		"an EKS cluster":                {testCluster, []any{subject}, RuleAccepted},
+		"an AKS cluster":                {aks, []any{subject}, RuleAccepted},
+		"a GKE cluster":                 {gke, []any{subject}, RuleAccepted},
+		"an Okta server":                {okta, []any{subject}, RuleAccepted},
+		"an Auth0 tenant":               {auth0, []any{subject}, RuleAccepted},
+		"an Auth0 tenant, no region":    {"https://example.auth0.com/", []any{subject}, RuleAccepted},
+		"an AWS account":                {aws, []any{subject}, RuleAccepted},
+		"a cluster, no subject":         {testCluster, []any{in("/namespace", "default")}, RuleIssuerNeedsSubject},
+		"a cluster, an empty subject":   {testCluster, []any{in("/sub", "")}, RuleIssuerNeedsSubject},
+		"an Okta server, only its app":  {okta, []any{in("/cid", "app-1")}, RuleIssuerNeedsSubject},
+		"an Auth0 tenant, only its app": {auth0, []any{in("/client_id", "app-1")}, RuleIssuerNeedsSubject},
+		"an AWS account, no subject":    {aws, []any{in("/env", "a")}, RuleIssuerNeedsSubject},
+		"a cluster, the subject beside": {testCluster, []any{in("/env", "a"), subject}, RuleAccepted},
+
+		"an issuer nobody listed":          {"https://idp.example.com", []any{subject}, RuleUnsupportedIssuer},
+		"a listed one, a slash more":       {github + "/", []any{in("/repository_owner_id", "42")}, RuleUnsupportedIssuer},
+		"a listed one, in capitals":        {"https://Token.Actions.GitHubUserContent.com", []any{in("/repository_owner_id", "42")}, RuleUnsupportedIssuer},
+		"a listed one, with its port":      {github + ":443", []any{in("/repository_owner_id", "42")}, RuleUnsupportedIssuer},
+		"an EKS address, a slash more":     {testCluster + "/", []any{subject}, RuleUnsupportedIssuer},
+		"an EKS address, a path more":      {testCluster + "/x", []any{subject}, RuleUnsupportedIssuer},
+		"an EKS address, a short ID":       {strings.TrimSuffix(testCluster, "F"), []any{subject}, RuleUnsupportedIssuer},
+		"EKS's host alone":                 {"https://oidc.eks.us-west-2.amazonaws.com", []any{subject}, RuleUnsupportedIssuer},
+		"an EKS address on another domain": {strings.Replace(testCluster, "amazonaws.com", "amazonaws.com.example.com", 1), []any{subject}, RuleUnsupportedIssuer},
+		"an EKS address after another":     {"https://example.com/" + testCluster, []any{subject}, RuleUnsupportedIssuer},
+		"an EKS address with a user":       {strings.Replace(testCluster, "https://", "https://user@", 1), []any{subject}, RuleUnsupportedIssuer},
+		"an AKS address, no slash":         {strings.TrimSuffix(aks, "/"), []any{subject}, RuleUnsupportedIssuer},
+		"an AKS tenant alone":              {strings.TrimSuffix(aks, "00000000-0000-0000-0000-000000000002/"), []any{subject}, RuleUnsupportedIssuer},
+		"Okta's default server":            {"https://example.okta.com/oauth2/default", []any{subject}, RuleUnsupportedIssuer},
+		"an Okta organization alone":       {"https://example.okta.com", []any{subject}, RuleUnsupportedIssuer},
+		"an Okta server with no ID":        {"https://example.okta.com/oauth2/aus", []any{subject}, RuleUnsupportedIssuer},
+		"an Okta server, a path more":      {okta + "/v1", []any{subject}, RuleUnsupportedIssuer},
+		"an Okta server, a slash more":     {okta + "/", []any{subject}, RuleUnsupportedIssuer},
+		"an Okta server, two labels":       {strings.Replace(okta, "example.", "a.example.", 1), []any{subject}, RuleUnsupportedIssuer},
+		"an Okta server, own domain":       {strings.Replace(okta, "example.okta.com", "login.example.com", 1), []any{subject}, RuleUnsupportedIssuer},
+		"an Okta server, another's domain": {strings.Replace(okta, "okta.com", "okta.com.example.com", 1), []any{subject}, RuleUnsupportedIssuer},
+		"an Auth0 tenant, no slash":        {strings.TrimSuffix(auth0, "/"), []any{subject}, RuleUnsupportedIssuer},
+		"an Auth0 tenant, no such region":  {"https://example.zz.auth0.com/", []any{subject}, RuleUnsupportedIssuer},
+		"an Auth0 tenant, two labels":      {"https://a.example.eu.auth0.com/", []any{subject}, RuleUnsupportedIssuer},
+		"an Auth0 tenant, own domain":      {"https://login.example.com/", []any{subject}, RuleUnsupportedIssuer},
+		"Auth0's host alone":               {"https://auth0.com/", []any{subject}, RuleUnsupportedIssuer},
+		"an AWS account, a slash more":     {aws + "/", []any{subject}, RuleUnsupportedIssuer},
+		"an AWS account, two labels":       {strings.Replace(aws, "https://", "https://a.", 1), []any{subject}, RuleUnsupportedIssuer},
+		"an AWS account, a bad label":      {"https://-a.tokens.sts.global.api.aws", []any{subject}, RuleUnsupportedIssuer},
+		"a host like AWS's":                {strings.Replace(aws, "tokens.sts", "tokensxsts", 1), []any{subject}, RuleUnsupportedIssuer},
+		"a shared provider nobody listed":  {"https://ai.jumpcloud.com", []any{subject}, RuleUnsupportedIssuer},
+		"a private cluster":                {"https://kubernetes.default.svc.cluster.local", []any{subject}, RuleUnsupportedIssuer},
+		"a GKE project alone":              {strings.TrimSuffix(gke, "/locations/us-central1-a/clusters/example"), []any{subject}, RuleUnsupportedIssuer},
 	} {
+		issuer := testRuleIssuer(t, nil)
+		issuer.URL = tc.address
 		u := testRule("join", issuer, tc.claims...)
-		_, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, testRuleNetwork, nil)
-		if got := reasons(verdicts)["join"]; (got != RuleSharedIssuerNeedsPin) != tc.pinned {
-			t.Errorf("%s: reason %q", name, got)
+		compiled, verdicts := CompileRules([]unstructured.Unstructured{u}, []Issuer{issuer}, testRuleNetwork, nil)
+		if got := reasons(verdicts)["join"]; got != tc.want || (len(compiled) == 1) != (tc.want == RuleAccepted) {
+			t.Errorf("%s: reason %q, %d compiled; want %q", name, got, len(compiled), tc.want)
 		}
 	}
 }

@@ -41,8 +41,14 @@ const (
 	RuleIssuerReplaced  = "IssuerReplaced"
 	// RuleIssuerStatusBehind is a new or edited rule whose issuer's status
 	// doesn't describe the issuer's current spec yet.
-	RuleIssuerStatusBehind        = "IssuerStatusBehind"
-	RuleSharedIssuerNeedsPin      = "SharedIssuerNeedsPin"
+	RuleIssuerStatusBehind = "IssuerStatusBehind"
+	// RuleUnsupportedIssuer is a rule on an issuer that can't be told to sign
+	// for one customer: it is neither in SharedIssuers nor in dedicatedIssuers.
+	RuleUnsupportedIssuer    = "UnsupportedIssuer"
+	RuleSharedIssuerNeedsPin = "SharedIssuerNeedsPin"
+	// RuleIssuerNeedsSubject is a rule on one customer's own issuer that doesn't
+	// say which of the principals it signs for the rule lets in.
+	RuleIssuerNeedsSubject        = "IssuerNeedsSubject"
 	RuleUnsupportedClaims         = "UnsupportedClaims"
 	RuleConflictsWithIssuerClaims = "ConflictsWithIssuerClaims"
 	RuleTooManyClaims             = "TooManyClaims"
@@ -71,21 +77,21 @@ const MaxRequiredClaims = 16
 
 // SharedIssuers are issuers known to sign for many customers, by exact
 // address, each with the claims that carry a customer's immutable ID. A rule
-// on one of them compiles only with an In condition on one of those claims
-// whose every value is set, so no rule admits every customer of a platform.
-// An issuer listed with no claim gives no such ID in a claim a gateway can
-// check, so no rule on it compiles.
+// on one of them compiles only when it requires one of those claims, so no rule
+// admits every customer of a platform. An issuer listed with no claim gives no
+// such ID in a claim a gateway can check, so no rule on it compiles.
 //
 // An issuer belongs here when two of its customers get tokens with the same
-// iss. One whose address holds the customer, as Okta's and EKS's do, doesn't.
-// Nothing else tells the two apart, so an issuer missing here is only as safe
-// as its rules' conditions. A claim belongs here when the issuer documents it
-// as an ID it never gives to another customer; a name can be given up and
-// taken by someone else.
+// iss. A claim belongs here when the issuer documents it as an ID it never gives
+// to another customer; a name can be given up and taken by someone else. No rule
+// compiles on an issuer that is neither here nor one customer's own
+// (dedicatedIssuers), since nothing says whom else it signs for.
 var SharedIssuers = map[string][]string{
 	"https://token.actions.githubusercontent.com": {"/repository_owner_id", "/repository_id", "/enterprise_id"},
 	"https://gitlab.com":                          {"/namespace_id", "/project_id"},
 	"https://app.terraform.io":                    {"/terraform_organization_id", "/terraform_project_id", "/terraform_workspace_id"},
+	"https://app.eu.terraform.io":                 {"/terraform_organization_id", "/terraform_project_id", "/terraform_workspace_id"},
+	"https://token.builds.bitrise.io":             {"/workspace_id"},
 	"https://agent.buildkite.com":                 {"/organization_id", "/pipeline_id"},
 	"https://oidc.codefresh.io":                   {"/account_id", "/pipeline_id"},
 	"https://oidc.modal.com":                      {"/workspace_id"},
@@ -105,6 +111,32 @@ var SharedIssuers = map[string][]string{
 	"https://tokens.cloud.shisho.dev":                            nil,
 	"https://vstoken.actions.githubusercontent.com":              nil,
 }
+
+// dedicatedIssuers are the whole addresses of the issuers a provider gives each
+// of its customers, or each of their clusters. Such an issuer signs for one
+// customer, but for everyone and everything that customer has there: a rule on
+// one compiles only when it requires an exact subject. An address is matched as
+// a whole, since another path or host of the provider needn't be a customer's.
+//
+// A provider belongs here when no other customer can ever get tokens with the
+// same iss. So an Okta address must hold the ID of a custom authorization server,
+// which is that server's own: Okta's default one has none, and would sign for
+// whoever has the organization's name next. Auth0 never gives a tenant's name
+// away again. A customer's own domain doesn't belong, since it can change hands.
+var dedicatedIssuers = []*regexp.Regexp{
+	// EKS, AKS and GKE clusters.
+	regexp.MustCompile(`^https://oidc\.eks\.[a-z0-9-]+\.amazonaws\.com/id/[0-9A-F]{32}$`),
+	regexp.MustCompile(`^https://[a-z0-9-]+\.oic\.prod-aks\.azure\.com/` + guid + `/` + guid + `/$`),
+	regexp.MustCompile(`^https://container\.googleapis\.com/v1/projects/[a-z][a-z0-9-]*/locations/[a-z][a-z0-9-]*/clusters/[a-z][a-z0-9-]*$`),
+	// Okta custom authorization servers, Auth0 tenants and AWS accounts.
+	regexp.MustCompile(`^https://` + label + `\.okta\.com/oauth2/aus[0-9A-Za-z]+$`),
+	regexp.MustCompile(`^https://` + label + `(\.(us|eu|au|jp|ca|uk))?\.auth0\.com/$`),
+	regexp.MustCompile(`^https://` + label + `\.tokens\.sts\.global\.api\.aws$`),
+}
+
+const label = `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?`
+
+const guid = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
 
 // claimPath is a condition's path that a gateway can enforce: one top-level
 // claim, named without JSON Pointer escapes. The claim's name is the path
@@ -165,8 +197,9 @@ type DeliveredClaims map[string]map[string]string
 // least one, each on a single top-level claim with operator In and exactly one
 // value. Merged with the issuer's own, no claim may have two values and there
 // may be at most MaxRequiredClaims. A rule on an issuer in SharedIssuers must
-// pin one of its customer claims. While the issuer's status is behind its
-// spec, a rule is compiled only with the claims delivered already. Two such
+// require one of its customer claims, and one on a customer's own issuer an exact
+// subject; no other issuer's rules compile. While the issuer's status is behind
+// its spec, a rule is compiled only with the claims delivered already. Two such
 // rules for one issuer address are both left out (RuleConflicting), and one
 // left alone since is until it changes (Held).
 func CompileRules(rules []unstructured.Unstructured, issuers []Issuer, network NetworkIdentity,
@@ -377,12 +410,12 @@ func judgeRule(u *unstructured.Unstructured, issuers map[string]Issuer, network 
 	if uid, _, _ := unstructured.NestedString(u.Object, "spec", "issuerRef", "uid"); uid == "" || uid != issuer.UID {
 		return out(RuleIssuerReplaced, "issuer "+issuerName+" isn't the one the rule's issuerRef.uid names")
 	}
-	if !pinned(u, issuer.URL) {
-		return out(RuleSharedIssuerNeedsPin, needsPin(issuer.URL))
-	}
 	claims, unsupported := conditionClaims(u)
 	if unsupported != "" {
 		return out(RuleUnsupportedClaims, unsupported)
+	}
+	if reason, detail := judgeIssuer(issuer.URL, claims); reason != "" {
+		return out(reason, detail)
 	}
 	merged := maps.Clone(issuer.Claims)
 	if merged == nil {
@@ -405,38 +438,33 @@ func judgeRule(u *unstructured.Unstructured, issuers map[string]Issuer, network 
 		claims: merged, held: Held(u)}, "", ""
 }
 
-// pinned reports whether u's conditions pin a customer of the shared issuer at
-// address, as SharedIssuers requires: an In condition on one of its customer
-// claims, with values, none of them empty. An issuer the catalog doesn't list
-// needs no pin.
-func pinned(u *unstructured.Unstructured, address string) bool {
-	paths, shared := SharedIssuers[address]
-	if !shared {
-		return true
-	}
-	conditions, _, _ := unstructured.NestedSlice(u.Object, "spec", "claims")
-	for _, raw := range conditions {
-		c, _ := raw.(map[string]any)
-		path, _ := c["path"].(string)
-		values, _ := c["values"].([]any)
-		if c["operator"] != "In" || !slices.Contains(paths, path) || len(values) == 0 {
-			continue
+// judgeIssuer says why a rule that requires claims can't admit from the issuer
+// at address, or nothing: the claims must keep out the issuer's other customers,
+// or, for one customer's own issuer, its other principals. An issuer that isn't
+// known to be either is refused whatever the rule requires. An empty value pins
+// nothing.
+func judgeIssuer(address string, claims map[string]string) (reason, detail string) {
+	if paths, shared := SharedIssuers[address]; shared {
+		switch {
+		case len(paths) == 0:
+			return RuleSharedIssuerNeedsPin,
+				"the issuer signs for many customers, and its tokens name none by an ID a rule can require"
+		case !slices.ContainsFunc(paths, func(path string) bool { return claims[path[1:]] != "" }):
+			return RuleSharedIssuerNeedsPin,
+				"the issuer signs for many customers: a condition must require one of " + strings.Join(paths, ", ")
 		}
-		if !slices.ContainsFunc(values, func(v any) bool { text, _ := v.(string); return text == "" }) {
-			return true
-		}
+		return "", ""
 	}
-	return false
-}
-
-// needsPin says which claims would pin a customer of the shared issuer at
-// address.
-func needsPin(address string) string {
-	paths := SharedIssuers[address]
-	if len(paths) == 0 {
-		return "the issuer signs for many customers, and its tokens name none by an ID a rule can require"
+	if !slices.ContainsFunc(dedicatedIssuers, func(form *regexp.Regexp) bool { return form.MatchString(address) }) {
+		return RuleUnsupportedIssuer, "the issuer may sign for others too, now or later. A rule can use an EKS, AKS or GKE " +
+			"cluster, an Okta custom authorization server other than the default one, an Auth0 tenant or an AWS account, " +
+			"each at the provider's own address and not a custom domain. Ask for another to be added"
 	}
-	return "the issuer signs for many customers: a condition must require one of " + strings.Join(paths, ", ")
+	if claims["sub"] == "" {
+		return RuleIssuerNeedsSubject,
+			"the issuer signs for everyone and everything its owner has there: a condition must require an exact /sub"
+	}
+	return "", ""
 }
 
 // conditionClaims returns u's conditions as the claims they require, or why a
