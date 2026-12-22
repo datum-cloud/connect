@@ -75,6 +75,13 @@ func TestDemandBindingReportsItsSession(t *testing.T) {
 			t.Fatalf("%s: Connected condition %+v", step, connected)
 		}
 		got := binding.Status.Session
+		if !ready {
+			// A binding that is not Ready has no report to go by.
+			if got != nil || want != nil || connected.Status != metav1.ConditionUnknown || connected.Reason != "NotReady" {
+				t.Fatalf("%s: session %+v, Connected %+v, want Unknown", step, got, connected)
+			}
+			return
+		}
 		if want == nil {
 			if got != nil || connected.Status != metav1.ConditionFalse || connected.Reason != "NoSession" {
 				t.Fatalf("%s: session %+v, Connected %+v, want no session", step, got, connected)
@@ -134,6 +141,15 @@ func TestDemandBindingReportsItsSession(t *testing.T) {
 	expect("connected again", world.reconcile("laptop-default"), true, &connectv1alpha1.ConnectNetworkBindingSession{Transport: "h3", Since: since})
 	world.placeKey(key, "cell-a", galacticStatus(true, "Authorized", 4))
 	expect("disconnected", world.reconcile("laptop-default"), true, nil)
+
+	// A binding the demand path stops serving says nothing about a session.
+	world.placeKey(key, "cell-a", sessionStatus(t, true, openSession("h3", 0)))
+	binding = world.reconcile("laptop-default")
+	expect("connected before leaving", binding, true, &connectv1alpha1.ConnectNetworkBindingSession{Transport: "h3", Since: since})
+	clearSession(binding)
+	if binding.Status.Session != nil || connectedOf(binding) != nil {
+		t.Fatalf("cleared binding still reports a session: %+v", binding.Status)
+	}
 
 	// A session of a shape Galactic does not write costs the key nothing:
 	// the binding stays Ready and reports what it can read.

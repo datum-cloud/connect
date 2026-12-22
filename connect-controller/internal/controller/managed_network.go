@@ -490,6 +490,7 @@ func reconcileManagedNetworkBinding(ctx context.Context, c client.Client, bindin
 	binding.Status.RelayURLs = nil
 	setCondition := func(status metav1.ConditionStatus, reason, message string) error {
 		binding.Status.ObservedGeneration = binding.Generation
+		clearSession(binding)
 		meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, Reason: reason, Message: message, ObservedGeneration: binding.Generation})
 		if equality.Semantic.DeepEqual(before, &binding.Status) {
 			return nil

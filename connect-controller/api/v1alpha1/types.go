@@ -358,6 +358,9 @@ type ConnectNetworkBindingStatus struct {
 	// is connected, and the Connected condition says the same. The gateway
 	// reports a client that closes its connection within seconds, and one
 	// that stops responding about two minutes after it was last heard from.
+	// It is the gateway's last report, not a liveness check: while the
+	// gateway cannot report, the binding keeps what it last said. A binding
+	// that is not Ready has no session and reports Connected as Unknown.
 	// Demand mode sets it; bindings that share a Connector, gateway and
 	// Network share one key and report the same session.
 	// +optional

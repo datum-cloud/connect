@@ -538,12 +538,27 @@ const ConditionConnected = "Connected"
 // connectedCondition is the Connected condition for the binding's session.
 // The session comes from the key's reflected cell status, which reaches the
 // binding through the hub key watch (hubKeyBindingSource), so the condition
-// follows a connect or disconnect without a timer.
+// follows a connect or disconnect without a timer. It is the cell's last
+// report, not a liveness check. A binding that is not Ready has no report
+// to go by and says Unknown.
 func connectedCondition(binding *connectv1alpha1.ConnectNetworkBinding) metav1.Condition {
-	if binding.Status.Session == nil {
-		return metav1.Condition{Type: ConditionConnected, Status: metav1.ConditionFalse, Reason: "NoSession", Message: "the gateway reports no open session for this Connector's key", ObservedGeneration: binding.Generation}
+	condition := metav1.Condition{Type: ConditionConnected, ObservedGeneration: binding.Generation}
+	switch {
+	case !meta.IsStatusConditionTrue(binding.Status.Conditions, "Ready"):
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionUnknown, "NotReady", "the binding is not Ready, so the gateway reports no sessions for this Connector's key"
+	case binding.Status.Session == nil:
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, "NoSession", "the gateway last reported no open session for this Connector's key"
+	default:
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionTrue, "SessionOpen", "the gateway last reported an open session for this Connector's key"
 	}
-	return metav1.Condition{Type: ConditionConnected, Status: metav1.ConditionTrue, Reason: "SessionOpen", Message: "the gateway reports an open session for this Connector's key", ObservedGeneration: binding.Generation}
+	return condition
+}
+
+// clearSession removes what a binding says about its client's session, for a
+// binding the demand path does not serve.
+func clearSession(binding *connectv1alpha1.ConnectNetworkBinding) {
+	binding.Status.Session = nil
+	meta.RemoveStatusCondition(&binding.Status.Conditions, ConditionConnected)
 }
 
 // reconcileDemandNetworkBinding publishes, once the cell reports the binding's

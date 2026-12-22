@@ -1294,6 +1294,7 @@ func activeGatewayConnectors(ctx context.Context, c client.Client, gateway *conn
 
 func reconcileNetworkBinding(ctx context.Context, c client.Client, project string, binding *connectv1alpha1.ConnectNetworkBinding) error {
 	before := binding.Status.DeepCopy()
+	clearSession(binding)
 	status, reason, message := metav1.ConditionFalse, "GatewayNotFound", "referenced ConnectGateway does not exist in this project"
 	var gateway connectv1alpha1.ConnectGateway
 	err := c.Get(ctx, types.NamespacedName{Name: binding.Spec.GatewayRef, Namespace: binding.Namespace}, &gateway)
