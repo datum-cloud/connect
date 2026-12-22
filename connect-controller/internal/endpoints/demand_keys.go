@@ -78,6 +78,19 @@ type KeyState struct {
 	Prefix  string
 	Reason  string
 	Message string
+	// Session is the key's forwarding session on the cell, or nil when the
+	// cell reports none. Only a Ready key has one.
+	Session *KeySession
+}
+
+// KeySession is the forwarding session Galactic reports for an authorized
+// key: a client holding the key is connected to the gateway.
+type KeySession struct {
+	// Transport is h3 or h2, or empty when Galactic did not report it.
+	Transport string
+	// Since is when Galactic admitted the session, or nil when it did not
+	// report it.
+	Since *metav1.Time
 }
 
 // AuthorizedKeyName names the hub key and its policy. Bindings that share a
@@ -700,6 +713,29 @@ type keyReflection struct {
 		Reason  string `json:"reason"`
 		Message string `json:"message"`
 	} `json:"ready"`
+	Session *struct {
+		Transport string `json:"transport"`
+		Since     string `json:"since"`
+	} `json:"session"`
+}
+
+// keySession returns the session a reflection carries, or nil. A transport
+// Galactic does not define is dropped and a start time that does not parse
+// is left out, so an unexpected session never costs the key its Ready state.
+func (reflection keyReflection) keySession() *KeySession {
+	if reflection.Session == nil {
+		return nil
+	}
+	session := &KeySession{}
+	if transport := reflection.Session.Transport; transport == "h3" || transport == "h2" {
+		session.Transport = transport
+	}
+	if since, err := time.Parse(time.RFC3339, reflection.Session.Since); err == nil {
+		// Whole seconds in the local zone is what the API server returns
+		// for a stored time, so an unchanged session compares equal.
+		session.Since = new(metav1.NewTime(since.Truncate(time.Second).Local()))
+	}
+	return session
 }
 
 // keyPending is the process-local record of when each key was first seen
@@ -864,5 +900,5 @@ func (s *Service) authorizedKeyState(ctx context.Context, endpoint *connect.Conn
 	if err != nil || !prefix.Addr().Is6() || prefix.Bits() != 96 || prefix != prefix.Masked() {
 		return pending("the cell reported no valid /96 for the authorized key")
 	}
-	return KeyState{Ready: true, Prefix: prefix.String(), Reason: "Authorized", Message: reflection.Ready.Message}, nil
+	return KeyState{Ready: true, Prefix: prefix.String(), Reason: "Authorized", Message: reflection.Ready.Message, Session: reflection.keySession()}, nil
 }
