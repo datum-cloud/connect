@@ -274,7 +274,7 @@ func TestWorkloadIdentityRendererServesOnlyManagedGateways(t *testing.T) {
 		t.Fatal(err)
 	}
 	serve := func() string {
-		if _, err := f.renderer.serve(ctx, "project-a", f.project, gateway); err != nil {
+		if _, _, err := f.renderer.serve(ctx, "project-a", f.project, gateway); err != nil {
 			t.Fatal(err)
 		}
 		rule := acceptedNetworkRule(t)

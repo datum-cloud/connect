@@ -389,6 +389,27 @@ func Held(u *unstructured.Unstructured) bool {
 	return accepted.status == "False" && accepted.reason == RuleConflicting && accepted.generation == u.GetGeneration()
 }
 
+// HoldRules returns rules with each of unrecorded, by UID and generation, as Held
+// reports it: left out over a conflict that may not be on record. Such a rule is a
+// copy, for judging only, that has no other condition. rules aren't changed.
+func HoldRules(rules []unstructured.Unstructured, unrecorded map[types.UID]int64) []unstructured.Unstructured {
+	if len(unrecorded) == 0 {
+		return rules
+	}
+	held := slices.Clone(rules)
+	for i := range held {
+		u := &held[i]
+		if generation, found := unrecorded[u.GetUID()]; !found || generation != u.GetGeneration() {
+			continue
+		}
+		u = u.DeepCopy()
+		u.Object["status"] = map[string]any{"conditions": []any{map[string]any{"type": RuleAccepted, "status": "False",
+			"reason": RuleConflicting, "observedGeneration": u.GetGeneration()}}}
+		held[i] = *u
+	}
+	return held
+}
+
 // AdmittingRules are the claims each of rules that may admit into network
 // requires, by its gateway rule's name, whatever its issuer. known is false when
 // the network couldn't be read, so only its name is: nothing else about it then

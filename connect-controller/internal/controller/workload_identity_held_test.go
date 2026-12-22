@@ -115,6 +115,40 @@ func (f *wiFixture) change(gvk schema.GroupVersionKind, name string, edit func(u
 	}
 }
 
+// reportStrays reports on project-a's stray rules now, and returns whether some
+// are left.
+func (f *wiFixture) reportStrays() bool {
+	f.t.Helper()
+	f.renderer.strayRulesChanged("project-a")
+	unwritten, err := f.renderer.reportStrayRules(context.Background(), "project-a", f.project)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return unwritten
+}
+
+// reportRules reports verdicts on project-a's rules as they are now, and returns
+// whether some are left.
+func (f *wiFixture) reportRules(verdicts ...workloadidentity.RuleVerdict) bool {
+	f.t.Helper()
+	unwritten, err := f.renderer.reportRules(context.Background(), f.project, "project-a/default/net", verdicts, f.rules())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return unwritten
+}
+
+// rules lists project-a's rules.
+func (f *wiFixture) rules() []unstructured.Unstructured {
+	f.t.Helper()
+	var list unstructured.UnstructuredList
+	list.SetGroupVersionKind(networkRuleListGVK)
+	if err := f.project.List(context.Background(), &list); err != nil {
+		f.t.Fatal(err)
+	}
+	return list.Items
+}
+
 // disableIssuer sets spec.disabled on project-a's issuer.
 func (f *wiFixture) disableIssuer() {
 	f.t.Helper()
@@ -527,9 +561,7 @@ func TestWorkloadIdentityRendererReportsOnStrayRules(t *testing.T) {
 	stray("quiet", "quiet", "quiet-uid")
 	stray("replaced", "quiet", "old-uid")
 	report := func() {
-		if err := f.renderer.reportStrayRules(context.Background(), f.project); err != nil {
-			t.Fatal(err)
-		}
+		f.reportStrays()
 	}
 	f.unserveNetworks(staleMapping)
 	if report(); f.accepted("missing") != "" {
@@ -571,9 +603,7 @@ func TestWorkloadIdentityRendererRemembersAConflictWithNoGateway(t *testing.T) {
 		if err := f.project.Update(context.Background(), gateway); err != nil {
 			t.Fatal(err)
 		}
-		if err := f.renderer.reportStrayRules(context.Background(), f.project); err != nil {
-			t.Fatal(err)
-		}
+		f.reportStrays()
 	}
 	onNetwork("another")
 	if got := f.accepted("join"); got != "False ConflictingRules@1" {
@@ -609,9 +639,7 @@ func TestWorkloadIdentityRendererRemembersAConflictWithNoNetwork(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := f.renderer.reportStrayRules(ctx, f.project); err != nil {
-		t.Fatal(err)
-	}
+	f.reportStrays()
 	network.SetResourceVersion("")
 	if err := f.project.Create(ctx, network); err != nil {
 		t.Fatal(err)
@@ -635,9 +663,7 @@ func TestWorkloadIdentityRendererReportsAGoneNetwork(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.deliver()
-	if err := f.renderer.reportStrayRules(context.Background(), f.project); err != nil {
-		t.Fatal(err)
-	}
+	f.reportStrays()
 	if got := f.accepted("join"); got != "False NetworkNotFound@1" {
 		t.Fatalf("got %s", got)
 	}
@@ -699,10 +725,7 @@ func TestReportRulesOnlyReportsOnWhatWasJudged(t *testing.T) {
 	report := func(change func(v *workloadidentity.RuleVerdict)) string {
 		v := judged
 		change(&v)
-		if err := f.renderer.reportRules(context.Background(), f.project, "default",
-			[]workloadidentity.RuleVerdict{v}); err != nil {
-			t.Fatal(err)
-		}
+		f.reportRules(v)
 		return f.accepted("join")
 	}
 	for name, change := range map[string]func(v *workloadidentity.RuleVerdict){
@@ -711,7 +734,6 @@ func TestReportRulesOnlyReportsOnWhatWasJudged(t *testing.T) {
 		"still changing": func(v *workloadidentity.RuleVerdict) {
 			v.Compiled, v.Reason = false, workloadidentity.RuleChangedDuringRead
 		},
-		"gone": func(v *workloadidentity.RuleVerdict) { v.Name = "gone" },
 	} {
 		if got := report(change); got != "" {
 			t.Errorf("%s: reported %s", name, got)
@@ -719,6 +741,15 @@ func TestReportRulesOnlyReportsOnWhatWasJudged(t *testing.T) {
 	}
 	if got := report(func(*workloadidentity.RuleVerdict) {}); got != "True Accepted@1" {
 		t.Errorf("the rule judged: %q", got)
+	}
+	// One deleted since it was listed has nothing left to report on.
+	listed := f.rules()
+	if err := f.project.Delete(context.Background(), acceptedNetworkRule(t)); err != nil {
+		t.Fatal(err)
+	}
+	judged.Compiled, judged.Reason = false, workloadidentity.RuleIssuerNotUsable
+	if _, err := f.renderer.reportRules(context.Background(), f.project, "project-a/default/net", []workloadidentity.RuleVerdict{judged}, listed); err != nil {
+		t.Errorf("a rule deleted since: %v", err)
 	}
 }
 
@@ -788,9 +819,7 @@ func TestReportRulesNeverForgetsARecordedConflict(t *testing.T) {
 			f := newWIFixture(t, nil)
 			report := func(v workloadidentity.RuleVerdict) {
 				v.Name, v.UID = "join", "rule-uid"
-				if err := f.renderer.reportRules(context.Background(), f.project, "default", []workloadidentity.RuleVerdict{v}); err != nil {
-					t.Fatal(err)
-				}
+				f.reportRules(v)
 			}
 			report(workloadidentity.RuleVerdict{Generation: 1, Reason: workloadidentity.RuleConflicting, Detail: "another writer's"})
 			if tc.generation == 2 {

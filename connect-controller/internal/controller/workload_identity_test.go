@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -216,10 +217,39 @@ type wiFixture struct {
 	// hubLists and serviceLists, when set, are what listing the hub's objects
 	// and the service project's endpoints answers.
 	hubLists, serviceLists error
+	// networkGets, networkListings and ruleGets count project-a's requests.
+	networkGets, networkListings, ruleGets int
+	// ruleWrites are the rules whose status was written, in order.
+	ruleWrites []string
 	// pending is whether the last report on placements left one waiting.
 	pending bool
 	// clock is the renderer's time, which tests move.
 	clock time.Time
+}
+
+// refuseStalePatch answers a patch pinned to a resourceVersion that isn't obj's
+// any more as an API server does, which the fake client doesn't.
+func refuseStalePatch(ctx context.Context, c client.Client, obj client.Object, patch client.Patch) error {
+	data, err := patch.Data(obj)
+	if err != nil {
+		return err
+	}
+	var pinned struct {
+		Metadata struct {
+			ResourceVersion string `json:"resourceVersion"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(data, &pinned); err != nil {
+		return err
+	}
+	current := unstructuredOf(obj.GetObjectKind().GroupVersionKind())
+	if err := c.Get(ctx, client.ObjectKeyFromObject(obj), current); err != nil {
+		return err
+	}
+	if v := pinned.Metadata.ResourceVersion; v != "" && v != current.GetResourceVersion() {
+		return apierrors.NewConflict(schema.GroupResource{Resource: "networkaccessrules"}, obj.GetName(), errors.New("changed"))
+	}
+	return nil
 }
 
 // newWIFixture is one project with a managed gateway on network "net",
@@ -241,6 +271,12 @@ func newWIFixture(t *testing.T, change func(placement *connectv1alpha1.ConnectGa
 						return err
 					}
 				}
+				if obj.GetObjectKind().GroupVersionKind() == workloadidentity.NetworkRuleGVK {
+					if err := refuseStalePatch(ctx, c, obj, patch); err != nil {
+						return err
+					}
+					f.ruleWrites = append(f.ruleWrites, obj.GetName())
+				}
 				return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
 			},
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
@@ -248,8 +284,14 @@ func newWIFixture(t *testing.T, change func(placement *connectv1alpha1.ConnectGa
 				if f.ipam.err != nil && obj.GetObjectKind().GroupVersionKind() == ipClaimGVK {
 					return f.ipam.err
 				}
-				if f.networkReads != nil && obj.GetObjectKind().GroupVersionKind() == networkGVK {
-					return f.networkReads
+				switch obj.GetObjectKind().GroupVersionKind() {
+				case workloadidentity.NetworkRuleGVK:
+					f.ruleGets++
+				case networkGVK:
+					f.networkGets++
+					if f.networkReads != nil {
+						return f.networkReads
+					}
 				}
 				return c.Get(ctx, key, obj, opts...)
 			},
@@ -259,8 +301,11 @@ func newWIFixture(t *testing.T, change func(placement *connectv1alpha1.ConnectGa
 					return f.ipam.lists
 				case f.ruleLists != nil && kind == networkRuleListGVK:
 					return f.ruleLists
-				case f.networkLists != nil && kind == networkGVK.GroupVersion().WithKind("NetworkList"):
-					return f.networkLists
+				case kind == networkGVK.GroupVersion().WithKind("NetworkList"):
+					f.networkListings++
+					if f.networkLists != nil {
+						return f.networkLists
+					}
 				case kind == workloadIdentityIssuerListGVK:
 					if hook := f.beforeIssuerRead; hook != nil {
 						f.beforeIssuerRead = nil
