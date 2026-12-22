@@ -352,10 +352,15 @@ func (world *demandWorld) request() *unstructured.Unstructured {
 }
 
 // issue completes the service Project certificate with a fresh leaf, as the
-// certificate system does, and returns its revision.
+// certificate system does, and returns its revision. A certificate is ordered
+// only after the cell reports capacity, so the cell reports it first when
+// nothing is ordered yet.
 func (world *demandWorld) issue() string {
 	t := world.t
 	t.Helper()
+	if !world.certificateRequested() {
+		world.observe("CapacityVerified", "ProviderPending", nil)
+	}
 	certificate := unstructuredObject(demandCertificateGVK, "service", world.name)
 	if err := world.store.Get(world.ctx, client.ObjectKeyFromObject(certificate), certificate); err != nil {
 		t.Fatal(err)
@@ -712,7 +717,7 @@ func TestDemandGatewayServesOnlyOnReflectedEvidence(t *testing.T) {
 	if endpoint.Status.Revision != 1 || endpoint.Status.CertificateRevision != revision {
 		t.Fatalf("endpoint status %+v", endpoint.Status)
 	}
-	if records := world.records(); records["challenge"] != "CNAME token.delegation.example.test." || records["route-a"] != "" {
+	if records := world.records(); records["challenge"] != "CNAME token.delegation.example.test." || records["route-a"] != "A 192.0.2.10" {
 		t.Fatalf("records before serving: %v", records)
 	}
 

@@ -310,9 +310,9 @@ func TestControllerReconcilesEndpointOnWatchedChange(t *testing.T) {
 		reconciled.Add(1)
 		return svc.Reconcile(ctx, req)
 	}))
-	certificateRequested := func() bool {
+	waitsForCapacity := func() bool {
 		endpoint := &connect.ConnectEndpoint{}
-		return store.Get(ctx, client.ObjectKey{Namespace: "service", Name: name}, endpoint) == nil && endpoint.Status.CertificateRef.Name != ""
+		return store.Get(ctx, client.ObjectKey{Namespace: "service", Name: name}, endpoint) == nil && readyReason(endpoint) == ReasonCapacityPending
 	}
 	time.Sleep(200 * time.Millisecond)
 	if reconciled.Load() != 0 {
@@ -342,7 +342,7 @@ func TestControllerReconcilesEndpointOnWatchedChange(t *testing.T) {
 		fire()
 		eventually(t, label+" to reconcile the endpoint", func() bool { return reconciled.Load() > before })
 	}
-	eventually(t, "the endpoint to request its certificate", certificateRequested)
+	eventually(t, "the endpoint to wait for its Location's report", waitsForCapacity)
 }
 
 // Different endpoints reconcile at the same time, and one endpoint never runs

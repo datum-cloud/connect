@@ -166,6 +166,15 @@ func (s *Service) serveDemand(ctx context.Context, endpoint *connect.ConnectEndp
 		s.unscheduled.set(endpoint.Name, unscheduled)
 	}
 	if endpoint.Status.CertificateRef.Name == "" {
+		// The first certificate is ordered only once a cell reports that it
+		// can serve. NoClusterFit is no substitute: it is unknown on the first
+		// pass, and a cluster can fit without the gateway stack.
+		if state, _ := s.observeDemand(ctx, endpoint); state == nil {
+			if unscheduled {
+				return s.demandNotReadyMessage(ctx, endpoint, ReasonLocationNotServed, locationNotServedMessage, nil)
+			}
+			return s.demandNotReadyMessage(ctx, endpoint, ReasonCapacityPending, capacityPendingMessage, nil)
+		}
 		endpoint.Status.CertificateRef.Name = endpoint.Name
 		setReady(endpoint, false, "CertificatePending")
 		// The certificate request is created below in this pass; nothing

@@ -202,11 +202,19 @@ func TestDemandGatewayReportsItsStep(t *testing.T) {
 		t.Fatalf("certificate step before the request = %+v", steps[certificate])
 	}
 
-	// The endpoint requests its certificate; the certificates service has
-	// not issued it and says why.
+	// No certificate is requested until the Location reports that it can
+	// serve, and the step says that is what it waits for.
 	world.sweep(2)
 	world.hostname = world.endpoint().Spec.Hostname
 	world.sweep(2)
+	steps = world.requireSteps("Location not reported", no, no, no, no)
+	if steps[certificate].Reason != endpoints.StepReasonPending || !strings.Contains(steps[certificate].Message, "waiting for the Location to report") {
+		t.Fatalf("certificate step before the Location reports = %+v", steps[certificate])
+	}
+
+	// The endpoint requests its certificate; the certificates service has
+	// not issued it and says why.
+	world.observe("CapacityVerified", "ProviderPending", nil)
 	steps = world.requireSteps("certificate requested", no, no, no, no)
 	if steps[certificate].Reason != endpoints.StepReasonPending || !strings.Contains(steps[certificate].Message, "not issued yet") {
 		t.Fatalf("certificate step while it is requested = %+v", steps[certificate])

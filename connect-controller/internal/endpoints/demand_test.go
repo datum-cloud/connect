@@ -135,6 +135,19 @@ func TestProjectGatewayDemandLifecycle(t *testing.T) {
 	if err := hub.Get(ctx, client.ObjectKeyFromObject(a), a); err != nil || a.GetUID() != first {
 		t.Fatal("unstable delivery", err)
 	}
+	// a's certificate was ordered; the teardown below has to remove it.
+	ordered := &connect.ConnectEndpoint{}
+	if err := store.Get(ctx, client.ObjectKey{Namespace: "service", Name: a.GetName()}, ordered); err != nil {
+		t.Fatal(err)
+	}
+	ordered.Status.CertificateRef.Name = ordered.Name
+	if err := store.Status().Update(ctx, ordered); err != nil {
+		t.Fatal(err)
+	}
+	syncLocation("a")
+	if err := store.Get(ctx, client.ObjectKeyFromObject(ordered), object(certificateGVK, "service", ordered.Name)); err != nil {
+		t.Fatal("certificate request not created", err)
+	}
 	gateway.Spec.Placement.LocationSelector.MatchLabels["region"] = "b"
 	if err := customer.Update(ctx, gateway); err != nil {
 		t.Fatal(err)
