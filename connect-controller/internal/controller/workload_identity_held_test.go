@@ -197,14 +197,51 @@ func (f *wiFixture) accepted(name string) string {
 }
 
 // While a network or its rules can't be read, what its issuers no longer
-// allow still leaves its settings, also after a restart. Nothing else changes,
-// and the settings aren't stamped, so cells stop admitting within the hour.
+// allow still leaves its settings, and so does a rule that can be read and no
+// longer admits, also after a restart. Nothing else changes, and the settings
+// aren't stamped, so cells stop admitting within the hour.
 func TestWorkloadIdentityRendererOnlyWithdrawsWhileUnreadable(t *testing.T) {
+	changeRule := func(edit func(t *testing.T, u *unstructured.Unstructured)) func(f *wiFixture) {
+		return func(f *wiFixture) {
+			f.change(workloadidentity.NetworkRuleGVK, "join", func(u *unstructured.Unstructured) {
+				edit(f.t, u)
+				u.SetGeneration(2)
+			})
+		}
+	}
+	deleteRule := func(f *wiFixture) {
+		if err := f.project.Delete(context.Background(), acceptedNetworkRule(f.t)); err != nil {
+			f.t.Fatal(err)
+		}
+	}
 	for state, begin := range unreadable {
 		for name, tc := range map[string]struct {
 			withdraw func(f *wiFixture)
 			rules    int
 		}{
+			"the rule disabled": {changeRule(func(t *testing.T, u *unstructured.Unstructured) {
+				mustSet(t, u, true, "spec", "disabled")
+			}), 1},
+			"the rule deleted": {deleteRule, 1},
+			"the rule being deleted": {func(f *wiFixture) {
+				changeRule(func(_ *testing.T, u *unstructured.Unstructured) { u.SetFinalizers([]string{"example.com/held"}) })(f)
+				deleteRule(f)
+			}, 1},
+			"the rule replaced": {changeRule(func(_ *testing.T, u *unstructured.Unstructured) { u.SetUID("rule-uid-new") }), 1},
+			"the rule left out over a conflict": {func(f *wiFixture) {
+				rule := acceptedNetworkRule(f.t)
+				if err := f.project.Get(context.Background(), client.ObjectKeyFromObject(rule), rule); err != nil {
+					f.t.Fatal(err)
+				}
+				mustSet(f.t, rule, []any{map[string]any{"type": "Accepted", "status": "False", "reason": workloadidentity.RuleConflicting,
+					"observedGeneration": rule.GetGeneration()}}, "status", "conditions")
+				if err := f.project.Status().Update(context.Background(), rule); err != nil {
+					f.t.Fatal(err)
+				}
+			}, 1},
+			"the rule for another workload": {changeRule(func(t *testing.T, u *unstructured.Unstructured) {
+				mustSet(t, u, []any{map[string]any{"path": "/sub", "operator": "In", "values": []any{"app-2"}}}, "spec", "claims")
+			}), 1},
 			"the issuer disabled": {(*wiFixture).disableIssuer, 1},
 			"the issuer deleted": {func(f *wiFixture) {
 				if err := f.project.Delete(context.Background(), usableIssuer()); err != nil {
@@ -230,6 +267,10 @@ func TestWorkloadIdentityRendererOnlyWithdrawsWhileUnreadable(t *testing.T) {
 				f.restart()
 				f.clock = f.clock.Add(2 * workloadidentity.RefreshAfter)
 				tc.withdraw(f)
+				if strings.HasPrefix(name, "the rule ") && f.ruleLists != nil {
+					// The change can't be seen, so nothing is withdrawn.
+					tc.rules = 2
+				}
 				f.addLocation("location-c")
 				f.deliver()
 				f.deliver()
@@ -291,6 +332,7 @@ func TestWorkloadIdentityRendererWithdrawsWhatItCanJudge(t *testing.T) {
 		"issuers unreadable, the issuer disabled":               {noIssuers, (*wiFixture).disableIssuer, false, 1},
 		"issuers unreadable, the rule disabled":                 {noIssuers, disableRule, false, 0},
 		"issuers and network unreadable, the issuer disabled":   {noIssuers, (*wiFixture).disableIssuer, true, 1},
+		"issuers and network unreadable, the rule disabled":     {noIssuers, disableRule, true, 0},
 		"issuers unreadable, the project suspended":             {noIssuers, (*wiFixture).suspend, false, 0},
 		"issuers and network unreadable, the project suspended": {func(f *wiFixture) { f.issuerLists = errors.New("no issuers") }, (*wiFixture).suspend, true, 0},
 		"suspension unknown, nothing withdrawn":                 {noProjects, func(f *wiFixture) { f.addSecondIssuer() }, false, 1},

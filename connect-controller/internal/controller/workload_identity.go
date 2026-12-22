@@ -425,9 +425,11 @@ func (r *WorkloadIdentityRenderer) reportPlacements(ctx context.Context, c clien
 // about either.
 type unreadError struct{ error }
 
-// reduce withdraws from the network's delivered settings what its project's
-// issuers, or its suspension, no longer allow. A suspension that can't be read
-// withdraws nothing, and holds back nothing.
+// reduce withdraws from the network's delivered settings what its rules, its
+// project's issuers, or its suspension, no longer allow, for a pass that couldn't
+// read the network or its rules. Each is read on its own: one that can't be read
+// withdraws nothing, and holds back nothing. Nothing about the network is held
+// against a rule.
 func (r *WorkloadIdentityRenderer) reduce(ctx context.Context, project string, c client.Client, namespace,
 	network string) error {
 	suspended, suspendedErr := r.suspended(ctx, project)
@@ -435,14 +437,24 @@ func (r *WorkloadIdentityRenderer) reduce(ctx context.Context, project string, c
 		// Whatever its issuers say, which then needn't be readable.
 		return r.reduceTo(ctx, project, namespace, network, workloadidentity.Allowed{}, nil)
 	}
-	var list unstructured.UnstructuredList
-	list.SetGroupVersionKind(workloadIdentityIssuerListGVK)
-	if err := c.List(ctx, &list); err != nil {
-		return errors.Join(suspendedErr, err)
+	var allowed workloadidentity.Allowed
+	var issuers, rules unstructured.UnstructuredList
+	issuers.SetGroupVersionKind(workloadIdentityIssuerListGVK)
+	issuersErr := c.List(ctx, &issuers)
+	if issuersErr != nil {
+		allowed.IssuersUnread = true
+	} else {
+		allowed.Issuers, _ = workloadidentity.Select(issuers.Items, false)
 	}
-	usable, _ := workloadidentity.Select(list.Items, false)
-	return errors.Join(suspendedErr, r.reduceTo(ctx, project, namespace, network,
-		workloadidentity.Allowed{Issuers: usable, RulesUnread: true}, nil))
+	rules.SetGroupVersionKind(networkRuleListGVK)
+	if err := c.List(ctx, &rules, client.InNamespace(namespace)); err != nil {
+		// Deliver has reported that the network or its rules can't be read.
+		allowed.RulesUnread = true
+	} else {
+		allowed.Rules = workloadidentity.AdmittingRules(rules.Items,
+			workloadidentity.NetworkIdentity{Namespace: namespace, Name: network}, false)
+	}
+	return errors.Join(suspendedErr, issuersErr, r.reduceTo(ctx, project, namespace, network, allowed, nil))
 }
 
 // reduceTo withdraws from the network's delivered settings, but for the
@@ -677,7 +689,7 @@ func (r *WorkloadIdentityRenderer) plan(ctx context.Context, project string, c c
 			plan.reduceOnly = true
 			if !suspended {
 				plan.allowed = workloadidentity.Allowed{IssuersUnread: true,
-					Rules: workloadidentity.AdmittingRules(before.Items, identity)}
+					Rules: workloadidentity.AdmittingRules(before.Items, identity, true)}
 			}
 			return plan, err
 		}
