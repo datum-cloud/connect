@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -42,6 +43,11 @@ const RefreshAfter = 15 * time.Minute
 // a cell to clean up, before the addresses go to someone else.
 const SettledAfter = 26 * time.Hour
 
+// ReleaseAfter is how long after every cell has removed a network's settings
+// its addresses are given back. A gateway ends the sessions of a pool that is
+// gone within its drain time, five minutes at most, and not at once.
+const ReleaseAfter = 10 * time.Minute
+
 // Settled reports whether object's settings are too old at now to have a
 // session left, wherever they were applied.
 func Settled(object *unstructured.Unstructured, now time.Time) bool {
@@ -75,9 +81,13 @@ type Target struct {
 	// against the VPC's network context, so a re-created network never
 	// inherits these settings.
 	NetworkUID string
-	// Pool is empty when the network's addresses can't be read or aren't
-	// claimed: an object already delivered then keeps the pool it has.
+	// Pool is empty when the network's claims can't be read or don't give it
+	// one: an object already delivered then keeps the pool it has.
 	Pool Pool
+	// Unread says the network's claims couldn't be read. Write then leaves what
+	// is delivered as it is, renderedAt included, so nothing is added while
+	// nobody can say whose the addresses are.
+	Unread bool
 	// Unconfirmed says the network's claims were read and don't give it a
 	// pool. Write then leaves renderedAt as it is, so cells stop admitting into
 	// addresses the network may no longer hold within the hour.
@@ -96,6 +106,17 @@ type Writer struct {
 	// Provider is the Galactic EdgeProvider that admits the workloads.
 	Provider string
 	Now      func() time.Time
+
+	// ended holds, by object name, when Revoke first found an object withdrawn
+	// everywhere, and that object's UID. It lives in memory, so a restart starts
+	// the wait for ReleaseAfter over: addresses can go back later, never sooner.
+	endedMu sync.Mutex
+	ended   map[string]endedSince
+}
+
+type endedSince struct {
+	uid   types.UID
+	since time.Time
 }
 
 // Result says what Write did.
@@ -110,6 +131,10 @@ type Result struct {
 	// Revoking says the object delivers a re-created network's predecessor, or
 	// was already being revoked. The network is delivered once it is gone.
 	Revoking bool
+	// Held says the delivered settings were left as they are, since the
+	// network's claims couldn't be read (Target.Unread). Reduce still withdraws
+	// from them.
+	Held bool
 	// LeftOut names the gateway rules of the issuers left out of the
 	// network's settings because they don't fit in them (Fit).
 	LeftOut []string
@@ -152,10 +177,19 @@ func (w *Writer) Write(ctx context.Context, t Target) (Result, error) {
 			return Result{}, fmt.Errorf("%s/%s delivers %q, not %q", w.Namespace, name, delivers, t.key())
 		}
 		uid, _, _ := unstructured.NestedString(current.Object, "spec", "networkUID")
-		enabled, _, _ := unstructured.NestedBool(current.Object, "spec", "enabled")
-		if uid != t.NetworkUID || !enabled {
+		if uid != t.NetworkUID {
+			// Only the sweep ends this one: it also gives the earlier network's
+			// addresses back.
+			_, err := w.disable(ctx, current)
+			return Result{Name: name, Revoking: true}, err
+		}
+		if enabled, _, _ := unstructured.NestedBool(current.Object, "spec", "enabled"); !enabled {
+			// The network keeps its addresses, for the object that replaces this.
 			_, err := w.Revoke(ctx, name, nil)
 			return Result{Name: name, Revoking: true}, err
+		}
+		if t.Unread {
+			return Result{Name: name, Held: true}, nil
 		}
 		previous, _, _ = unstructured.NestedString(current.Object, "spec", "configuration")
 		if err := json.Unmarshal([]byte(previous), &stamp); err != nil {
@@ -322,28 +356,34 @@ func covers(have, want any) bool {
 // withdrawn everywhere (withdrawn), and only then deletes the object and its
 // policy. It reports whether both are gone; call it again until they are.
 // Gateways end the network's sessions within seconds of a cell's removing its
-// settings. release, when set, gives back what the network held once the settings
-// are withdrawn, and before the object goes, so a failure is tried again.
+// settings. release, when set, gives back the network's addresses. It is called
+// once no session can be using them, ReleaseAfter later (sessionsEnded), and
+// before the object goes, so a failure is tried again.
 func (w *Writer) Revoke(ctx context.Context, name string, release func(context.Context) error) (bool, error) {
 	current := &unstructured.Unstructured{}
 	current.SetGroupVersionKind(NetworkWorkloadIdentityGVK)
 	switch err := w.Hub.Get(ctx, client.ObjectKey{Namespace: w.Namespace, Name: name}, current); {
 	case apierrors.IsNotFound(err):
+		w.forget(name)
 		return true, w.deletePolicy(ctx, name)
 	case err != nil:
 		return false, err
 	}
-	if enabled, _, _ := unstructured.NestedBool(current.Object, "spec", "enabled"); enabled {
-		if err := unstructured.SetNestedField(current.Object, false, "spec", "enabled"); err != nil {
-			return false, err
-		}
-		return false, w.Hub.Update(ctx, current)
-	}
-	withdrawn, err := w.withdrawn(ctx, current)
-	if err != nil || !withdrawn {
+	if changed, err := w.disable(ctx, current); err != nil || changed {
 		return false, err
 	}
+	withdrawn, err := w.withdrawn(ctx, current)
+	if err != nil {
+		return false, err
+	}
+	if !withdrawn {
+		w.forget(name)
+		return false, nil
+	}
 	if release != nil {
+		if !w.sessionsEnded(current) {
+			return false, nil
+		}
 		if err := release(ctx); err != nil {
 			return false, err
 		}
@@ -352,7 +392,49 @@ func (w *Writer) Revoke(ctx context.Context, name string, release func(context.C
 		ResourceVersion: ptr(current.GetResourceVersion())}); err != nil && !apierrors.IsNotFound(err) {
 		return false, err
 	}
+	w.forget(name)
 	return true, w.deletePolicy(ctx, name)
+}
+
+// disable sets object's enabled false, and reports whether it wasn't already.
+func (w *Writer) disable(ctx context.Context, object *unstructured.Unstructured) (bool, error) {
+	if enabled, _, _ := unstructured.NestedBool(object.Object, "spec", "enabled"); !enabled {
+		return false, nil
+	}
+	if err := unstructured.SetNestedField(object.Object, false, "spec", "enabled"); err != nil {
+		return false, err
+	}
+	return true, w.Hub.Update(ctx, object)
+}
+
+// sessionsEnded reports whether no session is left on the addresses of object,
+// whose settings are withdrawn everywhere: ReleaseAfter has passed since that was
+// first seen, or the settings are too old for one (Settled). When a cell removed
+// them can't be read from its report, whose time doesn't move when only its
+// reason changes.
+func (w *Writer) sessionsEnded(object *unstructured.Unstructured) bool {
+	now := w.Now()
+	if Settled(object, now) {
+		return true
+	}
+	w.endedMu.Lock()
+	defer w.endedMu.Unlock()
+	seen, found := w.ended[object.GetName()]
+	if !found || seen.uid != object.GetUID() {
+		if w.ended == nil {
+			w.ended = map[string]endedSince{}
+		}
+		seen = endedSince{uid: object.GetUID(), since: now}
+		w.ended[object.GetName()] = seen
+	}
+	return now.Sub(seen.since) >= ReleaseAfter
+}
+
+// forget starts the object name's wait for ReleaseAfter over.
+func (w *Writer) forget(name string) {
+	w.endedMu.Lock()
+	defer w.endedMu.Unlock()
+	delete(w.ended, name)
 }
 
 // withdrawn reports whether no cell holds object's settings, which are disabled.

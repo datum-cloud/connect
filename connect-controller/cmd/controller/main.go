@@ -40,6 +40,8 @@ func init() {
 func main() {
 	var managedEndpoints endpointFlags
 	managedEndpoints.register(flag.CommandLine)
+	var workloadIdentity workloadIdentityFlags
+	workloadIdentity.register(flag.CommandLine)
 	var discoveryKubeconfig, projectKubeconfig, providerProject string
 	var placement controller.ConsumerPlacement
 	flag.BoolVar(&placement.Enabled, "consumer-gateway-placement", false, "project selected placements; disabling drains existing projections using --karmada-kubeconfig")
@@ -103,13 +105,23 @@ func main() {
 		ctrl.Log.Error(err, "configure the endpoint service project")
 		os.Exit(1)
 	}
+	renderer, err := workloadIdentity.renderer(managedEndpoints, writer, rootClient)
+	if err != nil {
+		ctrl.Log.Error(err, "configure the workload identity renderer")
+		os.Exit(1)
+	}
+	teardowns := managedEndpoints.teardowns(writer)
+	if renderer != nil {
+		// Last: it waits for the cells, and the endpoints' doesn't.
+		teardowns = append(teardowns, renderer)
+	}
 	mgr, err := newManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
 		Metrics:                server.Options{BindAddress: ":8080"},
 		HealthProbeBindAddress: ":8081",
 		LeaderElection:         true,
 		LeaderElectionID:       "connect-controller.connect.datumapis.com",
-	}, providerProjectManager, rootClient, managedEndpoints.teardowns(writer))
+	}, providerProjectManager, rootClient, teardowns)
 	if err != nil {
 		ctrl.Log.Error(err, "create controller manager")
 		os.Exit(1)
@@ -125,6 +137,12 @@ func main() {
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		ctrl.Log.Error(err, "add readiness check")
 		os.Exit(1)
+	}
+	if renderer != nil {
+		if err := renderer.SetupWithManager(mgr); err != nil {
+			ctrl.Log.Error(err, "setup the workload identity renderer")
+			os.Exit(1)
+		}
 	}
 	if err := setupProjectControllers(mgr, managedEndpoints, writer, placement, rootClient, discoveryMgr.GetCache()); err != nil {
 		ctrl.Log.Error(err, "setup project controllers")

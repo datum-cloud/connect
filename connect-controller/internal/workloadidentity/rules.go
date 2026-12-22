@@ -336,6 +336,14 @@ func namesNetwork(u *unstructured.Unstructured, network NetworkIdentity) bool {
 // goes through here, since a report with another reason would forget it.
 // exists is false when no network has the rule's name.
 func JudgeReference(u *unstructured.Unstructured, network NetworkIdentity, exists bool) (reason, detail string) {
+	if reason, detail := judgeAlone(u); reason != "" {
+		return reason, detail
+	}
+	return judgeNetwork(u, network, exists)
+}
+
+// judgeAlone says why a rule can't admit whatever its issuer and network.
+func judgeAlone(u *unstructured.Unstructured) (reason, detail string) {
 	spec, _ := u.Object["spec"].(map[string]any)
 	disabled, found := spec["disabled"]
 	switch {
@@ -347,7 +355,7 @@ func JudgeReference(u *unstructured.Unstructured, network NetworkIdentity, exist
 	case Held(u):
 		return RuleConflicting, heldDetail
 	}
-	return judgeNetwork(u, network, exists)
+	return "", ""
 }
 
 // judgeNetwork says why the network a rule names isn't one it can admit into.
@@ -372,15 +380,21 @@ func Held(u *unstructured.Unstructured) bool {
 }
 
 // AdmittingRules are the claims each of rules that may admit into network
-// requires, by its gateway rule's name, whatever its issuer.
-func AdmittingRules(rules []unstructured.Unstructured, network NetworkIdentity) map[string]map[string]string {
+// requires, by its gateway rule's name, whatever its issuer. known is false when
+// the network couldn't be read, so only its name is: nothing else about it then
+// keeps a rule out.
+func AdmittingRules(rules []unstructured.Unstructured, network NetworkIdentity, known bool) map[string]map[string]string {
 	admitting := map[string]map[string]string{}
 	for i := range rules {
 		u := &rules[i]
 		if !namesNetwork(u, network) {
 			continue
 		}
-		if reason, _ := JudgeReference(u, network, true); reason != "" {
+		reason, _ := judgeAlone(u)
+		if reason == "" && known {
+			reason, _ = judgeNetwork(u, network, true)
+		}
+		if reason != "" {
 			continue
 		}
 		if claims, detail := conditionClaims(u); detail == "" {
