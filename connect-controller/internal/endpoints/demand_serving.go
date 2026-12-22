@@ -577,9 +577,9 @@ func notServingMessage(reason string, state *reflectedState) string {
 		return reason
 	}
 	if state.Message == "" {
-		return fmt.Sprintf("the cell reports %s", state.Reason)
+		return notServingPrefix + state.Reason
 	}
-	return fmt.Sprintf("the cell reports %s: %s", state.Reason, state.Message)
+	return fmt.Sprintf("%s%s: %s", notServingPrefix, state.Reason, state.Message)
 }
 
 func (s *Service) demandNotReadyMessage(ctx context.Context, endpoint *connect.ConnectEndpoint, reason, message string, cause error) error {

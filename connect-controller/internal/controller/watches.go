@@ -304,6 +304,49 @@ func (w *ExternalWatches) hubRequestGatewaySource(clusters clusterReader) source
 	}), hubBindingChanged))
 }
 
+// stepSourceGatewayRequests is the request for the gateway whose endpoint a
+// certificate request or DNS record of the service project belongs to. Both
+// are named after their endpoint, so one read of the endpoint cache finds it.
+func (w *ExternalWatches) stepSourceGatewayRequests(ctx context.Context, clusters clusterReader, obj client.Object) []mcreconcile.Request {
+	name, ok := endpoints.EndpointNameOf(obj.GetName())
+	if !ok || obj.GetNamespace() != w.Namespace {
+		return nil
+	}
+	endpoint := &connectv1alpha1.ConnectEndpoint{}
+	if err := w.ServiceProject.Get(ctx, client.ObjectKey{Namespace: w.Namespace, Name: name}, endpoint); err != nil {
+		return nil
+	}
+	return endpointGatewayRequests(ctx, clusters, endpoint)
+}
+
+// stepSourceChanged is the update filter of the certificate request and DNS
+// record watches. A placement's steps read the conditions the certificates
+// and DNS services write, at the object's generation, so it passes a change
+// to either and to deletion, and drops resyncs and every other write.
+var stepSourceChanged = predicate.TypedFuncs[*unstructured.Unstructured]{
+	UpdateFunc: func(e event.TypedUpdateEvent[*unstructured.Unstructured]) bool {
+		old, updated := e.ObjectOld, e.ObjectNew
+		before, _, _ := unstructured.NestedSlice(old.Object, "status", "conditions")
+		after, _, _ := unstructured.NestedSlice(updated.Object, "status", "conditions")
+		return old.GetGeneration() != updated.GetGeneration() ||
+			!equality.Semantic.DeepEqual(before, after) ||
+			!old.GetDeletionTimestamp().Equal(updated.GetDeletionTimestamp())
+	},
+}
+
+// stepSourceGatewaySource enqueues the gateway whose endpoint's certificate
+// request or DNS record was created, deleted or given a new condition: the
+// gateway's placements report the certificate and DNS steps from them. It
+// reads the informer the endpoint controller already runs for the kind, so it
+// needs no permission the endpoint controller does not have.
+func (w *ExternalWatches) stepSourceGatewaySource(clusters clusterReader, kind schema.GroupVersionKind) source.TypedSource[mcreconcile.Request] {
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(kind)
+	return lenientRaw(source.TypedKind(w.ServiceProject, obj, handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, obj *unstructured.Unstructured) []mcreconcile.Request {
+		return w.stepSourceGatewayRequests(ctx, clusters, obj)
+	}), stepSourceChanged))
+}
+
 // hubKeyBindingSource enqueues the bindings of the gateway whose endpoint
 // holds an authorized key that changed on the hub. The cell reports a key's
 // status through its ResourceBinding's aggregated status, and the bindings of

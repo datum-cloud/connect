@@ -90,7 +90,7 @@ func TestSetupWithManagerRegistersEveryWatch(t *testing.T) {
 		t.Fatal(registeredErr)
 	}
 	want := []string{
-		"connectgateway/owns ConnectGatewayPlacement", "connectgateway/endpoints", "connectgateway/hub requests", "connectgateway/location",
+		"connectgateway/owns ConnectGatewayPlacement", "connectgateway/endpoints", "connectgateway/hub requests", "connectgateway/tlscertificate conditions", "connectgateway/dnsrecordset conditions", "connectgateway/location",
 		"connectnetworkbinding/endpoints", "connectnetworkbinding/hub keys", "connectnetworkbinding/placement", "connectnetworkbinding/gateway", "connectnetworkbinding/connector", "connectnetworkbinding/policy", "connectnetworkbinding/network", "connectnetworkbinding/networkcontext", "connectnetworkbinding/ipclaim",
 		"connector/platform classes", "connector/connector-key-holders",
 		"connectoradvertisement/connector", "connectoradvertisement/advertisement", "connectoradvertisement/binding",

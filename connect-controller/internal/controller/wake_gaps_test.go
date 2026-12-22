@@ -201,7 +201,7 @@ func TestGatewayStatusIsWrittenOnlyWhenItChanges(t *testing.T) {
 		if err := customer.Get(context.Background(), client.ObjectKeyFromObject(gateway), live); err != nil {
 			t.Fatal(err)
 		}
-		if err := updateManagedGatewayStatus(context.Background(), customer, live, matched, 0, matched, 0, true, "selector resolved"); err != nil {
+		if err := updateManagedGatewayStatus(context.Background(), customer, live, matched, 0, matched, 0, true, "selector resolved", nil); err != nil {
 			t.Fatal(err)
 		}
 		return writes.Load() - before

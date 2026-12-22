@@ -358,8 +358,19 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 				}
 			}
 		}
+		// The steps say which part of becoming Ready the placement is on.
+		// They are read from the endpoint and from the certificate request
+		// and address records its steps create, all of which the gateway
+		// controller watches.
+		var steps []metav1.Condition
+		if endpoint != nil && s.Demand != nil {
+			sources := s.Demand.readStepSources(ctx, endpoint)
+			sources.unscheduled = condition.Reason == ReasonLocationNotServed
+			steps = placementSteps(endpoint, sources, s.now(), s.Reconciler.ExpiryMargin, placement.Generation)
+		}
 		placement.Status.ObservedGeneration = placement.Generation
 		meta.SetStatusCondition(&placement.Status.Conditions, condition)
+		setPlacementSteps(placement, steps, s.now())
 		// A status that is already what Sync computed is not written, so a
 		// Sync that changes nothing is not a change.
 		if equality.Semantic.DeepEqual(before, &placement.Status) {
@@ -368,6 +379,7 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 		if err := customer.Status().Update(ctx, placement); err != nil {
 			return err
 		}
+		observeStepDurations(before.Conditions, placement.Status.Conditions)
 	}
 	return nil
 }
