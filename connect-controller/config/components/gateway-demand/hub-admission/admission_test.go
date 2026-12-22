@@ -503,6 +503,9 @@ func TestDemandHubAdmission(t *testing.T) {
 	deny("workload identity settings policy spec change", replace(policies, settingName, "", settingsPolicy(settingName, retoleratedSettings)), "PropagationPolicy is immutable")
 	deny("unpinned workload identity settings delete", remove(settings, settingName, unpinned), "Deletes must be pinned")
 	allow("pinned workload identity settings delete", remove(settings, settingName, matched))
+	// Settings an operator wrote by hand, under a name Connect never gives.
+	must(encode(networkWorkloadIdentity("someone-elses", settingsSpec(), object{})), "create", "-f", "-")
+	deny("delete of workload identity settings Connect didn't name", remove(settings, "someone-elses", matched), "Delete may only remove workload identity settings")
 	allow("pinned workload identity settings policy delete", remove(policies, settingName, matched))
 	for _, item := range []struct {
 		r    resource

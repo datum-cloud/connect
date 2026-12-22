@@ -331,6 +331,14 @@ spec:
           (!has(variables.obj.spec.routes) || variables.obj.spec.routes.size() <= 64) &&
           has(variables.obj.spec.enabled) && type(variables.obj.spec.enabled) == bool)
 
+    # Deletes check the name alone, so settings of an earlier shape can still be
+    # withdrawn, and settings someone else wrote on the hub can't be.
+    - message: Delete may only remove workload identity settings that Connect named.
+      reason: Forbidden
+      expression: >-
+        variables.target != variables.workloadIdentities || request.operation != 'DELETE' ||
+        oldObject.metadata.name.matches(variables.workloadIdentityName)
+
     # One network's settings at one Location. Annotations are limited on create
     # only, as for keys: once its policy claims it, Karmada adds its own name and
     # namespace annotations, and the update rule below already keeps the identity
