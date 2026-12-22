@@ -7,8 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
+	"go.datum.net/connect-controller/internal/workloadidentity"
 )
 
 // claims returns project-a's address claims by role.
@@ -282,39 +286,68 @@ func TestWorkloadIdentityRendererKeepsToItsLocations(t *testing.T) {
 // IPAM gives a retained block to any claim of the same name. When someone
 // else's claim holds the network's, withdrawals still go through, but the
 // settings are never stamped as fresh again, so cells stop admitting into a
-// block the network may no longer hold within the hour. An IPAM that can't be
-// read says nothing, so the settings then stay fresh.
+// block the network may no longer hold within the hour. So it is while IPAM can't
+// be read.
 func TestWorkloadAddressesTakenOverAreNeverFreshAgain(t *testing.T) {
-	for name, tc := range map[string]struct {
-		begin func(f *wiFixture)
-		fresh bool
-	}{
-		"a planted claim": {begin: func(f *wiFixture) {
+	for name, begin := range map[string]func(f *wiFixture){
+		"a planted claim": func(f *wiFixture) {
 			claim := f.claims()[workloadAddressSessions]
 			claim.SetOwnerReferences(nil)
 			if err := f.project.Update(context.Background(), claim); err != nil {
 				f.t.Fatal(err)
 			}
-		}},
-		"IPAM unreadable": {begin: func(f *wiFixture) { f.ipam.err = errors.New("IPAM is unavailable") }, fresh: true},
+		},
+		"IPAM unreadable": func(f *wiFixture) { f.ipam.err = errors.New("IPAM is unavailable") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newWIFixture(t, nil)
 			f.addSecondIssuer()
 			f.deliver()
 			stamped := settingsOf(t, f.at(wiMetro)).RenderedAt
-			tc.begin(f)
+			begin(f)
 			f.clock = f.clock.Add(12 * time.Hour)
 			f.deliver()
-			if after := settingsOf(t, f.at(wiMetro)); after.RenderedAt.Equal(stamped) == tc.fresh || len(after.Rules) != 2 {
+			if after := settingsOf(t, f.at(wiMetro)); !after.RenderedAt.Equal(stamped) || len(after.Rules) != 2 {
 				t.Fatalf("stamped %s, then %s with %d rules", stamped, after.RenderedAt, len(after.Rules))
 			}
 			f.disableIssuer()
 			f.deliver()
-			if after := settingsOf(t, f.at(wiMetro)); after.RenderedAt.Equal(stamped) == tc.fresh || len(after.Rules) != 1 {
+			if after := settingsOf(t, f.at(wiMetro)); !after.RenderedAt.Equal(stamped) || len(after.Rules) != 1 {
 				t.Fatalf("after a withdrawal: stamped %s with %d rules", after.RenderedAt, len(after.Rules))
 			}
 		})
+	}
+}
+
+// While IPAM can't be read, nothing is added to what is delivered, though the
+// network and its rules can be read, and placements go on saying what they said.
+// A Location with nothing delivered waits. All of it is delivered once IPAM can be
+// read again.
+func TestWorkloadAddressesUnreadAddNothing(t *testing.T) {
+	f := newWIFixture(t, nil)
+	f.reported()
+	f.apply(1)
+	said, before := f.reported(), f.at(wiMetro)
+	if !meta.IsStatusConditionTrue(said.Status.Conditions, connectv1alpha1.ConditionWorkloadIdentityProgrammed) || f.pending {
+		t.Fatalf("before: %+v, pending %t", said.Status.Conditions, f.pending)
+	}
+	f.ipam.err = errors.New("IPAM is unavailable")
+	f.addSecondIssuer()
+	f.addLocation("location-b")
+	f.clock = f.clock.Add(2 * workloadidentity.RefreshAfter)
+	if after := f.reported(); after.ResourceVersion != said.ResourceVersion || !f.pending {
+		t.Fatalf("the placement says %+v, pending %t; want it unchanged, and checked again soon", after.Status, f.pending)
+	}
+	if f.at(wiMetro).GetResourceVersion() != before.GetResourceVersion() || len(f.objects()) != 1 {
+		t.Fatalf("%d objects, the first %s; want only the one delivered before, unchanged", len(f.objects()),
+			configurationOf(*f.at(wiMetro)))
+	}
+	f.ipam.err = nil
+	f.reported()
+	for _, metro := range []string{wiMetro, "location-b"} {
+		if s := settingsOf(t, f.at(metro)); len(s.Rules) != 2 || !s.RenderedAt.Equal(f.clock) {
+			t.Fatalf("%s, once IPAM can be read: %d rules stamped %s", metro, len(s.Rules), s.RenderedAt)
+		}
 	}
 }
 

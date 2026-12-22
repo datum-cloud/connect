@@ -22,7 +22,7 @@ In this order:
 4. In each project, the access the controller's identity needs: to get, list and watch `workloadidentityissuers` and `networkaccessrules`, and to get, update and patch `networkaccessrules/status`. They are in `config/base/rbac/role.yaml`.
 5. The controller, with the flags above.
 
-To turn a Location off, take it off `--workload-identity-locations` and wait until its `NetworkWorkloadIdentity` objects have left the hub, which takes a little over two minutes. Only then turn the cell off.
+To turn a Location off, take it off `--workload-identity-locations` and wait until its `NetworkWorkloadIdentity` objects have left the hub. That takes a little over two minutes, or up to 26 hours if no cell confirms that it removed the settings. Only then turn the cell off.
 
 Turning the renderer off removes nothing. Gateways stop admitting workloads an hour later, and sessions already open run until their tokens expire.
 
@@ -35,11 +35,11 @@ Two rules that would otherwise count for one issuer and network are both left ou
 
 ## Addresses
 
-Each network that admits someone gets two `/96`s at each Location, claimed from the IPAM service in the class workloads already use: one for the workloads' sessions, one for the gateway. They are given back once every cell has removed the network's settings. The last sessions end within seconds of that, and the IPAM service holds each range for its class's retention lease, so no other new claim gets it meanwhile. Set a retention lease on that class, or on its pool: over a class that deletes its blocks, the service refuses the claims without one. If a claim is replaced by one the controller didn't make, the network keeps its settings, but gateways stop admitting within the hour.
+Each network that admits someone gets two `/96`s at each Location, claimed from the IPAM service in the class workloads already use: one for the workloads' sessions, one for the gateway. They are given back once every cell the settings were placed in has removed them. If the hub lists no cell, or is moving the settings between cells, one it can't reach may still use them, so the addresses are kept for 26 hours after the settings were last refreshed, when no session can be left. A network created again under the same name, or served again at the Location, waits for that too. The last sessions end within seconds of a cell's removing the settings, and the IPAM service holds each range for its class's retention lease, so no other new claim gets it meanwhile. Set a retention lease on that class, or on its pool: over a class that deletes its blocks, the service refuses the claims without one. If a claim is replaced by one the controller didn't make, the network keeps its settings, but gateways stop admitting within the hour.
 
 ## When something can't be read
 
-The controller goes on taking away what it can see is no longer allowed, and adds nothing. It reads the network, its rules and the project's issuers separately, so one that can't be read doesn't hide a change to another: disabling or deleting a rule ends its sessions while the network can't be read, and so does disabling an issuer. A change to something that can't be read takes effect once it can be. Gateways stop admitting an hour after the last full pass.
+The controller goes on taking away what it can see is no longer allowed, and adds nothing. It reads the network, its rules and the project's issuers separately, so one that can't be read doesn't hide a change to another: disabling or deleting a rule ends its sessions while the network can't be read, and so does disabling an issuer. A change to something that can't be read takes effect once it can be. If the address service can't be read, the settings already delivered are only reduced, and a network not delivered yet waits. Gateways stop admitting an hour after the last full pass.
 
 ## When a project stops using Connect
 

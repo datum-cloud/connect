@@ -75,9 +75,13 @@ type Target struct {
 	// against the VPC's network context, so a re-created network never
 	// inherits these settings.
 	NetworkUID string
-	// Pool is empty when the network's addresses can't be read or aren't
-	// claimed: an object already delivered then keeps the pool it has.
+	// Pool is empty when the network's claims can't be read or don't give it
+	// one: an object already delivered then keeps the pool it has.
 	Pool Pool
+	// Unread says the network's claims couldn't be read. Write then leaves what
+	// is delivered as it is, renderedAt included, so nothing is added while
+	// nobody can say whose the addresses are.
+	Unread bool
 	// Unconfirmed says the network's claims were read and don't give it a
 	// pool. Write then leaves renderedAt as it is, so cells stop admitting into
 	// addresses the network may no longer hold within the hour.
@@ -110,6 +114,10 @@ type Result struct {
 	// Revoking says the object delivers a re-created network's predecessor, or
 	// was already being revoked. The network is delivered once it is gone.
 	Revoking bool
+	// Held says the delivered settings were left as they are, since the
+	// network's claims couldn't be read (Target.Unread). Reduce still withdraws
+	// from them.
+	Held bool
 	// LeftOut names the gateway rules of the issuers left out of the
 	// network's settings because they don't fit in them (Fit).
 	LeftOut []string
@@ -156,6 +164,9 @@ func (w *Writer) Write(ctx context.Context, t Target) (Result, error) {
 		if uid != t.NetworkUID || !enabled {
 			_, err := w.Revoke(ctx, name, nil)
 			return Result{Name: name, Revoking: true}, err
+		}
+		if t.Unread {
+			return Result{Name: name, Held: true}, nil
 		}
 		previous, _, _ = unstructured.NestedString(current.Object, "spec", "configuration")
 		if err := json.Unmarshal([]byte(previous), &stamp); err != nil {

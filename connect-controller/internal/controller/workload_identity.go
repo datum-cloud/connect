@@ -269,6 +269,9 @@ type workloadDelivery struct {
 	// why not.
 	programmed     bool
 	reason, detail string
+	// held says that isn't known: the network's addresses couldn't be read, so
+	// what the Location has was only reduced.
+	held bool
 }
 
 // Why a placement's WorkloadIdentityProgrammed condition has its status.
@@ -312,7 +315,7 @@ func (r *WorkloadIdentityRenderer) Deliver(ctx context.Context, project string, 
 	for _, target := range plan.targets {
 		result, err := r.Writer.Write(ctx, target)
 		if err == nil {
-			written[result.Name] = true
+			written[result.Name] = !result.Held
 			delivery[target.Network.Location], err = r.delivered(ctx, target, result)
 		}
 		if err != nil {
@@ -320,7 +323,7 @@ func (r *WorkloadIdentityRenderer) Deliver(ctx context.Context, project string, 
 			continue
 		}
 		if result.Revoking {
-			log.FromContext(ctx).Info("revoking a re-created network's predecessor first", "object", result.Name,
+			log.FromContext(ctx).Info("finishing the withdrawal of earlier settings first", "object", result.Name,
 				"network", network, "location", target.Network.Location)
 			continue
 		}
@@ -349,11 +352,12 @@ func (r *WorkloadIdentityRenderer) Deliver(ctx context.Context, project string, 
 // delivered says what became of target, which Write wrote with result.
 func (r *WorkloadIdentityRenderer) delivered(ctx context.Context, target workloadidentity.Target,
 	result workloadidentity.Result) (workloadDelivery, error) {
-	delivery := workloadDelivery{target: target}
+	delivery := workloadDelivery{target: target, held: result.Held}
 	switch {
+	case result.Held:
 	case result.Revoking:
 		delivery.reason = workloadsNotApplied
-		delivery.detail = "the settings of an earlier network of this name are being withdrawn first"
+		delivery.detail = "earlier settings for a network of this name are being withdrawn first"
 	case len(target.Issuers) == len(result.LeftOut):
 		delivery.reason, delivery.detail = workloadsNoAcceptedRule, "no accepted rule lets a workload join the network"
 	case result.Waiting || target.Unconfirmed:
@@ -392,6 +396,11 @@ func (r *WorkloadIdentityRenderer) reportPlacements(ctx context.Context, c clien
 		}
 		before := placement.DeepCopy()
 		at, served := delivery[placement.Status.Metro]
+		if at.held {
+			// It goes on saying what was last known.
+			pending = true
+			continue
+		}
 		if served && slices.Contains(at.target.Network.Hosts, placement.Status.Hostname) {
 			placement.Status.WorkloadJoin = &connectv1alpha1.ConnectWorkloadJoin{
 				Audience:    workloadidentity.Audience(placement.Status.Hostname, at.target.Network.ProjectUID),
@@ -761,13 +770,13 @@ func (r *WorkloadIdentityRenderer) plan(ctx context.Context, project string, c c
 	sort.Strings(metros)
 	for _, metro := range metros {
 		var pool workloadidentity.Pool
-		unconfirmed := false
-		// Without a pool, Write keeps the one already delivered, so neither an
-		// IPAM outage nor a claim that isn't usable holds back a withdrawal, and
-		// a network not delivered yet waits. A claim that was read and isn't
-		// usable may be someone else's, its block with it, so the settings then
-		// aren't stamped as fresh. Nothing is claimed for a network that admits
-		// no one.
+		unconfirmed, unread := false, false
+		// Without a pool, a network not delivered yet waits, and one that is keeps
+		// the pool it has. A claim that was read and isn't usable may be someone
+		// else's, its block with it, so the settings then aren't stamped as fresh.
+		// Claims that can't be read say nothing, so the settings are only reduced.
+		// Neither holds back a withdrawal. Nothing is claimed for a network that
+		// admits no one.
 		if len(issuers) > 0 {
 			var reason string
 			var err error
@@ -775,7 +784,7 @@ func (r *WorkloadIdentityRenderer) plan(ctx context.Context, project string, c c
 				UID: networkObject.GetUID(), Prefix: netip.MustParsePrefix(prefix)}, metro)
 			unconfirmed = reason != ""
 			if err != nil {
-				reason = err.Error()
+				reason, unread = err.Error(), true
 			}
 			r.reportAddresses(logger.WithValues("location", metro), "addresses/"+project+"/"+key.String()+"/"+metro, reason)
 		}
@@ -784,7 +793,7 @@ func (r *WorkloadIdentityRenderer) plan(ctx context.Context, project string, c c
 			Network: workloadidentity.Network{Namespace: namespace, Name: network, Location: metro,
 				ProjectUID: projectUID, Hosts: hosts[metro], Prefix: prefix},
 			VPCNamespace: vpcNamespace, VPCName: network + "-" + metro,
-			NetworkUID: string(networkObject.GetUID()), Pool: pool, Unconfirmed: unconfirmed, Issuers: issuers,
+			NetworkUID: string(networkObject.GetUID()), Pool: pool, Unread: unread, Unconfirmed: unconfirmed, Issuers: issuers,
 		})
 	}
 	return plan, nil
