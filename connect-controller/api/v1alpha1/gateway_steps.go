@@ -25,3 +25,9 @@ const (
 // should report them: the first one that is not True is the step the gateway
 // is on.
 var GatewayStepConditions = []string{ConditionCertificateIssued, ConditionDNSPublished, ConditionDelivered, ConditionServing}
+
+// ConditionWorkloadIdentityProgrammed, on a gateway placement, is True once
+// the Location applies the network's current workload identity settings, so
+// workloads an accepted rule admits can join there. It isn't a step of the
+// gateway's start: a gateway is Ready without it.
+const ConditionWorkloadIdentityProgrammed = "WorkloadIdentityProgrammed"

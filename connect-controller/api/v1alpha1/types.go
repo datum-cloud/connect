@@ -445,6 +445,21 @@ type ConnectGatewayPlacementStatus struct {
 	Hostname      string             `json:"hostname,omitempty"`
 	Metro         string             `json:"metro,omitempty"`
 	Conditions    []metav1.Condition `json:"conditions,omitempty"`
+	// WorkloadJoin is what a workload uses, with the hostname, to join the
+	// gateway's network at this Location by identity token. It is absent where
+	// workloads can't join by token. Whether one can now is the
+	// WorkloadIdentityProgrammed condition.
+	// +optional
+	WorkloadJoin *ConnectWorkloadJoin `json:"workloadJoin,omitempty"`
+}
+
+// ConnectWorkloadJoin is what a workload uses to join a network by identity
+// token. Neither value is a secret.
+type ConnectWorkloadJoin struct {
+	// Audience is the aud value the workload's token must have.
+	Audience string `json:"audience"`
+	// VPCSelector is the exact Galactic-VPC header value.
+	VPCSelector string `json:"vpcSelector"`
 }
 
 // +kubebuilder:object:root=true

@@ -12,6 +12,10 @@ so the controller refuses to start with `--managed-endpoints`. Use
 `--gateway-demand` instead; see
 [`config/components/gateway-demand`](config/components/gateway-demand/README.md).
 
+With `--workload-identity-renderer`, workloads can also join a network with
+the token their own platform gives them; see
+[Workloads joining by token](config/components/gateway-demand/workload-identity.md).
+
 In demand mode a managed gateway can run in several Locations, with one
 `ConnectGatewayPlacement` each, and each `ConnectNetworkBinding` is served from
 one of them. By default the binding keeps the placement named in

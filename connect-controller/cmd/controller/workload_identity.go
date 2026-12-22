@@ -1,0 +1,79 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"strings"
+	"time"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"go.datum.net/connect-controller/internal/controller"
+	"go.datum.net/connect-controller/internal/endpoints"
+	"go.datum.net/connect-controller/internal/workloadidentity"
+)
+
+// workloadIdentityFlags turn on the workload identity renderer, which
+// delivers each network's settings to Galactic's cells through the Karmada
+// hub, beside gateway demand.
+type workloadIdentityFlags struct {
+	Enabled   bool
+	Locations string
+	Provider  string
+}
+
+func (options *workloadIdentityFlags) register(set *flag.FlagSet) {
+	set.BoolVar(&options.Enabled, "workload-identity-renderer", false, "admit workloads to networks by identity token: deliver each network's settings to Galactic's cells through the Karmada hub; needs gateway-demand")
+	set.StringVar(&options.Locations, "workload-identity-locations", "", "required with workload-identity-renderer: comma-separated Locations whose cells accept workload identity settings, or * for every Location")
+	set.StringVar(&options.Provider, "workload-identity-provider", "masque", "Galactic EdgeProvider that admits the workloads")
+}
+
+// locations are the Locations settings may be delivered to, or nil for every
+// one, which only * asks for: a value that names none is an error, so an unset
+// variable never turns on every Location.
+func (options workloadIdentityFlags) locations() (map[string]bool, error) {
+	allowed := map[string]bool{}
+	for _, name := range strings.Split(options.Locations, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			allowed[name] = true
+		}
+	}
+	switch {
+	case allowed["*"] && len(allowed) == 1:
+		return nil, nil
+	case len(allowed) == 0 || allowed["*"]:
+		return nil, errors.New("workload-identity-locations must name Locations, or be * alone for every one")
+	}
+	return allowed, nil
+}
+
+// renderer builds the renderer the flags ask for, or nil. It is built before
+// the manager, which runs its teardown when a project stops using Connect.
+func (options workloadIdentityFlags) renderer(endpointOptions endpointFlags, writer *projectWriter, root client.Client) (*controller.WorkloadIdentityRenderer, error) {
+	if !options.Enabled {
+		return nil, nil
+	}
+	if !endpointOptions.Demand || writer == nil {
+		return nil, errors.New("workload-identity-renderer requires gateway-demand")
+	}
+	allowed, err := options.locations()
+	if err != nil {
+		return nil, err
+	}
+	hubConfig, err := restConfig(endpointOptions.KarmadaConfig)
+	if err != nil {
+		return nil, err
+	}
+	hub, err := client.New(hubConfig, client.Options{})
+	if err != nil {
+		return nil, err
+	}
+	return &controller.WorkloadIdentityRenderer{
+		Root:      root,
+		Service:   &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: writer.client}, Namespace: endpointOptions.Namespace},
+		Hub:       hub,
+		Writer:    &workloadidentity.Writer{Hub: hub, Namespace: endpointOptions.RuntimeNamespace, Provider: options.Provider, Now: time.Now},
+		Locations: allowed,
+		Now:       time.Now,
+	}, nil
+}
