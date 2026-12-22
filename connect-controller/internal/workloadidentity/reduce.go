@@ -6,10 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	galacticwi "go.datum.net/galactic/pkg/workloadidentity"
 )
@@ -31,10 +29,19 @@ type deliveredIssuer struct {
 // already admitted, and so is one in settings that can't be read: Write
 // reports those.
 func (w *Writer) Delivered(ctx context.Context, project, namespace, network string) (DeliveredClaims, error) {
-	objects, err := w.networkObjects(ctx, project, namespace, network)
-	if err != nil {
-		return nil, err
-	}
+	objects, err := w.networkObjects(ctx, NetworkRef{Project: project, Namespace: namespace, Name: network})
+	return deliveredClaims(objects), err
+}
+
+// DeliveredInFull is Delivered from a listing of the whole hub, for a caller
+// that lets a rule in on what it says (ReliesOnDelivered): a Location that the
+// watch lacks could deliver the rule with other claims.
+func (w *Writer) DeliveredInFull(ctx context.Context, project, namespace, network string) (DeliveredClaims, error) {
+	objects, err := w.listedObjects(ctx, NetworkRef{Project: project, Namespace: namespace, Name: network})
+	return deliveredClaims(objects), err
+}
+
+func deliveredClaims(objects []unstructured.Unstructured) DeliveredClaims {
 	delivered, differs := DeliveredClaims{}, map[string]bool{}
 	for i := range objects {
 		settings, err := settingsOf(&objects[i])
@@ -59,7 +66,7 @@ func (w *Writer) Delivered(ctx context.Context, project, namespace, network stri
 	for name := range differs {
 		delete(delivered, name)
 	}
-	return delivered, nil
+	return delivered
 }
 
 // Allowed is what a project still allows on a network, as far as it can be
@@ -98,7 +105,7 @@ func AllowedBy(issuers []Issuer) Allowed {
 // others.
 func (w *Writer) Reduce(ctx context.Context, project, namespace, network string, allowed Allowed,
 	except map[string]bool) ([]string, error) {
-	objects, err := w.networkObjects(ctx, project, namespace, network)
+	objects, err := w.networkObjects(ctx, NetworkRef{Project: project, Namespace: namespace, Name: network})
 	if err != nil {
 		return nil, err
 	}
@@ -264,25 +271,6 @@ func canonical(key json.RawMessage) string {
 		return string(key)
 	}
 	return string(data)
-}
-
-// networkObjects returns the objects on the hub that deliver a network, one
-// for each Location.
-func (w *Writer) networkObjects(ctx context.Context, project, namespace, network string) ([]unstructured.Unstructured,
-	error) {
-	var list unstructured.UnstructuredList
-	list.SetGroupVersionKind(NetworkWorkloadIdentityGVK.GroupVersion().WithKind(NetworkWorkloadIdentityGVK.Kind + "List"))
-	if err := w.Hub.List(ctx, &list, client.InNamespace(w.Namespace)); err != nil {
-		return nil, err
-	}
-	var objects []unstructured.Unstructured
-	for i := range list.Items {
-		parts := strings.Split(list.Items[i].GetAnnotations()[AnnotationNetwork], "/")
-		if len(parts) == 4 && parts[0] == project && parts[1] == namespace && parts[2] == network {
-			objects = append(objects, list.Items[i])
-		}
-	}
-	return objects, nil
 }
 
 func settingsOf(object *unstructured.Unstructured) (*configuration, error) {

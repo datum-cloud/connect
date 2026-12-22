@@ -106,6 +106,14 @@ type Writer struct {
 	// Provider is the Galactic EdgeProvider that admits the workloads.
 	Provider string
 	Now      func() time.Time
+	// Names returns the names of the objects on the hub that deliver a network,
+	// from a watch, and false when that isn't ready. Nil means there is none.
+	Names func(ctx context.Context, network NetworkRef) ([]string, bool)
+
+	// noted holds the objects, by the network they deliver, that Names may not
+	// have yet, and since when: this writer's own, and those a listing found.
+	notedMu sync.Mutex
+	noted   map[NetworkRef]map[string]time.Time
 
 	// ended holds, by object name, when Revoke first found an object withdrawn
 	// everywhere, and that object's UID. It lives in memory, so a restart starts
@@ -242,7 +250,13 @@ func (w *Writer) Write(ctx context.Context, t Target) (Result, error) {
 	written := false
 	switch {
 	case !exists:
-		if err := w.Hub.Create(ctx, desired); err != nil {
+		// Noted before and after: a listing that runs meanwhile may not have it,
+		// and an answer that gets lost doesn't say whether it is there.
+		network := NetworkRef{Project: t.Project, Namespace: t.Network.Namespace, Name: t.Network.Name}
+		w.note(network, name, w.Now())
+		err := w.Hub.Create(ctx, desired)
+		w.note(network, name, w.Now())
+		if err != nil {
 			return Result{}, err
 		}
 		written = true

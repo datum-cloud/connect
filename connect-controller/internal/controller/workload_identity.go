@@ -22,12 +22,14 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 	mcbuilder "sigs.k8s.io/multicluster-runtime/pkg/builder"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
 	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
@@ -97,6 +99,9 @@ type WorkloadIdentityRenderer struct {
 	// Hub is the Karmada hub, which Writer writes.
 	Hub    client.Client
 	Writer *workloadidentity.Writer
+	// HubNames, when set, tells Writer which objects on the hub deliver a
+	// network, so that a check needn't list them all.
+	HubNames *HubNames
 	// Locations are the Locations settings may be delivered to; nil means every
 	// one. A Location taken off the list is withdrawn from, as one no longer
 	// served.
@@ -118,6 +123,10 @@ type WorkloadIdentityRenderer struct {
 	reported   map[string]string
 	// pendingSince is when each gateway that is waiting (recheckAfter) began to.
 	pendingSince map[string]time.Time
+
+	// queue is where the sweep queues a check of a gateway (wake).
+	queueMu sync.Mutex
+	queue   interface{ Add(mcreconcile.Request) }
 
 	// strayRules is when each project's rules on networks no gateway serves were
 	// last reported on in full (reportStrayRules).
@@ -173,8 +182,21 @@ func (r *WorkloadIdentityRenderer) SetupWithManager(mgr mcmanager.Manager) error
 	})); err != nil {
 		return err
 	}
+	if r.HubNames != nil {
+		if err := r.HubNames.addTo(mgr.GetLocalManager()); err != nil {
+			return err
+		}
+		r.Writer.Names = r.HubNames.Names
+	}
 	built, err := mcbuilder.ControllerManagedBy(mgr).Named("workload-identity-renderer").
-		For(&connectv1alpha1.ConnectGateway{}).Build(r)
+		For(&connectv1alpha1.ConnectGateway{}).
+		WatchesRawSource(source.TypedFunc[mcreconcile.Request](func(_ context.Context,
+			queue workqueue.TypedRateLimitingInterface[mcreconcile.Request]) error {
+			r.queueMu.Lock()
+			defer r.queueMu.Unlock()
+			r.queue = queue
+			return nil
+		})).Build(r)
 	if err != nil {
 		return err
 	}
@@ -902,6 +924,11 @@ func (r *WorkloadIdentityRenderer) plan(ctx context.Context, project string, c c
 			workloadidentity.HoldRules(after.Items, unrecorded), identity)
 		var usable []workloadidentity.Issuer
 		usable, verdicts = workloadidentity.Select(issuerList.Items, suspended)
+		if workloadidentity.ReliesOnDelivered(stable, usable, identity) {
+			if delivered, err = r.Writer.DeliveredInFull(ctx, project, namespace, network); err != nil {
+				return nil, err
+			}
+		}
 		issuers, ruleVerdicts = workloadidentity.CompileRules(stable, usable, verdicts, identity, delivered)
 		if len(changed) == 0 {
 			break
@@ -1201,6 +1228,7 @@ func (r *WorkloadIdentityRenderer) Sweep(ctx context.Context) error {
 	var objects unstructured.UnstructuredList
 	objects.SetGroupVersionKind(workloadidentity.NetworkWorkloadIdentityGVK.GroupVersion().
 		WithKind(workloadidentity.NetworkWorkloadIdentityGVK.Kind + "List"))
+	now := r.Now()
 	if err := r.Hub.List(ctx, &objects, client.InNamespace(r.Writer.Namespace)); err != nil {
 		// Nothing was observed, so every hold starts over.
 		r.unserved = nil
@@ -1209,12 +1237,14 @@ func (r *WorkloadIdentityRenderer) Sweep(ctx context.Context) error {
 	if r.unserved == nil {
 		r.unserved = map[string]unservedSince{}
 	}
-	now := r.Now()
 	listed := map[string]bool{}
 	for i := range objects.Items {
 		listed[objects.Items[i].GetName()] = true
 	}
 	var errs []error
+	for _, network := range r.Writer.Observe(ctx, now, objects.Items) {
+		errs = append(errs, r.wake(ctx, network))
+	}
 	for i := range objects.Items {
 		object := &objects.Items[i]
 		name := object.GetName()
@@ -1274,6 +1304,29 @@ func (r *WorkloadIdentityRenderer) Sweep(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// wake queues a check of each gateway on network.
+func (r *WorkloadIdentityRenderer) wake(ctx context.Context, network workloadidentity.NetworkRef) error {
+	r.queueMu.Lock()
+	queue := r.queue
+	r.queueMu.Unlock()
+	c, err := r.ProjectClient(ctx, network.Project)
+	if err != nil || queue == nil {
+		// No gateway of a project that isn't engaged is checked.
+		return nil
+	}
+	var gateways connectv1alpha1.ConnectGatewayList
+	if err := c.List(ctx, &gateways, client.InNamespace(network.Namespace)); err != nil {
+		return err
+	}
+	for i := range gateways.Items {
+		if gateways.Items[i].Spec.NetworkRef == network.Name {
+			queue.Add(mcreconcile.Request{ClusterName: multicluster.ClusterName(network.Project),
+				Request: reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&gateways.Items[i])}})
+		}
+	}
+	return nil
 }
 
 // releaseAddresses gives back, through c, the project's client, the addresses

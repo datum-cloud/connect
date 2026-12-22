@@ -300,48 +300,55 @@ func TestWorkloadIdentityRendererOnlyWithdrawsWhileUnreadable(t *testing.T) {
 			"the project suspended": {(*wiFixture).suspend, 0},
 			"nothing":               {func(*wiFixture) {}, 2},
 		} {
-			t.Run(state+"/"+name, func(t *testing.T) {
-				f := newWIFixture(t, nil)
-				f.addSecondIssuer()
-				f.addLocation("location-b")
-				f.deliver()
-				before := settingsOf(t, f.at("location-b"))
-				if len(before.Rules) != 2 {
-					t.Fatalf("before: %+v", before)
+			for _, noWatch := range []bool{false, true} {
+				if noWatch && state != "networks failing" {
+					// One state is enough to show the same without the watch.
+					continue
 				}
-				begin(f)
-				f.restart()
-				f.clock = f.clock.Add(2 * workloadidentity.RefreshAfter)
-				tc.withdraw(f)
-				if strings.HasPrefix(name, "the rule ") && f.ruleLists != nil {
-					// The change can't be seen, so nothing is withdrawn.
-					tc.rules = 2
-				}
-				f.addLocation("location-c")
-				f.deliver()
-				f.deliver()
-				for _, metro := range []string{wiMetro, "location-b"} {
-					after := settingsOf(t, f.at(metro))
-					want := before.Revision
-					if tc.rules != 2 {
-						want++
+				t.Run(fmt.Sprintf("%s/%s/without the watch %t", state, name, noWatch), func(t *testing.T) {
+					f, tc := newWIFixture(t, nil), tc
+					f.noWatch = noWatch
+					f.addSecondIssuer()
+					f.addLocation("location-b")
+					f.deliver()
+					before := settingsOf(t, f.at("location-b"))
+					if len(before.Rules) != 2 {
+						t.Fatalf("before: %+v", before)
 					}
-					if len(after.Rules) != tc.rules || len(after.Issuers) != tc.rules || after.Revision != want ||
-						!after.RenderedAt.Equal(before.RenderedAt) || !f.enabled(f.at(metro).GetName()) {
-						t.Fatalf("%s: %+v, want %d rules at revision %d", metro, after, tc.rules, want)
+					begin(f)
+					f.restart()
+					f.clock = f.clock.Add(2 * workloadidentity.RefreshAfter)
+					tc.withdraw(f)
+					if strings.HasPrefix(name, "the rule ") && f.ruleLists != nil {
+						// The change can't be seen, so nothing is withdrawn.
+						tc.rules = 2
 					}
-				}
-				if items := f.objects(); len(items) != 2 {
-					t.Fatalf("%d objects on the hub, want the two delivered before", len(items))
-				}
-				f.readable()
-				// A suspended project's network admits no one, so no new
-				// Location is delivered.
-				if f.deliver(); !settingsOf(t, f.at(wiMetro)).RenderedAt.Equal(f.clock) ||
-					len(f.objects()) != map[bool]int{true: 3, false: 2}[tc.rules > 0] {
-					t.Fatal("not delivered in full once readable again")
-				}
-			})
+					f.addLocation("location-c")
+					f.deliver()
+					f.deliver()
+					for _, metro := range []string{wiMetro, "location-b"} {
+						after := settingsOf(t, f.at(metro))
+						want := before.Revision
+						if tc.rules != 2 {
+							want++
+						}
+						if len(after.Rules) != tc.rules || len(after.Issuers) != tc.rules || after.Revision != want ||
+							!after.RenderedAt.Equal(before.RenderedAt) || !f.enabled(f.at(metro).GetName()) {
+							t.Fatalf("%s: %+v, want %d rules at revision %d", metro, after, tc.rules, want)
+						}
+					}
+					if items := f.objects(); len(items) != 2 {
+						t.Fatalf("%d objects on the hub, want the two delivered before", len(items))
+					}
+					f.readable()
+					// A suspended project's network admits no one, so no new
+					// Location is delivered.
+					if f.deliver(); !settingsOf(t, f.at(wiMetro)).RenderedAt.Equal(f.clock) ||
+						len(f.objects()) != map[bool]int{true: 3, false: 2}[tc.rules > 0] {
+						t.Fatal("not delivered in full once readable again")
+					}
+				})
+			}
 		}
 	}
 }

@@ -223,6 +223,12 @@ type wiFixture struct {
 	serviceListings int
 	// ruleWrites are the rules whose status was written, in order.
 	ruleWrites []string
+	// noWatch is whether the watch of the hub's objects isn't ready, and
+	// watchLacks are the names it doesn't have yet.
+	noWatch    bool
+	watchLacks map[string]bool
+	// hubListings counts the listings of all the hub's objects.
+	hubListings int
 	// pending is whether the last report on placements left one waiting.
 	pending bool
 	// clock is the renderer's time, which tests move.
@@ -354,13 +360,36 @@ func newWIFixture(t *testing.T, change func(placement *connectv1alpha1.ConnectGa
 	unstructuredKinds(hubScheme, workloadidentity.NetworkWorkloadIdentityGVK,
 		schema.GroupVersionKind{Group: "policy.karmada.io", Version: "v1alpha1", Kind: "PropagationPolicy"},
 		resourceBindingGVK)
-	hub := byName(fake.NewClientBuilder().WithScheme(hubScheme), resourceBindingGVK).WithInterceptorFuncs(interceptor.Funcs{
+	stored := byName(byName(fake.NewClientBuilder().WithScheme(hubScheme), resourceBindingGVK),
+		workloadidentity.NetworkWorkloadIdentityGVK).Build()
+	hub := interceptor.NewClient(stored, interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			var options client.ListOptions
+			options.ApplyOptions(opts)
+			if options.FieldSelector == nil {
+				f.hubListings++
+			}
 			if f.hubLists != nil {
 				return f.hubLists
 			}
 			return c.List(ctx, list, opts...)
-		}}).Build()
+		}})
+	// names is a watch that has every object on the hub but those it lacks.
+	names := func(ctx context.Context, network workloadidentity.NetworkRef) ([]string, bool) {
+		var list unstructured.UnstructuredList
+		list.SetGroupVersionKind(workloadidentity.NetworkWorkloadIdentityGVK.GroupVersion().WithKind("NetworkWorkloadIdentityList"))
+		if err := stored.List(ctx, &list); err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for i := range list.Items {
+			delivers, _, ok := workloadidentity.DeliveredNetwork(list.Items[i].GetAnnotations())
+			if ok && delivers == network && !f.watchLacks[list.Items[i].GetName()] {
+				names = append(names, list.Items[i].GetName())
+			}
+		}
+		return names, !f.noWatch
+	}
 	rootScheme := runtime.NewScheme()
 	unstructuredKinds(rootScheme, projectGVK)
 	projectObject := &unstructured.Unstructured{}
@@ -395,7 +424,7 @@ func newWIFixture(t *testing.T, change func(placement *connectv1alpha1.ConnectGa
 		},
 		Service: &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: service}, Namespace: "service"},
 		Hub:     hub,
-		Writer:  &workloadidentity.Writer{Hub: hub, Namespace: "masque-system", Provider: "masque", Now: now},
+		Writer:  &workloadidentity.Writer{Hub: hub, Namespace: "masque-system", Provider: "masque", Now: now, Names: names},
 		Now:     now,
 	}
 	return f

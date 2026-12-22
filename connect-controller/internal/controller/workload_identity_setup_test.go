@@ -64,7 +64,11 @@ func TestTheRendererReportsAnEditedRuleAtOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	renderer := &WorkloadIdentityRenderer{Root: c, Hub: c, Now: time.Now,
+	names, err := NewHubNames(cfg, "masque-system")
+	if err != nil {
+		t.Fatal(err)
+	}
+	renderer := &WorkloadIdentityRenderer{Root: c, Hub: c, HubNames: names, Now: time.Now,
 		Writer: &workloadidentity.Writer{Hub: c, Namespace: "masque-system", Now: time.Now}}
 	if err := renderer.SetupWithManager(mgr); err != nil {
 		t.Fatal(err)
@@ -109,4 +113,19 @@ func TestTheRendererReportsAnEditedRuleAtOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	reported(WorkloadIdentityResync / 3)
+
+	// The writer asks the watch, which gets ready, and the sweep can wake gateways.
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		if _, ready := renderer.Writer.Names(ctx, workloadidentity.NetworkRef{}); ready {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the watch of the hub's objects never got ready")
+		}
+	}
+	renderer.queueMu.Lock()
+	defer renderer.queueMu.Unlock()
+	if renderer.queue == nil {
+		t.Fatal("the sweep has no queue to wake gateways through")
+	}
 }

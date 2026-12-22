@@ -289,6 +289,17 @@ func conflictDetail(candidates []candidate) string {
 		"one, then edit that one, or disable and enable it", len(names), listed)
 }
 
+// ReliesOnDelivered reports whether CompileRules would let one of rules into
+// network only for being delivered already: its issuer's status is behind the
+// issuer's spec. What is delivered must then be known at every Location.
+func ReliesOnDelivered(rules []unstructured.Unstructured, issuers []Issuer, network NetworkIdentity) bool {
+	return slices.ContainsFunc(rules, func(rule unstructured.Unstructured) bool {
+		return namesNetwork(&rule, network) && slices.ContainsFunc(issuers, func(issuer Issuer) bool {
+			return issuer.lagging && issuer.Name == issuerOf(&rule)
+		})
+	})
+}
+
 // GatewayRuleName is the gateway rule of the network rule name, uid.
 func GatewayRuleName(name string, uid types.UID) string {
 	return NetworkRuleGVK.Kind + "/" + name + "/" + string(uid)

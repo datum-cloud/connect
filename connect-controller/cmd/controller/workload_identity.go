@@ -68,10 +68,15 @@ func (options workloadIdentityFlags) renderer(endpointOptions endpointFlags, wri
 	if err != nil {
 		return nil, err
 	}
+	names, err := controller.NewHubNames(hubConfig, endpointOptions.RuntimeNamespace)
+	if err != nil {
+		return nil, err
+	}
 	return &controller.WorkloadIdentityRenderer{
 		Root:      root,
 		Service:   &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: writer.client}, Namespace: endpointOptions.Namespace},
 		Hub:       hub,
+		HubNames:  names,
 		Writer:    &workloadidentity.Writer{Hub: hub, Namespace: endpointOptions.RuntimeNamespace, Provider: options.Provider, Now: time.Now},
 		Locations: allowed,
 		Now:       time.Now,
