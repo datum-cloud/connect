@@ -12,6 +12,8 @@ It is off by default. When on, it reacts to a change in a rule or an issuer at o
 | `--workload-identity-locations` | Required: the Locations whose cells accept these settings, separated by commas, or `*` alone for every one. The controller refuses to start with none |
 | `--workload-identity-provider`  | Galactic's `EdgeProvider`, `masque` by default                                                                                                        |
 
+The base manifest fills the first two from the environment variables `ENABLE_WORKLOAD_IDENTITY_RENDERER` and `WORKLOAD_IDENTITY_LOCATIONS`. An overlay sets those by name and leaves the argument list alone.
+
 In this order:
 
 1. NSO, with the `NetworkAccessRule` type and its admission policy. Exempt the type from pruning first, or a rollback takes every project's rules away, and rolling forward may bring them back in force.

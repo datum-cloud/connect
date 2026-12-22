@@ -29,6 +29,13 @@ spec:
         - --discovery-kubeconfig=/etc/kubernetes/projects/auth/milo-kubeconfig.yaml
         - --project-kubeconfig=/etc/kubernetes/projects/auth/milo-kubeconfig.yaml
         - --provider-project=datum-cloud
+        - --workload-identity-renderer=$(ENABLE_WORKLOAD_IDENTITY_RENDERER)
+        - --workload-identity-locations=$(WORKLOAD_IDENTITY_LOCATIONS)
+        env:
+        - name: ENABLE_WORKLOAD_IDENTITY_RENDERER
+          value: "false"
+        - name: WORKLOAD_IDENTITY_LOCATIONS
+          value: ""
         ports:
         - name: metrics
           containerPort: 8080
