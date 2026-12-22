@@ -534,8 +534,9 @@ func demandRoutesChanging(before *connectv1alpha1.ConnectNetworkBindingStatus, r
 // reconcileDemandNetworkBinding publishes, once the cell reports the binding's
 // key Ready for its current generation, everything a client needs to connect
 // except a credential: the client signs its own token with its Connector key.
-func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding *connectv1alpha1.ConnectNetworkBinding, gateway *connectv1alpha1.ConnectGateway, service *endpoints.Service) error {
-	before := binding.Status.DeepCopy()
+// before is the status the binding had when its reconcile began, which the
+// caller has since cleared of the fields it sets for other gateways.
+func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding *connectv1alpha1.ConnectNetworkBinding, before *connectv1alpha1.ConnectNetworkBindingStatus, gateway *connectv1alpha1.ConnectGateway, service *endpoints.Service) error {
 	setCondition := func(status metav1.ConditionStatus, reason, message string) error {
 		binding.Status.ObservedGeneration = binding.Generation
 		meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, Reason: reason, Message: message, ObservedGeneration: binding.Generation})
@@ -615,6 +616,10 @@ func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding
 	if resolver := grant.resolver; resolver != nil {
 		binding.Status.NetworkPlan.ResolverIntent = &connectv1alpha1.ConnectResolverIntent{Project: grant.endpoint.Spec.CustomerProject, Network: gateway.Spec.NetworkRef, Binding: binding.Name, PolicyRevision: grant.revision, VPCSelector: grant.key.VPC.Selector(), Authority: grant.endpoint.Spec.Hostname, Host: resolver.Resolver.String(), Suffix: resolver.Suffix}
 	}
+	// The gateway gives the client one address from its /96 and reports the
+	// range alone, so the range is what the binding can show for the address.
+	binding.Status.AssignedAddress = state.Prefix
+	binding.Status.Routes = slices.Clone(grant.key.Routes)
 	binding.Status.Transport = &connectv1alpha1.ConnectTransportSummary{Type: DemandTransportType, Authority: grant.endpoint.Spec.Hostname, VPCSelector: grant.key.VPC.Selector(), Transports: endpoints.AdvertisedTransports(grant.endpoint.Spec.Assignment.ListenerRef)}
 	return setCondition(metav1.ConditionTrue, "Authorized", "the gateway accepts this Connector's key for the network")
 }
