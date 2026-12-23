@@ -6,10 +6,10 @@ metadata:
 rules:
   - apiGroups: [connect.datumapis.com]
     resources: [gatewayprovisioningrequests]
-    verbs: [get, create, update, delete]
+    verbs: [get, list, watch, create, update, delete]
   - apiGroups: [policy.karmada.io]
     resources: [propagationpolicies]
-    verbs: [get, create, update, delete]
+    verbs: [get, list, watch, create, update, delete]
   # Endpoint certificate delivery. Secrets are immutable once created, so no
   # update. get lets the controller read before create and confirm deletion;
   # no list or watch. Admission limits writes.
@@ -18,9 +18,22 @@ rules:
     verbs: [get, create, delete]
   # Connector keys authorized on the endpoints. get reads before create and
   # confirms deletion; update changes only routes. Admission limits writes.
+  # list and watch feed the controller's cache, which wakes an endpoint when
+  # one of its objects changes and answers the reconcile's reads of the
+  # request, the policy and the authorized keys, which it holds as whole
+  # objects. It holds metadata only for the other kinds, and whole
+  # ResourceBindings.
   - apiGroups: [galactic.datumapis.com]
     resources: [masqueauthorizedkeys]
-    verbs: [get, create, update, delete]
+    verbs: [get, list, watch, create, update, delete]
   - apiGroups: [work.karmada.io]
     resources: [resourcebindings]
-    verbs: [list]
+    verbs: [list, watch]
+  # Each network's workload identity settings at one Location, for Galactic's
+  # cells: get reads before create and revoke, update changes the
+  # configuration and enabled, delete follows a revocation, and list feeds the
+  # sweep. watch, on metadata alone, tells a check which objects deliver its
+  # network; without it every check lists them all. Admission limits writes.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [networkworkloadidentities]
+    verbs: [get, list, watch, create, update, delete]

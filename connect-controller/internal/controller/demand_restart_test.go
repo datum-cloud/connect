@@ -5,10 +5,12 @@ import (
 	"testing"
 	"time"
 
+	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/endpoints"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -16,7 +18,7 @@ import (
 // new controller process: the process-local evidence tracker starts empty.
 func (world *demandWorld) restart() {
 	old := world.service
-	world.service = &endpoints.Service{Demand: old.Demand, Reconciler: old.Reconciler, Root: old.Root, Customer: old.Customer, Namespace: old.Namespace, Domain: old.Domain, Provision: old.Provision, CheckReachability: old.CheckReachability, RunReachabilityCheck: old.RunReachabilityCheck, ReachabilityDisabled: old.ReachabilityDisabled}
+	world.service = &endpoints.Service{Demand: old.Demand, Reconciler: old.Reconciler, Root: old.Root, Customer: old.Customer, Namespace: old.Namespace, Domain: old.Domain, Provision: old.Provision}
 }
 
 func (world *demandWorld) readyTimes() (placement, gateway metav1.Time) {
@@ -54,8 +56,8 @@ func TestDemandRestartKeepsServingPlacementReady(t *testing.T) {
 	world.sweep(1)
 	world.restart()
 
-	// The member's last report predates the new process, so the controller
-	// has no evidence it may count yet. It has no contrary evidence either.
+	// The report the member made before the restart still names the request,
+	// its binding and the assignment, so it is evidence in the new process.
 	for second := range 40 {
 		world.sweep(1)
 		world.requireReady(true, "after restart, before the first report")
@@ -127,6 +129,16 @@ func TestDemandRestartDoesNotCarryStaleState(t *testing.T) {
 				t.Fatal(err)
 			}
 			world.restart()
+			// The member has no report that counts, so only Ready for the
+			// current generation, revision and certificate could be kept.
+			binding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: world.name + "-binding"}}
+			if err := world.hubGet(binding); err != nil {
+				t.Fatal(err)
+			}
+			binding.Status.AggregatedStatus[0].Status = &runtime.RawExtension{Raw: []byte(`{"phase":"Pending"}`)}
+			if err := world.hubRaw.Update(world.ctx, binding); err != nil {
+				t.Fatal(err)
+			}
 			world.sweep(1)
 			if ready := endpoints.ServingReady(world.endpoint(), world.clock, 5*time.Minute); ready {
 				t.Fatal("stale Ready carried")
@@ -186,16 +198,10 @@ func TestDemandReadyEndsAtExpiryWithdrawalAndDeletion(t *testing.T) {
 	}
 }
 
-// With the reachability check off, the default, a restart after a long quiet
-// spell keeps a programmed endpoint Ready: the gate that would wait for a
-// first check to pass does not run, so nothing seeded from an old
-// verification can lapse.
-func TestDemandRestartWithReachabilityOffKeepsReady(t *testing.T) {
+// A restart after a long quiet spell keeps a programmed endpoint Ready:
+// nothing ages Ready out, so a quiet endpoint cannot lapse.
+func TestDemandRestartAfterQuietKeepsReady(t *testing.T) {
 	world, _ := servedWorld(t)
-	world.service.ReachabilityDisabled = true
-	// A check that has not finished yet, as a real one has not on the first
-	// sweep after a restart.
-	world.service.RunReachabilityCheck = func(func()) {}
 	world.sweep(1)
 	world.requireReady(true, "before the quiet spell")
 	world.clock = world.clock.Add(10 * time.Minute)
@@ -203,10 +209,10 @@ func TestDemandRestartWithReachabilityOffKeepsReady(t *testing.T) {
 	world.requireReady(true, "after ten quiet minutes")
 	world.restart()
 	world.observe("Serving", "", nil)
-	world.requireReady(true, "first report after restart with the check off")
+	world.requireReady(true, "first report after restart")
 	for range 5 {
 		world.sweep(1)
-		world.requireReady(true, "after restart with the check off")
-		world.requireRoutes("after restart with the check off")
+		world.requireReady(true, "after restart")
+		world.requireRoutes("after restart")
 	}
 }

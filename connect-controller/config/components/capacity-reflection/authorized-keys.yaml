@@ -2,7 +2,11 @@
 # which Karmada aggregates onto the key's ResourceBinding for the controller.
 # The projection echoes the member spec, so the controller accepts it only for
 # the current hub spec, and carries the Ready condition and /96 only when
-# Galactic's status describes the member's current generation.
+# Galactic's status describes the member's current generation. A Ready key
+# with a forwarding session also carries the session's transport and start.
+# The session's heartbeat is left out: Galactic rewrites it every 30 s, and
+# each rewrite would wake the controller without telling it anything. Galactic
+# removes a session whose heartbeat lapses, and that removal is reflected.
 apiVersion: config.karmada.io/v1alpha1
 kind: ResourceInterpreterCustomization
 metadata:
@@ -43,6 +47,18 @@ spec:
           result.ready = { status = ready.status, reason = ready.reason, message = ready.message }
           if ready.status == 'True' then
             result.prefix = status.prefix
+            local session = status.session
+            if type(session) == 'table' then
+              -- open keeps the table from being empty, which Karmada would
+              -- encode as a list.
+              result.session = { open = true }
+              if type(session.transport) == 'string' then
+                result.session.transport = session.transport
+              end
+              if type(session.since) == 'string' then
+                result.session.since = session.since
+              end
+            end
           end
           return result
         end

@@ -1,0 +1,20 @@
+name: "nix-update-hash"
+
+on:
+  push:
+    branches-ignore:
+      - main
+    paths:
+      - 'connect-daemon/go.mod'
+      - 'connect-daemon/go.sum'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-hash:
+    uses: datum-cloud/actions/.github/workflows/nix-update-hash.yaml@v1.31.0
+    with:
+      go-version-file: connect-daemon/go.mod
+    secrets: inherit

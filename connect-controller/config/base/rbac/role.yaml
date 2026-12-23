@@ -68,6 +68,14 @@ rules:
   - patch
   - update
 - apiGroups:
+  - iam.miloapis.com
+  resources:
+  - workloadidentityissuers
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - ipam.miloapis.com
   resources:
   - ipclaims
@@ -88,9 +96,18 @@ rules:
 - apiGroups:
   - networking.datumapis.com
   resources:
+  - networkaccessrules
   - networkcontexts
   - networks
   verbs:
   - get
   - list
   - watch
+- apiGroups:
+  - networking.datumapis.com
+  resources:
+  - networkaccessrules/status
+  verbs:
+  - get
+  - patch
+  - update

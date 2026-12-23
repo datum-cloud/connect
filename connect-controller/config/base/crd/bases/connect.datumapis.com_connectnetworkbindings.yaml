@@ -73,6 +73,11 @@ spec:
           status:
             properties:
               assignedAddress:
+                description: |-
+                  AssignedAddress is the Connector's address in the network. On a demand
+                  gateway it is the IPv6 /96 the Connector's address is taken from, set
+                  while the binding is Ready: the gateway does not report which address
+                  of the range a connected client holds.
                 type: string
               conditions:
                 items:
@@ -190,11 +195,43 @@ spec:
                   type: string
                 type: array
               routes:
+                description: |-
+                  Routes are the prefixes the Connector reaches through the gateway. On
+                  a demand gateway they are the network's routes, set while the binding
+                  is Ready.
                 items:
                   type: string
                 type: array
               selectedPlacementRef:
                 type: string
+              session:
+                description: |-
+                  Session is the open connection of a client holding the Connector's key
+                  to the gateway, as the gateway reports it. It is absent while no client
+                  is connected, and the Connected condition says the same. The gateway
+                  reports a client that closes its connection within seconds, and one
+                  that stops responding about two minutes after it was last heard from.
+                  It is the gateway's last report, not a liveness check: while the
+                  gateway cannot report, the binding keeps what it last said. A binding
+                  that is not Ready has no session and reports Connected as Unknown.
+                  Demand mode sets it; bindings that share a Connector, gateway and
+                  Network share one key and report the same session.
+                properties:
+                  since:
+                    description: |-
+                      Since is when the gateway admitted the connection. It is omitted when
+                      the gateway did not report it.
+                    format: date-time
+                    type: string
+                  transport:
+                    description: |-
+                      Transport is the HTTP version the client connected with: h3 (QUIC) or
+                      h2 (TCP). It is omitted when the gateway did not report it.
+                    enum:
+                    - h3
+                    - h2
+                    type: string
+                type: object
               transport:
                 description: |-
                   Transport tells a client how to reach the gateway once the binding is

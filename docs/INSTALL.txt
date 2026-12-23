@@ -201,8 +201,9 @@ verification, isolated preview directories, and troubleshooting.
    passes `--create-gateway`. The gateway runs in every available location,
    counts against the project's gateway quota, and every device in the
    project can use it; leave does not delete it, and `datumctl delete connectgateway NAME` does. A new
-   gateway can take a few minutes: if join stops while it is being set up,
-   run the same command again. If you may not create gateways in the project,
+   gateway can take a few minutes: join waits for it. It stops on success, on any other
+   error, on Ctrl-C, or when `--wait-timeout` passes; the last two exit with
+   status 1, and running the same command again continues. If you may not create gateways in the project,
    an administrator must create it. If `curl` times out, check `datumctl connect status`,
    the gateway's status, the instance listener, and VPC firewall rules.
 
@@ -227,7 +228,9 @@ verification, isolated preview directories, and troubleshooting.
 
    Missing MASQUE ConnectorClass: ask your platform administrator to configure
    the project. Installing a plugin does not create this resource. Do not mark
-   an incompatible legacy class as MASQUE-capable.
+   an incompatible legacy class as MASQUE-capable. On a project where Connect
+   was just enabled, "up" waits up to a minute for the class; if it still
+   fails with "retry in a minute", run "up" again.
 
 6. Upgrade an existing daemon
 

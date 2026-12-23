@@ -153,6 +153,42 @@ func (d *KubernetesDriver) migrateInventory(ctx context.Context, endpoint *conne
 	return d.Project.Status().Update(ctx, endpoint)
 }
 
+// secretRef names a delivered Secret by namespace and name.
+type secretRef struct{ Namespace, Name string }
+
+// secretsIn lists the endpoint's live Secret receipts in a namespace, newest
+// first.
+func secretsIn(endpoint *connect.ConnectEndpoint, namespace string) []string {
+	var names []string
+	seen := map[string]bool{}
+	for index := len(endpoint.Status.DeliveryReceipts) - 1; index >= 0; index-- {
+		receipt := endpoint.Status.DeliveryReceipts[index]
+		if receipt.APIVersion != "v1" || receipt.Kind != "Secret" || receipt.Namespace != namespace || receipt.State == "Removed" || seen[receipt.Name] {
+			continue
+		}
+		seen[receipt.Name] = true
+		names = append(names, receipt.Name)
+	}
+	return names
+}
+
+// liveSecrets lists every live Secret receipt with its namespace, newest
+// first.
+func liveSecrets(endpoint *connect.ConnectEndpoint) []secretRef {
+	var refs []secretRef
+	seen := map[secretRef]bool{}
+	for index := len(endpoint.Status.DeliveryReceipts) - 1; index >= 0; index-- {
+		receipt := endpoint.Status.DeliveryReceipts[index]
+		ref := secretRef{receipt.Namespace, receipt.Name}
+		if receipt.APIVersion != "v1" || receipt.Kind != "Secret" || receipt.State == "Removed" || seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		refs = append(refs, ref)
+	}
+	return refs
+}
+
 func secretNames(endpoint *connect.ConnectEndpoint) []string {
 	return inventorySecretNames(endpoint, false)
 }
@@ -237,7 +273,7 @@ func (d *KubernetesDriver) ensureDeliverySecret(ctx context.Context, endpoint *c
 		if err := d.prepareDelivery(ctx, endpoint, desired); err != nil {
 			return err
 		}
-		if err := d.deliveryPolicy(ctx, endpoint); err != nil {
+		if err := d.deliveryPolicy(ctx, endpoint, desired.Namespace); err != nil {
 			return err
 		}
 		if err := d.Karmada.Create(ctx, desired); err != nil {
@@ -255,8 +291,15 @@ func (d *KubernetesDriver) ensureDeliverySecret(ctx context.Context, endpoint *c
 // deliveryPolicy places a planned Secret before it is created: the managed
 // path pins the selected cell, while demand reuses the request's own
 // label-spread policy so the Secret follows the request to one member.
-func (d *KubernetesDriver) deliveryPolicy(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+func (d *KubernetesDriver) deliveryPolicy(ctx context.Context, endpoint *connect.ConnectEndpoint, namespace string) error {
 	if endpoint.Annotations[allocationScopeAnnotation] == demandScope {
+		if namespace != d.RuntimeNamespace {
+			policy, ok := servingPolicy(endpoint, namespace)
+			if !ok {
+				return fmt.Errorf("no planned certificate delivery in namespace %q", namespace)
+			}
+			return d.ensureDemandChild(ctx, endpoint, policy)
+		}
 		_, policy := demandChildren(endpoint, d.RuntimeNamespace)
 		return d.ensureDemandChild(ctx, endpoint, policy)
 	}

@@ -32,19 +32,58 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 	mcbuilder "sigs.k8s.io/multicluster-runtime/pkg/builder"
+	mccontroller "sigs.k8s.io/multicluster-runtime/pkg/controller"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
+	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
 	mcreconcile "sigs.k8s.io/multicluster-runtime/pkg/reconcile"
+	mcsource "sigs.k8s.io/multicluster-runtime/pkg/source"
 
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 	"go.datum.net/connect-controller/internal/endpoints"
 )
 
 type ConnectReconciler struct {
-	Endpoints   *endpoints.Service
+	Endpoints *endpoints.Service
+	// Watches carry state outside the project clusters to the reconcilers
+	// that read it; see ExternalWatches. Nil leaves them on their resync.
+	Watches     *ExternalWatches
 	mgr         mcmanager.Manager
 	kind        string
 	classClient client.Client
+	// seen is the last generation of each object this reconciler woke
+	// endpoints for; see kickReason.
+	seen seenGenerations
+	// registered lists every watch this reconciler's setup added, as
+	// "controller/watch". The controllers it builds add a watch only through
+	// watchSource, rawSource and ownedBy. The consumer placement controller
+	// (ConsumerPlacement.setup) and the endpoint controller (Service.Watches)
+	// list theirs the same way.
+	registered []string
+}
+
+func (r *ConnectReconciler) record(controller, watch string) {
+	r.registered = append(r.registered, controller+"/"+watch)
+}
+
+// ownedBy makes a controller watch the objects it owns.
+func (r *ConnectReconciler) ownedBy(bldr *mcbuilder.Builder, controller string, owned client.Object) *mcbuilder.Builder {
+	r.record(controller, "owns "+reflect.TypeOf(owned).Elem().Name())
+	return bldr.Owns(owned)
+}
+
+// rawSource makes a controller watch a source outside its project clusters.
+func (r *ConnectReconciler) rawSource(bldr *mcbuilder.Builder, controller, name string, src source.TypedSource[mcreconcile.Request]) *mcbuilder.Builder {
+	r.record(controller, name)
+	return bldr.WatchesRawSource(src)
+}
+
+// watchSource makes a built controller watch an object in every engaged
+// project cluster.
+func (r *ConnectReconciler) watchSource(built mccontroller.Controller, controller, name string, src mcsource.TypedSource[client.Object, mcreconcile.Request]) error {
+	r.record(controller, name)
+	return built.MultiClusterWatch(src)
 }
 
 // +kubebuilder:rbac:groups=connect.datumapis.com,resources=connectorclasses;connectgatewayclasses;connectors;connectoradvertisements;connectgateways;connectgatewayplacements;connectconnectionpolicies;connectnetworkbindings,verbs=get;list;watch;create;update;patch;delete
@@ -61,6 +100,11 @@ func (r *ConnectReconciler) SetupWithManager(mgr mcmanager.Manager) error {
 	if err := builder.ControllerManagedBy(local).Named("connectorclass").For(&connectv1alpha1.ConnectorClass{}).Complete(&ConnectorClassReconciler{client: local.GetClient()}); err != nil {
 		return fmt.Errorf("register ConnectorClass controller: %w", err)
 	}
+	demand := r.Endpoints != nil && r.Endpoints.Demand != nil
+	if r.Endpoints != nil {
+		r.Watches.report(demand)
+	}
+	clusters := managerClusters(mgr)
 	for _, item := range []struct {
 		name string
 		obj  client.Object
@@ -72,32 +116,184 @@ func (r *ConnectReconciler) SetupWithManager(mgr mcmanager.Manager) error {
 		{"connectconnectionpolicy", &connectv1alpha1.ConnectConnectionPolicy{}},
 		{"connectnetworkbinding", &connectv1alpha1.ConnectNetworkBinding{}},
 	} {
-		builder := mcbuilder.ControllerManagedBy(mgr).Named(item.name).For(item.obj,
+		bldr := mcbuilder.ControllerManagedBy(mgr).Named(item.name).For(item.obj,
 			mcbuilder.WithEngageWithLocalCluster(false))
 		if item.name == "connectgateway" {
-			builder = builder.Owns(&connectv1alpha1.ConnectGatewayPlacement{})
+			bldr = r.ownedBy(bldr, item.name, &connectv1alpha1.ConnectGatewayPlacement{})
 		}
-		if err := builder.Complete(&ConnectReconciler{mgr: mgr, kind: item.name, classClient: local.GetClient(), Endpoints: r.Endpoints}); err != nil {
+		var inputs []inputWatch
+		var classes []classSource
+		switch item.name {
+		case "connectgateway":
+			if r.Endpoints != nil {
+				bldr = r.watchGatewayInputs(bldr, item.name, clusters)
+			}
+			inputs = gatewayInputWatches()
+		case "connectnetworkbinding":
+			if r.Endpoints != nil {
+				bldr = r.watchBindingInputs(bldr, item.name, clusters)
+			}
+			inputs = bindingInputWatches(demand)
+		case "connector":
+			// The platform class a Connector names is in this cluster, and
+			// two Connectors with one key decide between themselves.
+			classes = append(classes, classSource{classes: local.GetCache(), requests: connectorsOfClass})
+			inputs = connectorInputWatches()
+		case "connectoradvertisement":
+			inputs = advertisementInputWatches()
+		case "connectconnectionpolicy":
+			inputs = policyInputWatches()
+		}
+		built, err := bldr.Build(&ConnectReconciler{mgr: mgr, kind: item.name, classClient: local.GetClient(), Endpoints: r.Endpoints})
+		if err != nil {
 			return fmt.Errorf("register %s controller: %w", item.name, err)
+		}
+		for _, input := range inputs {
+			if err := r.watchSource(built, item.name, input.name, input.multicluster()); err != nil {
+				return fmt.Errorf("watch %s for the %s controller: %w", input.name, item.name, err)
+			}
+		}
+		for _, class := range classes {
+			if err := r.watchSource(built, item.name, "platform classes", class); err != nil {
+				return fmt.Errorf("watch platform classes for the %s controller: %w", item.name, err)
+			}
 		}
 	}
 	return nil
+}
+
+func (r *ConnectReconciler) demand() bool { return r.Endpoints != nil && r.Endpoints.Demand != nil }
+
+// kickNamespaceGateways wakes the endpoints of every gateway in a namespace.
+func (r *ConnectReconciler) kickNamespaceGateways(ctx context.Context, c client.Reader, project, namespace string) {
+	if !r.demand() {
+		return
+	}
+	var gateways connectv1alpha1.ConnectGatewayList
+	if err := c.List(ctx, &gateways, client.InNamespace(namespace)); err != nil {
+		logMappingError(ctx, err, "gateways")
+		return
+	}
+	for index := range gateways.Items {
+		r.Endpoints.KickGateway(ctx, project, namespace, gateways.Items[index].Name)
+	}
+}
+
+// kickConnectorGateways wakes the endpoints of the gateways whose bindings
+// name a Connector, and counts the kick as reason. Without demand mode the
+// endpoints read no Connector, so nothing is woken and nothing is counted.
+func (r *ConnectReconciler) kickConnectorGateways(ctx context.Context, c client.Reader, project string, key client.ObjectKey, reason string) {
+	if !r.demand() {
+		return
+	}
+	recordKick("connector", reason)
+	var bindings connectv1alpha1.ConnectNetworkBindingList
+	if err := c.List(ctx, &bindings, client.InNamespace(key.Namespace)); err != nil {
+		logMappingError(ctx, err, "bindings")
+		return
+	}
+	kicked := map[string]bool{}
+	for index := range bindings.Items {
+		if gateway := bindings.Items[index].Spec.GatewayRef; bindings.Items[index].Spec.ConnectorRef == key.Name && !kicked[gateway] {
+			kicked[gateway] = true
+			r.Endpoints.KickGateway(ctx, project, key.Namespace, gateway)
+		}
+	}
+}
+
+// kickPolicyGateways wakes the endpoints of the gateways in a policy's
+// namespace, and counts the kick as reason. A policy's gateways are chosen by
+// name or label and change with the policy, so every gateway of the namespace
+// is woken.
+func (r *ConnectReconciler) kickPolicyGateways(ctx context.Context, c client.Reader, project, namespace, reason string) {
+	if !r.demand() {
+		return
+	}
+	recordKick("policy", reason)
+	r.kickNamespaceGateways(ctx, c, project, namespace)
+}
+
+// managerClusters reads the engaged project clusters of a manager.
+func managerClusters(mgr mcmanager.Manager) clusterReader {
+	return func(ctx context.Context, name multicluster.ClusterName) (client.Reader, error) {
+		cl, err := mgr.GetCluster(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		return cl.GetClient(), nil
+	}
+}
+
+// watchGatewayInputs makes a managed gateway follow the endpoints the endpoint
+// layer writes for it in the service project, and the scheduling of their hub
+// requests, instead of polling for them. Its Locations are watched with
+// gatewayInputWatches, and its placements are owned.
+func (r *ConnectReconciler) watchGatewayInputs(bldr *mcbuilder.Builder, controller string, clusters clusterReader) *mcbuilder.Builder {
+	if r.Watches == nil {
+		return bldr
+	}
+	if r.Watches.ServiceProject != nil {
+		bldr = r.rawSource(bldr, controller, "endpoints", r.Watches.endpointGatewaySource(clusters))
+		if r.Watches.Hub != nil && r.Endpoints.Demand != nil {
+			bldr = r.rawSource(bldr, controller, "hub requests", r.Watches.hubRequestGatewaySource(clusters))
+		}
+		if r.Endpoints.Demand != nil {
+			// The placements' certificate and DNS steps are read from
+			// these; see endpoints.StepKinds.
+			for _, kind := range endpoints.StepKinds() {
+				bldr = r.rawSource(bldr, controller, strings.ToLower(kind.Kind)+" conditions", r.Watches.stepSourceGatewaySource(clusters, kind))
+			}
+		}
+	}
+	return bldr
+}
+
+// watchBindingInputs makes a managed binding follow the gateway's endpoints
+// and, in demand mode, the cell's reflected key status, instead of polling for
+// them. The objects in the project cluster are watched with
+// bindingInputWatches.
+func (r *ConnectReconciler) watchBindingInputs(bldr *mcbuilder.Builder, controller string, clusters clusterReader) *mcbuilder.Builder {
+	if r.Watches == nil || r.Watches.ServiceProject == nil {
+		return bldr
+	}
+	bldr = r.rawSource(bldr, controller, "endpoints", r.Watches.endpointBindingSource(clusters))
+	if r.Watches.Hub != nil && r.Endpoints.Demand != nil {
+		bldr = r.rawSource(bldr, controller, "hub keys", r.Watches.hubKeyBindingSource(clusters))
+	}
+	return bldr
 }
 
 // SetupProjectedConnectorClassesWithManager registers ConnectorClass status
 // reconciliation on an entitlement-scoped multicluster manager. The caller is
 // responsible for engaging only projects with an active Connect entitlement.
-func SetupProjectedConnectorClassesWithManager(mgr mcmanager.Manager, classClient client.Client) error {
-	if err := mcbuilder.ControllerManagedBy(mgr).
-		Named("connectorclass-projected").
-		For(&connectv1alpha1.ConnectorClass{}, mcbuilder.WithEngageWithLocalCluster(false)).
-		Complete(&ConnectReconciler{mgr: mgr, kind: "connectorclass", classClient: classClient}); err != nil {
-		return fmt.Errorf("register projected ConnectorClass controller: %w", err)
-	}
-	return nil
+//
+// It reads the platform classes from mgr's local cluster. A change to one is an
+// event for the class projected from it in each project.
+func SetupProjectedConnectorClassesWithManager(mgr mcmanager.Manager) error {
+	_, err := setupProjectedConnectorClasses(mgr)
+	return err
 }
 
-func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Request) (ctrl.Result, error) {
+// setupProjectedConnectorClasses registers the controller and returns the
+// watches it added.
+func setupProjectedConnectorClasses(mgr mcmanager.Manager) ([]string, error) {
+	const name = "connectorclass-projected"
+	local := mgr.GetLocalManager()
+	r := &ConnectReconciler{mgr: mgr, kind: "connectorclass", classClient: local.GetClient()}
+	built, err := mcbuilder.ControllerManagedBy(mgr).
+		Named(name).
+		For(&connectv1alpha1.ConnectorClass{}, mcbuilder.WithEngageWithLocalCluster(false)).
+		Build(r)
+	if err != nil {
+		return nil, fmt.Errorf("register projected ConnectorClass controller: %w", err)
+	}
+	if err := r.watchSource(built, name, "platform classes", classSource{classes: local.GetCache(), requests: projectedClassOf}); err != nil {
+		return nil, fmt.Errorf("watch platform classes for the projected ConnectorClass controller: %w", err)
+	}
+	return r.registered, nil
+}
+
+func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Request) (result ctrl.Result, err error) {
 	logger := log.FromContext(ctx).WithValues("projectCluster", req.ClusterName)
 	cl, err := r.mgr.GetCluster(ctx, req.ClusterName)
 	if err != nil {
@@ -119,7 +315,8 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 			logger.Error(err, "reconcile projected ConnectorClass")
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: time.Minute}, nil
+		// The platform class it follows is watched; see classSource.
+		return ctrl.Result{}, nil
 	case "connectgatewayclass":
 		var obj connectv1alpha1.ConnectGatewayClass
 		if err := c.Get(ctx, key, &obj); err != nil {
@@ -134,19 +331,37 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 		}
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	case "connector":
+		// A Connector that is gone, disabled or changed changes the keys its
+		// bindings' gateways authorize, and revoking one must not wait for the
+		// endpoint resync, so wake those endpoints when the reconcile changed
+		// something, whatever else it did; see kickReason.
+		tracker := trackWrites(c)
+		c = tracker
+		seenKey := req.String()
 		var obj connectv1alpha1.Connector
 		if err := c.Get(ctx, key, &obj); err != nil {
 			if apierrors.IsNotFound(err) {
+				r.seen.forget(seenKey)
+				r.kickConnectorGateways(ctx, c, string(req.ClusterName), key, kickGone)
 				return ctrl.Result{}, nil
 			}
+			r.kickConnectorGateways(ctx, c, string(req.ClusterName), key, kickFailed)
 			return ctrl.Result{}, err
 		}
+		tracker.reconciling(&obj)
+		read := obj.GetResourceVersion()
+		defer func() {
+			if reason, kick := r.kickReason(seenKey, &obj, tracker, err, read); kick {
+				r.kickConnectorGateways(ctx, c, string(req.ClusterName), key, reason)
+			}
+		}()
 		if err := reconcileConnector(ctx, c, r.classClient, &obj); err != nil {
 			logger.Error(err, "reconcile Connector")
 			return ctrl.Result{}, err
 		}
-		// The referenced management-cluster class can change independently.
-		return ctrl.Result{RequeueAfter: time.Minute}, nil
+		// The referenced management-cluster class and the Connectors that
+		// share its key are watched; see classSource and connectorInputWatches.
+		return ctrl.Result{}, nil
 	case "connectoradvertisement":
 		var obj connectv1alpha1.ConnectorAdvertisement
 		if err := c.Get(ctx, key, &obj); err != nil {
@@ -161,17 +376,49 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 		}
 		// A binding of the Connector gaining or losing its range changes
 		// status.routes without changing the advertisement, and so does
-		// another advertisement taking or giving up a network, so recheck.
-		if condition := meta.FindStatusCondition(obj.Status.Conditions, "Accepted"); condition != nil && (len(obj.Spec.Networks) > 0 && condition.Status == metav1.ConditionTrue || condition.Reason == "ConnectorNotFound" || condition.Reason == "ConnectorNotReady" || condition.Reason == "NetworkOverlap") {
-			return ctrl.Result{RequeueAfter: time.Minute}, nil
-		}
+		// another advertisement taking or giving up a network; the Connector,
+		// its bindings and the other advertisements are watched, see
+		// advertisementInputWatches.
 	case "connectgateway":
+		tracker := trackWrites(c)
+		c = tracker
+		seenKey := req.String()
 		var obj connectv1alpha1.ConnectGateway
 		if err := c.Get(ctx, key, &obj); err != nil {
 			if apierrors.IsNotFound(err) {
+				// The gateway's endpoints end because it is gone; wake them
+				// now rather than at the next resync.
+				r.seen.forget(seenKey)
+				if r.Endpoints != nil {
+					recordKick("gateway", kickGone)
+					r.Endpoints.KickGateway(ctx, string(req.ClusterName), key.Namespace, key.Name)
+				}
 				return ctrl.Result{}, nil
 			}
+			if r.Endpoints != nil {
+				recordKick("gateway", kickFailed)
+				r.Endpoints.KickGateway(ctx, string(req.ClusterName), key.Namespace, key.Name)
+			}
 			return ctrl.Result{}, err
+		}
+		tracker.reconciling(&obj)
+		read := obj.GetResourceVersion()
+		if r.Endpoints != nil {
+			// The endpoints are woken when this reconcile changed something,
+			// the gateway is deleting or was edited, and whenever it fails,
+			// including before Sync, so that revoking one never waits on the
+			// gateway reconciler being healthy. A reconcile that finds
+			// everything as it was wakes nothing: it only repeats what the
+			// endpoints already saw.
+			defer func() {
+				// Policies select gateways by label, and the endpoints'
+				// network presence follows the policies that select the
+				// gateway, so a label edit wakes them like a spec edit.
+				if reason, kick := r.kickReasonWithLabels(seenKey, &obj, tracker, err, read, true); kick {
+					recordKick("gateway", reason)
+					r.Endpoints.KickGateway(ctx, string(req.ClusterName), obj.Namespace, obj.Name)
+				}
+			}()
 		}
 		if effectiveGatewayContract(obj.Spec) == managedGatewayContract {
 			locations, listErr := listPlacementLocations(ctx, c)
@@ -197,9 +444,17 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 				if err := updateManagedEndpointStatus(ctx, c, &obj, selected); err != nil {
 					return ctrl.Result{}, err
 				}
-				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+				if r.Endpoints.Demand == nil {
+					return ctrl.Result{RequeueAfter: legacyGatewayRequeue}, nil
+				}
+				// The endpoint layer's writes and the hub's scheduling
+				// reach this gateway through watches; see
+				// watchGatewayInputs. Nothing else is waited for.
+				return ctrl.Result{}, nil
 			}
-			return ctrl.Result{RequeueAfter: time.Minute}, nil
+			// Locations are watched (gatewayInputWatches) and placements
+			// are owned, so the gateway is only reconciled when they change.
+			return ctrl.Result{}, nil
 		}
 		if err := reconcileGateway(ctx, c, r.classClient, string(req.ClusterName), &obj, time.Now()); err != nil {
 			logger.Error(err, "reconcile ConnectGateway")
@@ -207,36 +462,90 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 		}
 		return ctrl.Result{RequeueAfter: 20 * time.Second}, nil
 	case "connectconnectionpolicy":
+		seenKey := req.String()
 		var obj connectv1alpha1.ConnectConnectionPolicy
 		if err := c.Get(ctx, key, &obj); err != nil {
 			if apierrors.IsNotFound(err) {
+				// The networks a gateway's endpoints advertise follow the
+				// policies that select it, so a policy that is gone changes
+				// them.
+				r.seen.forget(seenKey)
+				r.kickPolicyGateways(ctx, c, string(req.ClusterName), key.Namespace, kickGone)
 				return ctrl.Result{}, nil
 			}
+			r.kickPolicyGateways(ctx, c, string(req.ClusterName), key.Namespace, kickFailed)
 			return ctrl.Result{}, err
 		}
-		if err := reconcileConnectionPolicy(ctx, c, &obj); err != nil {
+		// An edit that changes the networks or gateways a policy names
+		// changes what the endpoints advertise, and the reconcile it starts
+		// writes only the policy's own status, so wake them for the edit.
+		if !obj.GetDeletionTimestamp().IsZero() {
+			r.kickPolicyGateways(ctx, c, string(req.ClusterName), key.Namespace, kickDeleting)
+		} else if r.seen.changed(seenKey, obj.GetUID(), obj.GetGeneration(), "") {
+			r.kickPolicyGateways(ctx, c, string(req.ClusterName), key.Namespace, kickSpec)
+		}
+		demand := r.Endpoints != nil && r.Endpoints.Demand != nil
+		if err := reconcileConnectionPolicy(ctx, c, &obj, demand); err != nil {
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{RequeueAfter: time.Minute}, nil
+		// The gateways it resolves are watched; see policyInputWatches.
+		return ctrl.Result{}, nil
 	case "connectnetworkbinding":
+		tracker := trackWrites(c)
+		c = tracker
+		seenKey := req.String()
 		var obj connectv1alpha1.ConnectNetworkBinding
 		if err := c.Get(ctx, key, &obj); err != nil {
 			if apierrors.IsNotFound(err) {
+				// A removed binding revokes its Connector's key. Its
+				// gateway is no longer known, so wake the namespace's.
+				r.seen.forget(seenKey)
+				if r.demand() {
+					recordKick("binding", kickGone)
+				}
+				r.kickNamespaceGateways(ctx, c, string(req.ClusterName), key.Namespace)
 				return ctrl.Result{}, nil
 			}
+			if r.demand() {
+				recordKick("binding", kickFailed)
+				r.kickNamespaceGateways(ctx, c, string(req.ClusterName), key.Namespace)
+			}
 			return ctrl.Result{}, err
+		}
+		tracker.reconciling(&obj)
+		read := obj.GetResourceVersion()
+		if r.demand() {
+			// Adding a key, changing one and removing one wake the gateway's
+			// endpoints now: a binding that is deleting, was edited, failed
+			// or changed the project wakes them. A reconcile that finds the
+			// binding as it was wakes nothing.
+			defer func() {
+				if reason, kick := r.kickReason(seenKey, &obj, tracker, err, read); kick {
+					recordKick("binding", reason)
+					r.Endpoints.KickGateway(ctx, string(req.ClusterName), obj.Namespace, obj.Spec.GatewayRef)
+				}
+			}()
 		}
 		var gateway connectv1alpha1.ConnectGateway
 		gatewayErr := c.Get(ctx, types.NamespacedName{Namespace: obj.Namespace, Name: obj.Spec.GatewayRef}, &gateway)
 		if gatewayErr == nil && effectiveGatewayContract(gateway.Spec) == managedGatewayContract {
+			var wakes func() time.Duration
+			ctx, wakes = endpoints.CollectWakes(ctx)
 			if err := reconcileManagedNetworkBinding(ctx, c, &obj, &gateway, r.Endpoints); err != nil {
 				return ctrl.Result{}, err
 			}
-			if r.Endpoints != nil && r.Endpoints.Demand != nil {
-				// Demand bindings follow the cell's reflected key status.
-				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+			// The binding follows its inputs through watches; see
+			// watchBindingInputs and bindingInputWatches. It waits for
+			// the deadlines the reconcile found and no others.
+			now := time.Now()
+			if r.Endpoints != nil {
+				now = demandNow(r.Endpoints)
 			}
-			return ctrl.Result{RequeueAfter: 20 * time.Second}, nil
+			after := bindingRequeue(&obj, now, r.demand())
+			if wake := wakes(); wake > 0 && (after == 0 || wake < after) {
+				after = wake
+			}
+			return ctrl.Result{RequeueAfter: after}, nil
 		}
 		if gatewayErr != nil && !apierrors.IsNotFound(gatewayErr) {
 			return ctrl.Result{}, gatewayErr
@@ -745,7 +1054,7 @@ func reconcileGateway(ctx context.Context, c, parameterClient client.Client, pro
 			status, reason, message = metav1.ConditionFalse, "GatewayDormant", "gateway has no live attached Connectors and its Compute Workload is stopped"
 		} else {
 			workload := &unstructured.Unstructured{}
-			workload.SetGroupVersionKind(schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"})
+			workload.SetGroupVersionKind(WorkloadGVK)
 			if err := c.Get(ctx, types.NamespacedName{Name: obj.Status.WorkloadRef, Namespace: obj.Namespace}, workload); err != nil {
 				return err
 			}
@@ -828,6 +1137,18 @@ func validateGatewaySpec(spec connectv1alpha1.ConnectGatewaySpec) error {
 	return nil
 }
 
+// ServiceName is Connect's canonical service name in service-catalog.
+const ServiceName = "connect.datumapis.com"
+
+// serviceNameLabel, valued ServiceName, marks the gateway Workload for the
+// consumer provider, which deletes it when the project stops using Connect.
+// service-catalog does not export the key.
+const serviceNameLabel = "services.miloapis.com/service-name"
+
+// WorkloadGVK is the kind of the gateway Workload. The consumer provider
+// deletes the objects of this kind that carry serviceNameLabel.
+var WorkloadGVK = schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"}
+
 func reconcileGatewayResources(ctx context.Context, c client.Client, project string, gateway *connectv1alpha1.ConnectGateway, class gatewayClassConfig, now time.Time) error {
 	scheme := schemeForGateway()
 	secretName := gatewayChildName(gateway.Name, "identity")
@@ -883,7 +1204,7 @@ func reconcileGatewayResources(ctx context.Context, c client.Client, project str
 		return err
 	}
 	workload := &unstructured.Unstructured{}
-	workload.SetGroupVersionKind(schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"})
+	workload.SetGroupVersionKind(WorkloadGVK)
 	workload.SetName(gatewayChildName(gateway.Name, "workload"))
 	workload.SetNamespace(gateway.Namespace)
 	workloadExists := true
@@ -924,7 +1245,7 @@ func reconcileGatewayResources(ctx context.Context, c client.Client, project str
 		if err := controllerutil.SetControllerReference(gateway, workload, scheme); err != nil {
 			return err
 		}
-		workload.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "connect-controller", "connect.datumapis.com/gateway": gateway.Name})
+		workload.SetLabels(map[string]string{"app.kubernetes.io/managed-by": "connect-controller", "connect.datumapis.com/gateway": gateway.Name, serviceNameLabel: ServiceName})
 		return unstructured.SetNestedMap(workload.Object, desired, "spec")
 	})
 	if err != nil {
@@ -936,7 +1257,7 @@ func reconcileGatewayResources(ctx context.Context, c client.Client, project str
 	legacyWorkloadName := legacyGatewayWorkloadName(gateway.Name)
 	if legacyWorkloadName != workload.GetName() {
 		legacy := &unstructured.Unstructured{}
-		legacy.SetGroupVersionKind(schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"})
+		legacy.SetGroupVersionKind(WorkloadGVK)
 		legacy.SetName(legacyWorkloadName)
 		legacy.SetNamespace(gateway.Namespace)
 		if err := c.Get(ctx, types.NamespacedName{Name: legacyWorkloadName, Namespace: gateway.Namespace}, legacy); err == nil {
@@ -980,6 +1301,7 @@ func activeGatewayConnectors(ctx context.Context, c client.Client, gateway *conn
 
 func reconcileNetworkBinding(ctx context.Context, c client.Client, project string, binding *connectv1alpha1.ConnectNetworkBinding) error {
 	before := binding.Status.DeepCopy()
+	clearSession(binding)
 	status, reason, message := metav1.ConditionFalse, "GatewayNotFound", "referenced ConnectGateway does not exist in this project"
 	var gateway connectv1alpha1.ConnectGateway
 	err := c.Get(ctx, types.NamespacedName{Name: binding.Spec.GatewayRef, Namespace: binding.Namespace}, &gateway)
@@ -1018,7 +1340,7 @@ func reconcileNetworkBinding(ctx context.Context, c client.Client, project strin
 			binding.Status.RelayURLs = append([]string(nil), gateway.Spec.RelayURLs...)
 			if !capacityExceeded {
 				workload := &unstructured.Unstructured{}
-				workload.SetGroupVersionKind(schema.GroupVersionKind{Group: "compute.datumapis.com", Version: "v1alpha", Kind: "Workload"})
+				workload.SetGroupVersionKind(WorkloadGVK)
 				if gateway.Status.WorkloadRef == "" {
 					status, reason, message = metav1.ConditionUnknown, "GatewayProvisioning", "waiting for the gateway Workload to be created"
 				} else if err := c.Get(ctx, types.NamespacedName{Name: gateway.Status.WorkloadRef, Namespace: gateway.Namespace}, workload); err != nil {

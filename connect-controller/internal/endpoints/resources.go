@@ -6,10 +6,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
@@ -19,7 +22,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 var certificateGVK = schema.GroupVersionKind{Group: "certificates.miloapis.com", Version: "v1alpha1", Kind: "TLSCertificate"}
@@ -28,18 +33,71 @@ var registrationGVK = galactic.GroupVersion.WithKind("MASQUEEndpoint")
 var policyGVK = schema.GroupVersionKind{Group: "policy.karmada.io", Version: "v1alpha1", Kind: "PropagationPolicy"}
 
 type KubernetesDriver struct {
-	Project              client.Client
-	Certificates         client.Client
-	Karmada              client.Client
+	Project client.Client
+	// ProjectReader, when set, serves the reads of the service project's
+	// TLSCertificate and DNSRecordSet requests from the controller's cache,
+	// which already watches them. Writes always go to Project. Nil reads
+	// through Project.
+	ProjectReader client.Reader
+	// zoneVerified holds the shared DNSZones whose domain was confirmed, so a
+	// cached-read driver checks each once. The zone is not watched, because
+	// the controller has no list or watch on DNSZone.
+	zoneVerified sync.Map
+	// signalForbidden is set when the cluster refuses the annotation patch,
+	// which needs a grant the deployer may leave out.
+	signalForbidden atomic.Bool
+	Certificates    client.Client
+	Karmada         client.Client
+	// HubCache, when set, serves the reads of the gateway request, its policy
+	// and the authorized keys from the controller's hub cache, which already
+	// watches them; see hubCachedKinds. Writes always go to Karmada.
+	HubCache client.Reader
+	// KarmadaReader reads the hub from the API server, bypassing the cache
+	// Karmada may read through. A delete decided from bindings is confirmed
+	// with it. Nil reads through Karmada.
+	KarmadaReader        client.Reader
 	Cells                map[string]client.Client
 	CertificateWriterUID string
 	CertificateNamespace string
 	RuntimeNamespace     string
-	Zone                 string
-	Domain               string
-	Now                  func() time.Time
-	secretRetries        secretRetries
-	ProbeEndpoint        func(context.Context, *connect.ConnectEndpoint, ListenerObservation, bool) error
+	// ServingNamespace, when set, is the hub namespace that holds certificate
+	// Secrets for demand endpoints, apart from the runtime namespace. New
+	// Secrets and their placement policy go there; Secrets already delivered
+	// to the runtime namespace stay until removed separately. Empty keeps
+	// every Secret in the runtime namespace.
+	ServingNamespace string
+	Zone             string
+	Domain           string
+	Now              func() time.Time
+	secretRetries    retryBackoff
+	scheduleRetries  retryBackoff
+	copyRetries      retryBackoff
+	// copyPending holds the endpoints whose current Secret is not yet in the
+	// serving namespace and that were logged as such.
+	copyPending   sync.Map
+	ProbeEndpoint func(context.Context, *connect.ConnectEndpoint, ListenerObservation, bool) error
+
+	// TrustReportedState makes readiness depend on what providers report
+	// (instance state, applied revisions, forwardingStopped, a lease holder),
+	// never on how old a heartbeat or lease renewal is. The cell agent sets it:
+	// it trusts its own cell's control plane, and no timer or watch could
+	// announce a timestamp growing old.
+	TrustReportedState bool
+	// Awaiting, when set, is told when evidence for a provider instance was
+	// rejected only because its heartbeat or renewal is not after the given
+	// time (the instance, its lease or an attachment it vouches for being
+	// newer). The cell agent uses it to let the heartbeat that ends the wait
+	// wake a round.
+	Awaiting func(instance string, after time.Time)
+	// AwaitingRenewal, when set, is told when a provider instance was
+	// rejected only because its lease ran out: the first renewal after the
+	// given time makes it serving again, and the cell agent lets that
+	// renewal wake a round.
+	AwaitingRenewal func(instance string, after time.Time)
+	// WakeAt, when set, is told the time at which evidence rejected for being
+	// dated ahead of this clock would pass. Nothing changes when that time
+	// arrives, so the cell agent plans one wake for it.
+	WakeAt func(time.Time)
 }
 
 func object(gvk schema.GroupVersionKind, namespace, name string) *unstructured.Unstructured {
@@ -54,14 +112,40 @@ func owned(endpoint *connect.ConnectEndpoint, resource client.Object) bool {
 	return endpoint.UID != "" && resource.GetLabels()[OwnerLabel] == string(endpoint.UID)
 }
 
-func ensure(ctx context.Context, target client.Client, endpoint *connect.ConnectEndpoint, desired *unstructured.Unstructured) error {
+// projectReader is where the driver reads the service project's requests to
+// create or update them: the cache when one is set, the API otherwise.
+func (d *KubernetesDriver) projectReader() client.Reader {
+	if d.ProjectReader != nil {
+		return d.ProjectReader
+	}
+	return d.Project
+}
+
+// liveReader is where the driver reads what it is about to withdraw or
+// remove. A cache that has not yet seen an object created a moment ago says
+// NotFound, and withdrawal must never treat that as done.
+func (d *KubernetesDriver) liveReader() client.Reader { return d.Project }
+
+// ensureRead converges desired in the target cluster, reading what exists from
+// reader and writing to target. A cache can miss an object created a moment
+// ago; the create then reports it exists, and the object is read from target
+// before going on.
+func ensureRead(ctx context.Context, reader client.Reader, target client.Client, endpoint *connect.ConnectEndpoint, desired *unstructured.Unstructured) error {
+	return ensureOnce(ctx, reader, target, endpoint, desired, true)
+}
+
+func ensureOnce(ctx context.Context, reader client.Reader, target client.Client, endpoint *connect.ConnectEndpoint, desired *unstructured.Unstructured, retry bool) error {
 	desired.SetLabels(map[string]string{OwnerLabel: string(endpoint.UID)})
 	current := object(desired.GroupVersionKind(), desired.GetNamespace(), desired.GetName())
-	if err := target.Get(ctx, client.ObjectKeyFromObject(current), current); err != nil {
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(current), current); err != nil {
 		if !apierrors.IsNotFound(err) {
 			return err
 		}
-		return target.Create(ctx, desired)
+		err := target.Create(ctx, desired)
+		if !apierrors.IsAlreadyExists(err) || !retry {
+			return err
+		}
+		return ensureOnce(ctx, target, target, endpoint, desired, false)
 	}
 	if !owned(endpoint, current) {
 		return fmt.Errorf("resource ownership mismatch: %s", current.GetKind())
@@ -95,8 +179,11 @@ func ensure(ctx context.Context, target client.Client, endpoint *connect.Connect
 	return target.Update(ctx, current)
 }
 
-func remove(ctx context.Context, target client.Client, endpoint *connect.ConnectEndpoint, resource client.Object) (bool, error) {
-	if err := target.Get(ctx, client.ObjectKeyFromObject(resource), resource); err != nil {
+// removeRead deletes an owned resource through target, reading it from reader.
+// The delete's UID and resourceVersion preconditions reject a cached copy that
+// is out of date.
+func removeRead(ctx context.Context, reader client.Reader, target client.Client, endpoint *connect.ConnectEndpoint, resource client.Object) (bool, error) {
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(resource), resource); err != nil {
 		return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
 	}
 	if !owned(endpoint, resource) {
@@ -110,6 +197,47 @@ func remove(ctx context.Context, target client.Client, endpoint *connect.Connect
 	return false, nil
 }
 
+// certificateRefused is the certificates controller declining to issue: the
+// request has Accepted=False for its current generation, for a reason that
+// does not clear by itself.
+type certificateRefused struct{ reason, message string }
+
+func (e *certificateRefused) Error() string {
+	return fmt.Sprintf("the certificate request is not accepted (%s): %s", e.reason, e.message)
+}
+
+// Unwrap makes a refusal a wait. The certificate request is watched, so its
+// being accepted again wakes the endpoint, and retrying on backoff or
+// counting a sync failure would add a timer to an event.
+func (e *certificateRefused) Unwrap() error { return waiting("%s", e.Error()) }
+
+// transientAcceptance are the Accepted=False reasons the certificates
+// controller rechecks on its own: its access review was unavailable or failed
+// to evaluate. Every other reason (InvalidSpec, CertificateConflict,
+// ManagedAuthorizationDenied, the issuer-mode reasons) stays until the
+// request or its surroundings change. Issuing=False/IssuanceFailed is
+// cert-manager's retried failure and is not read here.
+var transientAcceptance = map[string]bool{"ManagedAuthorizationUnavailable": true, "ManagedAuthorizationEvaluationFailed": true}
+
+// certificateRefusal returns the refusal when the request carries
+// Accepted=False for its current generation with a lasting reason.
+func certificateRefusal(request *unstructured.Unstructured) *certificateRefused {
+	conditions, _, _ := unstructured.NestedSlice(request.Object, "status", "conditions")
+	for _, item := range conditions {
+		condition, ok := item.(map[string]interface{})
+		if !ok || condition["type"] != "Accepted" || condition["status"] != "False" || condition["observedGeneration"] != request.GetGeneration() {
+			continue
+		}
+		reason, _ := condition["reason"].(string)
+		if transientAcceptance[reason] {
+			return nil
+		}
+		message, _ := condition["message"].(string)
+		return &certificateRefused{reason: reason, message: message}
+	}
+	return nil
+}
+
 func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.ConnectEndpoint) (Certificate, error) {
 	request := object(certificateGVK, endpoint.Namespace, endpoint.Status.CertificateRef.Name)
 	spec := map[string]interface{}{"dnsNames": []interface{}{endpoint.Spec.Hostname}, "issuance": "DNS01"}
@@ -117,7 +245,7 @@ func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.Co
 		spec["managedWriterUID"] = d.CertificateWriterUID
 	}
 	request.Object["spec"] = spec
-	if err := ensure(ctx, d.Project, endpoint, request); err != nil {
+	if err := ensureRead(ctx, d.projectReader(), d.Project, endpoint, request); err != nil {
 		return Certificate{}, err
 	}
 	if request.GetUID() == "" {
@@ -132,12 +260,15 @@ func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.Co
 	if endpoint.Status.CertificateRef.UID != string(request.GetUID()) {
 		return Certificate{}, fmt.Errorf("certificate UID changed")
 	}
+	if refused := certificateRefusal(request); refused != nil {
+		return Certificate{}, refused
+	}
 	records, _, err := unstructured.NestedSlice(request.Object, "status", "requiredDNSRecords")
 	if err != nil {
 		return Certificate{}, err
 	}
 	if len(records) != 1 {
-		return Certificate{}, fmt.Errorf("waiting for exact challenge CNAME")
+		return Certificate{}, waiting("waiting for exact challenge CNAME")
 	}
 	record, ok := records[0].(map[string]interface{})
 	if !ok || record["type"] != "CNAME" || strings.TrimSuffix(fmt.Sprint(record["name"]), ".") != "_acme-challenge."+endpoint.Spec.Hostname {
@@ -150,6 +281,11 @@ func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.Co
 	if err := d.record(ctx, endpoint, "challenge", fmt.Sprint(record["name"]), "CNAME", content); err != nil {
 		return Certificate{}, err
 	}
+	// Best effort and error free, so it can never end the pass before the
+	// readiness and issued-certificate checks below. It must run before them:
+	// the certificate is not Ready until delegation passes, and the signal is
+	// what starts that check.
+	d.signalChallengePublished(ctx, endpoint, request, fmt.Sprint(record["name"]), content)
 	conditions, _, _ := unstructured.NestedSlice(request.Object, "status", "conditions")
 	ready := false
 	for _, item := range conditions {
@@ -159,7 +295,7 @@ func (d *KubernetesDriver) Certificate(ctx context.Context, endpoint *connect.Co
 		}
 	}
 	if !ready || !request.GetDeletionTimestamp().IsZero() {
-		return Certificate{}, fmt.Errorf("certificate readiness pending")
+		return Certificate{}, waiting("certificate readiness pending")
 	}
 	revision, _, _ := unstructured.NestedString(request.Object, "status", "certificateRevision")
 	if revision == "" {
@@ -211,7 +347,111 @@ func ValidateCertificate(secret *corev1.Secret, hostname, revision string, now t
 func (d *KubernetesDriver) record(ctx context.Context, endpoint *connect.ConnectEndpoint, suffix, name, recordType, content string) error {
 	name = strings.TrimSuffix(name, ".")
 	domain := strings.TrimSuffix(d.Domain, ".")
-	zone := object(schema.GroupVersionKind{Group: recordGVK.Group, Version: recordGVK.Version, Kind: "DNSZone"}, endpoint.Namespace, d.Zone)
+	if err := d.verifyZone(ctx, endpoint.Namespace, domain); err != nil {
+		return err
+	}
+	if !strings.HasSuffix(name, "."+domain) {
+		return fmt.Errorf("DNS name outside managed zone")
+	}
+	resource := object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix)
+	resource.Object["spec"] = map[string]interface{}{"dnsZoneRef": map[string]interface{}{"name": d.Zone}, "recordType": recordType, "records": []interface{}{map[string]interface{}{"name": strings.TrimSuffix(name, "."+domain), "ttl": int64(60), strings.ToLower(recordType): map[string]interface{}{"content": content}}}}
+	return ensureRead(ctx, d.projectReader(), d.Project, endpoint, resource)
+}
+
+// dnsRecordsPublishedAnnotation tells the certificates operator that the
+// records in the request's status.requiredDNSRecords are published, so it
+// checks delegation now instead of on its slow recheck. The operator treats the
+// value as an opaque token and acts on each new one.
+const dnsRecordsPublishedAnnotation = "certificates.miloapis.com/dns-records-published"
+
+// signalChallengePublished sets dnsRecordsPublishedAnnotation on the
+// certificate request once the challenge DNSRecordSet is programmed at its
+// current generation and holds the request's current required CNAME. Before
+// that it does nothing, and the operator falls back to its own recheck.
+//
+// The token hashes the record set's UID, name and target, so it changes when
+// the required record changes (a new order or token) or the record set is
+// recreated, and is stable otherwise. A request that already carries the token
+// is not written, so a repeat pass normally makes no API call; a cache that
+// lags the patch can send one identical no-op patch. The signal is an
+// optimisation: its errors are logged at V(1) and never returned, and a
+// Forbidden answer stops further attempts for every certificate until the
+// process restarts, so a permission granted later takes effect only after a
+// restart. The write is a merge
+// patch of this one annotation. The DNSRecordSet and TLSCertificate watches
+// wake the endpoint; the patch's own event finds the token in place and stops.
+func (d *KubernetesDriver) signalChallengePublished(ctx context.Context, endpoint *connect.ConnectEndpoint, request *unstructured.Unstructured, name, content string) {
+	if d.signalForbidden.Load() {
+		return
+	}
+	recordSet := object(recordGVK, endpoint.Namespace, endpoint.Name+"-challenge")
+	if err := d.projectReader().Get(ctx, client.ObjectKeyFromObject(recordSet), recordSet); err != nil {
+		if !apierrors.IsNotFound(err) {
+			log.FromContext(ctx).V(1).Info("could not read the challenge record to signal its publication", "reason", err.Error())
+		}
+		return
+	}
+	if !owned(endpoint, recordSet) || !recordSet.GetDeletionTimestamp().IsZero() || !challengeProgrammed(recordSet, name, content, d.Domain) {
+		return
+	}
+	sum := sha256.Sum256([]byte(string(recordSet.GetUID()) + "\x00" + strings.TrimSuffix(name, ".") + "\x00" + content))
+	token := hex.EncodeToString(sum[:8])
+	if request.GetAnnotations()[dnsRecordsPublishedAnnotation] == token {
+		return
+	}
+	patch, err := json.Marshal(map[string]interface{}{"metadata": map[string]interface{}{"annotations": map[string]string{dnsRecordsPublishedAnnotation: token}}})
+	if err != nil {
+		return
+	}
+	target := object(certificateGVK, request.GetNamespace(), request.GetName())
+	if err := d.Project.Patch(ctx, target, client.RawPatch(types.MergePatchType, patch)); err != nil {
+		if apierrors.IsForbidden(err) {
+			// The grant is optional. Without it the operator's own recheck
+			// applies, so stop asking for the life of the process.
+			d.signalForbidden.Store(true)
+		}
+		log.FromContext(ctx).V(1).Info("could not signal the published challenge record", "reason", err.Error())
+	}
+}
+
+// challengeProgrammed reports whether the record set's current generation was
+// programmed by the DNS operator and its spec is the one CNAME the request
+// requires.
+func challengeProgrammed(recordSet *unstructured.Unstructured, name, content, domain string) bool {
+	conditions, _, _ := unstructured.NestedSlice(recordSet.Object, "status", "conditions")
+	programmed := false
+	for _, item := range conditions {
+		condition, ok := item.(map[string]interface{})
+		if ok && condition["type"] == "Programmed" && condition["status"] == "True" && condition["observedGeneration"] == recordSet.GetGeneration() {
+			programmed = true
+		}
+	}
+	records, _, _ := unstructured.NestedSlice(recordSet.Object, "spec", "records")
+	if !programmed || len(records) != 1 {
+		return false
+	}
+	record, ok := records[0].(map[string]interface{})
+	if !ok {
+		return false
+	}
+	relative := strings.TrimSuffix(strings.TrimSuffix(name, "."), "."+strings.TrimSuffix(domain, "."))
+	got, _, _ := unstructured.NestedString(record, "cname", "content")
+	recordType, _, _ := unstructured.NestedString(recordSet.Object, "spec", "recordType")
+	return recordType == "CNAME" && record["name"] == relative && got == content
+}
+
+// verifyZone checks that the shared DNSZone serves the managed domain. With a
+// cached-read driver a confirmed zone is not read again for the life of the
+// process: the domain of a zone is not changed in place, and the controller
+// cannot watch DNSZone to hear of it.
+func (d *KubernetesDriver) verifyZone(ctx context.Context, namespace, domain string) error {
+	key := namespace + "/" + d.Zone
+	if d.ProjectReader != nil {
+		if verified, ok := d.zoneVerified.Load(key); ok && verified == domain {
+			return nil
+		}
+	}
+	zone := object(schema.GroupVersionKind{Group: recordGVK.Group, Version: recordGVK.Version, Kind: "DNSZone"}, namespace, d.Zone)
 	if err := d.Project.Get(ctx, client.ObjectKeyFromObject(zone), zone); err != nil {
 		return err
 	}
@@ -219,12 +459,8 @@ func (d *KubernetesDriver) record(ctx context.Context, endpoint *connect.Connect
 	if strings.TrimSuffix(zoneDomain, ".") != domain {
 		return fmt.Errorf("shared DNSZone domain mismatch")
 	}
-	if !strings.HasSuffix(name, "."+domain) {
-		return fmt.Errorf("DNS name outside managed zone")
-	}
-	resource := object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix)
-	resource.Object["spec"] = map[string]interface{}{"dnsZoneRef": map[string]interface{}{"name": d.Zone}, "recordType": recordType, "records": []interface{}{map[string]interface{}{"name": strings.TrimSuffix(name, "."+domain), "ttl": int64(60), strings.ToLower(recordType): map[string]interface{}{"content": content}}}}
-	return ensure(ctx, d.Project, endpoint, resource)
+	d.zoneVerified.Store(key, domain)
+	return nil
 }
 
 func (d *KubernetesDriver) Route(ctx context.Context, endpoint *connect.ConnectEndpoint, enabled bool) error {
@@ -239,8 +475,12 @@ func (d *KubernetesDriver) Route(ctx context.Context, endpoint *connect.ConnectE
 // publishRoutes converges the hostname's A/AAAA records on the endpoint's
 // assignment addresses, or removes them. Callers supply the serving evidence.
 func (d *KubernetesDriver) publishRoutes(ctx context.Context, endpoint *connect.ConnectEndpoint, enabled bool) error {
+	reader := d.projectReader()
+	if !enabled {
+		reader = d.liveReader()
+	}
 	removeRoute := func(suffix string) error {
-		done, err := remove(ctx, d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix))
+		done, err := removeRead(ctx, reader, d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-"+suffix))
 		if err == nil && !done {
 			return fmt.Errorf("%s record deletion pending", suffix)
 		}
@@ -438,7 +678,7 @@ func (d *KubernetesDriver) RemoveDelivery(ctx context.Context, endpoint *connect
 
 func (d *KubernetesDriver) RemoveCertificate(ctx context.Context, endpoint *connect.ConnectEndpoint) (bool, error) {
 	if endpoint.Status.CertificateRef.Name != "" {
-		done, err := remove(ctx, d.Project, endpoint, object(certificateGVK, endpoint.Namespace, endpoint.Status.CertificateRef.Name))
+		done, err := removeRead(ctx, d.liveReader(), d.Project, endpoint, object(certificateGVK, endpoint.Namespace, endpoint.Status.CertificateRef.Name))
 		if err != nil || !done {
 			return false, err
 		}
@@ -451,5 +691,5 @@ func (d *KubernetesDriver) RemoveCertificate(ctx context.Context, endpoint *conn
 			return false, err
 		}
 	}
-	return remove(ctx, d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-challenge"))
+	return removeRead(ctx, d.liveReader(), d.Project, endpoint, object(recordGVK, endpoint.Namespace, endpoint.Name+"-challenge"))
 }

@@ -58,6 +58,11 @@ the file's type, owner and permissions, and keeps the rotated refresh token in
 a private copy. The daemon always runs as a user, never as a privileged
 service.
 
+The credentials file's principal is not tied to one Connector: it can reach
+every resource its grants cover in the project. The proposed
+[per-Connector identity](../enhancements/connector-identity/README.md) gives
+each unattended device a service account limited to its own Connector.
+
 ## Local Daemon Token
 
 The loopback API accepts one bearer token, the setup token, which the daemon
@@ -90,10 +95,10 @@ daemon adopts nothing. The daemon uses only the binding whose `connectorRef`
 and `networkRef` name this Connector and the network, and never deletes
 another Connector's binding.
 
-Deleting the Connector is a revocation boundary. In demand mode a binding is
-not one: every Ready Connector in the project holds a baseline key on every
-managed gateway, and deleting a binding removes only any private DNS route it
-added. `up` does not recreate a deleted Connector. Current key rotation requires resource
+Deleting the Connector is a revocation boundary for the whole project. In
+demand mode a Connector holds a key on a managed gateway only while it has a
+binding to that gateway's Network, so deleting a binding also revokes the key
+on that gateway, and only there. `up` does not recreate a deleted Connector. Current key rotation requires resource
 replacement and is not yet a production-grade lifecycle.
 
 ## Secret Handling

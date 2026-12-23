@@ -20,7 +20,7 @@ func TestJoinRequestTimeoutCoversFreshBindingReconciliation(t *testing.T) {
 		value    time.Duration
 		want     time.Duration
 	}{
-		{name: "default", value: 30 * time.Second, want: 4 * time.Minute},
+		{name: "default", value: 30 * time.Second, want: defaultJoinRequestTimeout},
 		{name: "custom longer", provided: true, value: 3 * time.Minute, want: 3 * time.Minute},
 		{name: "custom shorter", provided: true, value: 20 * time.Second, want: 20 * time.Second},
 	} {
@@ -37,6 +37,37 @@ func TestJoinRequestTimeoutCoversFreshBindingReconciliation(t *testing.T) {
 			}
 			if got := joinRequestTimeout(join, opts); got != test.want {
 				t.Fatalf("joinRequestTimeout() = %s, want %s", got, test.want)
+			}
+		})
+	}
+}
+
+func TestUpRequestTimeoutCoversConnectorClassWait(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		provided bool
+		value    time.Duration
+		want     time.Duration
+	}{
+		{name: "default", value: 30 * time.Second, want: defaultJoinRequestTimeout},
+		{name: "explicit", provided: true, value: 20 * time.Second, want: 20 * time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			opts := &options{timeout: test.value}
+			root := &cobra.Command{Use: "datumctl"}
+			root.PersistentFlags().DurationVar(&opts.timeout, "timeout", 30*time.Second, "")
+			up := newUp(opts)
+			root.AddCommand(up)
+			if test.provided {
+				if err := root.PersistentFlags().Set("timeout", test.value.String()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := upRequestOptions(up, opts).timeout; got != test.want {
+				t.Fatalf("up timeout = %s, want %s", got, test.want)
+			}
+			if opts.timeout != test.value {
+				t.Fatalf("the shared options changed to %s", opts.timeout)
 			}
 		})
 	}
@@ -73,7 +104,7 @@ func TestJoinReportsMissingNetworkWithDatumctlLookup(t *testing.T) {
 // TestJoinTakesNoDirectPeerFlags checks that the flags of direct Connector
 // attachments are gone: the daemon joins managed networks only.
 func TestJoinTakesNoDirectPeerFlags(t *testing.T) {
-	for _, flag := range []string{"--peer", "--allow-tcp", "--allow-udp", "--allow-ping", "--routes", "--advertise-routes", "--wait", "--no-wait", "--wait-timeout"} {
+	for _, flag := range []string{"--peer", "--allow-tcp", "--allow-udp", "--allow-ping", "--routes", "--advertise-routes", "--wait", "--no-wait"} {
 		if newJoin(&options{}).Flags().Lookup(strings.TrimPrefix(flag, "--")) != nil {
 			t.Errorf("join still takes %s", flag)
 		}

@@ -29,7 +29,7 @@ func TestDemandHubRoles(t *testing.T) {
 	read("presence.yaml", &presence)
 	if presence.Kind != "ClusterRole" || presence.AggregationRule != nil || !reflect.DeepEqual(presence.Rules, []rbac.PolicyRule{
 		rule("", "namespaces", "get", "create"),
-		rule("connect.datumapis.com", "connectgatewayplacements", "get", "create", "delete"),
+		rule("connect.datumapis.com", "connectgatewayplacements", "get", "list", "watch", "create", "delete"),
 		rule("networking.datumapis.com", "networkbindings", "list", "watch", "create", "delete"),
 	}) {
 		t.Fatalf("unexpected mapped presence permissions: %+v", presence)
@@ -37,11 +37,12 @@ func TestDemandHubRoles(t *testing.T) {
 	var runtime rbac.Role
 	read("runtime.yaml", &runtime)
 	if runtime.Kind != "Role" || runtime.Namespace != "masque-system" || !reflect.DeepEqual(runtime.Rules, []rbac.PolicyRule{
-		rule("connect.datumapis.com", "gatewayprovisioningrequests", "get", "create", "update", "delete"),
-		rule("policy.karmada.io", "propagationpolicies", "get", "create", "update", "delete"),
+		rule("connect.datumapis.com", "gatewayprovisioningrequests", "get", "list", "watch", "create", "update", "delete"),
+		rule("policy.karmada.io", "propagationpolicies", "get", "list", "watch", "create", "update", "delete"),
 		rule("", "secrets", "get", "create", "delete"),
-		rule("galactic.datumapis.com", "masqueauthorizedkeys", "get", "create", "update", "delete"),
-		rule("work.karmada.io", "resourcebindings", "list"),
+		rule("galactic.datumapis.com", "masqueauthorizedkeys", "get", "list", "watch", "create", "update", "delete"),
+		rule("work.karmada.io", "resourcebindings", "list", "watch"),
+		rule("galactic.datumapis.com", "networkworkloadidentities", "get", "list", "watch", "create", "update", "delete"),
 	}) {
 		t.Fatalf("unexpected runtime permissions: %+v", runtime)
 	}

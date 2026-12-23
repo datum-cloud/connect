@@ -446,14 +446,17 @@ this device's public key.
 3. Without a binding, the gateway is the one the join names with
    `--gateway`, else the one saved for the network from an earlier join,
    else the project's only `ConnectGateway` with
-   `contractVersion: managed-network-v1` that serves the network. A
+   `contractVersion: managed-network-v1` that serves the network, else the
+   project's default among several (see "The project's default gateway"
+   below). A
    gateway serves a network only when its `networkRef` names it: the
    control plane refuses a binding to a gateway that names no network
    (`NetworkNotReady`), so join passes such a gateway over and, when no
    other serves the network, offers to create one. A binding that already
    names one fails with the command that removes it. With
-   several and no choice the join answers 409 `gateway_required`, naming
-   them and the flag; a `--gateway` that cannot serve the network answers
+   several, no choice and no single default the join answers 409
+   `gateway_required`, naming them and the flag, and the defaults when more
+   than one is marked; a `--gateway` that cannot serve the network answers
    400 `gateway_not_found`. A saved gateway that no longer serves the
    network is passed over. The gateway the binding names is saved in
    `connectd.json` under `gateways`, also for a binding the upgrade from the
@@ -476,7 +479,9 @@ this device's public key.
    the wait ends and the gateway the binding uses is not `Ready`, the answer
    is 503 `gateway_provisioning` instead: a first gateway can take minutes
    (certificate, DNS), nothing is wrong, and the same join again continues
-   where it stopped.
+   where it stopped. Only a gateway this join created, or one whose status
+   shows it coming up, is reported that way, and after 10 seconds
+   (`DefaultProvisionWait`) instead of at the end of the budget.
 
 6. The control plane can change the binding's plan after the join read it,
    for example by adding the private DNS resolver. When the first tunnel
@@ -497,12 +502,14 @@ binding in the control plane, unlike the Rust daemon, which deletes it on
 every leave, so a later `join` finds and reuses it and creates nothing.
 Deleting it could disconnect other Connectors, so removal is explicit.
 While the binding stays, the control plane still grants the Connector its
-address and gateway access for the network. On a gateway in demand mode,
-deleting the binding does not revoke the device: such a gateway authorizes
-every Ready Connector in the project for its network, binding or not, so a
-removal takes away only the published connection details and any private
-DNS route. After a removal, `datumctl connect leave` says so and names the
-Connector deletion that revokes the device. A leave that kept a binding
+address and gateway access for the network. A gateway in demand mode
+authorizes a Connector only while it has a binding to the gateway's
+network, so deleting the binding revokes the device's key on that gateway
+on the controller's next sweep, along with its private DNS route and
+published connection details. Other networks are not affected, and the
+Connector keeps its addresses, so binding again restores them. After a
+removal, `datumctl connect leave` says so and names the Connector deletion
+that revokes the device everywhere. A leave that kept a binding
 the control plane had not withdrawn answers
 `control_plane_binding_kept: true`, and `datumctl connect leave` then says
 the binding was kept, what it still grants, and the command that removes
@@ -528,6 +535,50 @@ the network has left the host, the answer is 200 with the reason in
 A client of this API must read that field; the status code alone does not
 say the binding was removed.
 
+### The project's default gateway
+
+When several managed gateways serve a network, an administrator can mark
+one as the default that new devices join through. Edit the gateway and add
+the label under `metadata.labels`:
+
+```sh
+datumctl edit connectgateway GATEWAY --project PROJECT
+```
+
+```yaml
+metadata:
+  labels:
+    policy.connect.datum.net/default-gateway: "true"
+```
+
+Remove the label the same way: edit the gateway and delete that line.
+
+A join that finds no binding, no `--gateway` and no saved gateway that still
+serves the network then uses it. Only the value `true` marks a default. Two
+or more defaults for the same network mark none, and the join answers 409
+`gateway_required` naming them. The label changes nothing for a device that
+already has a binding or a saved gateway: run `datumctl connect leave
+NETWORK --remove-binding`, then join again, to move it. Adding, changing or
+removing any `policy.connect.datum.net/` label on a gateway needs
+`connectgateways.updatepolicylabels`, which the Connect Admin role grants;
+`connectgateways.update` alone is refused at admission.
+
+The join says why it picked the gateway as `gateway_selected_by`, in its
+response and in the network's status:
+
+| Value | The gateway is |
+| --- | --- |
+| `binding` | the one the device's binding already names |
+| `flag` | the one the join named with `--gateway` |
+| `saved` | the one saved from an earlier join |
+| `only` | the project's only managed gateway for the network |
+| `default` | the project's default among several |
+| `created` | the one this join created |
+
+The daemon keeps the value in memory, so after a restart the status leaves
+it out until the network is joined again. The join's log line carries it as
+`selected_by`, and `datumctl connect` prints it after the gateway's name.
+
 ### The nearest location
 
 One managed gateway runs in several Locations. A join asks to be served from
@@ -544,8 +595,9 @@ in parallel, a connect is cut off after 1 second, and the whole measurement
 after 2 seconds, using what it has by then. The fastest Location wins; equal
 times go to the lower name. A Location the binding already prefers is kept
 when it is within the larger of 10 ms and 20% of the fastest, so small jitter
-does not move a device. With one ready Location there is nothing to compare
-and no probe is made.
+does not move a device. One ready Location is probed too: a gateway name with
+no address this host can use, such as one that has only an AAAA record on a
+host with no IPv6, is not reachable, and is never asked for.
 
 The result is the binding's `spec.preferredLocation`, the only field of an
 existing binding a join changes:
@@ -588,9 +640,62 @@ listed once per join. Only the join measures: the setup plan, which `datumctl
 connect join` asks for just before the join itself, makes sure of the binding
 but neither measures nor patches it.
 
-This is done when a device joins. Nothing measures in the background: a device
-that moves is served from the Location it was given until it joins again. The
-join does nothing new on the tunnel.
+A join measures when it runs. After that the daemon measures again only when
+an event says the choice may be wrong, and never on a timer:
+
+- A Location of the gateway becomes `Ready`. The daemon holds one watch open
+  on the gateway's placements (`labelSelector=connect.datum.net/gateway=NAME`)
+  and keeps each placement's last state, so only a change from not Ready to
+  Ready counts; a later report of a placement that stays Ready, or one listed
+  again when the watch is reopened, does not. When the binding has no
+  `preferredLocation`, which is the case when no Location was ready at the
+  join, the Ready Locations are measured and the nearest is asked for. A
+  binding that has a preference is left alone.
+- The tunnel goes down. When the binding has no preference, it is set at the
+  first look: the Locations are measured and the nearest one that answers is
+  asked for. When it has one, the preference is replaced only if two looks in
+  a row found it unreachable (the name resolves to no address this host can
+  use, or every connect fails), so one failed measurement does not move a
+  binding to another Location and back. The count is kept in memory and starts
+  over when the preference answers, when the tunnel comes up, or when the
+  preference changes. A preference that answers is never replaced, and when no
+  Location answers the binding is left as it is.
+
+The watch is opened again with a wait that doubles from 1 second up to 5
+minutes when it ends or is refused. The wait starts over only after a stream
+has stayed open for 30 seconds, so a server that sends the current placements
+and closes the stream is not reopened every second. Between measurements the
+locator waits for the attachment's backoff, which doubles up to its maximum,
+after one that changed nothing, whether or not a Location was measured. A
+session that comes up ends the outage: the wait, the last look and the count
+of failed looks start over, and no look is made for it. A tunnel failure that
+finds the Location being served and the Locations that became Ready as they
+were at the last look that changed nothing causes no look at all, so a long
+outage does not list the placements or probe again. A preference that another
+client changes is seen at the next look, not before, because reading it takes
+a look. A move is read by the binding watch at once, and the attachment moves
+with it as it does for any location move.
+
+While the gateway still holds the device's previous admission it refuses the
+session with a 503 and a delay to wait. The join does not fail on that: when
+its wait ends with the tunnel down for that reason, it goes on waiting, woken
+by the attachment's changes and not by polling, until the session attaches
+(success) or 2 minutes have passed since the join began (`Options.JoinRefusedWait`),
+and then answers 502 naming the release. A refusal that waiting does not change,
+a 400, fails the join at once; a 404, which the gateway may answer while it is
+provisioning, or a 429, ends the join at its ordinary wait like any other
+failure (the delay of a 429 is not read, because the client library exposes
+the delay of a 503 only). In the longer wait, a failure of another kind does
+not end it: the join waits for the deadline unless the session attaches, a
+later failure is a 400, or the gateway is found unreachable from this host.
+
+A join whose tunnel is down when its wait ends is a failure, not a success: it
+answers 502, takes the join back, and says so. When the daemon found that the
+Location being served, and every other Ready Location, cannot be reached from
+this host, the message says the gateway is not reachable from this host and
+why, for example that its name has no address this host can use. A join whose
+session is still being set up when the wait ends still succeeds, and the
+attachment goes on in the background.
 
 Measuring never fails a join. With no ready Location, or when no connect
 succeeds, or when the placements cannot be listed, the binding is created
@@ -611,8 +716,8 @@ gateway name. The join's log line carries the preference as
 
 When the project has no managed gateway for the network and the device has no
 binding, `join` does not create one on its own. A gateway counts against the
-project's gateway quota, and in the supported mode every Ready Connector in
-the project may use every gateway in it, so the user decides. The join
+project's gateway quota, and in the supported mode every Connector in the
+project may bind to every gateway in it, so the user decides. The join
 answers 409 `gateway_setup_required` and makes no write. The body names the
 network and the gateway that would be created, as `details`:
 
@@ -625,8 +730,9 @@ network and the gateway that would be created, as `details`:
 ```
 
 `details` is sent only by the codes that document it (this one and
-`gateway_provisioning`, which carries `network` and `gateway`); every other
-error body is unchanged.
+`gateway_provisioning`, which carries `network` and `gateway`, and a
+`progress` object with the gateway's placement counts, `matched` and `ready`,
+when the daemon could list them); every other error body is unchanged.
 
 A join with `"create_gateway": true` (a boolean; any other type is a 422) is
 the consent. When the project still has no gateway and no binding, the daemon

@@ -52,10 +52,10 @@ refuses every command that needs the daemon.
 ## Management Plane
 
 `connect-controller` runs as a Kubernetes Deployment in the Milo management
-cluster. Leader election ensures one active reconciler. The process uses Milo's
-multicluster runtime to watch Project and ProjectControlPlane discovery, reads
-cluster-scoped ConnectorClass configuration, and obtains clients for project
-control planes.
+cluster. Leader election ensures one active reconciler. The process engages
+each project that has an active Connect `ServiceConsumer`, through
+service-catalog's consumer provider. It reads cluster-scoped ConnectorClass
+configuration and obtains clients for project control planes.
 
 The controller container runs non-root with a read-only root filesystem. Its
 metrics endpoint is on port 8080 and health probes use port 8081. These ports are

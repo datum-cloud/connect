@@ -1461,6 +1461,25 @@ func TestReportsTheLocationTheNetworkIsServedFrom(t *testing.T) {
 	}
 }
 
+// TestReportsWhyTheGatewayWasPicked: join and status say why the join picked
+// the gateway.
+func TestReportsWhyTheGatewayWasPicked(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	e.network(testPlan("net-a", 1))
+	e.control.mu.Lock()
+	e.control.source = binding.GatewayFromDefault
+	e.control.mu.Unlock()
+
+	if joined := e.join("net-a"); joined.GatewaySelectedBy != "default" {
+		t.Errorf("join reports %q", joined.GatewaySelectedBy)
+	}
+	e.waitState("net-a", localapi.StateConnected)
+	if got := e.status("net-a"); got.GatewaySelectedBy != "default" {
+		t.Errorf("status reports %q", got.GatewaySelectedBy)
+	}
+}
+
 // lockedBuffer is a log destination safe for the daemon's goroutines.
 type lockedBuffer struct {
 	mu sync.Mutex

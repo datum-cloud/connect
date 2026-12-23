@@ -36,6 +36,12 @@ spec:
     # Must match --endpoint-runtime-namespace, the Role namespace and the account namespace.
     - name: runtimeNamespace
       expression: "'masque-system'"
+    # Must match --serving-certificate-namespace and the Role namespace that
+    # grants it. Empty keeps endpoint TLS Secrets and their placement policy in
+    # the runtime namespace; anything else lets the identity write only those
+    # two kinds there.
+    - name: servingNamespace
+      expression: "''"
     - name: target
       expression: request.resource.group + '/' + request.resource.resource
     - name: subresource
@@ -54,6 +60,15 @@ spec:
       expression: "'^ce-[0-9a-f]{40}-[0-9a-f]{32}$'"
     - name: mappedNamespace
       expression: "'^ns-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'"
+    # Each network's workload identity settings at one Location, for Galactic's
+    # cells, named for a hash of the network and Location and annotated with
+    # them, so the controller finds what an object is for.
+    - name: workloadIdentities
+      expression: "'galactic.datumapis.com/networkworkloadidentities'"
+    - name: workloadIdentityName
+      expression: "'^wi-[0-9a-f]{32}$'"
+    - name: workloadIdentityNetwork
+      expression: "'connect.datumapis.com/workload-identity-network'"
   validations:
     - message: The managed gateway domain is not configured for gateway demand admission.
       reason: Forbidden
@@ -69,7 +84,8 @@ spec:
           (variables.target in ['connect.datumapis.com/connectgatewayplacements', 'networking.datumapis.com/networkbindings'] &&
             request.operation in ['CREATE', 'DELETE']) ||
           (variables.target == '/secrets' && request.operation in ['CREATE', 'DELETE']) ||
-          (variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', variables.authorizedKeys] &&
+          (variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', variables.authorizedKeys,
+            variables.workloadIdentities] &&
             request.operation in ['CREATE', 'UPDATE', 'DELETE']))
 
     - message: Deletes must be pinned to the observed UID and resourceVersion.
@@ -85,8 +101,11 @@ spec:
       reason: Forbidden
       expression: >-
         variables.target == '/namespaces' ||
-        (variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', '/secrets', variables.authorizedKeys] &&
+        (variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', '/secrets', variables.authorizedKeys,
+          variables.workloadIdentities] &&
           request.namespace == variables.runtimeNamespace) ||
+        (variables.target in ['policy.karmada.io/propagationpolicies', '/secrets'] &&
+          variables.servingNamespace != '' && request.namespace == variables.servingNamespace) ||
         (variables.target in ['connect.datumapis.com/connectgatewayplacements', 'networking.datumapis.com/networkbindings'] &&
           request.namespace.matches('^ns-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'))
 
@@ -203,7 +222,8 @@ spec:
       expression: >-
         variables.target != 'policy.karmada.io/propagationpolicies' || (
           (variables.obj.metadata.name.matches('^ce-[0-9a-f]{40}$') ||
-            variables.obj.metadata.name.matches(variables.keyName)) &&
+            variables.obj.metadata.name.matches(variables.keyName) ||
+            variables.obj.metadata.name.matches(variables.workloadIdentityName)) &&
           has(variables.obj.spec) &&
           variables.obj.spec.all(k, k in ['priority', 'preemption', 'schedulerName', 'conflictResolution',
             'resourceSelectors', 'placement', 'propagateDeps']) &&
@@ -215,16 +235,24 @@ spec:
           has(variables.obj.spec.resourceSelectors) &&
           variables.obj.spec.resourceSelectors.all(s,
             s.all(k, k in ['apiVersion', 'kind', 'namespace', 'name']) &&
-            has(s.name) && (!has(s.namespace) || s.namespace == variables.runtimeNamespace)) &&
+            has(s.name) && (!has(s.namespace) || s.namespace == request.namespace)) &&
           (variables.obj.metadata.name.matches(variables.keyName) ? (
+            request.namespace == variables.runtimeNamespace &&
             variables.obj.spec.resourceSelectors.size() == 1 &&
             variables.obj.spec.resourceSelectors.all(s,
               s.apiVersion == 'galactic.datumapis.com/v1alpha1' && s.kind == 'MASQUEAuthorizedKey' &&
+              s.name == variables.obj.metadata.name)) : variables.obj.metadata.name.matches(variables.workloadIdentityName) ? (
+            request.namespace == variables.runtimeNamespace &&
+            variables.obj.spec.resourceSelectors.size() == 1 &&
+            variables.obj.spec.resourceSelectors.all(s,
+              s.apiVersion == 'galactic.datumapis.com/v1alpha1' && s.kind == 'NetworkWorkloadIdentity' &&
               s.name == variables.obj.metadata.name)) : (
             variables.obj.spec.resourceSelectors.size() >= 1 && variables.obj.spec.resourceSelectors.size() <= 8 &&
-            variables.obj.spec.resourceSelectors.exists_one(s, s.kind == 'GatewayProvisioningRequest') &&
+            (request.namespace != variables.runtimeNamespace ||
+              variables.obj.spec.resourceSelectors.exists_one(s, s.kind == 'GatewayProvisioningRequest')) &&
             variables.obj.spec.resourceSelectors.all(s,
-              (s.apiVersion == 'connect.datumapis.com/v1alpha1' && s.kind == 'GatewayProvisioningRequest' &&
+              (request.namespace == variables.runtimeNamespace &&
+                s.apiVersion == 'connect.datumapis.com/v1alpha1' && s.kind == 'GatewayProvisioningRequest' &&
                 s.name == variables.obj.metadata.name) ||
               (s.apiVersion == 'v1' && s.kind == 'Secret' &&
                 s.name.matches('^ce-[0-9a-f]{40}-[0-9a-f]{64}$') &&
@@ -261,7 +289,8 @@ spec:
       reason: Forbidden
       expression: >-
         variables.target != 'policy.karmada.io/propagationpolicies' || request.operation != 'UPDATE' ||
-        !object.metadata.name.matches(variables.keyName) || object.spec == oldObject.spec
+        !(object.metadata.name.matches(variables.keyName) || object.metadata.name.matches(variables.workloadIdentityName)) ||
+        object.spec == oldObject.spec
 
     # The key's own name ties it to its endpoint's request and policy; the
     # VPC must be in a Milo mapped namespace. CEL cannot confirm that the key
@@ -301,6 +330,69 @@ spec:
           variables.obj.spec.vpcRef.name.matches('^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$') &&
           (!has(variables.obj.spec.routes) || variables.obj.spec.routes.size() <= 64) &&
           has(variables.obj.spec.enabled) && type(variables.obj.spec.enabled) == bool)
+
+    # Deletes check the name alone, so settings of an earlier shape can still be
+    # withdrawn, and settings someone else wrote on the hub can't be.
+    - message: Delete may only remove workload identity settings that Connect named.
+      reason: Forbidden
+      expression: >-
+        variables.target != variables.workloadIdentities || request.operation != 'DELETE' ||
+        oldObject.metadata.name.matches(variables.workloadIdentityName)
+
+    # One network's settings at one Location. Annotations are limited on create
+    # only, as for keys: once its policy claims it, Karmada adds its own name and
+    # namespace annotations, and the update rule below already keeps the identity
+    # from adding or changing any. CEL cannot confirm that the VPC is
+    # the network's, that the configuration loads, or that the pool is free; the
+    # controller checks the configuration with Galactic's own loader, and the
+    # cell's authority checks the network, the VPC and the pool.
+    - message: NetworkWorkloadIdentity must deliver one network's settings to a VPC in a Milo mapped namespace, with an IPv6 pool and the authorized key's traffic policy.
+      reason: Forbidden
+      expression: >-
+        variables.target != variables.workloadIdentities || request.operation == 'DELETE' || (
+          object.metadata.name.matches(variables.workloadIdentityName) &&
+          has(object.metadata.annotations) &&
+          (request.operation != 'CREATE' ||
+            object.metadata.annotations.all(k, k in [variables.nonce, variables.workloadIdentityNetwork])) &&
+          variables.workloadIdentityNetwork in object.metadata.annotations &&
+          object.metadata.annotations[variables.workloadIdentityNetwork].matches('^[^/]+/[^/]+/[^/]+/[^/]+$') &&
+          has(object.spec) &&
+          object.spec.all(k, k in ['providerRef', 'vpcRef', 'networkUID', 'pool', 'trafficPolicy', 'configuration', 'enabled']) &&
+          has(object.spec.providerRef) && object.spec.providerRef.size() == 1 && has(object.spec.providerRef.name) &&
+          has(object.spec.vpcRef) && object.spec.vpcRef.size() == 2 &&
+          has(object.spec.vpcRef.namespace) && has(object.spec.vpcRef.name) &&
+          object.spec.vpcRef.namespace.matches(variables.mappedNamespace) &&
+          object.spec.vpcRef.name.matches('^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$') &&
+          has(object.spec.networkUID) &&
+          object.spec.networkUID.matches('^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') &&
+          has(object.spec.pool) && object.spec.pool.size() == 2 &&
+          has(object.spec.pool.prefix) && has(object.spec.pool.clientPool) &&
+          isCIDR(object.spec.pool.prefix) && cidr(object.spec.pool.prefix).ip().family() == 6 &&
+          cidr(object.spec.pool.prefix).prefixLength() >= 64 && cidr(object.spec.pool.prefix).prefixLength() <= 96 &&
+          cidr(object.spec.pool.prefix) == cidr(object.spec.pool.prefix).masked() &&
+          isCIDR(object.spec.pool.clientPool) && cidr(object.spec.pool.clientPool).ip().family() == 6 &&
+          cidr(object.spec.pool.clientPool).prefixLength() >= 64 && cidr(object.spec.pool.clientPool).prefixLength() <= 120 &&
+          cidr(object.spec.pool.clientPool) == cidr(object.spec.pool.clientPool).masked() &&
+          object.spec.pool.prefix != object.spec.pool.clientPool &&
+          has(object.spec.trafficPolicy) &&
+          object.spec.trafficPolicy.all(k, k in ['ingress', 'egress']) &&
+          has(object.spec.trafficPolicy.ingress) && has(object.spec.trafficPolicy.egress) &&
+          [object.spec.trafficPolicy.ingress, object.spec.trafficPolicy.egress].all(d,
+            d.size() == 1 && has(d.rules) && d.rules.size() == 1 &&
+            d.rules[0].size() == 3 && has(d.rules[0].name) && d.rules[0].name == 'allow-private' &&
+            has(d.rules[0].action) && d.rules[0].action == 'Allow' &&
+            has(d.rules[0].match) && d.rules[0].match.size() == 1 &&
+            has(d.rules[0].match.path) && d.rules[0].match.path == 'Private') &&
+          has(object.spec.configuration) && type(object.spec.configuration) == string &&
+          has(object.spec.enabled) && type(object.spec.enabled) == bool)
+
+    - message: Update may not change workload identity settings' provider, VPC or network.
+      reason: Forbidden
+      expression: >-
+        variables.target != variables.workloadIdentities || request.operation != 'UPDATE' || (
+          object.spec.providerRef == oldObject.spec.providerRef &&
+          object.spec.vpcRef == oldObject.spec.vpcRef &&
+          object.spec.networkUID == oldObject.spec.networkUID)
 
     - message: Update may not change an authorized key's public key, endpoint or VPC.
       reason: Forbidden
@@ -343,7 +435,8 @@ spec:
     - message: Gateway demand may not set labels, finalizers or owners on runtime objects.
       reason: Forbidden
       expression: >-
-        !(variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', '/secrets', variables.authorizedKeys]) ||
+        !(variables.target in ['connect.datumapis.com/gatewayprovisioningrequests', 'policy.karmada.io/propagationpolicies', '/secrets', variables.authorizedKeys,
+          variables.workloadIdentities]) ||
         request.operation == 'DELETE' || (
           request.operation == 'CREATE' ? (
             (!has(object.metadata.labels) || (variables.target == 'policy.karmada.io/propagationpolicies' &&
@@ -353,7 +446,8 @@ spec:
               object.metadata.finalizers == ['karmada.io/propagation-policy-controller'])) &&
             !has(object.metadata.ownerReferences) &&
             (variables.target == '/secrets' || !has(object.metadata.annotations) ||
-              object.metadata.annotations.all(k, k == variables.nonce))) : (
+              object.metadata.annotations.all(k, k == variables.nonce ||
+                (variables.target == variables.workloadIdentities && k == variables.workloadIdentityNetwork)))) : (
             has(object.metadata.labels) == has(oldObject.metadata.labels) &&
             (!has(object.metadata.labels) || object.metadata.labels == oldObject.metadata.labels) &&
             has(object.metadata.finalizers) == has(oldObject.metadata.finalizers) &&

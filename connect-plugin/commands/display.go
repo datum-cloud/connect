@@ -46,16 +46,18 @@ type networkDisplay struct {
 	Network           string           `json:"network"`
 	Gateway           string           `json:"gateway_resource"`
 	GatewayLocation   string           `json:"gateway_location"`
-	Connected         *bool            `json:"connected"`
-	State             string           `json:"state"`
-	Address           string           `json:"assigned_address"`
-	Interface         string           `json:"interface_name"`
-	Routes            []string         `json:"routes"`
-	Running           bool             `json:"running"`
-	Persistent        bool             `json:"persistent"`
-	DesiredAttached   bool             `json:"desired_attached"`
-	LastError         string           `json:"last_error"`
-	LastErrorStage    string           `json:"last_error_stage"`
+	// GatewaySelectedBy says why the join picked the gateway.
+	GatewaySelectedBy string   `json:"gateway_selected_by"`
+	Connected         *bool    `json:"connected"`
+	State             string   `json:"state"`
+	Address           string   `json:"assigned_address"`
+	Interface         string   `json:"interface_name"`
+	Routes            []string `json:"routes"`
+	Running           bool     `json:"running"`
+	Persistent        bool     `json:"persistent"`
+	DesiredAttached   bool     `json:"desired_attached"`
+	LastError         string   `json:"last_error"`
+	LastErrorStage    string   `json:"last_error_stage"`
 }
 
 // connected reports whether the network is attached and its session to the
@@ -197,11 +199,7 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 				fmt.Fprintf(&out, "  To install or upgrade the helper, run on this device: datumctl connect join %s\n", network.Network)
 			}
 			if network.Gateway != "" {
-				if network.GatewayLocation != "" {
-					fmt.Fprintf(&out, "  VPC gateway: %s (%s)\n", network.Gateway, network.GatewayLocation)
-				} else {
-					fmt.Fprintf(&out, "  VPC gateway: %s\n", network.Gateway)
-				}
+				fmt.Fprintf(&out, "  VPC gateway: %s\n", network.gatewaySummary())
 			}
 			if len(network.Routes) > 0 {
 				fmt.Fprintf(&out, "  Routes: %s\n", strings.Join(network.Routes, ", "))
@@ -238,8 +236,8 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 		} else {
 			fmt.Fprintf(&out, "Connected to %s.\n", network.Network)
 		}
-		if network.Gateway != "" && network.GatewayLocation != "" {
-			fmt.Fprintf(&out, "VPC gateway: %s (%s).\n", network.Gateway, network.GatewayLocation)
+		if network.Gateway != "" && (network.GatewayLocation != "" || network.GatewaySelectedBy != "") {
+			fmt.Fprintf(&out, "VPC gateway: %s.\n", network.gatewaySummary())
 		}
 		for _, line := range network.dnsSummary() {
 			fmt.Fprintln(&out, line)
@@ -273,12 +271,12 @@ func writeHuman(cmd *cobra.Command, data json.RawMessage) error {
 		fmt.Fprintf(&out, "Left %s; local attachment removed.\n", value.Network)
 		switch {
 		case value.BindingRemoved:
-			// Deleting the binding does not revoke the device on a demand
-			// gateway, which authorizes every Ready Connector in the project
-			// without one. The daemon cannot tell which mode the gateway runs.
+			// A gateway authorizes a Connector only while it has a binding
+			// for the network, so removing it revokes the device's access
+			// through that gateway. Other networks keep theirs.
 			fmt.Fprintf(&out, "ConnectNetworkBinding removed: this Connector no longer gets connection details or private DNS for %s from it.\n", value.Network)
-			out.WriteString("This may not revoke the device: a gateway in demand mode authorizes every Ready Connector in the project for its network, binding or not.\n")
-			fmt.Fprintf(&out, "To revoke this device on every gateway and network in the project, an administrator deletes its Connector: datumctl delete connectors.connect.datumapis.com NAME%s (datumctl connect status shows NAME).\n", displayProjectFlag(cmd))
+			fmt.Fprintf(&out, "This device's access through the gateway for %s is revoked on the controller's next sweep. Its access to other networks is not affected.\n", value.Network)
+			fmt.Fprintf(&out, "To revoke this device on every gateway and network in the project at once, an administrator deletes its Connector: datumctl delete connectors.connect.datumapis.com NAME%s (datumctl connect status shows NAME).\n", displayProjectFlag(cmd))
 		case value.BindingNotRemoved != "":
 			out.WriteString("ConnectNetworkBinding NOT removed.\n")
 		case value.BindingKept:
@@ -321,4 +319,31 @@ func shellArg(value string) string {
 		return value
 	}
 	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
+}
+
+// gatewaySelectedBy words the daemon's gateway_selected_by values. A value
+// this plugin does not know is not shown.
+var gatewaySelectedBy = map[string]string{
+	"binding": "from the existing binding",
+	"flag":    "chosen with --gateway",
+	"saved":   "chosen on an earlier join",
+	"only":    "the project's only gateway",
+	"default": "project default",
+	"created": "created by this join",
+}
+
+// gatewaySummary is the gateway's name, followed by its location and why the
+// join picked it when the daemon reported them.
+func (n networkDisplay) gatewaySummary() string {
+	var details []string
+	if n.GatewayLocation != "" {
+		details = append(details, n.GatewayLocation)
+	}
+	if why := gatewaySelectedBy[n.GatewaySelectedBy]; why != "" {
+		details = append(details, why)
+	}
+	if len(details) == 0 {
+		return n.Gateway
+	}
+	return fmt.Sprintf("%s (%s)", n.Gateway, strings.Join(details, ", "))
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -218,7 +219,7 @@ func listPlacementLocations(ctx context.Context, c client.Client) ([]placementLo
 // it owns only selector expansion and the bounded parent summary.
 func reconcileManagedGatewayPlacements(ctx context.Context, c client.Client, gateway *connectv1alpha1.ConnectGateway, locations []placementLocation, deferSummary bool) error {
 	if err := validateManagedGatewaySpec(gateway.Spec); err != nil {
-		return updateManagedGatewayStatus(ctx, c, gateway, 0, 0, 0, 0, false, err.Error())
+		return updateManagedGatewayStatus(ctx, c, gateway, 0, 0, 0, 0, false, err.Error(), nil)
 	}
 	selector, _ := metav1.LabelSelectorAsSelector(&gateway.Spec.Placement.LocationSelector)
 	matched := map[string]placementLocation{}
@@ -269,7 +270,7 @@ func reconcileManagedGatewayPlacements(ctx context.Context, c client.Client, gat
 	if deferSummary {
 		return nil
 	}
-	return updateManagedGatewayStatus(ctx, c, gateway, count, ready, count-ready, 0, true, "selector resolved")
+	return updateManagedGatewayStatus(ctx, c, gateway, count, ready, count-ready, 0, true, "selector resolved", nil)
 }
 
 // placementUnserved reports a placement the endpoint service marked as being
@@ -313,17 +314,85 @@ func updateManagedEndpointStatus(ctx context.Context, customer client.Client, ga
 	// A placement whose Location no Connect cell serves is not pending: it
 	// stays unavailable, but it must not keep the gateway Progressing.
 	var unserved int32
+	var current []connectv1alpha1.ConnectGatewayPlacement
 	for _, placement := range placements.Items {
 		metro, selected := locations[placement.Spec.LocationRef]
-		if selected && !metros[metro] && connectv1alpha1.OwnsPlacement(gateway, &placement) && placement.DeletionTimestamp.IsZero() && placement.Status.Metro == metro && placementUnserved(&placement) {
+		if !selected || !connectv1alpha1.OwnsPlacement(gateway, &placement) || !placement.DeletionTimestamp.IsZero() || placement.Status.Metro != metro {
+			continue
+		}
+		current = append(current, placement)
+		if !metros[metro] && placementUnserved(&placement) {
 			unserved++
 		}
 	}
 	matched := int32(len(metros))
-	return updateManagedGatewayStatus(ctx, customer, gateway, matched, ready, matched-ready, unserved, true, "selector resolved to distinct location endpoints")
+	return updateManagedGatewayStatus(ctx, customer, gateway, matched, ready, matched-ready, unserved, true, "selector resolved to distinct location endpoints", gatewaySteps(current, gateway.Generation))
 }
 
-func updateManagedGatewayStatus(ctx context.Context, c client.Client, gateway *connectv1alpha1.ConnectGateway, matched, ready, unavailable, unserved int32, resolved bool, message string) error {
+// gatewaySteps sums the step conditions of a gateway's placements into one
+// condition per step. A step is True once every placement has done it, and
+// otherwise repeats the reason and message of the first placement, by
+// Location name, that has not. A placement in a Location no gateway cluster
+// serves is left out while another placement can still progress, as it is
+// from Progressing. A step no placement reports is omitted, so a gateway
+// outside gateway-demand mode carries none.
+func gatewaySteps(placements []connectv1alpha1.ConnectGatewayPlacement, generation int64) []metav1.Condition {
+	sort.Slice(placements, func(i, j int) bool { return placements[i].Spec.LocationRef < placements[j].Spec.LocationRef })
+	counted := make([]*connectv1alpha1.ConnectGatewayPlacement, 0, len(placements))
+	for index := range placements {
+		if !placementUnserved(&placements[index]) {
+			counted = append(counted, &placements[index])
+		}
+	}
+	if len(counted) == 0 {
+		for index := range placements {
+			counted = append(counted, &placements[index])
+		}
+	}
+	var steps []metav1.Condition
+	for _, kind := range connectv1alpha1.GatewayStepConditions {
+		var first, waiting *metav1.Condition
+		location, complete := "", 0
+		for _, placement := range counted {
+			condition := meta.FindStatusCondition(placement.Status.Conditions, kind)
+			switch {
+			case condition == nil:
+				// A placement written before its steps were: it is not
+				// known to have done the step.
+				if waiting == nil {
+					waiting, location = &metav1.Condition{Status: metav1.ConditionUnknown, Reason: endpoints.StepReasonUnknown, Message: "the placement has not reported this step yet"}, placement.Spec.LocationRef
+				}
+				continue
+			case condition.Status == metav1.ConditionTrue:
+				complete++
+			case waiting == nil:
+				waiting, location = condition, placement.Spec.LocationRef
+			}
+			if first == nil {
+				first = condition
+			}
+		}
+		if first == nil {
+			continue
+		}
+		summary := metav1.Condition{Type: kind, Status: first.Status, Reason: first.Reason, Message: first.Message, ObservedGeneration: generation}
+		if waiting != nil {
+			summary.Status, summary.Reason, summary.Message = waiting.Status, waiting.Reason, waiting.Message
+		}
+		if len(counted) > 1 {
+			if waiting != nil {
+				summary.Message = fmt.Sprintf("done in %d of %d Locations; %s: %s", complete, len(counted), location, waiting.Message)
+			} else {
+				summary.Message = fmt.Sprintf("done in %d of %d Locations", complete, len(counted))
+			}
+		}
+		steps = append(steps, summary)
+	}
+	return steps
+}
+
+func updateManagedGatewayStatus(ctx context.Context, c client.Client, gateway *connectv1alpha1.ConnectGateway, matched, ready, unavailable, unserved int32, resolved bool, message string, steps []metav1.Condition) error {
+	before := gateway.Status.DeepCopy()
 	gateway.Status.ObservedGeneration = gateway.Generation
 	gateway.Status.ClassRef = ""
 	gateway.Status.Phase = ""
@@ -363,14 +432,33 @@ func updateManagedGatewayStatus(ctx context.Context, c client.Client, gateway *c
 			set("Degraded", metav1.ConditionFalse, "Healthy", "selector and placements are healthy")
 		}
 	}
+	// The step conditions follow the placements; a step none of them reports
+	// is dropped.
+	if !resolved {
+		steps = nil
+	}
+	for _, kind := range connectv1alpha1.GatewayStepConditions {
+		meta.RemoveStatusCondition(&gateway.Status.Conditions, kind)
+	}
+	for _, step := range steps {
+		if previous := meta.FindStatusCondition(before.Conditions, step.Type); previous != nil && previous.Status == step.Status {
+			step.LastTransitionTime = previous.LastTransitionTime
+		}
+		meta.SetStatusCondition(&gateway.Status.Conditions, step)
+	}
 	// Enforce the fixed bounded condition set even after migration from legacy status.
-	fixed := make([]metav1.Condition, 0, 4)
-	for _, kind := range []string{"SelectorResolved", "Ready", "Progressing", "Degraded"} {
+	fixed := make([]metav1.Condition, 0, 4+len(connectv1alpha1.GatewayStepConditions))
+	for _, kind := range append([]string{"SelectorResolved", "Ready", "Progressing", "Degraded"}, connectv1alpha1.GatewayStepConditions...) {
 		if condition := meta.FindStatusCondition(gateway.Status.Conditions, kind); condition != nil {
 			fixed = append(fixed, *condition)
 		}
 	}
 	gateway.Status.Conditions = fixed
+	// A status that is already what the reconcile computed is not written, so
+	// a reconcile that changes nothing reports no change; see kickReason.
+	if equality.Semantic.DeepEqual(before, &gateway.Status) {
+		return nil
+	}
 	return c.Status().Update(ctx, gateway)
 }
 
@@ -380,7 +468,26 @@ func schemeForManagedNetwork() *runtime.Scheme {
 	return scheme
 }
 
-func reconcileConnectionPolicy(ctx context.Context, c client.Client, policy *connectv1alpha1.ConnectConnectionPolicy) error {
+// Reasons for a connection policy's Enforced condition.
+const (
+	policyEnforcedReason    = "Enforced"
+	policyNotEnforcedReason = "NotEnforcedInDemandMode"
+)
+
+// setPolicyEnforced reports whether the controller enforces the policy. In
+// gateway-demand mode a Connector's key follows its binding alone, so the
+// policy grants and denies nothing there.
+func setPolicyEnforced(policy *connectv1alpha1.ConnectConnectionPolicy, demand bool) {
+	condition := metav1.Condition{Type: "Enforced", Status: metav1.ConditionTrue, Reason: policyEnforcedReason, Message: "managed bindings require a matching connection policy", ObservedGeneration: policy.Generation}
+	if demand {
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, policyNotEnforcedReason, "gateway-demand keys do not consult connection policies: every Connector with a binding to a gateway can reach the gateway's Network"
+	}
+	meta.SetStatusCondition(&policy.Status.Conditions, condition)
+}
+
+// reconcileConnectionPolicy resolves the policy's gateways. demand is true
+// when the controller runs in gateway-demand mode, which ignores policies.
+func reconcileConnectionPolicy(ctx context.Context, c client.Client, policy *connectv1alpha1.ConnectConnectionPolicy, demand bool) error {
 	previousRevision := policy.Status.Revision
 	policy.Status.ObservedGeneration = policy.Generation
 	var gateways connectv1alpha1.ConnectGatewayList
@@ -392,8 +499,12 @@ func reconcileConnectionPolicy(ctx context.Context, c client.Client, policy *con
 		policy.Status.ResolvedGatewayCount = 0
 		policy.Status.Revision = ""
 		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{Type: "Accepted", Status: metav1.ConditionFalse, Reason: "InvalidPolicy", Message: err.Error(), ObservedGeneration: policy.Generation})
+		// An invalid policy grants nothing anywhere, so it reports no
+		// enforcement.
+		meta.RemoveStatusCondition(&policy.Status.Conditions, "Enforced")
 		return c.Status().Update(ctx, policy)
 	}
+	setPolicyEnforced(policy, demand)
 	sum := sha256.Sum256([]byte(fmt.Sprintf("generation=%d\n%s", policy.Generation, strings.Join(resolved, "\n"))))
 	policy.Status.ResolvedGatewayCount = int32(len(resolved))
 	policy.Status.Revision = hex.EncodeToString(sum[:])
@@ -452,6 +563,7 @@ func managedBindingNetwork(binding *connectv1alpha1.ConnectNetworkBinding, gatew
 }
 
 func reconcileManagedNetworkBinding(ctx context.Context, c client.Client, binding *connectv1alpha1.ConnectNetworkBinding, gateway *connectv1alpha1.ConnectGateway, services ...*endpoints.Service) error {
+	before := binding.Status.DeepCopy()
 	binding.Status.EndpointID = ""
 	binding.Status.AssignedAddress = ""
 	binding.Status.PeerAddress = ""
@@ -459,7 +571,11 @@ func reconcileManagedNetworkBinding(ctx context.Context, c client.Client, bindin
 	binding.Status.RelayURLs = nil
 	setCondition := func(status metav1.ConditionStatus, reason, message string) error {
 		binding.Status.ObservedGeneration = binding.Generation
+		clearSession(binding)
 		meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, Reason: reason, Message: message, ObservedGeneration: binding.Generation})
+		if equality.Semantic.DeepEqual(before, &binding.Status) {
+			return nil
+		}
 		return c.Status().Update(ctx, binding)
 	}
 	networkName := managedBindingNetwork(binding, gateway)
@@ -474,7 +590,7 @@ func reconcileManagedNetworkBinding(ctx context.Context, c client.Client, bindin
 		}
 	}
 	if len(services) > 0 && services[0] != nil && services[0].Demand != nil {
-		return reconcileDemandNetworkBinding(ctx, c, binding, gateway, services[0])
+		return reconcileDemandNetworkBinding(ctx, c, binding, before, gateway, services[0])
 	}
 	var connector connectv1alpha1.Connector
 	if err := c.Get(ctx, types.NamespacedName{Namespace: binding.Namespace, Name: binding.Spec.ConnectorRef}, &connector); err != nil {

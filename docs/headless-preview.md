@@ -229,7 +229,7 @@ logs. Configure external log rotation for long-running deployments.
 | Area | Current behavior | Required follow-up |
 | --- | --- | --- |
 | Enrollment | Requires exactly one Ready Connect `ConnectorClass` whose `spec.transports` includes `masque-v1` | Deploy and validate the Connect class and controller |
-| Credentials | Uses a pinned host login session through `datumctl auth get-token`, or a renewable credentials file with in-process refresh | Issue least-privilege, per-Connector credentials; host-session mode currently uses user permissions |
+| Credentials | Uses a pinned host login session through `datumctl auth get-token`, or a renewable credentials file with in-process refresh | Issue least-privilege, per-Connector credentials, as the [per-Connector identity](enhancements/connector-identity/README.md) proposal describes; host-session mode currently uses user permissions |
 | Identity rotation | `up` does not recreate a deleted Connector | Add an explicit administrator leave/rejoin workflow that rotates the key |
 | VPC | Managed joins use `ConnectGateway` and `ConnectNetworkBinding`; the network helper installs approved routes for the assigned address | Validate routing and packet forwarding on each supported host; the gateway and VPC firewall must allow the traffic |
 | Desktop | Existing app remains unchanged | Convert it into a daemon client in `datum-cloud/app` |

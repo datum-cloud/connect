@@ -133,7 +133,18 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 	}
 	evidence := func(instance *unstructured.Unstructured, lease *coordinationv1.Lease, now time.Time) (time.Time, error) {
 		ack, exists := acks[instance.GetName()]
-		if !exists || !ack.LastHeartbeatTime.After(instance.GetCreationTimestamp().Time) || !ack.LastHeartbeatTime.After(lease.Spec.AcquireTime.Time) || ack.LastHeartbeatTime.After(now.Add(providerClockSkew)) || now.Sub(ack.LastHeartbeatTime.Time) > 10*time.Second {
+		// An acknowledgment older than the instance or its lease belongs to an
+		// earlier incarnation. Its age is judged only on the managed path.
+		if exists && d.Awaiting != nil {
+			boundary := instance.GetCreationTimestamp().Time
+			if lease.Spec.AcquireTime.After(boundary) {
+				boundary = lease.Spec.AcquireTime.Time
+			}
+			if !ack.LastHeartbeatTime.After(boundary) {
+				d.Awaiting(instance.GetName(), boundary)
+			}
+		}
+		if !exists || !ack.LastHeartbeatTime.After(instance.GetCreationTimestamp().Time) || !ack.LastHeartbeatTime.After(lease.Spec.AcquireTime.Time) || (!d.TrustReportedState && (ack.LastHeartbeatTime.After(now.Add(providerClockSkew)) || now.Sub(ack.LastHeartbeatTime.Time) > heartbeatFreshness)) {
 			return time.Time{}, fmt.Errorf("provider has not acknowledged current registration")
 		}
 		if !enabled {
@@ -176,6 +187,9 @@ func (d *KubernetesDriver) applied(ctx context.Context, desired, endpoint *conne
 	}
 	return d.verifyBackends(ctx, endpoint, listener, true, evidence)
 }
+
+// heartbeatFreshness is how old a provider's acknowledgment may be.
+const heartbeatFreshness = 10 * time.Second
 
 // providerClockSkew bounds how far a provider's heartbeat and lease
 // timestamps may run ahead of this controller's clock. Providers stamp them
@@ -292,6 +306,9 @@ func (d *KubernetesDriver) providerInstances(ctx context.Context, endpoint *conn
 			}
 		}
 		now := d.Now()
+		if lease.Spec.AcquireTime != nil && lease.Spec.AcquireTime.After(now.Add(providerClockSkew)) && d.WakeAt != nil {
+			d.WakeAt(lease.Spec.AcquireTime.Add(-providerClockSkew))
+		}
 		if lease.Spec.AcquireTime == nil || lease.Spec.AcquireTime.IsZero() || lease.Spec.AcquireTime.After(now.Add(providerClockSkew)) || lease.DeletionTimestamp != nil {
 			return nil, nil, fmt.Errorf("provider lease incarnation is not established")
 		}
@@ -301,8 +318,23 @@ func (d *KubernetesDriver) providerInstances(ctx context.Context, endpoint *conn
 		if lease.Labels["galactic.datumapis.com/edge-provider"] != provider || renewErr != nil || renewStart < 0 || sequenceErr != nil || releasedErr != nil || released || lease.Spec.LeaseDurationSeconds == nil || *lease.Spec.LeaseDurationSeconds <= 0 || (lease.Spec.LeaseTransitions != nil && *lease.Spec.LeaseTransitions < 0) || (lease.Spec.RenewTime != nil && lease.Spec.RenewTime.Before(lease.Spec.AcquireTime)) {
 			return nil, nil, fmt.Errorf("provider lease record is invalid")
 		}
-		if !ownerMatches || lease.UID == "" || lease.Annotations["galactic.datumapis.com/edge-pod-uid"] != podUID || lease.Annotations["galactic.datumapis.com/edge-released"] == "true" || lease.Spec.RenewTime == nil || lease.Spec.LeaseDurationSeconds == nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" || lease.Spec.RenewTime.After(now.Add(providerClockSkew)) || !now.Before(lease.Spec.RenewTime.Add(time.Duration(*lease.Spec.LeaseDurationSeconds)*time.Second)) {
+		if !ownerMatches || lease.UID == "" || lease.Annotations["galactic.datumapis.com/edge-pod-uid"] != podUID || lease.Annotations["galactic.datumapis.com/edge-released"] == "true" || lease.Spec.RenewTime == nil || lease.Spec.LeaseDurationSeconds == nil || lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity == "" || (!d.TrustReportedState && lease.Spec.RenewTime.After(now.Add(providerClockSkew))) {
 			return nil, nil, fmt.Errorf("provider membership is not fresh")
+		}
+		if !now.Before(lease.Spec.RenewTime.Add(time.Duration(*lease.Spec.LeaseDurationSeconds) * time.Second)) {
+			// Only a renewal can end this, and it is renewal-only noise to the
+			// watch unless the round says it waits for one.
+			if d.AwaitingRenewal != nil {
+				d.AwaitingRenewal(instance.GetName(), lease.Spec.RenewTime.Time)
+			}
+			return nil, nil, fmt.Errorf("provider membership is not fresh")
+		}
+		// Nothing changes when a lease runs out, so a provider that hangs or
+		// loses its node is only noticed by waking once at the deadline. A
+		// renewal that lands first just moves the next wake; the wake only
+		// re-reads the cache.
+		if d.WakeAt != nil {
+			d.WakeAt(lease.Spec.RenewTime.Add(time.Duration(*lease.Spec.LeaseDurationSeconds)*time.Second + providerClockSkew))
 		}
 		stamp, err := evidence(&instance, lease, now)
 		if err != nil {

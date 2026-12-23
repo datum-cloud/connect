@@ -1,12 +1,9 @@
 package main
 
 import (
-	"context"
 	"flag"
 	"strings"
 	"testing"
-
-	connect "go.datum.net/connect-controller/api/v1alpha1"
 )
 
 func TestGatewayDemandFlags(t *testing.T) {
@@ -31,32 +28,24 @@ func TestGatewayDemandFlags(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			options := complete()
 			test.change(&options)
-			if _, err := options.setup(nil, nil, nil); err == nil || !strings.Contains(err.Error(), test.want) {
-				t.Fatalf("setup error = %v, want %q", err, test.want)
+			if err := options.validate(); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("validate error = %v, want %q", err, test.want)
 			}
 		})
 	}
 }
 
-func TestGatewayDemandReachabilityCheck(t *testing.T) {
-	ctx := context.Background()
-	if err := demandReachabilityCheck(false)(ctx, "gw.connect.example.test", "digest", connect.EndpointAddresses{}); err != nil {
-		t.Fatalf("disabled check failed: %v", err)
-	}
-	// The enabled check refuses a listener with no public address before it
-	// dials anything.
-	if err := demandReachabilityCheck(true)(ctx, "gw.connect.example.test", "digest", connect.EndpointAddresses{}); err == nil {
-		t.Fatal("enabled check passed a listener with no address")
-	}
-}
-
-// The reachability check needs outbound UDP and TCP 443 from the controller,
-// so it stays off until an environment enables it.
-func TestGatewayDemandReachabilityCheckDefaultsOff(t *testing.T) {
+// A retired flag is accepted so existing deployments start, but it does
+// nothing.
+func TestRetiredFlagsAreAcceptedAndIgnored(t *testing.T) {
 	var options endpointFlags
-	options.register()
-	registered := flag.Lookup("gateway-demand-reachability-check")
-	if registered == nil || registered.DefValue != "false" || options.DemandReachability {
-		t.Fatalf("gateway-demand-reachability-check default = %+v, want false", registered)
+	set := flag.NewFlagSet("test", flag.ContinueOnError)
+	options.register(set)
+	registerRetiredFlags(set)
+	for _, name := range []string{"gateway-demand-reachability-check", "endpoint-resync", "internal-service-discovery"} {
+		registered := set.Lookup(name)
+		if registered == nil || !strings.Contains(registered.Usage, "deprecated and ignored") {
+			t.Fatalf("flag %s = %+v, want it registered and documented as deprecated and ignored", name, registered)
+		}
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -100,7 +101,31 @@ type Joined struct {
 	// when the join ends: the nearest one this call measured, or the one the
 	// binding already had. It is empty when there is no preference.
 	PreferredLocation string
+	// GatewaySource says why the join attached through Gateway.
+	GatewaySource GatewaySource
 }
+
+// GatewaySource says why a join attached through its gateway. The local API
+// sends it as gateway_selected_by.
+type GatewaySource string
+
+const (
+	// GatewayFromBinding: the Connector's binding for the network already
+	// named the gateway.
+	GatewayFromBinding GatewaySource = "binding"
+	// GatewayFromFlag: the user named the gateway for this join.
+	GatewayFromFlag GatewaySource = "flag"
+	// GatewayFromSaved: the daemon saved the gateway from an earlier join.
+	GatewayFromSaved GatewaySource = "saved"
+	// GatewayFromOnly: it is the project's only managed gateway for the
+	// network.
+	GatewayFromOnly GatewaySource = "only"
+	// GatewayFromDefault: an administrator labelled it the project's
+	// default among several (DefaultGatewayLabel).
+	GatewayFromDefault GatewaySource = "default"
+	// GatewayFromCreated: this join created it.
+	GatewayFromCreated GatewaySource = "created"
+)
 
 // WriterConfig configures a Writer. APIURL, Project, Connector, PublicKey and
 // Tokens are required.
@@ -127,6 +152,10 @@ type WriterConfig struct {
 	// ConnectorTimeout bounds the wait for the Connector to become Ready.
 	// Zero means 60 seconds.
 	ConnectorTimeout time.Duration
+	// ConnectorClassTimeout bounds the wait for the platform to create a
+	// Ready ConnectorClass, which it does shortly after Connect is enabled
+	// for a project. Zero means 60 seconds.
+	ConnectorClassTimeout time.Duration
 	// BindingTimeout bounds the wait for a binding to become Ready, counted
 	// from when the wait starts and capped by JoinBudget. Zero means 240
 	// seconds, so JoinBudget is what ends the wait by default.
@@ -137,7 +166,19 @@ type WriterConfig struct {
 	// deadline, so the answer reaches a client whose request budget is
 	// longer. Zero means DefaultJoinBudget.
 	JoinBudget time.Duration
+	// ProvisionWait is how long a join waits for a gateway that is being
+	// set up, from the start of EnsureBinding, before it answers with a
+	// *GatewayProvisioningError so the client can show progress and ask
+	// again. It does not apply to a gateway that is Ready. Zero means
+	// DefaultProvisionWait.
+	ProvisionWait time.Duration
 }
+
+// DefaultProvisionWait is how long a join waits for a gateway that is not
+// Ready before it reports that the gateway is being set up. It is short so
+// the client can tell the user at once, and each repeat of the join
+// continues where the last one stopped.
+const DefaultProvisionWait = 10 * time.Second
 
 // DefaultJoinBudget is the time EnsureBinding may take. The plugin's join
 // request budget is 4 minutes; this leaves it a margin of 40 seconds, more
@@ -173,8 +214,22 @@ type Writer struct {
 
 	poll             time.Duration
 	connectorTimeout time.Duration
+	classTimeout     time.Duration
 	bindingTimeout   time.Duration
 	joinBudget       time.Duration
+	provisionWait    time.Duration
+	// watchBackoff and watchMaxBackoff bound the wait before the placement
+	// watch is opened again.
+	watchBackoff    time.Duration
+	watchMaxBackoff time.Duration
+	// watchStable is how long a placement watch stream must stay open for
+	// the wait before the next one to start over.
+	watchStable time.Duration
+
+	// misses holds, per network, the preference the last look found
+	// unreachable and in how many looks in a row.
+	missMu sync.Mutex
+	misses map[string]miss
 }
 
 // NewWriter returns a Writer. It makes no request.
@@ -198,8 +253,13 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 		minMeasure:       defaultMinMeasureTime,
 		poll:             cfg.PollInterval,
 		connectorTimeout: cfg.ConnectorTimeout,
+		classTimeout:     cfg.ConnectorClassTimeout,
 		bindingTimeout:   cfg.BindingTimeout,
 		joinBudget:       cfg.JoinBudget,
+		provisionWait:    cfg.ProvisionWait,
+		watchBackoff:     placementWatchBackoff,
+		watchMaxBackoff:  placementWatchMaxBackoff,
+		watchStable:      placementWatchStable,
 	}
 	if w.log == nil {
 		w.log = slog.Default()
@@ -210,11 +270,17 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 	if w.connectorTimeout <= 0 {
 		w.connectorTimeout = 60 * time.Second
 	}
+	if w.classTimeout <= 0 {
+		w.classTimeout = 60 * time.Second
+	}
 	if w.bindingTimeout <= 0 {
 		w.bindingTimeout = 240 * time.Second
 	}
 	if w.joinBudget <= 0 {
 		w.joinBudget = DefaultJoinBudget
+	}
+	if w.provisionWait <= 0 {
+		w.provisionWait = DefaultProvisionWait
 	}
 	return w, nil
 }
@@ -310,26 +376,45 @@ func (w *Writer) connectorReady(ctx context.Context, create bool) (ConnectorIden
 }
 
 // connectorClass returns the one Ready ConnectorClass that advertises
-// masque-v1.
+// masque-v1. Right after Connect is enabled for a project the platform has
+// not created the class yet, so it waits for one to appear; two or more are
+// an error at once.
 func (w *Writer) connectorClass(ctx context.Context) (string, error) {
-	var classes connectorClassList
-	found, err := w.api.get(ctx, clusterResource("connectorclasses"), &classes)
-	if err != nil {
-		return "", err
-	}
-	if !found {
-		return "", &APIError{Status: http.StatusNotFound, Resource: clusterResource("connectorclasses")}
-	}
-	var ready []string
-	for _, class := range classes.Items {
-		if slices.Contains(class.Spec.Transports, connectorTransport) && current(class.Metadata, class.Status.Conditions, "Ready") {
-			ready = append(ready, class.Metadata.Name)
+	deadline := time.Now().Add(w.classTimeout)
+	logged := false
+	for {
+		var classes connectorClassList
+		found, err := w.api.get(ctx, clusterResource("connectorclasses"), &classes)
+		if err != nil {
+			return "", err
+		}
+		if !found {
+			return "", &APIError{Status: http.StatusNotFound, Resource: clusterResource("connectorclasses")}
+		}
+		var ready []string
+		for _, class := range classes.Items {
+			if slices.Contains(class.Spec.Transports, connectorTransport) && current(class.Metadata, class.Status.Conditions, "Ready") {
+				ready = append(ready, class.Metadata.Name)
+			}
+		}
+		switch len(ready) {
+		case 1:
+			return ready[0], nil
+		case 0:
+			if !time.Now().Before(deadline) {
+				return "", &UnavailableError{Message: "Connect is enabled but its connector class is not ready yet; retry in a minute"}
+			}
+			if !logged {
+				w.log.Info("waiting for the Connect connector class to become ready")
+				logged = true
+			}
+			if err := sleep(ctx, w.poll); err != nil {
+				return "", err
+			}
+		default:
+			return "", &UnavailableError{Message: fmt.Sprintf("expected one Ready Connect ConnectorClass advertising %s; found %d", connectorTransport, len(ready))}
 		}
 	}
-	if len(ready) != 1 {
-		return "", &UnavailableError{Message: fmt.Sprintf("expected one Ready Connect ConnectorClass advertising %s; found %d", connectorTransport, len(ready))}
-	}
-	return ready[0], nil
 }
 
 // EnsureBinding attaches the Connector to network through the project's
@@ -344,9 +429,10 @@ func (w *Writer) connectorClass(ctx context.Context) (string, error) {
 //     another gateway is a *GatewayConflictError.
 //  3. Otherwise the gateway is the chosen one, which must be a ConnectGateway
 //     of contract managed-network-v1 whose networkRef names the network (else a
-//     *GatewayNotFoundError when Explicit), or the project's only such
-//     gateway. With several and no usable choice the error is an
-//     *AmbiguousGatewayError naming them; with none, see below.
+//     *GatewayNotFoundError when Explicit), else the project's only such
+//     gateway, else the one of several labelled DefaultGatewayLabel=true.
+//     With several, no usable choice and not exactly one default, the error
+//     is an *AmbiguousGatewayError naming them; with none, see below.
 //  4. The Connector is created if it does not exist, as EnsureConnector does:
 //     a gateway that starts on demand waits for a Ready Connector.
 //  5. The binding is created under the name Name gives, unless it exists.
@@ -421,9 +507,11 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 	}
 	name := Name(network, w.connector)
 	var gateway gatewayItem
+	var source GatewaySource
 	gatewayCreated := false
 	if exists {
 		// A binding that exists already chose its gateway.
+		source = GatewayFromBinding
 		name = existing.name
 		ref := existing.object.Spec.GatewayRef
 		if choice.Explicit && choice.Name != ref {
@@ -455,7 +543,12 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 				w.log.Info("the gateway saved for the network no longer serves it; choosing again", "network", network, "gateway", choice.Name)
 			}
 		}
-		if !chosen {
+		switch {
+		case chosen && choice.Explicit:
+			source = GatewayFromFlag
+		case chosen:
+			source = GatewayFromSaved
+		default:
 			switch len(managed) {
 			case 0:
 				// Only here, with no managed gateway and no binding, does a
@@ -463,14 +556,25 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 				if gateway, gatewayCreated, err = w.setUpGateway(ctx, network, choice.Create); err != nil {
 					return Joined{}, err
 				}
+				// A create that found the gateway another device just made
+				// used the only one there is.
+				source = GatewayFromOnly
+				if gatewayCreated {
+					source = GatewayFromCreated
+				}
 			case 1:
-				gateway = managed[0]
+				gateway, source = managed[0], GatewayFromOnly
 			default:
-				return Joined{}, &AmbiguousGatewayError{Network: network, Gateways: candidates}
+				defaults := defaultGateways(managed)
+				if len(defaults) != 1 {
+					return Joined{}, ambiguous(network, managed, defaults)
+				}
+				gateway, source = defaults[0], GatewayFromDefault
 			}
 		}
 	}
-	w.log.Info("selected project ConnectGateway", "network", network, "gateway", gateway.Metadata.Name, "location", "controller-selected", "stage", "gateway_selected")
+	w.log.Info("selected project ConnectGateway", "network", network, "gateway", gateway.Metadata.Name, "selected_by", string(source),
+		"location", "controller-selected", "stage", "gateway_selected")
 
 	// Register the Connector before its binding: a gateway that starts on
 	// demand stays dormant until a Ready Connector's binding exists.
@@ -551,7 +655,8 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 	for {
 		conditions := b.Status.Conditions
 		if current(b.Metadata, conditions, "Ready") {
-			return Joined{Binding: name, Gateway: gateway.Metadata.Name, Created: created, PreferredLocation: b.Spec.PreferredLocation}, nil
+			return Joined{Binding: name, Gateway: gateway.Metadata.Name, Created: created, PreferredLocation: b.Spec.PreferredLocation,
+				GatewaySource: source}, nil
 		}
 		if accepted := find(conditions, "Accepted"); accepted != nil && accepted.Status == "False" {
 			if accepted.Reason != "ConnectorNotReady" {
@@ -590,6 +695,15 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 			return Joined{}, &UnavailableError{Err: ready(name, b.Metadata.Generation, conditions), Message: fmt.Sprintf(
 				"ConnectGateway %s has no location available yet (%s). A location can appear later: run the same join again later, and if it keeps failing ask an administrator to check the gateway",
 				gateway.Metadata.Name, stalled)}
+		}
+		// A gateway being set up is reported after a short wait, not at the
+		// end of the budget, so the client can show it. Only a gateway this
+		// join made or one whose status shows progress is waited for; the
+		// end of the budget handles any other.
+		if !connectorWaitLogged && !current(gw.Metadata, gw.Status.Conditions, "Ready") &&
+			(gatewayCreated || gatewayProgressing(gw)) && !time.Now().Before(started.Add(w.provisionWait)) {
+			return Joined{}, &GatewayProvisioningError{Network: network, Gateway: gateway.Metadata.Name, Binding: name,
+				Err: ready(name, b.Metadata.Generation, conditions), Progress: w.placementProgress(ctx, gateway.Metadata.Name)}
 		}
 		if !time.Now().Before(deadline) {
 			why := ready(name, b.Metadata.Generation, conditions)

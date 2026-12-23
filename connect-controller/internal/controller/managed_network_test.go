@@ -226,3 +226,54 @@ func TestGatewayPlacementBindingResolution(t *testing.T) {
 		t.Fatalf("conditions = %v", got.Status.Conditions)
 	}
 }
+
+// A policy reports that gateway-demand mode does not enforce it, and that the
+// managed path does. The condition follows the mode on every reconcile.
+func TestConnectionPolicyReportsDemandModeEnforcement(t *testing.T) {
+	ctx := context.Background()
+	policy := &connectv1alpha1.ConnectConnectionPolicy{ObjectMeta: metav1.ObjectMeta{Name: "allow", Namespace: "project", Generation: 1}, Spec: connectv1alpha1.ConnectConnectionPolicySpec{NetworkRefs: []connectv1alpha1.LocalObjectReference{{Name: "network"}}, GatewayRef: &connectv1alpha1.LocalObjectReference{Name: "production"}, ConnectorSelector: *policySelector(), Access: connectv1alpha1.ConnectPolicyAccess{Permission: "Network"}}}
+	c := testClient(t, policy).WithStatusSubresource(&connectv1alpha1.ConnectConnectionPolicy{}).Build()
+	for _, step := range []struct {
+		demand bool
+		status metav1.ConditionStatus
+		reason string
+	}{
+		{true, metav1.ConditionFalse, "NotEnforcedInDemandMode"},
+		{false, metav1.ConditionTrue, "Enforced"},
+		{true, metav1.ConditionFalse, "NotEnforcedInDemandMode"},
+	} {
+		current := &connectv1alpha1.ConnectConnectionPolicy{}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(policy), current); err != nil {
+			t.Fatal(err)
+		}
+		if err := reconcileConnectionPolicy(ctx, c, current, step.demand); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(policy), current); err != nil {
+			t.Fatal(err)
+		}
+		enforced := meta.FindStatusCondition(current.Status.Conditions, "Enforced")
+		if enforced == nil || enforced.Status != step.status || enforced.Reason != step.reason || enforced.ObservedGeneration != 1 {
+			t.Fatalf("demand=%v: Enforced %+v, want %s/%s", step.demand, enforced, step.status, step.reason)
+		}
+		if accepted := meta.FindStatusCondition(current.Status.Conditions, "Accepted"); accepted == nil || accepted.Status != metav1.ConditionTrue {
+			t.Fatalf("demand=%v: Accepted %+v", step.demand, accepted)
+		}
+	}
+
+	// An invalid policy grants nothing, so it reports no enforcement.
+	invalid := &connectv1alpha1.ConnectConnectionPolicy{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(policy), invalid); err != nil {
+		t.Fatal(err)
+	}
+	invalid.Spec.Access.Permission = "Everything"
+	if err := reconcileConnectionPolicy(ctx, c, invalid, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(policy), invalid); err != nil {
+		t.Fatal(err)
+	}
+	if enforced := meta.FindStatusCondition(invalid.Status.Conditions, "Enforced"); enforced != nil {
+		t.Fatalf("invalid policy reports Enforced: %+v", enforced)
+	}
+}

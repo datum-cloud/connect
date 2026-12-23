@@ -51,13 +51,11 @@ func TestDemandStaleAssignmentReassigns(t *testing.T) {
 			svc := &Service{
 				Demand:     &KubernetesDriver{Project: store, Karmada: readers.hub.(client.Client), RuntimeNamespace: CellNamespace},
 				Reconciler: &Reconciler{Project: store, Now: func() time.Time { return clock }},
-				Customer:   func(context.Context, string) (client.Client, error) { return readers.locations.(client.Client), nil },
+				Customer:   func(context.Context, string) (client.Client, error) { return resourceClient(t, fixture.location), nil },
 			}
 
-			// The first sweep only starts the placement epoch.
-			if state, cell := svc.observeDemand(ctx, endpoint); state != nil || cell != "" {
-				t.Fatalf("new placement epoch counted: %v %q", state, cell)
-			}
+			// The first observation already counts: a report is judged by its
+			// identity, not by when this process first saw the placement.
 			clock = now.Add(2 * time.Second)
 			state, cell := svc.observeDemand(ctx, endpoint)
 			want := map[string]string{"cell moved": "CellChanged", "listener recreated": "ListenerChanged"}[scenario]

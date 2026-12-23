@@ -21,6 +21,7 @@ import (
 	galactic "go.datum.net/galactic/api/v1alpha1"
 	"go.miloapis.com/milo/pkg/downstreamclient"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -77,6 +78,19 @@ type KeyState struct {
 	Prefix  string
 	Reason  string
 	Message string
+	// Session is the key's forwarding session on the cell, or nil when the
+	// cell reports none. Only a Ready key has one.
+	Session *KeySession
+}
+
+// KeySession is the forwarding session Galactic reports for an authorized
+// key: a client holding the key is connected to the gateway.
+type KeySession struct {
+	// Transport is h3 or h2, or empty when Galactic did not report it.
+	Transport string
+	// Since is when Galactic admitted the session, or nil when it did not
+	// report it.
+	Since *metav1.Time
 }
 
 // AuthorizedKeyName names the hub key and its policy. Bindings that share a
@@ -109,9 +123,9 @@ func (s *Service) DemandVPC(ctx context.Context, endpoint *connect.ConnectEndpoi
 
 // demandKeyTrafficPolicy is the traffic policy every authorized key carries:
 // the Connector and the Network's private addresses may reach each other, in
-// both directions. Every Connector of a project is authorized on each of its
-// gateways, so this is the access every Connector has to the gateway's
-// Network. Without rules Galactic denies the key's sessions all traffic.
+// both directions. A Connector bound to a gateway's Network gets this access
+// to the whole Network. Without rules Galactic denies the key's sessions all
+// traffic.
 func demandKeyTrafficPolicy() *galactic.MASQUEAuthorizedKeyTrafficPolicy {
 	direction := func() *galactic.TrafficPolicySpec {
 		return &galactic.TrafficPolicySpec{Rules: []galactic.TrafficRule{{
@@ -164,10 +178,16 @@ func authorizedKeyChildren(endpoint *connect.ConnectEndpoint, key AuthorizedKey,
 // syncAuthorizedKeys converges the endpoint's hub keys on the set the
 // customer project currently authorizes. A failed read never revokes: a
 // failure for the whole endpoint stops the sweep, and one for a single key
-// holds only that key, so other keys are still revoked. A key that Karmada
-// scheduled away from the request's cluster is deleted with its policy and
-// created again after a capped backoff.
+// holds only that key, so other keys are still revoked. A revoked key is
+// disabled and deleted only once its cell reports it disabled; until then
+// the endpoint reports RevocationPending. A key that Karmada scheduled away
+// from the request's cluster is deleted with its policy and created again
+// after a capped backoff.
 func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	// A gateway's endpoints, one per Location, share its Connector address
+	// claims, and the sync that creates and releases them assumes it is the
+	// only one reading them. Endpoints of other gateways run in parallel.
+	defer s.gatewayLocks.lock(endpoint.Spec.CustomerProject + "/" + endpoint.Spec.GatewayNamespace + "/" + endpoint.Spec.GatewayName)()
 	customer, err := s.Customer(ctx, endpoint.Spec.CustomerProject)
 	if err != nil {
 		return err
@@ -175,6 +195,9 @@ func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.Conn
 	desired, err := s.AuthorizedKeys(ctx, customer, endpoint)
 	if err != nil {
 		return err
+	}
+	if !CanServe(endpoint) {
+		return errors.Join(desired.Err, s.dropAuthorizedKeys(ctx, endpoint))
 	}
 	now := s.now()
 	keep := map[string]bool{}
@@ -187,6 +210,7 @@ func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.Conn
 		name := AuthorizedKeyName(endpoint.Name, key)
 		keep[name] = true
 		if s.keyRetries.waiting(name, now) {
+			requeueIn(ctx, s.keyRetries.until(name, now))
 			continue
 		}
 		if err := s.Demand.ensureAuthorizedKey(ctx, endpoint, key); err != nil {
@@ -195,10 +219,51 @@ func (s *Service) syncAuthorizedKeys(ctx context.Context, endpoint *connect.Conn
 		}
 		placed = append(placed, name)
 	}
-	_, err = s.Demand.removeAuthorizedKeys(ctx, endpoint, keep)
+	revoking, err := s.Demand.revokeAuthorizedKeys(ctx, endpoint, keep)
 	s.keyRetries.retain(endpoint.Name, keep)
 	s.keyPending.retain(endpoint.Name, keep)
-	return errors.Join(result, err, s.healKeyPlacement(ctx, endpoint, placed, now))
+	return errors.Join(result, err, s.revocationCondition(ctx, endpoint, revoking), s.healKeyPlacement(ctx, endpoint, placed, now))
+}
+
+// dropAuthorizedKeys deletes the keys of an endpoint no cell can serve. Unlike
+// a revocation it does not wait for a cell to report them disabled: a cluster
+// without the gateway stack never would.
+func (s *Service) dropAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
+	var result error
+	for _, name := range s.Demand.unwantedKeys(endpoint, nil) {
+		result = errors.Join(result, s.Demand.removeAuthorizedKey(ctx, endpoint, name))
+	}
+	s.keyRetries.retain(endpoint.Name, nil)
+	s.keyPending.retain(endpoint.Name, nil)
+	left := s.Demand.unwantedKeys(endpoint, nil)
+	if len(left) > 0 {
+		markUnwatched(ctx)
+	}
+	return errors.Join(result, s.revocationCondition(ctx, endpoint, left))
+}
+
+// ConditionRevocationPending is the endpoint condition that is True while a
+// revoked key waits for its cell to report it disabled. It is absent
+// otherwise.
+const ConditionRevocationPending = "RevocationPending"
+
+// revocationCondition reports the keys still waiting on their cell.
+func (s *Service) revocationCondition(ctx context.Context, endpoint *connect.ConnectEndpoint, revoking []string) error {
+	var changed bool
+	if len(revoking) == 0 {
+		changed = meta.RemoveStatusCondition(&endpoint.Status.Conditions, ConditionRevocationPending)
+	} else {
+		shown := revoking
+		if len(shown) > 5 {
+			shown = shown[:5]
+		}
+		message := fmt.Sprintf("waiting for the gateway's cell to report %d revoked authorized key(s) disabled: %s", len(revoking), strings.Join(shown, ", "))
+		changed = meta.SetStatusCondition(&endpoint.Status.Conditions, metav1.Condition{Type: ConditionRevocationPending, Status: metav1.ConditionTrue, Reason: "AwaitingCell", Message: message, ObservedGeneration: endpoint.Generation})
+	}
+	if !changed {
+		return nil
+	}
+	return s.Reconciler.Project.Status().Update(ctx, endpoint)
 }
 
 // healKeyPlacement checks each delivered key's binding against the request's
@@ -208,22 +273,35 @@ func (s *Service) healKeyPlacement(ctx context.Context, endpoint *connect.Connec
 		return nil
 	}
 	driver := s.Demand
-	bindings := new(bindingapi.ResourceBindingList)
-	if err := driver.Karmada.List(ctx, bindings, client.InNamespace(driver.RuntimeNamespace)); err != nil {
+	bindings, err := driver.listBindings(ctx, false)
+	if err != nil {
 		return err
 	}
 	var result error
+	var live []bindingapi.ResourceBinding
 	for _, name := range names {
 		receipt := deliveryReceipt(endpoint, object(authorizedKeyGVK, driver.RuntimeNamespace, name))
 		if receipt == nil || receipt.State != "Created" || receipt.UID == "" {
 			continue
 		}
-		placement, _, _ := driver.placedWithRequest(endpoint, bindings.Items, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, name, types.UID(receipt.UID))
+		placement, _, _ := driver.placedWithRequest(endpoint, bindings, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, driver.RuntimeNamespace, name, types.UID(receipt.UID))
+		if placement == placementMismatched {
+			// The key is about to be deleted and delivered again, so the
+			// API server, not a cache that may lag, has to agree.
+			if live == nil {
+				if live, err = driver.listBindings(ctx, true); err != nil {
+					result = errors.Join(result, err)
+					continue
+				}
+			}
+			placement, _, _ = driver.placedWithRequest(endpoint, live, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, driver.RuntimeNamespace, name, types.UID(receipt.UID))
+		}
 		switch placement {
 		case placementMatched:
 			s.keyRetries.reset(name)
 		case placementMismatched:
 			s.keyRetries.fail(name, now)
+			requeueIn(ctx, s.keyRetries.until(name, now))
 			result = errors.Join(result, driver.removeAuthorizedKey(ctx, endpoint, name))
 		}
 	}
@@ -245,7 +323,7 @@ func (d *KubernetesDriver) ensureAuthorizedKey(ctx context.Context, endpoint *co
 // its spec after advancing the receipt digest.
 func (d *KubernetesDriver) ensureHubChild(ctx context.Context, endpoint *connect.ConnectEndpoint, desired *unstructured.Unstructured, mutable bool) error {
 	current := object(desired.GroupVersionKind(), desired.GetNamespace(), desired.GetName())
-	err := d.Karmada.Get(ctx, client.ObjectKeyFromObject(current), current)
+	fromCache, err := d.getHubChild(ctx, current)
 	if apierrors.IsNotFound(err) {
 		// An absent object's receipt (an interrupted attempt or a key removed
 		// behind the controller's back) is forgotten so it can be recreated.
@@ -266,39 +344,41 @@ func (d *KubernetesDriver) ensureHubChild(ctx context.Context, endpoint *connect
 	if err != nil {
 		return err
 	}
-	if err := ownedHubChild(endpoint, current); err != nil {
-		return err
-	}
-	if !reflect.DeepEqual(current.Object["spec"], desired.Object["spec"]) {
-		if !mutable {
-			return fmt.Errorf("hub %s %s differs from its immutable spec", current.GetKind(), current.GetName())
+	return d.settleHubChild(ctx, current, fromCache, func(current *unstructured.Unstructured) error {
+		if err := ownedHubChild(endpoint, current); err != nil {
+			return err
 		}
-		if deliveryReceipt(endpoint, current).UID == "" {
-			// ownedHubChild matched the attempt nonce, so this is the object
-			// an interrupted create made. Record its UID before changing it.
-			if err := d.rememberDelivery(ctx, endpoint, current); err != nil {
+		if !reflect.DeepEqual(current.Object["spec"], desired.Object["spec"]) {
+			if !mutable {
+				return fmt.Errorf("hub %s %s differs from its immutable spec", current.GetKind(), current.GetName())
+			}
+			if deliveryReceipt(endpoint, current).UID == "" {
+				// ownedHubChild matched the attempt nonce, so this is the object
+				// an interrupted create made. Record its UID before changing it.
+				if err := d.rememberDelivery(ctx, endpoint, current); err != nil {
+					return err
+				}
+			}
+			receipt := deliveryReceipt(endpoint, current)
+			digest, err := deliveryDigest(desired)
+			if err != nil {
+				return err
+			}
+			if receipt.ContentDigest != digest {
+				updated := endpoint.DeepCopy()
+				deliveryReceipt(updated, current).ContentDigest = digest
+				if err := d.Project.Status().Update(ctx, updated); err != nil {
+					return err
+				}
+				*endpoint = *updated
+			}
+			current.Object["spec"] = desired.Object["spec"]
+			if err := d.Karmada.Update(ctx, current); err != nil {
 				return err
 			}
 		}
-		receipt := deliveryReceipt(endpoint, current)
-		digest, err := deliveryDigest(desired)
-		if err != nil {
-			return err
-		}
-		if receipt.ContentDigest != digest {
-			updated := endpoint.DeepCopy()
-			deliveryReceipt(updated, current).ContentDigest = digest
-			if err := d.Project.Status().Update(ctx, updated); err != nil {
-				return err
-			}
-			*endpoint = *updated
-		}
-		current.Object["spec"] = desired.Object["spec"]
-		if err := d.Karmada.Update(ctx, current); err != nil {
-			return err
-		}
-	}
-	return d.rememberDelivery(ctx, endpoint, current)
+		return d.rememberDelivery(ctx, endpoint, current)
+	})
 }
 
 // ownedHubChild accepts only the live incarnation this endpoint recorded, or
@@ -318,9 +398,9 @@ func ownedHubChild(endpoint *connect.ConnectEndpoint, current *unstructured.Unst
 	return nil
 }
 
-// removeAuthorizedKeys deletes every recorded key of the endpoint that keep
-// does not name, then its policy, and reports whether none remains.
-func (d *KubernetesDriver) removeAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint, keep map[string]bool) (bool, error) {
+// unwantedKeys lists the recorded keys of the endpoint that keep does not
+// name, from the receipts of either the key or its policy.
+func (d *KubernetesDriver) unwantedKeys(endpoint *connect.ConnectEndpoint, keep map[string]bool) []string {
 	pattern := regexp.MustCompile(`^` + regexp.QuoteMeta(endpoint.Name) + `-[0-9a-f]{32}$`)
 	var names []string
 	for _, receipt := range endpoint.Status.DeliveryReceipts {
@@ -330,6 +410,156 @@ func (d *KubernetesDriver) removeAuthorizedKeys(ctx context.Context, endpoint *c
 		}
 	}
 	slices.Sort(names)
+	return names
+}
+
+// revokeAuthorizedKeys revokes every recorded key of the endpoint that keep
+// does not name. Deleting a hub key only asks Karmada to remove the cell's
+// copy, and a cell that is unreachable keeps accepting it, so the key is
+// first disabled on the hub. It and its policy are deleted, and its receipt
+// forgotten, only once its cell reports the key disabled, or when Karmada
+// never propagated it. It returns the keys still waiting on their cell.
+func (d *KubernetesDriver) revokeAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint, keep map[string]bool) ([]string, error) {
+	names := d.unwantedKeys(endpoint, keep)
+	if len(names) == 0 {
+		return nil, nil
+	}
+	bindings, err := d.listBindings(ctx, false)
+	if err != nil {
+		return names, err
+	}
+	var revoking []string
+	var result error
+	for _, name := range names {
+		key := object(authorizedKeyGVK, d.RuntimeNamespace, name)
+		err := d.Karmada.Get(ctx, client.ObjectKeyFromObject(key), key)
+		switch {
+		case apierrors.IsNotFound(err):
+			// The key is gone; removeHubChild forgets it and the policy goes.
+		case err != nil:
+			revoking = append(revoking, name)
+			result = errors.Join(result, err)
+			continue
+		case key.GetDeletionTimestamp() == nil && !d.keyRevoked(ctx, bindings, key):
+			if err := d.disableAuthorizedKey(ctx, endpoint, key); err != nil {
+				result = errors.Join(result, err)
+			}
+			revoking = append(revoking, name)
+			continue
+		}
+		gone, err := d.removeHubChild(ctx, endpoint, object(authorizedKeyGVK, d.RuntimeNamespace, name))
+		if err == nil && gone {
+			gone, err = d.removeHubChild(ctx, endpoint, object(policyGVK, d.RuntimeNamespace, name))
+		}
+		if err != nil {
+			// A key whose delete is merely in flight waits on no cell.
+			revoking = append(revoking, name)
+		}
+		result = errors.Join(result, err)
+	}
+	return revoking, result
+}
+
+// keyRevoked is cellRevokedKey, with the answer that lets the key be deleted
+// confirmed against the API server. A binding the cache has not seen yet reads
+// as "Karmada never propagated the key", which must not delete an enabled key.
+func (d *KubernetesDriver) keyRevoked(ctx context.Context, cached []bindingapi.ResourceBinding, key *unstructured.Unstructured) bool {
+	if !cellRevokedKey(cached, d.RuntimeNamespace, key) {
+		return false
+	}
+	live, err := d.listBindings(ctx, true)
+	return err == nil && cellRevokedKey(live, d.RuntimeNamespace, key)
+}
+
+// disableAuthorizedKey sets enabled to false on the recorded incarnation of a
+// hub key, advancing its receipt digest first as ensureHubChild does.
+func (d *KubernetesDriver) disableAuthorizedKey(ctx context.Context, endpoint *connect.ConnectEndpoint, key *unstructured.Unstructured) error {
+	if enabled, _, _ := unstructured.NestedBool(key.Object, "spec", "enabled"); !enabled {
+		return nil
+	}
+	if err := ownedHubChild(endpoint, key); err != nil {
+		return err
+	}
+	if deliveryReceipt(endpoint, key).UID == "" {
+		if err := d.rememberDelivery(ctx, endpoint, key); err != nil {
+			return err
+		}
+	}
+	disabled := key.DeepCopy()
+	if err := unstructured.SetNestedField(disabled.Object, false, "spec", "enabled"); err != nil {
+		return err
+	}
+	digest, err := deliveryDigest(disabled)
+	if err != nil {
+		return err
+	}
+	if receipt := deliveryReceipt(endpoint, key); receipt.ContentDigest != digest {
+		updated := endpoint.DeepCopy()
+		deliveryReceipt(updated, key).ContentDigest = digest
+		if err := d.Project.Status().Update(ctx, updated); err != nil {
+			return err
+		}
+		*endpoint = *updated
+	}
+	return d.Karmada.Update(ctx, disabled)
+}
+
+// cellRevokedKey reports whether no cell can still accept the hub key: no
+// ResourceBinding names this incarnation, so Karmada never propagated it, or
+// every cell its binding schedules or reports on reflects this incarnation,
+// disabled, at its current generation and not Ready. Galactic authorizes no
+// disabled key. A propagated hub key that is still enabled is never revoked.
+func cellRevokedKey(bindings []bindingapi.ResourceBinding, namespace string, key *unstructured.Unstructured) bool {
+	uid := key.GetUID()
+	var found *bindingapi.ResourceBinding
+	for index := range bindings {
+		ref := bindings[index].Spec.Resource
+		if ref.APIVersion != authorizedKeyGVK.GroupVersion().String() || ref.Kind != authorizedKeyGVK.Kind || ref.Namespace != namespace || ref.Name != key.GetName() {
+			continue
+		}
+		if ref.UID != uid && ref.UID != "" {
+			// A binding left by an earlier incarnation says nothing about
+			// this one.
+			continue
+		}
+		if found != nil {
+			return false
+		}
+		found = &bindings[index]
+	}
+	if found == nil {
+		return true
+	}
+	if enabled, _, _ := unstructured.NestedBool(key.Object, "spec", "enabled"); enabled {
+		return false
+	}
+	reported := map[string]bool{}
+	for _, item := range found.Status.AggregatedStatus {
+		if !item.Applied || item.Status == nil {
+			return false
+		}
+		var reflection keyReflection
+		if json.Unmarshal(item.Status.Raw, &reflection) != nil {
+			return false
+		}
+		if reflection.SourceUID != string(uid) || reflection.Enabled || !reflection.Current || reflection.Ready == nil || reflection.Ready.Status == string(metav1.ConditionTrue) {
+			return false
+		}
+		reported[item.ClusterName] = true
+	}
+	for _, cluster := range found.Spec.Clusters {
+		if !reported[cluster.Name] {
+			return false
+		}
+	}
+	return true
+}
+
+// removeAuthorizedKeys deletes every recorded key of the endpoint that keep
+// does not name, then its policy, and reports whether none remains. It does
+// not wait for the cell: endpoint teardown uses it.
+func (d *KubernetesDriver) removeAuthorizedKeys(ctx context.Context, endpoint *connect.ConnectEndpoint, keep map[string]bool) (bool, error) {
+	names := d.unwantedKeys(endpoint, keep)
 	done := true
 	var result error
 	for _, name := range names {
@@ -385,6 +615,16 @@ func (retries *keyRetries) waiting(name string, now time.Time) bool {
 	defer retries.mu.Unlock()
 	entry := retries.entries[name]
 	return entry != nil && now.Before(entry.notBefore)
+}
+
+// until returns how long the key waits before it may be delivered again.
+func (retries *keyRetries) until(name string, now time.Time) time.Duration {
+	retries.mu.Lock()
+	defer retries.mu.Unlock()
+	if entry := retries.entries[name]; entry != nil {
+		return max(entry.notBefore.Sub(now), 0)
+	}
+	return 0
 }
 
 func (retries *keyRetries) fail(name string, now time.Time) {
@@ -493,6 +733,29 @@ type keyReflection struct {
 		Reason  string `json:"reason"`
 		Message string `json:"message"`
 	} `json:"ready"`
+	Session *struct {
+		Transport string `json:"transport"`
+		Since     string `json:"since"`
+	} `json:"session"`
+}
+
+// keySession returns the session a reflection carries, or nil. A transport
+// Galactic does not define is dropped and a start time that does not parse
+// is left out, so an unexpected session never costs the key its Ready state.
+func (reflection keyReflection) keySession() *KeySession {
+	if reflection.Session == nil {
+		return nil
+	}
+	session := &KeySession{}
+	if transport := reflection.Session.Transport; transport == "h3" || transport == "h2" {
+		session.Transport = transport
+	}
+	if since, err := time.Parse(time.RFC3339, reflection.Session.Since); err == nil {
+		// Whole seconds in the local zone is what the API server returns
+		// for a stored time, so an unchanged session compares equal.
+		session.Since = new(metav1.NewTime(since.Truncate(time.Second).Local()))
+	}
+	return session
 }
 
 // keyPending is the process-local record of when each key was first seen
@@ -504,8 +767,8 @@ type keyPending struct {
 }
 
 // observe records the key as pending at now, unless it already is, and
-// returns since when it has been pending.
-func (pending *keyPending) observe(name string, now time.Time) time.Time {
+// returns since when it has been pending and whether this call began that.
+func (pending *keyPending) observe(name string, now time.Time) (time.Time, bool) {
 	pending.mu.Lock()
 	defer pending.mu.Unlock()
 	if pending.since == nil {
@@ -516,7 +779,7 @@ func (pending *keyPending) observe(name string, now time.Time) time.Time {
 		since = now
 		pending.since[name] = since
 	}
-	return since
+	return since, !found
 }
 
 func (pending *keyPending) clear(name string) {
@@ -550,7 +813,14 @@ func (s *Service) keyClock() time.Time {
 // current hub spec. A key that stays AuthorizationPending for
 // KeyPendingDeadline is reported AuthorizationStalled with the same message.
 func (s *Service) AuthorizedKeyState(ctx context.Context, endpoint *connect.ConnectEndpoint, key AuthorizedKey) (KeyState, error) {
-	state, err := s.authorizedKeyState(ctx, endpoint, key)
+	state, err := s.authorizedKeyState(ctx, endpoint, key, false)
+	if err == nil && !state.Ready && s.Demand.HubCache != nil {
+		// A key reported not ready from the cache is confirmed on the API
+		// server, since a cache a moment behind a delivery says the same.
+		// This costs one read while a key is on its way; a Ready key is read
+		// from the cache alone.
+		state, err = s.authorizedKeyState(ctx, endpoint, key, true)
+	}
 	if err != nil {
 		return state, err
 	}
@@ -559,15 +829,28 @@ func (s *Service) AuthorizedKeyState(ctx context.Context, endpoint *connect.Conn
 		s.keyPending.clear(name)
 		return state, nil
 	}
+	// A key still pending is delivered by the endpoint's reconcile. The
+	// customer project is not watched by it, so a binding that first finds its
+	// key pending asks for one. Asking again on every later look would run the
+	// endpoint for a key it is already working on: its progress reaches the
+	// binding through the hub watches, and the binding's own reconcile wakes it
+	// whenever the binding changes.
 	now := s.keyClock()
-	if now.Sub(s.keyPending.observe(name, now)) >= KeyPendingDeadline {
+	since, first := s.keyPending.observe(name, now)
+	if first {
+		s.kick(endpoint.Name)
+	}
+	// The key is reported stalled when the deadline passes, which no object
+	// announces, so the binding looks again then.
+	requeueIn(ctx, KeyPendingDeadline-now.Sub(since))
+	if now.Sub(since) >= KeyPendingDeadline {
 		state.Reason = ReasonAuthorizationStalled
 		state.Message = fmt.Sprintf("the authorized key has been pending for over %s: %s", KeyPendingDeadline, state.Message)
 	}
 	return state, nil
 }
 
-func (s *Service) authorizedKeyState(ctx context.Context, endpoint *connect.ConnectEndpoint, key AuthorizedKey) (KeyState, error) {
+func (s *Service) authorizedKeyState(ctx context.Context, endpoint *connect.ConnectEndpoint, key AuthorizedKey, live bool) (KeyState, error) {
 	hub, namespace := s.Demand.Karmada, s.Demand.RuntimeNamespace
 	pending := func(message string) (KeyState, error) {
 		return KeyState{Reason: ReasonAuthorizationPending, Message: message}, nil
@@ -575,7 +858,13 @@ func (s *Service) authorizedKeyState(ctx context.Context, endpoint *connect.Conn
 	desired, _ := authorizedKeyChildren(endpoint, key, namespace)
 	name := desired.GetName()
 	current := desired.DeepCopy()
-	if err := hub.Get(ctx, client.ObjectKeyFromObject(desired), current); apierrors.IsNotFound(err) {
+	var readErr error
+	if live {
+		readErr = hub.Get(ctx, client.ObjectKeyFromObject(desired), current)
+	} else {
+		_, readErr = s.Demand.getHubChild(ctx, current)
+	}
+	if err := readErr; apierrors.IsNotFound(err) {
 		if attempts := s.keyRetries.attempts(name); attempts > 0 {
 			return KeyState{Reason: ReasonPlacementMismatch, Message: fmt.Sprintf("the authorized key was placed on another cell; re-delivery %d is pending", attempts)}, nil
 		}
@@ -591,11 +880,11 @@ func (s *Service) authorizedKeyState(ctx context.Context, endpoint *connect.Conn
 	if cell == "" {
 		return pending("the gateway has not reported its serving cell")
 	}
-	bindings := new(bindingapi.ResourceBindingList)
-	if err := hub.List(ctx, bindings, client.InNamespace(namespace)); err != nil {
+	bindings, err := s.Demand.listBindings(ctx, false)
+	if err != nil {
 		return KeyState{}, err
 	}
-	placement, binding, requestCell := s.Demand.placedWithRequest(endpoint, bindings.Items, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, name, current.GetUID())
+	placement, binding, requestCell := s.Demand.placedWithRequest(endpoint, bindings, authorizedKeyGVK.GroupVersion().String(), authorizedKeyGVK.Kind, s.Demand.RuntimeNamespace, name, current.GetUID())
 	switch {
 	case placement == placementMismatched:
 		return KeyState{Reason: ReasonPlacementMismatch, Message: fmt.Sprintf("the authorized key was placed away from the gateway's cell %s and is being re-delivered", requestCell)}, nil
@@ -631,5 +920,5 @@ func (s *Service) authorizedKeyState(ctx context.Context, endpoint *connect.Conn
 	if err != nil || !prefix.Addr().Is6() || prefix.Bits() != 96 || prefix != prefix.Masked() {
 		return pending("the cell reported no valid /96 for the authorized key")
 	}
-	return KeyState{Ready: true, Prefix: prefix.String(), Reason: "Authorized", Message: reflection.Ready.Message}, nil
+	return KeyState{Ready: true, Prefix: prefix.String(), Reason: "Authorized", Message: reflection.Ready.Message, Session: reflection.keySession()}, nil
 }

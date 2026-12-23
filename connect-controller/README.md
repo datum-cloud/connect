@@ -12,6 +12,10 @@ so the controller refuses to start with `--managed-endpoints`. Use
 `--gateway-demand` instead; see
 [`config/components/gateway-demand`](config/components/gateway-demand/README.md).
 
+With `--workload-identity-renderer`, workloads can also join a network with
+the token their own platform gives them; see
+[Workloads joining by token](config/components/gateway-demand/workload-identity.md).
+
 In demand mode a managed gateway can run in several Locations, with one
 `ConnectGatewayPlacement` each, and each `ConnectNetworkBinding` is served from
 one of them. By default the binding keeps the placement named in
@@ -34,14 +38,35 @@ A gateway whose selector matches a Location with no eligible gateway cluster
 still gets a placement there. Its `Ready` condition is False with reason
 `LocationNotServed` ("no eligible gateway cluster is available for this
 Location yet"), and it is never selected for a binding. Connect reports this
-only when the Karmada scheduler has finished and found no eligible cluster for
-the Location's gateway request (`Scheduled=False`, reason `NoClusterFit`, no
-cluster, at the binding's current generation), and only for a placement that
-has never served. That includes a Location whose only gateway cluster is
-briefly NotReady or tainted during first scheduling. Any other state,
-including a missing or stale scheduling result or a failed read, leaves the
-placement `EndpointPending`. When an eligible cluster appears the placement
-moves to `EndpointPending` and then `EndpointReady` without any action.
+only when the Karmada scheduler found no eligible cluster for the Location's
+gateway request (`Scheduled=False`, reason `NoClusterFit`, no cluster), and only
+for a placement that has never served. That includes a Location whose only
+gateway cluster is briefly NotReady or tainted during first scheduling. Any
+other state, including a missing scheduling result or a failed read, leaves the
+placement `EndpointPending`. The placement's endpoint reports the same reason
+instead of a pending certificate.
+
+Connect orders a placement's first certificate only after the Location's cell
+reports that it can serve the gateway. Until then the endpoint reports
+`CapacityPending`, or `LocationNotServed` as above. A new placement at a
+Location that cannot serve orders no certificate, so it uses none of the
+certificate authority's rate limit. Renewals, and certificates that an earlier
+version already ordered, do not wait for the report.
+
+A Connector's address claims and its key at a Location wait for the same
+report, so a Location that cannot serve uses none of the project's address
+quota. Claims that an earlier version made at such a Location are released. A
+Location that has served keeps its Connectors' addresses when it loses its cell.
+
+Karmada records `NoClusterFit` once and does not schedule the request again
+when a cluster starts to fit, for example a cell that installs the request
+type after the request was created. While the result holds, the controller
+raises the endpoint's revision, which changes the request so Karmada schedules
+it again. Attempts back off from 5 seconds to 5 minutes per request, so the
+placement moves to `EndpointPending` and then `EndpointReady` within about 5
+minutes of an eligible cluster appearing, without any action. The controller
+exports `connect_gateway_requests_unscheduled`, the number of requests in this
+state at the last sweep, and `connect_gateway_request_schedule_retries_total`.
 
 On the gateway, `status.matched`, `ready` and `unavailable` are unchanged:
 `unavailable` is `matched - ready` and includes `LocationNotServed`
@@ -50,6 +75,46 @@ differs. It is True (`PlacementsPending`) while any placement that is not
 ready could still become ready, False (`Complete`) when every placement is
 ready, and False (`LocationsNotServed`) when the only placements not ready are
 `LocationNotServed`.
+
+A gateway in demand mode also says which step of becoming Ready it is on.
+Each `ConnectGatewayPlacement` carries four more conditions, and the gateway
+carries the same four summed over its placements:
+
+| Condition | True once |
+| --- | --- |
+| `CertificateIssued` | the TLS certificate for the placement's hostname is issued |
+| `DNSPublished` | the hostname's A and AAAA records are programmed |
+| `Delivered` | the gateway request and its certificate are placed at the Location |
+| `Serving` | the Location reports that it serves the gateway |
+
+Read them in that order: the first that is not True is the step the gateway
+is on. Its reason is `Pending` while it waits, and its message says what for.
+When another service holds a step up, the message repeats that service's
+reason and message: the certificate request's `Accepted`, `Issuing` and
+`Ready` conditions, and the DNS records' `Accepted` and `Programmed`
+conditions. A certificate the certificates service will not issue reports
+`Refused`, a Location that reports it is not serving reports `NotServing`
+with the Location's reason, and a Location with no eligible gateway cluster
+reports `LocationNotServed` on `Delivered`. On the gateway a step is True
+once every placement has done it. Until then it carries the reason and
+message of the first placement, by Location name, that has not, and with
+several placements the message starts with the count and that Location's
+name. A `LocationNotServed` placement is left out while another placement can
+still progress.
+
+The steps follow watches, not a timer: the gateway is reconciled when its
+endpoint, the endpoint's certificate request or one of its DNS records gets a
+new condition. Those watches read the service project cache the endpoint
+controller already fills, so they need no new permission.
+
+`lastTransitionTime` on each step is when it last changed, so the four times
+on a placement show where a slow start spent its time. The controller also
+exports `connect_gateway_step_duration_seconds`, a histogram by `step`: how
+long a placement's step was reported not done before it completed. The
+certificate and the DNS records both start when the Location reports that it
+can serve the gateway and then proceed together, and delivery and serving
+wait for the certificate, so the steps overlap and the largest value is the
+step the placement waited on.
 
 Legacy managed bindings without `spec.networkRef` inherit only their gateway's
 nonempty `spec.networkRef`; reconciliation pins that name on the binding. A
@@ -89,13 +154,13 @@ another control plane for readiness, credentials or cleanup.
 
 With `--demand-private-dns`, configure the NetworkContext resolver outside the
 Network's allocated IPv6 prefix. Every demand key normally grants that whole
-prefix, including keys for Connectors without a binding. If the resolver a
+prefix to its bound Connector. If the resolver a
 binding would be granted falls inside it, the endpoint sweep withdraws all keys
 for that endpoint and bindings report `ResolverRouteConflict` rather than
 granting the overlapping route. A NetworkContext that yields no resolver, for
 another network or location or with a nameserver Connect cannot use, changes
 nothing. A resolver the NetworkContext stops yielding stays granted for a
-two-minute hold-down, so a brief loss does not end connected sessions. Moving the resolver outside the prefix restores normal
+two-minute hold-down, so a brief loss does not end connected sessions. The network services operator writes `spec.dns` only once the network has an attached consumer, so the first key for a network carries the baseline route alone and is granted at once. When `spec.dns` appears the key is rewritten with the resolver route, which reconnects the first client once. Moving the resolver outside the prefix restores normal
 reconciliation. The controller checks the allocation; it does not change it.
 
 Connect reads the resolver from `NetworkContext.spec.dns` because propagation
@@ -174,8 +239,13 @@ private implementation parameters such as the gateway image and Compute
 instance type. `Connector`, `ConnectorAdvertisement`, and `ConnectGateway` are
 project resources and carry Milo's
 `discovery.miloapis.com/parent-contexts=Project` annotation. The controller
-uses `go.miloapis.com/milo/pkg/multicluster-runtime/milo` and registers these
-project controllers with `WithEngageWithLocalCluster(false)`.
+engages a project only while it has an active Connect `ServiceConsumer` in the
+provider project (`--provider-project`), through service-catalog's consumer
+provider (`go.miloapis.com/service-catalog/pkg/multicluster-runtime/consumer`).
+It registers every project controller on that one manager with
+`WithEngageWithLocalCluster(false)`. When the provider releases a project, the
+controller deletes the project's gateway Workloads and moves its endpoints to
+`Deleting`. service-catalog holds the consumer's deletion until both succeed.
 
 The legacy controller provisions the first single-project CONNECT-IP gateway slice:
 
@@ -243,8 +313,8 @@ make test manifests build deploy-render
 ```
 
 For local single-cluster development, run with a kubeconfig that can read
-Milo's Project and ProjectControlPlane discovery resources and access project
-control planes:
+Milo's Projects, Services and the Connect `ServiceConsumer` records in the
+provider project, and access project control planes:
 
 ```sh
 go run ./cmd/controller --discovery-kubeconfig ~/.kube/config \
@@ -256,9 +326,9 @@ For a cluster deployment, set the tag of a published controller image in
 ghcr.io/datum-cloud/connect-controller:TAG`) and apply `config/default`. The service
 account needs Milo project discovery permissions in the management cluster;
 project kubeconfig credentials must also authorize Connect resource watches,
-status updates, and Lease creation/renewal in each project control plane. Set
-`--internal-service-discovery=true` only when ProjectControlPlane resources
-provide internal service addresses.
+status updates, and Lease creation/renewal in each project control plane. The
+controller reaches each project through the Milo API server's project
+control-plane path. It accepts and ignores `--internal-service-discovery`.
 
 The liveness/readiness endpoints use port 8081. The metrics endpoint uses port
 8080 and should be scraped only inside the cluster. The controller runs as a

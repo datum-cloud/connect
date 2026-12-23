@@ -2,6 +2,7 @@ package commands
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -472,10 +473,10 @@ func TestLeaveSaysTheBindingWasKept(t *testing.T) {
 }
 
 // A leave that removed the binding separates the three levels: the local
-// detachment, the binding deletion, and the Connector's baseline gateway
-// authorization, which only deleting the Connector revokes. Structured
-// output carries the daemon's fields unchanged.
-func TestLeaveRemoveBindingSaysTheDeviceIsNotRevoked(t *testing.T) {
+// detachment, the binding deletion, which revokes the device's gateway access
+// for that network, and the Connector deletion, which revokes it everywhere.
+// Structured output carries the daemon's fields unchanged.
+func TestLeaveRemoveBindingSaysWhatWasRevoked(t *testing.T) {
 	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -501,7 +502,7 @@ func TestLeaveRemoveBindingSaysTheDeviceIsNotRevoked(t *testing.T) {
 		return stdout.String(), err
 	}
 
-	const revoke = `To revoke this device on every gateway and network in the project, an administrator deletes its Connector: datumctl delete connectors.connect.datumapis.com NAME --project "demo" (datumctl connect status shows NAME).` + "\n"
+	const revoke = `To revoke this device on every gateway and network in the project at once, an administrator deletes its Connector: datumctl delete connectors.connect.datumapis.com NAME --project "demo" (datumctl connect status shows NAME).` + "\n"
 	stdout, err := run("table", "vpc", "--remove-binding")
 	if err != nil {
 		t.Fatal(err)
@@ -509,7 +510,7 @@ func TestLeaveRemoveBindingSaysTheDeviceIsNotRevoked(t *testing.T) {
 	for _, want := range []string{
 		"Left vpc; local attachment removed.\n",
 		"ConnectNetworkBinding removed: this Connector no longer gets connection details or private DNS for vpc from it.\n",
-		"This may not revoke the device: a gateway in demand mode authorizes every Ready Connector in the project for its network, binding or not.\n",
+		"This device's access through the gateway for vpc is revoked on the controller's next sweep. Its access to other networks is not affected.\n",
 		revoke,
 	} {
 		if !strings.Contains(stdout, want) {
@@ -710,4 +711,96 @@ func TestGoDaemonJoinWidensOnlyOnce(t *testing.T) {
 	if err != nil || setups != 2 {
 		t.Fatalf("join: %v, %d setups, %d joins\n%s", err, setups, joins, stderr)
 	}
+}
+
+// TestGoDaemonJoinSetsUpTheHelperAfterWaitingForAGateway: a new gateway
+// answers gateway_provisioning before the helper's approval is asked for, so
+// the approval comes after the wait and must be handled as it is without one.
+func TestGoDaemonJoinSetsUpTheHelperAfterWaitingForAGateway(t *testing.T) {
+	uid := goTestUID(t)
+	t.Setenv("DATUM_CONNECT_TOKEN", "local-test-token")
+	previousGuided, previousGo, previousPoll, previousRetry := guidedSetupEnabled, ensureGoNetworking, joinPollInterval, gatewayWaitRetry
+	t.Cleanup(func() {
+		guidedSetupEnabled, ensureGoNetworking, joinPollInterval, gatewayWaitRetry = previousGuided, previousGo, previousPoll, previousRetry
+	})
+	guidedSetupEnabled = func(*cobra.Command, *options) bool { return true }
+	joinPollInterval, gatewayWaitRetry = time.Millisecond, time.Millisecond
+	// Signals are captured only while a request waits on the daemon: a
+	// prompt or the helper install under a capturing context could not be
+	// ended by Ctrl-C.
+	previousCapture := captureSignals
+	t.Cleanup(func() { captureSignals = previousCapture })
+	capturing, captures := 0, 0
+	captureSignals = func(ctx context.Context) (context.Context, context.CancelFunc) {
+		capturing++
+		captures++
+		ctx, cancel := context.WithCancel(ctx)
+		return ctx, func() { capturing--; cancel() }
+	}
+	setups := 0
+	ensureGoNetworking = func(*cobra.Command, string, string, uint32, []byte, bool, bool) error {
+		if capturing != 0 {
+			t.Error("the helper install ran while signals were captured")
+		}
+		setups++
+		return nil
+	}
+	joins := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/health":
+			io.WriteString(w, `{"status":"ok"}`)
+		case "/v1/status":
+			io.WriteString(w, `{"running":true}`)
+		case "/v1/networks/vpc/setup":
+			io.WriteString(w, goPlan(uid, "install", goPolicyDocument(uid)))
+		case "/v1/networks":
+			joins++
+			switch {
+			case joins <= 2:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				io.WriteString(w, provisioningBody)
+			case setups == 0:
+				w.WriteHeader(http.StatusConflict)
+				io.WriteString(w, `{"error":"approval required","code":"network_setup_required"}`)
+			default:
+				io.WriteString(w, `{"network":"vpc","running":true,"connected":true}`)
+			}
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	cmd := newJoin(&options{baseURL: server.URL, timeout: time.Second})
+	cmd.Flags().String("project", "demo", "")
+	cmd.Flags().String("output", "json", "")
+	var out bytes.Buffer
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(&out)
+	cmd.SetIn(&promptReader{Reader: strings.NewReader("y\n"), onRead: func() {
+		if capturing != 0 {
+			t.Error("a prompt was read while signals were captured")
+		}
+	}})
+	cmd.SetArgs([]string{"vpc", "--create-gateway"})
+	if err := cmd.Execute(); err != nil || setups != 1 || joins != 4 || captures == 0 || capturing != 0 {
+		t.Fatalf("join: %v, %d setups, %d joins\n%s", err, setups, joins, out.String())
+	}
+	if !strings.Contains(out.String(), "is being set up") {
+		t.Errorf("no progress line:\n%s", out.String())
+	}
+}
+
+// promptReader calls onRead before each read, so a test sees the state the
+// terminal is read in.
+type promptReader struct {
+	io.Reader
+	onRead func()
+}
+
+func (r *promptReader) Read(p []byte) (int, error) {
+	r.onRead()
+	return r.Reader.Read(p)
 }

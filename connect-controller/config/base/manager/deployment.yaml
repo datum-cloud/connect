@@ -26,16 +26,16 @@ spec:
         image: ghcr.io/datum-cloud/connect-controller:latest
         imagePullPolicy: IfNotPresent
         args:
-        - --internal-service-discovery=$(INTERNAL_SERVICE_DISCOVERY)
         - --discovery-kubeconfig=/etc/kubernetes/projects/auth/milo-kubeconfig.yaml
         - --project-kubeconfig=/etc/kubernetes/projects/auth/milo-kubeconfig.yaml
         - --provider-project=datum-cloud
+        - --workload-identity-renderer=$(ENABLE_WORKLOAD_IDENTITY_RENDERER)
+        - --workload-identity-locations=$(WORKLOAD_IDENTITY_LOCATIONS)
         env:
-        - name: INTERNAL_SERVICE_DISCOVERY
-          valueFrom:
-            configMapKeyRef:
-              name: connect-controller-config
-              key: INTERNAL_SERVICE_DISCOVERY
+        - name: ENABLE_WORKLOAD_IDENTITY_RENDERER
+          value: "false"
+        - name: WORKLOAD_IDENTITY_LOCATIONS
+          value: ""
         ports:
         - name: metrics
           containerPort: 8080

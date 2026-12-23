@@ -8,6 +8,7 @@ import (
 	"time"
 
 	connect "go.datum.net/connect-controller/api/v1alpha1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -319,5 +320,45 @@ func TestCleanupWaitsForForwardingAndEveryRemoval(t *testing.T) {
 	}
 	if endpoint.Spec.Lifecycle != "Retired" {
 		t.Fatal("hostname tombstone missing", endpoint.Spec)
+	}
+}
+
+// refusingDriver is a driver whose certificate request the certificates
+// controller will not issue.
+type refusingDriver struct{ *driverFixture }
+
+func (refusingDriver) Certificate(context.Context, *connect.ConnectEndpoint) (Certificate, error) {
+	return Certificate{}, &certificateRefused{reason: "InvalidSpec", message: "denied suffix"}
+}
+
+// A refusal is a wait on the watched certificate request in the managed path
+// too, so it is reported on the endpoint and is not a failure.
+func TestManagedCertificateRefusalIsAWait(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC)
+	endpoint := endpointFixture()
+	project := projectFixture(t, endpoint)
+	reconciler := &Reconciler{Project: project, Driver: refusingDriver{&driverFixture{}}, Now: func() time.Time { return now }, ExpiryMargin: 5 * time.Minute, DNSDrain: time.Minute}
+	key := client.ObjectKeyFromObject(endpoint)
+	var err error
+	for range 3 {
+		err = reconciler.Reconcile(ctx, key)
+	}
+	var refused *certificateRefused
+	if !errors.As(err, &refused) || !isWaiting(err) {
+		t.Fatalf("refusal returned %v; want a wait carrying the refusal", err)
+	}
+	if err := project.Get(ctx, key, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	if ready := meta.FindStatusCondition(endpoint.Status.Conditions, "Ready"); ready == nil || ready.Reason != "CertificatePending" {
+		t.Fatalf("endpoint Ready %+v, want CertificatePending", ready)
+	}
+	svc := &Service{}
+	failed := false
+	ctx, wake := withWakeup(ctx)
+	svc.step(ctx, &failed, "test", err, "step")
+	if failed || wake.earliest() != 0 || wake.waitsUnwatched() {
+		t.Fatalf("a refusal counted as a failure (%v) or asked for a timer (%s, unwatched %v)", failed, wake.earliest(), wake.waitsUnwatched())
 	}
 }

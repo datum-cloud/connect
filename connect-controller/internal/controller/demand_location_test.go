@@ -120,6 +120,15 @@ func (world *keyWorld) at(location string, fn func()) {
 // endpoint, as another Location of the same gateway.
 func (world *keyWorld) addLocation(location string) *connectv1alpha1.ConnectGatewayPlacement {
 	world.t.Helper()
+	placement := world.matchLocation(location)
+	world.serveLocation(location, placement)
+	return placement
+}
+
+// matchLocation gives the gateway a placement and an endpoint at location,
+// whose cell has reported nothing.
+func (world *keyWorld) matchLocation(location string) *connectv1alpha1.ConnectGatewayPlacement {
+	world.t.Helper()
 	gateway := &connectv1alpha1.ConnectGateway{}
 	if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(world.gateway), gateway); err != nil {
 		world.t.Fatal(err)
@@ -144,6 +153,16 @@ func (world *keyWorld) addLocation(location string) *connectv1alpha1.ConnectGate
 		world.t.Fatal(err)
 	}
 	world.syncPlacements(gateway)
+	return placement
+}
+
+// serveLocation has the cell at location serve the gateway's endpoint.
+func (world *keyWorld) serveLocation(location string, placement *connectv1alpha1.ConnectGatewayPlacement) {
+	world.t.Helper()
+	gateway := &connectv1alpha1.ConnectGateway{}
+	if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(world.gateway), gateway); err != nil {
+		world.t.Fatal(err)
+	}
 	world.at(location, func() {
 		world.sweep(2)
 		world.hostname = world.endpoint().Spec.Hostname
@@ -160,7 +179,6 @@ func (world *keyWorld) addLocation(location string) *connectv1alpha1.ConnectGate
 	if !meta.IsStatusConditionTrue(placement.Status.Conditions, "Ready") || placement.Status.Metro != location {
 		world.t.Fatalf("placement at %s not Ready: %+v", location, placement.Status)
 	}
-	return placement
 }
 
 func (world *keyWorld) syncPlacements(gateway *connectv1alpha1.ConnectGateway) {
@@ -193,8 +211,8 @@ func (world *keyWorld) setPreferred(name, location string) {
 // and until then keeps working from the Location it is on.
 func TestDemandBindingMovesOnlyOnceThePreferredGrantIsReady(t *testing.T) {
 	world := newKeyWorld(t)
-	world.sweep(1)
 	world.bind("laptop-default", "laptop")
+	world.sweep(1)
 	world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(true, "Authorized", 4))
 	binding := world.reconcile("laptop-default")
 	if condition := readyCondition(binding); condition == nil || condition.Status != metav1.ConditionTrue || binding.Status.Location != "dfw" || binding.Status.SelectedPlacementRef != "gw-dfw" {
@@ -261,8 +279,8 @@ func TestDemandBindingMovesOnlyOnceThePreferredGrantIsReady(t *testing.T) {
 // keeps working from its current one.
 func TestDemandBindingIgnoresAPreferredPlacementThatIsNotReady(t *testing.T) {
 	world := newKeyWorld(t)
-	world.sweep(1)
 	world.bind("laptop-default", "laptop")
+	world.sweep(1)
 	placement := world.addLocation("iad")
 	world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(true, "Authorized", 4))
 	world.at("iad", func() {
@@ -284,9 +302,9 @@ func TestDemandBindingIgnoresAPreferredPlacementThatIsNotReady(t *testing.T) {
 // key is Ready.
 func TestDemandNewBindingFallsBackAfterTheGracePeriod(t *testing.T) {
 	world := newKeyWorld(t)
+	world.bind("laptop-default", "laptop")
 	world.sweep(1)
 	world.addLocation("iad")
-	world.bind("laptop-default", "laptop")
 	world.setPreferred("laptop-default", "iad")
 	world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(true, "Authorized", 4))
 	binding := world.reconcile("laptop-default")
@@ -337,11 +355,11 @@ func TestDemandNewBindingFallsBackToAnyUsablePlacement(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			world := newKeyWorld(t)
+			world.bind("laptop-default", "laptop")
 			world.sweep(1)
 			for _, location := range test.locations {
 				world.addLocation(location)
 			}
-			world.bind("laptop-default", "laptop")
 			world.setPreferred("laptop-default", test.preferred)
 			placeKey := func(location string) {
 				if location == "dfw" {
@@ -385,9 +403,9 @@ func TestDemandNewBindingFallsBackToAnyUsablePlacement(t *testing.T) {
 // the Location it prefers is served from another one.
 func TestDemandBindingWithNoPreferenceStaysOnItsPlacement(t *testing.T) {
 	world := newKeyWorld(t)
+	world.bind("laptop-default", "laptop")
 	world.sweep(1)
 	world.addLocation("iad")
-	world.bind("laptop-default", "laptop")
 	world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(true, "Authorized", 4))
 	world.at("iad", func() {
 		world.placeKey(world.keyNamed(laptopKey), "cell-a", galacticStatus(true, "Authorized", 4))

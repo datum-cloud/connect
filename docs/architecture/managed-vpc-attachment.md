@@ -79,15 +79,19 @@ Ready until the service has observed a configuration that includes the
 Connector. On the older managed path, deleting the binding removes the grant
 during reconciliation.
 
-In demand mode (`--gateway-demand`) the binding is not the grant. The
-controller authorizes every Ready Connector in the project on every managed
-gateway, with the Network prefix as its baseline route, whether or not a
-binding exists. A binding publishes connection details and, with
-`--demand-private-dns`, adds the private DNS resolver route. Deleting it
-removes only those. To revoke a device, delete
-its `Connector`: the controller then deletes that Connector's key on every
-gateway and Location in the project. A Connector that is no longer Ready, a
-rotated key, or a withdrawn gateway or Location also removes the key.
+In demand mode (`--gateway-demand`) the binding is the grant. The controller
+authorizes a Ready Connector with a valid public key on a managed gateway only
+while it has a binding to that gateway for the gateway's own Network; without
+one it has no access. Joining always creates a binding. The key's route is the
+Network prefix. A binding also publishes connection details and, with
+`--demand-private-dns`, makes the Connector eligible for the private DNS
+resolver route. Deleting the binding revokes the Connector's key on that
+gateway on the next sweep. The Connector keeps its address claims while it
+exists, so binding again restores the same addresses. To revoke a device on
+every gateway and Location in the project at once, delete its `Connector`. A
+Connector that is no longer Ready, a rotated key, or a withdrawn gateway or
+Location also removes the key. Connection policies grant and deny nothing in
+this mode.
 
 ## Join Flow
 
@@ -145,7 +149,7 @@ arbitrary source prefixes or change host firewall policy.
 | Route capacity exceeds 32 | Reconciliation reports an explicit capacity error |
 | Helper approval differs | No local interface is created until explicit replacement approval |
 | Session or daemon stops | Runtime interface is removed; durable managed intent is retried |
-| Binding is deleted | Managed path: controller removes the gateway grant. Demand mode: the Connector keeps its baseline key and loses private DNS. Daemon `leave` clears local intent |
+| Binding is deleted | Controller removes the gateway grant (demand mode: deletes the Connector's key on that gateway) on the next reconciliation or sweep. Daemon `leave` clears local intent |
 | Connector is deleted | Controller deletes the Connector's key on every gateway and Location in the project |
 
 ## Current Limitations

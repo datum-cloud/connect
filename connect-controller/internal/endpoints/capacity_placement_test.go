@@ -3,6 +3,7 @@ package endpoints
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -97,7 +98,8 @@ func (fixture placementFixture) readers(t *testing.T) capacityReaders {
 	// The hub serves only what the demand identity may read: no Works or
 	// Clusters are registered, so any such read fails.
 	hub := fake.NewClientBuilder().WithScheme(scheme).WithObjects(append([]client.Object{fixture.source, fixture.policy, fixture.binding}, fixture.extra...)...).Build()
-	return capacityReaders{hub: hub, reservations: resourceClient(t, fixture.endpoint), locations: resourceClient(t, fixture.location)}
+	locations := resourceClient(t, fixture.location)
+	return capacityReaders{hub: hub, reservations: resourceClient(t, fixture.endpoint), locations: func(context.Context) (client.Reader, error) { return locations, nil }}
 }
 
 func TestCapacityPlacementRejects(t *testing.T) {
@@ -132,6 +134,27 @@ func TestCapacityPlacementRejects(t *testing.T) {
 				t.Fatal("accepted invalid placement")
 			}
 		})
+	}
+}
+
+// A draining reservation resolves without the customer project, and the
+// reservation's metro names its Location. An active one still needs the
+// customer project for its Location.
+func TestCapacityPlacementDrainReadsNoLocation(t *testing.T) {
+	released := func(context.Context) (client.Reader, error) { return nil, errors.New("customer project not engaged") }
+	fixture := newPlacementFixture(t, time.Now())
+	fixture.endpoint.Spec.Lifecycle = "Deleting"
+	readers := fixture.readers(t)
+	readers.deleting, readers.locations = true, released
+	snapshot, err := readers.read(t.Context(), client.ObjectKeyFromObject(fixture.endpoint))
+	if err != nil || snapshot.selected.Location != fixture.endpoint.Spec.Metro || snapshot.selected.Cell != fixture.assignment.Cell {
+		t.Fatalf("draining reservation: %v, %+v", err, snapshot)
+	}
+	fixture.endpoint.Spec.Lifecycle = "Active"
+	readers = fixture.readers(t)
+	readers.locations = released
+	if _, err := readers.read(t.Context(), client.ObjectKeyFromObject(fixture.endpoint)); err == nil {
+		t.Fatal("active reservation resolved without its Location")
 	}
 }
 

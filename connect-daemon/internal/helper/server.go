@@ -146,6 +146,15 @@ type session struct {
 	// dns is set while the host's resolver may hold settings for the
 	// interface: from before ApplyDNS is called until ClearDNS succeeds.
 	dns bool
+	// dnsConfirmed is set only once the backend has applied per-link DNS
+	// for the interface, and drops as soon as that DNS is being changed or
+	// removed. A network may share the resolver only with sessions that
+	// have it, which dns, set before the backend is asked, cannot tell.
+	dnsConfirmed bool
+	// resolverRoute is the resolver's host route the backend installed for
+	// the session, or invalid. It is set from before the backend is asked
+	// until the backend has removed it.
+	resolverRoute netip.Prefix
 	// admitting is set while the interface's filter admits a network's
 	// packets rather than dropping everything.
 	admitting bool
@@ -604,19 +613,74 @@ func (s *Server) apply(sess *session, nw connect.Network) (warning string, rerr 
 		return "", errorf(CodeRefused, "%s: %v", name, err)
 	}
 
+	router, _ := s.Backend.(ResolverRouter)
+	host, sharing := resolverHostRoute(sess.approval.DNS, nw)
+	sharing = sharing && router != nil
+	// shares is set when this network takes the resolver together with
+	// another applied one. It holds on a re-apply too, so a session whose
+	// per-link DNS fails later is refused, not left sharing without it.
+	shares := false
 	s.mu.Lock()
 	for other, o := range s.active {
-		if other != name && o != nil && o.applied != nil && overlaps(nw, *o.applied) {
+		if other == name || o == nil || o.applied == nil {
+			continue
+		}
+		// The resolver's host route may be on two interfaces only when
+		// both networks have it, for the same resolver, the backend
+		// gives each its own, and each network's queries are bound to its
+		// own interface by per-link DNS. Queries that are not bound take
+		// the lowest metric, which is another network's resolver, so
+		// without per-link DNS on both sides the networks stay exclusive.
+		// Approval validation checks one approval at a time, so the
+		// domains of two approvals are compared here.
+		busy := overlaps(nw, *o.applied)
+		if busy && sharing {
+			if oHost, oSharing := resolverHostRoute(o.approval.DNS, *o.applied); oSharing && oHost == host {
+				busy = overlapsSharingResolver(nw, *o.applied, host.Addr()) ||
+					domainsOverlap(sess.approval.DNS.Domains, o.approval.DNS.Domains) ||
+					!o.dnsConfirmed
+				shares = !busy
+			}
+		}
+		if busy {
 			s.mu.Unlock()
-			return "", errorf(CodeBusy, "%s: the network overlaps the one applied to %s", name, other)
+			return "", errorf(CodeBusy, "%s: the network overlaps the one applied to %s; joining several networks at once on Linux needs systemd-resolved with distinct DNS domains", name, other)
 		}
 	}
 	// Record the network before the attempt, so that the end of the
 	// session clears whatever a failed attempt left behind.
 	sess.applied = &nw
+	if sharing {
+		sess.resolverRoute = host
+	}
+	held := sess.resolverRoute
 	s.mu.Unlock()
 
-	if err := s.Backend.Apply(name, nw, sess.approval.Policy()); err != nil {
+	// The backend's own route code refuses a destination another interface
+	// already routes, so the shared route goes through ResolverRouter and
+	// not through the network it applies.
+	toApply := nw
+	if sharing {
+		toApply = withoutRoute(nw, host)
+	}
+	if !sharing && held.IsValid() {
+		// The network no longer carries the route an earlier apply set.
+		if err := s.clearResolverRoute(sess); err != nil {
+			s.dropAll(sess)
+			return "", errorf(CodeFailed, "apply network to %s: %v", name, err)
+		}
+	}
+	err = s.Backend.Apply(name, toApply, sess.approval.Policy())
+	if err == nil && sharing {
+		if err = router.ApplyResolverRoute(name, nw.Address, host.Addr()); err != nil {
+			// Leave nothing half applied: the network went in without the
+			// route that makes it usable.
+			if cerr := s.Backend.Clear(name, toApply); cerr != nil {
+				s.log().Error("clear network after a failed resolver route", "interface", name, "err", cerr)
+			}
+		}
+	}
+	if err != nil {
 		s.log().Error("apply network", "interface", name, "err", err)
 		s.dropAll(sess)
 		return "", errorf(CodeFailed, "apply network to %s: %v", name, err)
@@ -635,6 +699,20 @@ func (s *Server) apply(sess *session, nw connect.Network) (warning string, rerr 
 	s.mu.Unlock()
 	s.log().Info("network applied", "interface", name, "address", nw.Address, "routes", nw.Routes, "mtu", nw.MTU)
 	warning = s.applyDNS(sess, nw)
+	if shares {
+		s.mu.Lock()
+		confirmed := sess.dnsConfirmed
+		s.mu.Unlock()
+		if !confirmed {
+			// Without per-link DNS this network's names would resolve
+			// through another network's resolver. Take the network out.
+			s.log().Warn("network refused: per-link DNS is not confirmed, so the resolver cannot be shared", "interface", name, "warning", warning)
+			if cerr := s.clear(sess); cerr != nil {
+				s.log().Error("clear refused network", "interface", name, "err", cerr)
+			}
+			return "", errorf(CodeBusy, "%s: the network overlaps another applied network's resolver and per-link DNS could not be set (%s); joining several networks at once on Linux needs systemd-resolved", name, warning)
+		}
+	}
 	if warning == "" {
 		warning = sess.withheld
 	}
@@ -683,10 +761,14 @@ func (s *Server) applyDNS(sess *session, nw connect.Network) string {
 	}
 	s.mu.Lock()
 	sess.dns = true
+	sess.dnsConfirmed = false
 	s.mu.Unlock()
 	err := s.Backend.ApplyDNS(ctx, name, DNS{Resolver: dns.Resolver, Domains: slices.Clone(dns.Domains)})
 	switch {
 	case err == nil:
+		s.mu.Lock()
+		sess.dnsConfirmed = true
+		s.mu.Unlock()
 		s.log().Info("private DNS applied", "interface", name, "resolver", dns.Resolver, "domains", dns.Domains)
 		return ""
 	case errors.Is(err, hostdns.ErrUnsupported):
@@ -708,6 +790,7 @@ func (s *Server) applyDNS(sess *session, nw connect.Network) string {
 func (s *Server) clearDNS(ctx context.Context, sess *session) {
 	s.mu.Lock()
 	held := sess.dns
+	sess.dnsConfirmed = false
 	s.mu.Unlock()
 	if !held {
 		return
@@ -736,6 +819,7 @@ func (s *Server) clear(sess *session) *Error {
 	ctx, cancel := context.WithTimeout(context.Background(), dnsTimeout)
 	defer cancel()
 	s.clearDNS(ctx, sess)
+	routeErr := s.clearResolverRoute(sess)
 	s.mu.Lock()
 	applied := sess.applied
 	sess.applied = nil
@@ -750,6 +834,31 @@ func (s *Server) clear(sess *session) *Error {
 	if filterErr != nil {
 		return errorf(CodeFailed, "clear network on %s: reset the packet filter: %v", name, filterErr)
 	}
+	if routeErr != nil {
+		return errorf(CodeFailed, "clear network on %s: %v", name, routeErr)
+	}
+	return nil
+}
+
+// clearResolverRoute removes the resolver route the session's interface
+// holds, if it holds one. Another interface's route to the same address is
+// not touched.
+func (s *Server) clearResolverRoute(sess *session) error {
+	s.mu.Lock()
+	held := sess.resolverRoute
+	s.mu.Unlock()
+	router, _ := s.Backend.(ResolverRouter)
+	if !held.IsValid() || router == nil {
+		return nil
+	}
+	name := sess.approval.Interface
+	if err := router.ClearResolverRoute(name, held.Addr()); err != nil {
+		s.log().Error("clear resolver route", "interface", name, "err", err)
+		return fmt.Errorf("remove the route to the resolver: %w", err)
+	}
+	s.mu.Lock()
+	sess.resolverRoute = netip.Prefix{}
+	s.mu.Unlock()
 	return nil
 }
 

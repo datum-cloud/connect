@@ -7,12 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -120,9 +120,9 @@ func resolveDemandGrant(ctx context.Context, c client.Client, service *endpoints
 	if reason != "" {
 		return nil, reason, message, nil
 	}
-	// Demand mode authorizes every Ready Connector in the project on all of
-	// its gateways. Selective access through ConnectConnectionPolicy returns
-	// in a follow-up; the managed path still enforces it.
+	// Demand mode authorizes a Connector through its binding alone.
+	// ConnectConnectionPolicy is not consulted yet; the managed path still
+	// enforces it.
 	if placement == nil {
 		return nil, "NoReadyPlacement", "logical gateway has no ready placement", nil
 	}
@@ -172,8 +172,13 @@ const demandResolverHoldDown = 2 * time.Minute
 // demandResolver returns the private DNS resolver the endpoint grants on the
 // network, or a conflict with the baseline route. A resolver the
 // NetworkContext stops yielding is still returned for demandResolverHoldDown;
-// one that moves, or a Network that is gone, takes effect at once.
-func demandResolver(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint, networkName, prefix string, vpc endpoints.VPCRef) (*networkdns.Candidate, string, error) {
+// one that moves, or a Network that is gone, takes effect at once. A context
+// that has no spec.dns yet yields no resolver and the grant carries the
+// baseline route only. The network services operator writes spec.dns only
+// once the network has an attached consumer, so the first key can never carry
+// the resolver; the key is rewritten when spec.dns appears, which reconnects
+// the first client once.
+func demandResolver(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint, networkName, prefix string, vpc endpoints.VPCRef) (candidate *networkdns.Candidate, conflict string, err error) {
 	if !service.PrivateDNS || endpoint.Spec.CustomerProject == "" {
 		return nil, "", nil
 	}
@@ -194,7 +199,7 @@ func demandResolver(ctx context.Context, customer client.Client, service *endpoi
 		// is gone or recreated never inherits it.
 		return nil, "", err
 	}
-	held := endpoint.Name + "/" + networkName + "/" + string(network.GetUID())
+	held := endpoints.ResolverKeyPrefix(endpoint) + networkName + "/" + string(network.GetUID())
 	// The resolver comes from spec because propagation to a cell carries
 	// spec, not status. Only the network services operator may write
 	// spec.dns; its admission policy refuses project writers.
@@ -202,13 +207,15 @@ func demandResolver(ctx context.Context, customer client.Client, service *endpoi
 	if err != nil {
 		return nil, "", err
 	}
-	var candidate *networkdns.Candidate
 	if observation != nil {
 		if name, _, _ := unstructured.NestedString(observation.Object, "spec", "network", "name"); name == networkName {
 			candidate = networkdns.Derive(observation, string(network.GetUID()), endpoint.Spec.Metro)
 		}
 	}
-	candidate = service.Resolvers.Observe(held, candidate, demandNow(service), demandResolverHoldDown)
+	candidate, holdLeft := service.Resolvers.Observe(held, candidate, demandNow(service), demandResolverHoldDown)
+	// Nothing announces the end of the hold: the key changes when it ends, so
+	// the binding and the endpoint look again then, and at no other time.
+	endpoints.WakeAfter(ctx, holdLeft)
 	// Only a resolver that would be granted can conflict. A context that
 	// yields none leaves the baseline route as it is.
 	if candidate == nil {
@@ -296,9 +303,15 @@ func demandEndpoint(ctx context.Context, service *endpoints.Service, gateway *co
 	if err := service.Reconciler.Project.List(ctx, &reservations, client.InNamespace(service.Namespace)); err != nil {
 		return nil, err
 	}
+	return activeEndpoint(reservations.Items, gateway, metro)
+}
+
+// activeEndpoint returns the one of reservations that is the active demand
+// reservation serving the gateway in metro, or nil when there is none.
+func activeEndpoint(reservations []connectv1alpha1.ConnectEndpoint, gateway *connectv1alpha1.ConnectGateway, metro string) (*connectv1alpha1.ConnectEndpoint, error) {
 	var selected *connectv1alpha1.ConnectEndpoint
-	for index := range reservations.Items {
-		endpoint := &reservations.Items[index]
+	for index := range reservations {
+		endpoint := &reservations[index]
 		if endpoint.Spec.GatewayUID != string(gateway.UID) || endpoint.Spec.GatewayName != gateway.Name || endpoint.Spec.GatewayNamespace != gateway.Namespace || endpoint.Spec.Metro != metro {
 			continue
 		}
@@ -313,8 +326,8 @@ func demandEndpoint(ctx context.Context, service *endpoints.Service, gateway *co
 	return selected, nil
 }
 
-// demandLocations returns the Locations the gateway has an active demand
-// endpoint at.
+// demandLocations returns the Locations where the gateway's Connectors keep
+// addresses: those with an active demand endpoint that a cell can serve.
 func demandLocations(ctx context.Context, service *endpoints.Service, gateway *connectv1alpha1.ConnectGateway) (map[string]bool, error) {
 	var reservations connectv1alpha1.ConnectEndpointList
 	if err := service.Reconciler.Project.List(ctx, &reservations, client.InNamespace(service.Namespace)); err != nil {
@@ -323,7 +336,7 @@ func demandLocations(ctx context.Context, service *endpoints.Service, gateway *c
 	locations := map[string]bool{}
 	for index := range reservations.Items {
 		endpoint := &reservations.Items[index]
-		if endpoint.Spec.GatewayUID == string(gateway.UID) && endpoint.Spec.Lifecycle == "Active" && endpoint.DeletionTimestamp.IsZero() {
+		if endpoint.Spec.GatewayUID == string(gateway.UID) && endpoint.Spec.Lifecycle == "Active" && endpoint.DeletionTimestamp.IsZero() && endpoints.CanServe(endpoint) {
 			locations[endpoint.Spec.Metro] = true
 		}
 	}
@@ -354,12 +367,14 @@ func uniqueDNSOwners(connectors []connectv1alpha1.Connector) map[string]client.O
 }
 
 // DemandAuthorizedKeys lists the keys pushed for a demand endpoint: one for
-// each Ready Connector with a valid public key anywhere in the gateway's
-// project, on the gateway's own Network at the endpoint's Location. No
-// binding is needed for baseline routes; private DNS requires a binding.
-// A Connector whose address claim cannot be read or written, or is not bound
-// right now, has its key held: whatever was delivered for it stays as it is,
-// and every other key is still delivered or revoked.
+// each Ready Connector with a valid public key and a binding to the gateway's
+// own Network, at the endpoint's Location. Deleting the binding revokes the
+// key. An endpoint no cell has reported it can serve gets no key and claims
+// no addresses, which count against the project's quota. Connection policies
+// are not consulted yet. A bound Connector whose address claim cannot be read
+// or written, or is not bound right now, has its key held: whatever was
+// delivered for it stays as it is, and every other key is still delivered or
+// revoked.
 func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *endpoints.Service, endpoint *connectv1alpha1.ConnectEndpoint) (endpoints.DesiredKeys, error) {
 	gateway := &connectv1alpha1.ConnectGateway{}
 	if err := customer.Get(ctx, client.ObjectKey{Namespace: endpoint.Spec.GatewayNamespace, Name: endpoint.Spec.GatewayName}, gateway); apierrors.IsNotFound(err) {
@@ -393,24 +408,32 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 	if err != nil || conflict != "" {
 		return endpoints.DesiredKeys{}, err
 	}
+	// Only a Connector bound to this gateway's Network gets a key.
+	var bindings connectv1alpha1.ConnectNetworkBindingList
+	if err := customer.List(ctx, &bindings, client.InNamespace(gateway.Namespace)); err != nil {
+		return endpoints.DesiredKeys{}, err
+	}
 	var desired endpoints.DesiredKeys
-	var dnsOwners map[string]client.ObjectKey
+	// A Location demands addresses once its endpoint is active and a cell is
+	// assigned, which can be before it serves.
+	canServe := endpoints.CanServe(endpoint)
 	bound := map[client.ObjectKey]bool{}
+	for index := range bindings.Items {
+		binding := &bindings.Items[index]
+		if matchesDNSBinding(binding, gateway, networkName) {
+			bound[client.ObjectKey{Namespace: binding.Namespace, Name: binding.Spec.ConnectorRef}] = true
+		}
+	}
+	var dnsOwners map[string]client.ObjectKey
 	if resolver != nil {
-		var bindings connectv1alpha1.ConnectNetworkBindingList
-		if err := customer.List(ctx, &bindings, client.InNamespace(gateway.Namespace)); err != nil {
-			return endpoints.DesiredKeys{}, err
-		}
-		for index := range bindings.Items {
-			binding := &bindings.Items[index]
-			if matchesDNSBinding(binding, gateway, networkName) {
-				bound[client.ObjectKey{Namespace: binding.Namespace, Name: binding.Spec.ConnectorRef}] = true
-			}
-		}
 		dnsOwners = uniqueDNSOwners(connectors.Items)
 	}
 	for index := range connectors.Items {
-		publicKey, reason, _ := connectorKey(&connectors.Items[index])
+		connector := &connectors.Items[index]
+		if !canServe || !bound[client.ObjectKeyFromObject(connector)] {
+			continue
+		}
+		publicKey, reason, _ := connectorKey(connector)
 		if reason != "" {
 			continue
 		}
@@ -418,7 +441,7 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		// already delivered, so it is held instead. Holding it alone keeps
 		// one Connector's failing claim from blocking every other revocation.
 		held := endpoints.AuthorizedKeyName(endpoint.Name, endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc})
-		assigned, pool, reason, _, err := demandAddresses(ctx, customer, gateway, publicKey, networkName, endpoint.Spec.Metro)
+		assigned, pool, reason, message, err := demandAddresses(ctx, customer, gateway, publicKey, networkName, endpoint.Spec.Metro)
 		if err != nil {
 			desired.Held = append(desired.Held, held)
 			desired.Err = errors.Join(desired.Err, fmt.Errorf("Connector %s: %w", connectors.Items[index].Name, err))
@@ -428,6 +451,14 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 			// A new key is delivered once the IPAM service binds its ranges;
 			// a delivered one keeps its spec while its claim is not bound.
 			desired.Held = append(desired.Held, held)
+			continue
+		}
+		if reason == "AddressQuotaExceeded" {
+			// Nothing wakes the endpoint when quota frees up, so it waits and
+			// tries the pair again on a slow backoff, not as a failure. The
+			// binding reports the reason.
+			desired.Held = append(desired.Held, held)
+			desired.Err = errors.Join(desired.Err, endpoints.WaitingQuota("Connector %s: %s", connectors.Items[index].Name, message))
 			continue
 		}
 		if reason != "" {
@@ -440,6 +471,11 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		keys[endpoints.AuthorizedKeyName(endpoint.Name, key)] = key
 	}
 	// Releasing unneeded addresses is best effort and never blocks keys.
+	// Pruning is safe against a Connector list that is behind only because
+	// the claims were listed first, from the API server: IPClaims are
+	// unstructured, which the customer client never caches. If they were ever
+	// cached, this ordering would no longer hold and a claim just made for a
+	// Connector the cache has not seen could be released.
 	if locations, err := demandLocations(ctx, service, gateway); err != nil {
 		log.FromContext(ctx).Error(err, "skipped releasing Connector addresses", "gateway", gateway.Name)
 	} else if err := pruneDemandAddresses(ctx, customer, claims, connectors.Items, networkName, locations); err != nil {
@@ -514,21 +550,54 @@ func demandRoutesChanging(before *connectv1alpha1.ConnectNetworkBindingStatus, r
 	return ready.Reason == reasonRoutesChanging || (ready.Status == metav1.ConditionTrue && before.EffectivePolicyRevision != revision)
 }
 
+// ConditionConnected is the binding condition that says whether a client
+// holding the Connector's key is connected to the gateway.
+const ConditionConnected = "Connected"
+
+// connectedCondition is the Connected condition for the binding's session.
+// The session comes from the key's reflected cell status, which reaches the
+// binding through the hub key watch (hubKeyBindingSource), so the condition
+// follows a connect or disconnect without a timer. It is the cell's last
+// report, not a liveness check. A binding that is not Ready has no report
+// to go by and says Unknown.
+func connectedCondition(binding *connectv1alpha1.ConnectNetworkBinding) metav1.Condition {
+	condition := metav1.Condition{Type: ConditionConnected, ObservedGeneration: binding.Generation}
+	switch {
+	case !meta.IsStatusConditionTrue(binding.Status.Conditions, "Ready"):
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionUnknown, "NotReady", "the binding is not Ready, so the gateway reports no sessions for this Connector's key"
+	case binding.Status.Session == nil:
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, "NoSession", "the gateway last reported no open session for this Connector's key"
+	default:
+		condition.Status, condition.Reason, condition.Message = metav1.ConditionTrue, "SessionOpen", "the gateway last reported an open session for this Connector's key"
+	}
+	return condition
+}
+
+// clearSession removes what a binding says about its client's session, for a
+// binding the demand path does not serve.
+func clearSession(binding *connectv1alpha1.ConnectNetworkBinding) {
+	binding.Status.Session = nil
+	meta.RemoveStatusCondition(&binding.Status.Conditions, ConditionConnected)
+}
+
 // reconcileDemandNetworkBinding publishes, once the cell reports the binding's
 // key Ready for its current generation, everything a client needs to connect
 // except a credential: the client signs its own token with its Connector key.
-func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding *connectv1alpha1.ConnectNetworkBinding, gateway *connectv1alpha1.ConnectGateway, service *endpoints.Service) error {
-	before := binding.Status.DeepCopy()
+// before is the status the binding had when its reconcile began, which the
+// caller has since cleared of the fields it sets for other gateways.
+func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding *connectv1alpha1.ConnectNetworkBinding, before *connectv1alpha1.ConnectNetworkBindingStatus, gateway *connectv1alpha1.ConnectGateway, service *endpoints.Service) error {
 	setCondition := func(status metav1.ConditionStatus, reason, message string) error {
 		binding.Status.ObservedGeneration = binding.Generation
 		meta.SetStatusCondition(&binding.Status.Conditions, metav1.Condition{Type: "Ready", Status: status, Reason: reason, Message: message, ObservedGeneration: binding.Generation})
-		if reflect.DeepEqual(before, &binding.Status) {
+		meta.SetStatusCondition(&binding.Status.Conditions, connectedCondition(binding))
+		if equality.Semantic.DeepEqual(before, &binding.Status) {
 			return nil
 		}
 		return c.Status().Update(ctx, binding)
 	}
 	binding.Status.NetworkPlan = nil
 	binding.Status.Transport = nil
+	binding.Status.Session = nil
 	target, current, ready, err := selectDemandPlacements(ctx, c, binding, gateway)
 	if err != nil {
 		return err
@@ -597,6 +666,13 @@ func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding
 	binding.Status.NetworkPlan = &connectv1alpha1.ConnectNetworkPlanSummary{ExpectedPrefix: state.Prefix, DestinationPrefixes: grant.key.Routes, MTU: 1280}
 	if resolver := grant.resolver; resolver != nil {
 		binding.Status.NetworkPlan.ResolverIntent = &connectv1alpha1.ConnectResolverIntent{Project: grant.endpoint.Spec.CustomerProject, Network: gateway.Spec.NetworkRef, Binding: binding.Name, PolicyRevision: grant.revision, VPCSelector: grant.key.VPC.Selector(), Authority: grant.endpoint.Spec.Hostname, Host: resolver.Resolver.String(), Suffix: resolver.Suffix}
+	}
+	// The gateway gives the client one address from its /96 and reports the
+	// range alone, so the range is what the binding can show for the address.
+	binding.Status.AssignedAddress = state.Prefix
+	binding.Status.Routes = slices.Clone(grant.key.Routes)
+	if session := state.Session; session != nil {
+		binding.Status.Session = &connectv1alpha1.ConnectNetworkBindingSession{Transport: session.Transport, Since: session.Since}
 	}
 	binding.Status.Transport = &connectv1alpha1.ConnectTransportSummary{Type: DemandTransportType, Authority: grant.endpoint.Spec.Hostname, VPCSelector: grant.key.VPC.Selector(), Transports: endpoints.AdvertisedTransports(grant.endpoint.Spec.Assignment.ListenerRef)}
 	return setCondition(metav1.ConditionTrue, "Authorized", "the gateway accepts this Connector's key for the network")

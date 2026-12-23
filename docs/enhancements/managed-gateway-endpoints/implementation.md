@@ -5,11 +5,110 @@
 > This is a record of the implementation as it stood. The Rust client it
 > describes, and its tests and packet qualification runner, have since been
 > removed; the Go daemon in `connect-daemon` replaced it and does not use the
-> credential broker or a shared transport pool.
+> credential broker or a shared transport pool. The exception is
+> [Hostname ownership, DNS challenge and accepted risks](#hostname-ownership-dns-challenge-and-accepted-risks),
+> which describes current demand mode.
 
 It builds on the managed-network gateway prototype described in
 [managed-network-galactic-prototype.md](../../managed-network-galactic-prototype.md).
 The deployment owns all cluster configuration.
+
+## Hostname ownership, DNS challenge and accepted risks
+
+This section describes current behavior with `--gateway-demand`. It carries
+over the parts of the shared managed gateway design ([#73](https://github.com/datum-cloud/connect/pull/73)) that still hold. The
+[gateway-demand README](../../../connect-controller/config/components/gateway-demand/README.md)
+covers serving, cleanup and hub admission.
+
+### Hostname ownership
+
+- Connect owns every gateway hostname. It reserves one `ConnectEndpoint` per
+  gateway and Location in the service-provider Project. The reservation name is
+  a hash of the customer Project UID, gateway UID and Location, so a retry or
+  another controller replica reaches the same reservation
+  ([`lifecycle.go`](../../../connect-controller/internal/endpoints/lifecycle.go)).
+- The hostname is `gw-` and 20 random bytes in hex, directly under
+  `--endpoint-domain`. Connect picks it once, when it creates the reservation,
+  and stores it there. It does not derive from resource UIDs, which stay
+  internal.
+- A create that finds the reservation already present reuses it only when its
+  Project UID, gateway UID, Location, allocation scope and domain all match.
+  Anything else fails as an identity collision. Connect never allocates a second
+  hostname for the same gateway and Location, and never reuses a reservation
+  that is draining or retired.
+- Hub admission accepts a request hostname only as `gw-<40 hex>` directly under
+  the domain, and keeps it immutable.
+- A gateway recreated under the same name has a new UID, so it gets a new
+  hostname.
+- Pod replacement, certificate rotation and reassignment to another cell keep
+  the hostname. A Location that is deleted or stops matching keeps it through a
+  10-minute hold. A deleted gateway or Project drains at once.
+- A hostname that ever had a certificate is never reused. Demand mode has no
+  authoritative evidence that DNS answers are gone, so the reservation stays as
+  a `Retired` tombstone. Selecting that Location again for the same gateway
+  reports `HostnameRetired`; recreate the gateway to serve it
+  ([`service.go`](../../../connect-controller/internal/endpoints/service.go)).
+- The reservation has no owner reference to the customer Project and records
+  the Project and gateway UIDs, so cleanup continues after the customer Project
+  is deleted. The service Project must outlive its endpoints.
+
+### DNS challenge safeguards
+
+These checks live in
+[`resources.go`](../../../connect-controller/internal/endpoints/resources.go).
+
+- The `TLSCertificate` request names only the hostname and sets
+  `issuance: DNS01`. `Auto` would pick HTTP-01 for a non-wildcard name and need
+  a challenge listener. Demand mode requires `--endpoint-ordinary-dns01`, so the
+  request carries no `managedWriterUID`.
+- Connect publishes a challenge record only when
+  `status.requiredDNSRecords` holds exactly one record: a CNAME named
+  `_acme-challenge.<hostname>` with a non-empty target. Anything else waits or
+  fails.
+- Connect writes records only in the configured `DNSZone`, after checking that
+  the zone's domain equals `--endpoint-domain`, and refuses names outside it.
+- Every record carries the endpoint's owner label. Connect refuses to update or
+  delete a record without that label and deletes with UID and resourceVersion
+  preconditions, so it never adopts or deletes a foreign record.
+- The challenge CNAME stays in place for renewal. Cleanup removes it last,
+  after it deletes the certificate request and confirms the stored certificate
+  Secret is gone.
+- Connect pins the certificate request UID when it first sees it and fails if
+  the UID or the requested spec changes. Before delivery it requires a Ready
+  condition for the current generation, a stored Secret whose upstream UID
+  label matches, and a leaf that is currently valid, names only the hostname,
+  and whose DER SHA-256 equals `status.certificateRevision`.
+- Neither the challenge CNAME nor the A/AAAA records grant access to a VPC.
+  Access comes from the `MASQUEAuthorizedKey` for each Connector.
+
+### Accepted risks
+
+- **Writer name scope.** The service Project writer can create
+  `TLSCertificate`s and write `DNSRecordSet`s in the shared zone, so it can get
+  a certificate for any name in the zone that ordinary certificate policy
+  allows, not only allocated hostnames. DNS01 proves control of the zone to the
+  CA, not allocation to a gateway, and Certificates does not read reservations.
+  Demand mode has no writer binding to narrow this. Restrict who can obtain
+  that identity.
+- **Key custody.** Private keys pass through Certificates storage, the Karmada
+  hub (as `masque-system` Secrets and inside the Works that embed them) and the
+  serving cell. The hub controller, the Karmada agent and cell administrators
+  are trusted with them. Keys never enter a customer Project or a connection
+  descriptor.
+- **DNS withdrawal does not stop traffic.** Removing the A/AAAA records does not
+  end open sessions or flush cached answers. Cleanup first withdraws the
+  certificate under a higher revision so the member disables the endpoint, and
+  waits for the member's report on that revision, or ten minutes, before it
+  removes the records
+  ([`demand_serving.go`](../../../connect-controller/internal/endpoints/demand_serving.go)).
+  If the member never reports, the records go after ten minutes without proof
+  that forwarding stopped.
+- **Admission limits.** Hub admission cannot read other objects, so the
+  controller holds the checks that span objects. The
+  [gateway-demand README](../../../connect-controller/config/components/gateway-demand/README.md#hub-admission-and-identity)
+  lists them.
+- **Tombstones accumulate.** Retired hostnames are never released, so retired
+  reservations stay in the service Project.
 
 ## Revised shared transport contract
 

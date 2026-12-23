@@ -56,6 +56,10 @@ Connect runs on macOS and Linux. Connect does not support Windows yet.
 - [Multi-tenancy](architecture/multi-tenancy.md)
 - [Observability and diagnostics](architecture/observability.md)
 
+### Proposals
+
+- [Per-Connector identity](enhancements/connector-identity/README.md)
+
 ### Implementation Guides
 
 - [Connect API and controller](../connect-controller/README.md) describes project resources and gateway reconciliation.

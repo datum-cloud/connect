@@ -128,6 +128,24 @@ spec:
               observedGeneration:
                 format: int64
                 type: integer
+              workloadJoin:
+                description: |-
+                  WorkloadJoin is what a workload uses, with the hostname, to join the
+                  gateway's network at this Location by identity token. It is absent where
+                  workloads can't join by token. Whether one can now is the
+                  WorkloadIdentityProgrammed condition.
+                properties:
+                  audience:
+                    description: Audience is the aud value the workload's token must
+                      have.
+                    type: string
+                  vpcSelector:
+                    description: VPCSelector is the exact Galactic-VPC header value.
+                    type: string
+                required:
+                - audience
+                - vpcSelector
+                type: object
             type: object
         type: object
     served: true

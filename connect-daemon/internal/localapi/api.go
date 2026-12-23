@@ -178,6 +178,16 @@ type GatewaySetupDetails struct {
 type GatewayProvisioningDetails struct {
 	Network string `json:"network"`
 	Gateway string `json:"gateway"`
+	// Progress counts the gateway's placements; it is left out when the
+	// daemon could not list them.
+	Progress *GatewayProgress `json:"progress,omitempty"`
+}
+
+// GatewayProgress counts a gateway's placements, one per Location it runs
+// in: all of them, and the ones that are Ready.
+type GatewayProgress struct {
+	Matched int `json:"matched"`
+	Ready   int `json:"ready"`
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -269,6 +279,10 @@ type Network struct {
 	// Empty leaves the field out.
 	GatewayResource string
 	GatewayLocation string
+	// GatewaySelectedBy says why the join picked the gateway: "binding",
+	// "flag", "saved", "only", "default" or "created". Empty leaves the
+	// field out.
+	GatewaySelectedBy string
 	// Authority is the gateway authority the session connects to.
 	Authority string
 	// Transport is the HTTP version of the session: "h3", "h2" or empty.

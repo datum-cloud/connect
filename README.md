@@ -137,8 +137,12 @@ gateway for the network exists. A gateway serves a network only when its
 counts against the project's gateway quota, and every device connected to the
 project can use it. `leave` does not delete it;
 delete it with `datumctl delete connectgateway NAME`. A new gateway can take a
-few minutes, and a join that stops meanwhile says to run the same command
-again. See [the guide](docs/guides/project-network-access.md).
+few minutes, and join waits for it, with a note that it is still being set up. It stops
+when the join succeeds, on any other error, on Ctrl-C, or when the optional
+`--wait-timeout` (from the first request, prompts included) passes. Without
+it, a join whose standard input is not a terminal stops after 15 minutes and one
+reading from a terminal has no limit; `--wait-timeout 0` removes the limit. Ctrl-C and
+the timeout exit with status 1, and running the same command again continues. See [the guide](docs/guides/project-network-access.md).
 
 The first join asks an administrator to approve a root-owned, client-only
 networking policy for your user. Later joins of networks inside that policy do
@@ -150,8 +154,8 @@ readiness without opening an interface.
 
 Joined networks reconnect when the daemon or project resumes. `leave` detaches
 the device and keeps the binding in the project; `leave --remove-binding`
-deletes it as well. Deleting a binding does not revoke the device on a
-gateway in demand mode: an administrator deletes its Connector to do that, as
+deletes it as well, which revokes the device's access to that network's
+gateway. An administrator deletes its Connector to revoke it everywhere, as
 the [guide](docs/guides/project-network-access.md#revoke-a-device)
 describes. Routing between the IPv4 sites behind two Connectors of a managed
 VPC is described in the

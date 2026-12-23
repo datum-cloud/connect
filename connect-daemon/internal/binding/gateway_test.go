@@ -82,7 +82,7 @@ func TestEnsureBindingGatewaySetup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if joined != (Joined{Binding: bindingName(), Gateway: wantName, Created: true}) {
+		if joined != (Joined{Binding: bindingName(), Gateway: wantName, Created: true, GatewaySource: GatewayFromCreated}) {
 			t.Errorf("joined %+v", joined)
 		}
 		if got := f.writes(); !slices.Equal(got, []string{"POST " + gatewaysPath, "POST " + connectorsPath, "POST " + bindingsPath}) {
@@ -376,6 +376,26 @@ func TestEnsureBindingWaitsForTheGateway(t *testing.T) {
 		}
 	})
 
+	t.Run("a gateway being set up is reported after the short wait, with its placement counts", func(t *testing.T) {
+		w, f := setup(t, []any{object{"type": "Progressing", "status": "True", "observedGeneration": 1}}, time.Minute)
+		w.provisionWait = 100 * time.Millisecond
+		f.store(placementsPath+"/a", placement("gw-managed", "region-one", "a.example", true))
+		f.store(placementsPath+"/b", placement("gw-managed", "region-two", "b.example", false))
+		f.store(placementsPath+"/other", placement("another", "region-one", "c.example", true))
+		started := time.Now()
+		_, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
+		var provisioning *GatewayProvisioningError
+		if !errors.As(err, &provisioning) {
+			t.Fatalf("EnsureBinding: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed > 10*time.Second {
+			t.Errorf("answered after %s, not after the short wait", elapsed)
+		}
+		if want := (GatewayProgress{Matched: 2, Ready: 1}); provisioning.Progress == nil || *provisioning.Progress != want {
+			t.Errorf("progress %+v, want %+v", provisioning.Progress, want)
+		}
+	})
+
 	t.Run("a gateway this join created is being set up even before the controller reports", func(t *testing.T) {
 		f, server := newFakeCluster(t)
 		noGatewayProject(f)
@@ -411,11 +431,12 @@ func TestEnsureBindingWaitsForTheGateway(t *testing.T) {
 	})
 }
 
-// The whole join ends inside the plugin's request budget of 4 minutes
-// (defaultJoinRequestTimeout in connect-plugin/commands/networking.go), with
-// room for one API request's timeout to finish after the wait.
+// The whole join ends inside the plugin's request budget of 350 seconds
+// (defaultJoinRequestTimeout in connect-plugin/commands/networking.go: this
+// budget, the daemon's 2 minute longer wait and 30 seconds), with room for
+// one API request's timeout to finish after the wait.
 func TestJoinBudgetFitsTheClientBudget(t *testing.T) {
-	const pluginRequestBudget = 4 * time.Minute
+	const pluginRequestBudget = 350 * time.Second
 	if DefaultJoinBudget+requestTimeout+10*time.Second > pluginRequestBudget {
 		t.Errorf("join budget %s plus a request's %s leaves no margin in %s", DefaultJoinBudget, requestTimeout, pluginRequestBudget)
 	}
@@ -423,6 +444,9 @@ func TestJoinBudgetFitsTheClientBudget(t *testing.T) {
 	w := newWriter(t, server, func(c *WriterConfig) { c.JoinBudget = 0; c.BindingTimeout = 0 })
 	if w.joinBudget != DefaultJoinBudget {
 		t.Errorf("default budget %s", w.joinBudget)
+	}
+	if w.provisionWait != DefaultProvisionWait {
+		t.Errorf("default provision wait %s", w.provisionWait)
 	}
 }
 

@@ -319,7 +319,7 @@ func newWriter(t *testing.T, server *httptest.Server, edit func(*WriterConfig)) 
 		APIURL: server.URL, Project: testProject, Connector: writerConnector, PublicKey: writerKey,
 		Tokens:       &fakeTokens{tokens: []string{"token-1"}},
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
-		PollInterval: time.Millisecond, ConnectorTimeout: 50 * time.Millisecond, BindingTimeout: 50 * time.Millisecond,
+		PollInterval: time.Millisecond, ConnectorTimeout: 50 * time.Millisecond, ConnectorClassTimeout: 50 * time.Millisecond, BindingTimeout: 50 * time.Millisecond,
 	}
 	if edit != nil {
 		edit(&cfg)
@@ -442,20 +442,56 @@ func TestEnsureConnector(t *testing.T) {
 	})
 
 	t.Run("class problems", func(t *testing.T) {
-		for name, classes := range map[string][]object{
-			"none":     nil,
-			"two":      {readyClass("a", "masque-v1"), readyClass("b", "masque-v1")},
-			"no ready": {func() object { c := readyClass("a", "masque-v1"); delete(c, "status"); return c }()},
+		for name, tc := range map[string]struct {
+			classes []object
+			want    string
+		}{
+			"none":     {nil, "connector class is not ready yet; retry in a minute"},
+			"two":      {[]object{readyClass("a", "masque-v1"), readyClass("b", "masque-v1")}, "expected one Ready Connect ConnectorClass advertising masque-v1"},
+			"no ready": {[]object{func() object { c := readyClass("a", "masque-v1"); delete(c, "status"); return c }()}, "connector class is not ready yet; retry in a minute"},
 		} {
 			f, server := newFakeCluster(t)
-			for _, class := range classes {
+			for _, class := range tc.classes {
 				f.put(classesPath+"/"+class["metadata"].(object)["name"].(string), class)
 			}
 			_, err := newWriter(t, server, nil).EnsureConnector(ctx)
 			var unavailable *UnavailableError
-			if !errors.As(err, &unavailable) || !strings.Contains(err.Error(), "expected one Ready Connect ConnectorClass advertising masque-v1") || len(f.writes()) != 0 {
+			if !errors.As(err, &unavailable) || !strings.Contains(err.Error(), tc.want) || len(f.writes()) != 0 {
 				t.Errorf("%s: %v, writes %q", name, err, f.writes())
 			}
+		}
+	})
+
+	t.Run("two classes fail without waiting", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		f.put(classesPath+"/a", readyClass("a", "masque-v1"))
+		f.put(classesPath+"/b", readyClass("b", "masque-v1"))
+		start := time.Now()
+		_, err := newWriter(t, server, func(c *WriterConfig) {
+			c.PollInterval, c.ConnectorClassTimeout = time.Hour, time.Hour
+		}).EnsureConnector(ctx)
+		if err == nil || time.Since(start) > 5*time.Second {
+			t.Errorf("EnsureConnector with two classes: %v after %v", err, time.Since(start))
+		}
+	})
+
+	t.Run("waits for the class on a fresh project", func(t *testing.T) {
+		f, server := newFakeCluster(t)
+		f.controller = readyController
+		lists := 0
+		_, err := newWriter(t, server, func(c *WriterConfig) {
+			c.ConnectorClassTimeout = 10 * time.Second
+			c.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/connectorclasses") {
+					if lists++; lists == 3 {
+						f.put(classesPath+"/masque", readyClass("masque", "masque-v1"))
+					}
+				}
+				return http.DefaultTransport.RoundTrip(r)
+			})}
+		}).EnsureConnector(ctx)
+		if err != nil || lists < 3 {
+			t.Errorf("EnsureConnector: %v after %d class lists", err, lists)
 		}
 	})
 
@@ -565,7 +601,7 @@ func TestEnsureBinding(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if joined != (Joined{Binding: bindingName(), Gateway: "gw-managed", Created: true}) {
+		if joined != (Joined{Binding: bindingName(), Gateway: "gw-managed", Created: true, GatewaySource: GatewayFromOnly}) {
 			t.Errorf("joined %+v", joined)
 		}
 		if got := f.writes(); !slices.Equal(got, []string{"POST " + connectorsPath, "POST " + bindingsPath}) {
@@ -692,7 +728,7 @@ func TestEnsureBinding(t *testing.T) {
 		f.controller = readyController
 		w := newWriter(t, server, nil)
 		joined, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{Name: "gw-second", Explicit: true})
-		if err != nil || joined != (Joined{Binding: bindingName(), Gateway: "gw-second", Created: true}) {
+		if err != nil || joined != (Joined{Binding: bindingName(), Gateway: "gw-second", Created: true, GatewaySource: GatewayFromFlag}) {
 			t.Fatalf("EnsureBinding: %+v, %v", joined, err)
 		}
 		if got := f.get(bindingsPath + "/" + bindingName())["spec"].(object)["gatewayRef"]; got != "gw-second" {
@@ -707,6 +743,64 @@ func TestEnsureBinding(t *testing.T) {
 		// A saved choice is not explicit: the binding's gateway wins.
 		if joined, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{Name: "gw-managed"}); err != nil || joined.Gateway != "gw-second" {
 			t.Errorf("saved choice over an existing binding: %+v, %v", joined, err)
+		}
+	})
+
+	t.Run("the project's default gateway among several", func(t *testing.T) {
+		labelled := func(name, value string) object {
+			g := managedGateway(name, writerNetwork)
+			g["metadata"].(object)["labels"] = object{DefaultGatewayLabel: value}
+			return g
+		}
+		join := func(setup func(f *fakeCluster), choice GatewayChoice) (Joined, *fakeCluster, error) {
+			f, server := newFakeCluster(t)
+			project(f)
+			f.put(gatewaysPath+"/gw-third", managedGateway("gw-third", writerNetwork))
+			setup(f)
+			joined, err := newWriter(t, server, nil).EnsureBinding(ctx, writerNetwork, choice)
+			return joined, f, err
+		}
+
+		// Three gateways serve the network, which is a 409 without a
+		// default ("two managed gateways" above).
+		joined, f, err := join(func(f *fakeCluster) { f.put(gatewaysPath+"/gw-second", labelled("gw-second", "true")) }, GatewayChoice{})
+		if err != nil || joined != (Joined{Binding: bindingName(), Gateway: "gw-second", Created: true, GatewaySource: GatewayFromDefault}) {
+			t.Fatalf("one default: %+v, %v", joined, err)
+		}
+		if got := f.get(bindingsPath + "/" + bindingName())["spec"].(object)["gatewayRef"]; got != "gw-second" {
+			t.Errorf("one default: gatewayRef %v", got)
+		}
+
+		// A saved or a named gateway wins over the default.
+		for _, choice := range []GatewayChoice{{Name: "gw-third"}, {Name: "gw-third", Explicit: true}} {
+			want := GatewayFromSaved
+			if choice.Explicit {
+				want = GatewayFromFlag
+			}
+			joined, _, err := join(func(f *fakeCluster) { f.put(gatewaysPath+"/gw-second", labelled("gw-second", "true")) }, choice)
+			if err != nil || joined.Gateway != "gw-third" || joined.GatewaySource != want {
+				t.Errorf("choice %+v over the default: %+v, %v", choice, joined, err)
+			}
+		}
+
+		// Two defaults pick none, and the error names them.
+		_, f, err = join(func(f *fakeCluster) {
+			f.put(gatewaysPath+"/gw-second", labelled("gw-second", "true"))
+			f.put(gatewaysPath+"/gw-managed", labelled("gw-managed", "true"))
+		}, GatewayChoice{})
+		var ambiguous *AmbiguousGatewayError
+		if !errors.As(err, &ambiguous) || !slices.Equal(ambiguous.Defaults, []string{"gw-managed", "gw-second"}) ||
+			!strings.Contains(err.Error(), "gw-managed, gw-second are all marked "+DefaultGatewayLabel+"=true") {
+			t.Errorf("two defaults: %v", err)
+		}
+		if len(f.writes()) != 0 {
+			t.Errorf("two defaults: writes %q", f.writes())
+		}
+
+		// Only the value "true" marks a default.
+		_, _, err = join(func(f *fakeCluster) { f.put(gatewaysPath+"/gw-second", labelled("gw-second", "false")) }, GatewayChoice{})
+		if !errors.As(err, &ambiguous) || ambiguous.Defaults != nil || !strings.Contains(err.Error(), "have an administrator label one") {
+			t.Errorf("label false: %v", err)
 		}
 	})
 
@@ -761,7 +855,7 @@ func TestEnsureBinding(t *testing.T) {
 			"spec": object{"gatewayRef": "gw-second", "connectorRef": writerConnector, "networkRef": writerNetwork}})
 		w := newWriter(t, server, nil)
 		joined, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
-		if err != nil || joined != (Joined{Binding: "by-hand", Gateway: "gw-second"}) || len(f.writes()) != 0 {
+		if err != nil || joined != (Joined{Binding: "by-hand", Gateway: "gw-second", GatewaySource: GatewayFromBinding}) || len(f.writes()) != 0 {
 			t.Fatalf("EnsureBinding: %+v, %v, writes %q", joined, err, f.writes())
 		}
 		f.put(bindingsPath+"/by-hand-too", object{"metadata": object{"name": "by-hand-too"},
@@ -1079,3 +1173,7 @@ func TestPreferredLocationMatchesController(t *testing.T) {
 		t.Errorf("the daemon reads status.%s, which ConnectNetworkBindingStatus does not have", got)
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

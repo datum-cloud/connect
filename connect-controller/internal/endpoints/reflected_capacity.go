@@ -12,6 +12,12 @@ import (
 type capacityPlacement struct {
 	Cell, Location, BindingID, WorkID string
 	CurrentSince                      time.Time
+	// IdentityOnly accepts a report whatever its age: identity is the
+	// freshness rule. It skips both the check against when the placement was
+	// first seen and the one-minute age limit, so a cell that refreshes its
+	// report on a heartbeat and one that writes it only when it changes are
+	// treated alike.
+	IdentityOnly bool
 }
 
 type reflectedCapacity struct {
@@ -99,7 +105,7 @@ func verifyReflectedState(endpoint *connect.ConnectEndpoint, source *unstructure
 		return nil
 	}
 	created := source.GetCreationTimestamp()
-	if created.IsZero() || evidence.MemberCreated.Before(created.Time) || selected.CurrentSince.IsZero() || evidence.ObservedAt.Before(selected.CurrentSince) || evidence.ObservedAt.Before(evidence.MemberCreated) || evidence.ObservedAt.After(now) || now.Sub(evidence.ObservedAt) >= time.Minute {
+	if created.IsZero() || evidence.MemberCreated.Before(created.Time) || (!selected.IdentityOnly && (selected.CurrentSince.IsZero() || evidence.ObservedAt.Before(selected.CurrentSince))) || evidence.ObservedAt.Before(evidence.MemberCreated) || (!selected.IdentityOnly && evidence.ObservedAt.After(now)) || (!selected.IdentityOnly && now.Sub(evidence.ObservedAt) >= time.Minute) {
 		return nil
 	}
 	if evidence.Capacity.ListenerGeneration <= 0 || evidence.Capacity.ListenerResourceVersion == "" || ValidateAssignment(evidence.Capacity.Assignment) != nil {

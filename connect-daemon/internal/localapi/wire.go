@@ -61,6 +61,7 @@ type wireNetwork struct {
 	Ephemeral          bool      `json:"ephemeral"`
 	GatewayLocation    string    `json:"gateway_location,omitempty"`
 	GatewayResource    string    `json:"gateway_resource,omitempty"`
+	GatewaySelectedBy  string    `json:"gateway_selected_by,omitempty"`
 	InterfaceName      string    `json:"interface_name"`
 	LastError          *string   `json:"last_error"`
 	LastErrorStage     string    `json:"last_error_stage,omitempty"`
@@ -198,6 +199,7 @@ func networkBody(network Network) wireNetwork {
 		Ephemeral:          false,
 		GatewayLocation:    network.GatewayLocation,
 		GatewayResource:    network.GatewayResource,
+		GatewaySelectedBy:  network.GatewaySelectedBy,
 		InterfaceName:      network.InterfaceName,
 		LastError:          optional(network.LastError),
 		LastErrorStage:     network.LastErrorStage,

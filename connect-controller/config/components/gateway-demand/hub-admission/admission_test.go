@@ -30,6 +30,9 @@ var (
 	placements  = resource{"apis/connect.datumapis.com/v1alpha1", "connectgatewayplacements", mapped}
 	bindings    = resource{"apis/networking.datumapis.com/v1alpha", "networkbindings", mapped}
 	keys        = resource{"apis/galactic.datumapis.com/v1alpha1", "masqueauthorizedkeys", "masque-system"}
+	settings    = resource{"apis/galactic.datumapis.com/v1alpha1", "networkworkloadidentities", "masque-system"}
+	settingName = "wi-" + strings.Repeat("0a", 16)
+	otherName   = "wi-" + strings.Repeat("0b", 16)
 	keyName     = endpoint + "-" + strings.Repeat("f", 32)
 	publicKey   = strings.Repeat("0a", 32)
 	endpoint    = "ce-" + strings.Repeat("a", 40)
@@ -45,6 +48,8 @@ const (
 	domain = "connect.example.test"
 	mapped = "ns-11111111-2222-3333-4444-555555555555"
 	nonce  = "connect.datumapis.com/create-attempt"
+	// serving is the namespace of the serving-namespace component.
+	serving = "masque-certificates"
 )
 
 func (r resource) in(namespace string) resource { r.namespace = namespace; return r }
@@ -152,6 +157,31 @@ func keySelector(name string) object {
 
 func keyPolicy(name string, spec object) object {
 	return meta("policy.karmada.io/v1alpha1", "PropagationPolicy", "masque-system", name, object{"spec": spec, "annotations": object{nonce: "first"}})
+}
+
+// settingsSpec is one network's workload identity settings at one Location.
+func settingsSpec() object {
+	allow := object{"rules": []any{object{"name": "allow-private", "action": "Allow", "match": object{"path": "Private"}}}}
+	return object{"providerRef": object{"name": "masque"}, "vpcRef": object{"namespace": mapped, "name": "default-location-a"},
+		"networkUID":    "6f1c2a8e-0000-4000-8000-000000000001",
+		"pool":          object{"prefix": "2001:db8:1:20:1::/80", "clientPool": "2001:db8:1:20:2::/120"},
+		"trafficPolicy": object{"ingress": allow, "egress": allow},
+		"configuration": `{"audiences":["https://gw.example/projects/p"]}`, "enabled": true}
+}
+
+// workloadIdentityNetwork names the network an object delivers.
+const workloadIdentityNetwork = "connect.datumapis.com/workload-identity-network"
+
+func networkWorkloadIdentity(name string, spec object, extra object) object {
+	if extra == nil {
+		extra = object{"annotations": object{workloadIdentityNetwork: "project/default/net/location-a"}}
+	}
+	extra["spec"] = spec
+	return meta("galactic.datumapis.com/v1alpha1", "NetworkWorkloadIdentity", "masque-system", name, extra)
+}
+
+func settingsSelector(name string) object {
+	return object{"apiVersion": "galactic.datumapis.com/v1alpha1", "kind": "NetworkWorkloadIdentity", "namespace": "masque-system", "name": name}
 }
 
 func gatewayPlacement(extra object) object {
@@ -304,7 +334,7 @@ func TestDemandHubAdmission(t *testing.T) {
 	must("", "apply", "-f", "testdata/hub-crds.yaml")
 	must("", "apply", "-k", "..")
 	must("", "apply", "-f", "../../../base/crd/bases/connect.datumapis.com_connectgatewayplacements.yaml")
-	for _, crd := range []string{"masqueauthorizedkeys.galactic.datumapis.com", "networkbindings.networking.datumapis.com", "propagationpolicies.policy.karmada.io", "gatewayprovisioningrequests.connect.datumapis.com", "connectgatewayplacements.connect.datumapis.com"} {
+	for _, crd := range []string{"masqueauthorizedkeys.galactic.datumapis.com", "networkworkloadidentities.galactic.datumapis.com", "networkbindings.networking.datumapis.com", "propagationpolicies.policy.karmada.io", "gatewayprovisioningrequests.connect.datumapis.com", "connectgatewayplacements.connect.datumapis.com"} {
 		must("", "wait", "--for=condition=Established", "crd/"+crd)
 	}
 	must("", "apply", "-k", "../hub-identity")
@@ -333,6 +363,29 @@ func TestDemandHubAdmission(t *testing.T) {
 	allow("create binding", create(bindings, binding(mapped, endpoint, "ConnectGatewayPlacement")))
 	allow("create authorized key policy", create(policies, keyPolicy(keyName, policySpec(placement("dfw"), keySelector(keyName)))))
 	allow("create authorized key", create(keys, authorizedKey(keyName, keySpec(), object{"annotations": object{nonce: "first"}})))
+
+	// The serving namespace is off until the policy names it: the Role alone
+	// does not let the identity write there.
+	must("", "apply", "-k", "../serving-namespace")
+	servingSecrets, servingPolicies := secrets.in(serving), policies.in(serving)
+	servingSecretSelector := object{"apiVersion": "v1", "kind": "Secret", "namespace": serving, "name": secretName}
+	servingPolicy := func(selectors ...object) object {
+		return meta("policy.karmada.io/v1alpha1", "PropagationPolicy", serving, endpoint, object{"spec": policySpec(placement("dfw"), selectors...), "annotations": object{nonce: "first"}})
+	}
+	deny("serving Secret before it is configured", create(servingSecrets, secret(serving, secretName, "kubernetes.io/tls", revision, "first")), "Runtime objects must live")
+	deny("serving policy before it is configured", create(servingPolicies, servingPolicy(servingSecretSelector)), "Runtime objects must live")
+	must("", "patch", "validatingadmissionpolicy", "connect-gateway-demand-hub", "--type=json", "-p",
+		`[{"op":"test","path":"/spec/variables/2/name","value":"servingNamespace"},{"op":"replace","path":"/spec/variables/2/expression","value":"'`+serving+`'"}]`)
+	allow("create TLS Secret in the serving namespace", create(servingSecrets, secret(serving, secretName, "kubernetes.io/tls", revision, "first")))
+	allow("create policy for the serving namespace", create(servingPolicies, servingPolicy(servingSecretSelector)))
+	deny("serving policy selecting the request", create(servingPolicies, servingPolicy(object{"apiVersion": "connect.datumapis.com/v1alpha1", "kind": "GatewayProvisioningRequest", "namespace": serving, "name": endpoint})), "PropagationPolicy must place")
+	deny("serving policy selecting another namespace", create(servingPolicies, servingPolicy(secretSelector(secretName))), "PropagationPolicy must place")
+	deny("serving policy with no selector", create(servingPolicies, servingPolicy()), "PropagationPolicy must place")
+	deny("authorized key policy in the serving namespace", create(servingPolicies, meta("policy.karmada.io/v1alpha1", "PropagationPolicy", serving, keyName, object{"spec": policySpec(placement("dfw"), object{"apiVersion": "galactic.datumapis.com/v1alpha1", "kind": "MASQUEAuthorizedKey", "namespace": serving, "name": keyName}), "annotations": object{nonce: "first"}})), "PropagationPolicy must place")
+	must(encode(secret(serving, secretName, "kubernetes.io/tls", revision, "first")), "create", "-f", "-")
+	must(encode(servingPolicy(servingSecretSelector)), "create", "-f", "-")
+	allow("pinned serving policy delete", remove(servingPolicies, endpoint, matched))
+	allow("pinned serving Secret delete", remove(servingSecrets, secretName, matched))
 
 	must(encode(goodRequest), "create", "-f", "-")
 	must(encode(goodPolicy), "create", "-f", "-")
@@ -378,6 +431,82 @@ func TestDemandHubAdmission(t *testing.T) {
 	deny("unpinned authorized key delete", remove(keys, keyName, unpinned), "Deletes must be pinned")
 	allow("pinned authorized key delete", remove(keys, keyName, matched))
 	allow("pinned authorized key policy delete", remove(policies, keyName, matched))
+
+	// Workload identity settings are delivered beside the keys, in their shape.
+	settingsPolicy := func(name string, spec object) object {
+		return meta("policy.karmada.io/v1alpha1", "PropagationPolicy", "masque-system", name, object{"spec": spec})
+	}
+	allow("create workload identity settings policy", create(policies, settingsPolicy(settingName, policySpec(placement("location-a"), settingsSelector(settingName)))))
+	allow("create workload identity settings", create(settings, networkWorkloadIdentity(settingName, settingsSpec(), nil)))
+	shape := "NetworkWorkloadIdentity must deliver"
+	for _, bad := range []struct {
+		name  string
+		field string
+		value any
+	}{
+		{"a VPC outside a mapped namespace", "vpcRef", object{"namespace": "default", "name": "default-location-a"}},
+		{"a network UID that isn't a UID", "networkUID", "net"},
+		{"an IPv4 pool", "pool", object{"prefix": "192.0.2.0/24", "clientPool": "198.51.100.0/24"}},
+		{"a pool narrower than a /96", "pool", object{"prefix": "2001:db8:1:20:1::/112", "clientPool": "2001:db8:1:20:2::/120"}},
+		{"an unmasked pool", "pool", object{"prefix": "2001:db8:1:20:1::1/80", "clientPool": "2001:db8:1:20:2::/120"}},
+		{"another traffic rule", "trafficPolicy", object{"ingress": object{"rules": []any{object{"name": "all", "action": "Allow", "match": object{"path": "Public"}}}}}},
+		{"a configuration that isn't a string", "configuration", object{"audiences": []any{}}},
+		{"an extra field", "routes", []any{"2001:db8:1::/48"}},
+	} {
+		spec := settingsSpec()
+		spec[bad.field] = bad.value
+		deny("workload identity settings with "+bad.name, create(settings, networkWorkloadIdentity(otherName, spec, nil)), shape)
+	}
+	deny("workload identity settings with another name", create(settings, networkWorkloadIdentity("wi-net", settingsSpec(), nil)), shape)
+	deny("workload identity settings without their network", create(settings, networkWorkloadIdentity(otherName, settingsSpec(), object{})), shape)
+	deny("workload identity settings with another annotation", create(settings, networkWorkloadIdentity(otherName, settingsSpec(),
+		object{"annotations": object{workloadIdentityNetwork: "project/default/net/location-a", "team": "x"}})), shape)
+	deny("workload identity settings with labels", create(settings, networkWorkloadIdentity(otherName, settingsSpec(),
+		object{"annotations": object{workloadIdentityNetwork: "project/default/net/location-a"}, "labels": object{"team": "x"}})), "may not set labels")
+	deny("workload identity settings policy selecting a key", create(policies, settingsPolicy(otherName, policySpec(placement("location-a"), keySelector(otherName)))), "PropagationPolicy must place")
+	must(encode(settingsPolicy(settingName, policySpec(placement("location-a"), settingsSelector(settingName)))), "create", "-f", "-")
+	must(encode(networkWorkloadIdentity(settingName, settingsSpec(), nil)), "create", "-f", "-")
+	// Karmada claims the object for its policy: a permanent-id label and its own
+	// name and namespace annotations, which every later update carries.
+	permanentID := "0b6b3c1e-7a52-4f0e-9d7c-3f1e2a4b5c6d"
+	must("", "-n", "masque-system", "annotate", "networkworkloadidentities.galactic.datumapis.com", settingName,
+		"propagationpolicy.karmada.io/name="+settingName, "propagationpolicy.karmada.io/namespace=masque-system")
+	must("", "-n", "masque-system", "label", "networkworkloadidentities.galactic.datumapis.com", settingName,
+		"propagationpolicy.karmada.io/permanent-id="+permanentID)
+	claimed := func(spec object, network string) object {
+		return networkWorkloadIdentity(settingName, spec, object{
+			"annotations": object{workloadIdentityNetwork: network, "propagationpolicy.karmada.io/name": settingName,
+				"propagationpolicy.karmada.io/namespace": "masque-system"},
+			"labels": object{"propagationpolicy.karmada.io/permanent-id": permanentID}})
+	}
+	revised := settingsSpec()
+	revised["configuration"] = `{"audiences":["https://gw.example/projects/p"],"revision":2}`
+	revised["enabled"] = false
+	allow("update workload identity settings' configuration and enabled after Karmada claims them", replace(settings, settingName, "", claimed(revised, "project/default/net/location-a")))
+	for _, change := range []struct {
+		field string
+		value any
+	}{
+		{"vpcRef", object{"namespace": mapped, "name": "other-location-a"}},
+		{"networkUID", "6f1c2a8e-0000-4000-8000-000000000002"},
+		{"providerRef", object{"name": "other"}},
+	} {
+		changed := settingsSpec()
+		changed[change.field] = change.value
+		deny("workload identity settings' "+change.field+" change", replace(settings, settingName, "", claimed(changed, "project/default/net/location-a")),
+			"Update may not change workload identity settings")
+	}
+	deny("workload identity settings' network annotation change", replace(settings, settingName, "", claimed(settingsSpec(), "project/default/net/location-b")),
+		"may not add or change annotations")
+	retoleratedSettings := policySpec(placement("location-a"), settingsSelector(settingName))
+	retoleratedSettings["placement"].(object)["clusterTolerations"] = []any{object{"key": "cluster.karmada.io/not-ready", "effect": "NoExecute"}}
+	deny("workload identity settings policy spec change", replace(policies, settingName, "", settingsPolicy(settingName, retoleratedSettings)), "PropagationPolicy is immutable")
+	deny("unpinned workload identity settings delete", remove(settings, settingName, unpinned), "Deletes must be pinned")
+	allow("pinned workload identity settings delete", remove(settings, settingName, matched))
+	// Settings an operator wrote by hand, under a name Connect never gives.
+	must(encode(networkWorkloadIdentity("someone-elses", settingsSpec(), object{})), "create", "-f", "-")
+	deny("delete of workload identity settings Connect didn't name", remove(settings, "someone-elses", matched), "Delete may only remove workload identity settings")
+	allow("pinned workload identity settings policy delete", remove(policies, settingName, matched))
 	for _, item := range []struct {
 		r    resource
 		name string
@@ -387,6 +516,12 @@ func TestDemandHubAdmission(t *testing.T) {
 
 	// Prove the remaining denials come from admission, not from RBAC.
 	must("", "create", "clusterrolebinding", "test-demand-admin", "--clusterrole=cluster-admin", "--serviceaccount=masque-system:connect-gateway-demand")
+	// The Role lets the identity read these kinds in the serving namespace, not write them; admission must refuse too.
+	deny("request in the serving namespace", create(requests.in(serving), request(serving, other, requestSpec(hostname), nil)), "Runtime objects must live")
+	deny("workload identity settings outside the runtime namespace", create(settings.in(mapped), meta("galactic.datumapis.com/v1alpha1",
+		"NetworkWorkloadIdentity", mapped, otherName, object{"spec": settingsSpec(), "annotations": object{workloadIdentityNetwork: "p/d/n/l"}})), "Runtime objects must live")
+	deny("authorized key in the serving namespace", create(keys.in(serving), meta("galactic.datumapis.com/v1alpha1", "MASQUEAuthorizedKey", serving, keyName, object{"spec": keySpec(), "annotations": object{nonce: "first"}})), "Runtime objects must live")
+	deny("Secret in another namespace", create(secrets.in("kube-system"), secret("kube-system", secretName, "kubernetes.io/tls", revision, "first")), "Runtime objects must live")
 	deny("other resource", create(configMaps, meta("v1", "ConfigMap", "masque-system", "x", nil)), "gateway demand may not CREATE /configmaps")
 	deny("namespace delete", remove(namespaces.in(""), mapped, matched), "gateway demand may not DELETE /namespaces")
 	deny("Secret update", replace(secrets, secretName, "", secret("masque-system", secretName, "kubernetes.io/tls", revision, "")), "gateway demand may not UPDATE /secrets")
