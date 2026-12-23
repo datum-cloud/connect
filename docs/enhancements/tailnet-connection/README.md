@@ -159,9 +159,10 @@ status:
 | `Accepted`       | `False` `NetworkNotFound`         | Fix `networkRef`                                    |
 |                  | `False` `LocationNotAvailable`    | Make the location available to the project          |
 |                  | `False` `AuthKeyNotFound`         | Create the Secret and key                           |
-|                  | `False` `NetworkAlreadyConnected` | Only one connection per network is allowed          |
-|                  | `False` `AddressOverlap`          | The network's range is inside the tailnet's `/48`   |
-|                  | `False` `PrefixOutsideLocation`   | An explicit prefix is outside the network there     |
+|                  | `False` `NetworkAlreadyConnected` | Only one connection per network is allowed; reaches status only when two creates race |
+|                  | `False` `AddressOverlap`          | The network's range, changed after admission, is inside the tailnet's `/48` |
+|                  | `False` `PrefixOutsideLocation`   | An explicit prefix is outside the network's allocation there, which can change after admission |
+|                  | `False` `NoRoomForClientPool`     | The explicit prefixes leave no free `/120` in the location's `/64`; shrink or remove some |
 | `Registered`     | `False` `CredentialsRejected`     | Replace a key that expired, was revoked or lacks the tags |
 | `RoutesApproved` | `False` `NotApproved`             | Approve the routes, or add `autoApprovers`          |
 | `Ready`          | `True` `Ready`                    | None                                                |
@@ -171,9 +172,15 @@ status:
 |                  | `Unknown` `Pending`               | The location has not reported yet                   |
 | `AuthKeyRotationDue` | `True` `KeyAging`             | Rotate the key; it has been in the Secret 80 days or more |
 
+Which checks run where: admission rejects an object, so it never has a status. Reasons
+in the `Accepted` rows above that depend on state outside the object (`NetworkNotFound`,
+`LocationNotAvailable`, `AuthKeyNotFound`, `AddressOverlap`, `PrefixOutsideLocation`,
+`NoRoomForClientPool`) are checked at reconcile, because that state can change after
+admission. [Validation](#validation) lists the admission checks.
+
 `Registered`, `RoutesApproved` and `Ready` mirror the `ExternalTailnet` conditions, with
 messages rewritten for customers. Reasons only an operator can act on (`ServiceNameTaken`,
-`NoClientPool`, `NoTranslatedPrefix`, `VPCNotFound`) read as `Ready=False`
+`NoTranslatedPrefix`, `VPCNotFound`) read as `Ready=False`
 `PlatformError` with a generic message.
 
 Only workloads in the connection's location reach the tailnet. The tailnet's route reaches
@@ -266,9 +273,15 @@ advertised.
 
 - `from: Location`, the default. NSO advertises the lower half of the location's `/64`,
   one `/65`.
-- `from: Prefixes`. The customer lists 1 to 16 prefixes. Each must be inside the network's
-  allocation in that location, or the connection reports `PrefixOutsideLocation`. Any
-  prefix inside that allocation is allowed, including ones that cover workloads the
+- `from: Prefixes`. The customer lists 1 to 16 prefixes. Each must be `/65` or more
+  specific, which admission enforces. Each must be inside the network's allocation in that
+  location, or the connection reports `PrefixOutsideLocation`. Galactic places the link's
+  `/120` client pool in the highest free spot of the `/64`, steering around advertised
+  prefixes, so the set must also leave one free `/120`. If it does not, because the
+  prefixes together cover the `/64`, the connection reports `Accepted=False`
+  `NoRoomForClientPool`, and Galactic's `NoClientPool` never occurs. Both checks run at
+  reconcile, because the allocation can change after admission. Any
+  prefix inside that allocation that passes them is allowed, including ones that cover workloads the
   customer did not mean to expose. This is intended: the customer can reach only their
   own network's workloads, and `access` and the tailnet ACL still apply.
 
@@ -339,6 +352,7 @@ Datum's side.
 
 - `networkRef` and `locations` are immutable. `locations` holds exactly one entry
   (`minItems: 1`, `maxItems: 1`).
+- `prefixes` entries are no less specific than `/65`.
 - `tags` match `tag:<name>`, 1 to 16 of them. `prefixes` are masked, canonical IPv6 CIDRs
   that do not overlap `fd7a:115c:a1e0::/48`. These repeat Galactic's own rules, so a bad
   spec fails at admission rather than in a cell.
@@ -347,11 +361,14 @@ Datum's side.
   controller is the guard: for each network it treats the oldest connection (by
   `creationTimestamp`, then name) as the holder, and sets every other connection on the
   network to `Accepted=False` `NetworkAlreadyConnected` without writing a binding or cell
-  intent for it. When the holder is deleted, the next oldest takes over.
+  intent for it. When the holder is deleted, the next oldest takes over. This is the only
+  way `NetworkAlreadyConnected` reaches status.
 - `mode: Deny` in one direction requires the other direction to be `Deny`, or `Allow` with
   rules that all name destination ports ([Access rules](#access-rules)).
 - The network's IPv6 range must not overlap `fd7a:115c:a1e0::/48`. Networks from the
-  tenant pool (`fd20::/20`) never do; a custom `ipam.ipv6Range` might.
+  tenant pool (`fd20::/20`) never do; a custom `ipam.ipv6Range` might. Admission checks
+  the range at create, and the controller checks it again at reconcile, reporting
+  `Accepted=False` `AddressOverlap` if the range changed to overlap afterwards.
 - The requester must be allowed to `get` the referenced Secret, checked with a
   SubjectAccessReview on create and on every update that changes `authKeySecretRef`.
   Permission to create or update connections alone therefore cannot borrow, or repoint a
