@@ -38,12 +38,11 @@ A gateway whose selector matches a Location with no eligible gateway cluster
 still gets a placement there. Its `Ready` condition is False with reason
 `LocationNotServed` ("no eligible gateway cluster is available for this
 Location yet"), and it is never selected for a binding. Connect reports this
-only when the Karmada scheduler has finished and found no eligible cluster for
-the Location's gateway request (`Scheduled=False`, reason `NoClusterFit`, no
-cluster, at the binding's current generation), and only for a placement that
-has never served. That includes a Location whose only gateway cluster is
-briefly NotReady or tainted during first scheduling. Any other state,
-including a missing or stale scheduling result or a failed read, leaves the
+only when the Karmada scheduler found no eligible cluster for the Location's
+gateway request (`Scheduled=False`, reason `NoClusterFit`, no cluster), and only
+for a placement that has never served. That includes a Location whose only
+gateway cluster is briefly NotReady or tainted during first scheduling. Any
+other state, including a missing scheduling result or a failed read, leaves the
 placement `EndpointPending`. The placement's endpoint reports the same reason
 instead of a pending certificate.
 

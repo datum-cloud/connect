@@ -361,7 +361,6 @@ func TestDemandWithdrawsPendingRecordsWhenUnscheduled(t *testing.T) {
 	world.noCell = true
 	binding.Generation++
 	binding.Spec.Clusters = nil
-	binding.Status.SchedulerObservedGeneration = binding.Generation
 	binding.Status.Conditions = []metav1.Condition{{Type: bindingapi.Scheduled, Status: metav1.ConditionFalse, Reason: bindingapi.BindingReasonNoClusterFit}}
 	if err := world.hubRaw.Update(world.ctx, binding); err != nil {
 		t.Fatal(err)

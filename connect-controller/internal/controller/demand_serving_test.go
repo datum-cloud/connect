@@ -444,6 +444,8 @@ func (world *demandWorld) schedule() {
 		binding.Status.Conditions = []metav1.Condition{{Type: bindingapi.Scheduled, Status: metav1.ConditionTrue}}
 		if cluster == "" {
 			binding.Spec.Clusters = nil
+			// Karmada records the observed generation only when it schedules.
+			binding.Status.SchedulerObservedGeneration = 0
 			binding.Status.Conditions = []metav1.Condition{{Type: bindingapi.Scheduled, Status: metav1.ConditionFalse, Reason: bindingapi.BindingReasonNoClusterFit}}
 		}
 		if err := world.hubRaw.Create(world.ctx, binding); err != nil {
@@ -466,11 +468,11 @@ func (world *demandWorld) schedule() {
 		// the binding's generation, and the scheduler runs again.
 		requestBinding.Generation++
 		requestBinding.Spec.Resource.ResourceVersion = source.GetResourceVersion()
-		requestBinding.Status.SchedulerObservedGeneration = requestBinding.Generation
 		if world.noCell {
 			requestBinding.Status.Conditions = []metav1.Condition{{Type: bindingapi.Scheduled, Status: metav1.ConditionFalse, Reason: bindingapi.BindingReasonNoClusterFit}}
 		} else {
 			requestBinding.Spec.Clusters = []bindingapi.TargetCluster{{Name: "cell-a"}}
+			requestBinding.Status.SchedulerObservedGeneration = requestBinding.Generation
 			requestBinding.Status.Conditions = []metav1.Condition{{Type: bindingapi.Scheduled, Status: metav1.ConditionTrue, Reason: bindingapi.BindingReasonSuccess}}
 		}
 		if err := world.hubRaw.Update(world.ctx, requestBinding); err != nil {

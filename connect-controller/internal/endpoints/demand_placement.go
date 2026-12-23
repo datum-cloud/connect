@@ -80,11 +80,12 @@ const capacityPendingMessage = "waiting for the Location to report that it can s
 
 // requestUnscheduled reports true only when the request's own ResourceBinding,
 // among the runtime namespace's bindings, belongs to the delivered request,
-// carries the current policy's placement, and Karmada's scheduler finished at
-// the binding's current generation with Scheduled=False, reason NoClusterFit,
-// and no cluster. A missing or stale binding, a SchedulerError or
-// Unschedulable result, and a failed read (no bindings) all mean "not known",
-// never "no eligible cluster".
+// carries the current policy's placement, and holds Scheduled=False, reason
+// NoClusterFit, and no cluster. Karmada records schedulerObservedGeneration
+// only when it schedules a binding, so a NoClusterFit result cannot be tied to
+// a generation. A missing binding, a SchedulerError or Unschedulable result,
+// and a failed read (no bindings) all mean "not known", never "no eligible
+// cluster".
 func (d *KubernetesDriver) requestUnscheduled(endpoint *connect.ConnectEndpoint, bindings []bindingapi.ResourceBinding) bool {
 	request, policy := demandChildren(endpoint, d.RuntimeNamespace)
 	receipt := deliveryReceipt(endpoint, request)
@@ -102,7 +103,7 @@ func (d *KubernetesDriver) requestUnscheduled(endpoint *connect.ConnectEndpoint,
 		}
 		found = &bindings[index]
 	}
-	if found == nil || found.Spec.Resource.UID != types.UID(receipt.UID) || found.DeletionTimestamp != nil || found.Generation <= 0 || found.Status.SchedulerObservedGeneration != found.Generation || len(found.Spec.Clusters) != 0 {
+	if found == nil || found.Spec.Resource.UID != types.UID(receipt.UID) || found.DeletionTimestamp != nil || len(found.Spec.Clusters) != 0 {
 		return false
 	}
 	var scheduled *metav1.Condition

@@ -137,9 +137,9 @@ func TestDemandServedLocationStillPendingKeepsProgressing(t *testing.T) {
 	world.requireState("cell scheduled, no evidence", "EndpointPending", metav1.ConditionTrue, "PlacementsPending")
 }
 
-// The scheduler giving up for another reason, or not having looked at the
-// current generation, is not evidence that nothing serves the Location.
-func TestDemandUnscheduledOnlyOnNoClusterFitAtCurrentGeneration(t *testing.T) {
+// The scheduler giving up for another reason is not evidence that nothing
+// serves the Location.
+func TestDemandUnscheduledOnlyOnNoClusterFit(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		change func(*bindingapi.ResourceBinding)
@@ -150,7 +150,6 @@ func TestDemandUnscheduledOnlyOnNoClusterFitAtCurrentGeneration(t *testing.T) {
 		{"unschedulable", func(b *bindingapi.ResourceBinding) {
 			b.Status.Conditions[0].Reason = bindingapi.BindingReasonUnschedulable
 		}},
-		{"stale generation", func(b *bindingapi.ResourceBinding) { b.Generation++ }},
 		{"previous request's binding", func(b *bindingapi.ResourceBinding) { b.Spec.Resource.UID = "previous-request" }},
 		{"binding with clusters", func(b *bindingapi.ResourceBinding) { b.Spec.Clusters = []bindingapi.TargetCluster{{Name: "cell-a"}} }},
 		{"other placement", func(b *bindingapi.ResourceBinding) {
@@ -241,6 +240,68 @@ func TestDemandServedBeforeIsNeverUnserved(t *testing.T) {
 		t.Fatal(err)
 	}
 	world.requireState("assigned endpoint lost its cluster", "EndpointPending", metav1.ConditionTrue, "PlacementsPending")
+}
+
+// An endpoint that is serving when Karmada takes its request off every cluster
+// stays Ready and keeps its records, and the controller asks Karmada to place
+// the request again until it does.
+func TestDemandServedEndpointIsRetriedWhenUnscheduled(t *testing.T) {
+	world, _ := servedWorld(t)
+	records := len(world.records())
+	revision := world.endpoint().Status.Revision
+	binding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: world.name + "-binding"}}
+	if err := world.hubGet(binding); err != nil {
+		t.Fatal(err)
+	}
+	world.noCell = true
+	binding.Generation++
+	binding.Spec.Clusters = nil
+	binding.Status.AggregatedStatus = nil
+	binding.Status.Conditions = []metav1.Condition{{Type: bindingapi.Scheduled, Status: metav1.ConditionFalse, Reason: bindingapi.BindingReasonNoClusterFit}}
+	if err := world.hubRaw.Update(world.ctx, binding); err != nil {
+		t.Fatal(err)
+	}
+	world.reconcileEndpoint()
+	endpoint := world.endpoint()
+	if !meta.IsStatusConditionTrue(endpoint.Status.Conditions, "Ready") || records == 0 || len(world.records()) != records {
+		t.Fatalf("served endpoint lost its cluster: Ready = %+v, records %d -> %d", meta.FindStatusCondition(endpoint.Status.Conditions, "Ready"), records, len(world.records()))
+	}
+	if endpoint.Status.Revision != revision+1 {
+		t.Fatalf("revision = %d, want one attempt after %d", endpoint.Status.Revision, revision)
+	}
+	world.noCell = false
+	world.clock = world.clock.Add(5 * time.Minute)
+	world.reconcileEndpoint()
+	world.schedule()
+	if err := world.hubGet(binding); err != nil {
+		t.Fatal(err)
+	}
+	if len(binding.Spec.Clusters) != 1 {
+		t.Fatalf("request was not placed again: %+v", binding.Status.Conditions)
+	}
+}
+
+// Until the scheduler looks at a changed request, its binding still holds the
+// last NoClusterFit. The backoff keeps that from causing more than one attempt.
+func TestDemandUnscheduledResultFromBeforeAChangeIsPaced(t *testing.T) {
+	world := newDemandWorld(t)
+	world.noCell = true
+	world.gatewayReady()
+	world.sweep(4)
+	binding := &bindingapi.ResourceBinding{ObjectMeta: metav1.ObjectMeta{Namespace: endpoints.CellNamespace, Name: world.name + "-binding"}}
+	if err := world.hubGet(binding); err != nil {
+		t.Fatal(err)
+	}
+	binding.Generation++
+	if err := world.hubRaw.Update(world.ctx, binding); err != nil {
+		t.Fatal(err)
+	}
+	world.clock = world.clock.Add(5 * time.Minute)
+	revision := world.endpoint().Status.Revision
+	world.sweep(3)
+	if got := world.endpoint().Status.Revision; got != revision+1 {
+		t.Fatalf("revision moved %d -> %d, want one attempt", revision, got)
+	}
 }
 
 // A failed read of the hub's bindings is not "no eligible cluster": every
