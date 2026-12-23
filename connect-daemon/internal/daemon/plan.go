@@ -188,6 +188,23 @@ func openRequest(iface string, plan binding.Plan, local, permitted []netip.Prefi
 	return &want
 }
 
+// withoutResolver returns plan with its private DNS and the route to the
+// resolver left out, and that route. ok is false when the plan has no DNS or
+// does not route its resolver as a /128.
+func withoutResolver(plan binding.Plan) (stripped binding.Plan, route netip.Prefix, ok bool) {
+	if plan.DNS == nil {
+		return plan, netip.Prefix{}, false
+	}
+	route = netip.PrefixFrom(plan.DNS.Resolver, 128)
+	if !slices.Contains(plan.AllowedRoutes, route) {
+		return plan, netip.Prefix{}, false
+	}
+	stripped = plan
+	stripped.DNS = nil
+	stripped.AllowedRoutes = slices.DeleteFunc(slices.Clone(plan.AllowedRoutes), func(r netip.Prefix) bool { return r == route })
+	return stripped, route, true
+}
+
 // proposedPolicy is the policy a plan asks an administrator for, and
 // whether there is one. With no policy held it is helper.NetworkPolicy:
 // the ranges of this network alone, never all of the unique local range.

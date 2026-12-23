@@ -410,6 +410,45 @@ func (a *attachment) fail(err error) {
 	}
 }
 
+// sessionRequest is the network an attachment's session asks the helper to
+// open. It is the plan's approval, unless the helper holds an approval that
+// covers the plan only without its resolver, as when private DNS settings
+// appear after the join: then it is the plan without the resolver, so the
+// device stays connected without private DNS until an administrator approves
+// it. withheld is the resolver route left out, or invalid when none is.
+func (a *attachment) sessionRequest(ctx context.Context, plan binding.Plan) (want *helper.Approval, withheld netip.Prefix) {
+	want = openRequest(a.iface, plan, a.d.forwardNetworks, a.d.siteNetworks)
+	stripped, route, ok := withoutResolver(plan)
+	if want == nil || !ok {
+		return want, netip.Prefix{}
+	}
+	inspectCtx, cancel := context.WithTimeout(ctx, a.d.helperTimeout)
+	defer cancel()
+	status, err := a.d.helper.Inspect(inspectCtx)
+	if err != nil || joinApproved(status, *want, false) {
+		return want, netip.Prefix{}
+	}
+	narrower := openRequest(a.iface, stripped, a.d.forwardNetworks, a.d.siteNetworks)
+	if narrower == nil || !joinApproved(status, *narrower, false) {
+		return want, netip.Prefix{}
+	}
+	a.log.Warn("the helper's approval does not cover the private DNS resolver; attaching without private DNS until an administrator approves it", "resolver", route)
+	return narrower, route
+}
+
+// fullyApproved reports whether the helper holds an approval of all of plan,
+// its resolver route included. It is false when the helper cannot be asked.
+func (a *attachment) fullyApproved(ctx context.Context, plan binding.Plan) bool {
+	want := openRequest(a.iface, plan, a.d.forwardNetworks, a.d.siteNetworks)
+	if want == nil {
+		return false
+	}
+	inspectCtx, cancel := context.WithTimeout(ctx, a.d.helperTimeout)
+	defer cancel()
+	status, err := a.d.helper.Inspect(inspectCtx)
+	return err == nil && joinApproved(status, *want, false)
+}
+
 // approvalCovers reports whether the helper holds an approval that covers
 // the attachment's plan. It answers true when it cannot tell.
 func (a *attachment) approvalCovers() bool {
@@ -501,7 +540,7 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 	}
 	defer a.d.release(plan.Authority, a.id())
 
-	want := openRequest(a.iface, plan, a.d.forwardNetworks, a.d.siteNetworks)
+	want, withheld := a.sessionRequest(ctx, plan)
 	openCtx, cancelOpen := context.WithTimeout(ctx, a.d.helperTimeout)
 	sess, err := a.d.helper.Open(openCtx, a.iface, want)
 	cancelOpen()
@@ -526,7 +565,7 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 	// costs site routing only: the attachment runs on the interface alone
 	// and its status says why.
 	device := sess.Device()
-	host := &sessionHost{Session: sess, a: a}
+	host := &sessionHost{Session: sess, a: a, withheld: withheld}
 	var tunnelHost tunnel.Host = host
 	if routing := a.openSite(sess, plan); routing != nil {
 		a.update(func(s *snapshot) { s.site = routing })
@@ -637,9 +676,21 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 	// and reopens once an approval sets up the new DNS. No binding event
 	// announces that approval, so it is looked for like a pending move.
 	var dnsWait *binding.Event
+	if withheld.IsValid() {
+		// The session opened without the resolver: look for the approval
+		// that adds it, and reopen under the full plan then.
+		full := binding.Event{Plan: plan}
+		dnsWait = &full
+		startRecheck()
+	}
 	dnsReady := func() bool {
 		if dnsWait == nil {
 			return false
+		}
+		// A resolver route the approval now covers reopens the session even
+		// when the approval sets up no DNS.
+		if withheld.IsValid() && a.fullyApproved(ctx, dnsWait.Plan) {
+			return true
 		}
 		granted, ok := a.grantedDNS(ctx, openRequest(a.iface, dnsWait.Plan, a.d.forwardNetworks, a.d.siteNetworks))
 		return ok && !samePlanDNS(granted, dns)
@@ -743,7 +794,7 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 				plan = next
 				a.update(func(s *snapshot) { s.plan = &next })
 				dnsWait = nil
-				if dnsKnown && !samePlanDNS(next.DNS, dns) {
+				if (dnsKnown && !samePlanDNS(next.DNS, dns)) || withheld.IsValid() {
 					dnsWait = &ev
 					startRecheck()
 				}
@@ -837,15 +888,30 @@ func resolverOf(dns *binding.DNS) *localapi.Resolver {
 type sessionHost struct {
 	Session
 	a *attachment
+	// withheld is the route to the resolver the session opened without, or
+	// invalid. The gateway advertises it, the helper's approval does not
+	// cover it, so it is never applied.
+	withheld netip.Prefix
+}
+
+// without returns nw less the withheld resolver route.
+func (h *sessionHost) without(nw connect.Network) connect.Network {
+	if h.withheld.IsValid() {
+		nw.Routes = slices.DeleteFunc(slices.Clone(nw.Routes), func(r netip.Prefix) bool { return r == h.withheld })
+	}
+	return nw
 }
 
 func (h *sessionHost) Apply(nw connect.Network) error {
-	if err := h.Session.Apply(nw); err != nil {
+	if err := h.Session.Apply(h.without(nw)); err != nil {
 		return err
 	}
 	var warnings []string
 	if warning := h.Session.Warning(); warning != "" {
 		warnings = []string{warning}
+	}
+	if h.withheld.IsValid() {
+		warnings = append(warnings, "private DNS is not set up: the network helper's approval does not cover the resolver; run `datumctl connect join "+h.a.network+" --project "+h.a.project+"` to approve it")
 	}
 	h.a.update(func(s *snapshot) { s.warnings = warnings })
 	return nil
@@ -853,7 +919,7 @@ func (h *sessionHost) Apply(nw connect.Network) error {
 
 func (h *sessionHost) Clear(nw connect.Network) error {
 	h.a.update(func(s *snapshot) { s.warnings = nil })
-	return h.Session.Clear(nw)
+	return h.Session.Clear(h.without(nw))
 }
 
 // httpFor maps the transports a binding publishes to the HTTP versions the
