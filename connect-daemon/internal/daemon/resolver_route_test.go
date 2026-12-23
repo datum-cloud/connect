@@ -115,3 +115,47 @@ func TestResolverRouteApprovedWithoutDNS(t *testing.T) {
 			!slices.ContainsFunc(got.Warnings, func(w string) bool { return strings.Contains(w, "approval does not cover the resolver") })
 	})
 }
+
+// TestWithheldResolverWaitSurvivesPlanEvents: a plan event that leaves the
+// routes as they are, here one that drops the DNS, must not end the wait for
+// the approval of a withheld resolver route.
+func TestWithheldResolverWaitSurvivesPlanEvents(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	plan := testPlan("net-a", 1)
+	a := e.network(plan)
+	approval, err := approvalFor(a, plan, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.helper.approve(approval)
+	e.join("net-a")
+
+	resolver := netip.MustParseAddr("fd53::53")
+	next := plan
+	next.AllowedRoutes = append(prefixes(resolver.String()+"/128"), plan.AllowedRoutes...)
+	next.DNS = &binding.DNS{Resolver: resolver, Domains: []string{"vpc.internal"}}
+	e.resolver.set(next)
+	e.tunnels.advertise(a, next.AllowedRoutes...)
+	eventually(t, "net-a to reconnect without the resolver", func() bool {
+		return e.helper.opened(a) >= 2 && len(e.status("net-a").Warnings) == 1
+	})
+
+	noDNS := next
+	noDNS.DNS = nil
+	noDNS.Placement = "placement-2"
+	e.resolver.set(noDNS)
+	eventually(t, "the plan event to be taken", func() bool {
+		got := e.status("net-a")
+		return got.State == localapi.StateConnected && got.RequestedResolver == nil
+	})
+
+	opens := e.helper.opened(a)
+	wider := approval
+	wider.Routes = append(prefixes(resolver.String()+"/128"), approval.Routes...)
+	e.helper.approve(wider)
+	eventually(t, "net-a to reopen once the resolver route is approved", func() bool {
+		got := e.status("net-a")
+		return e.helper.opened(a) > opens && slices.Contains(got.Routes, resolver.String()+"/128")
+	})
+}
