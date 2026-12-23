@@ -667,13 +667,32 @@ func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding
 	if resolver := grant.resolver; resolver != nil {
 		binding.Status.NetworkPlan.ResolverIntent = &connectv1alpha1.ConnectResolverIntent{Project: grant.endpoint.Spec.CustomerProject, Network: gateway.Spec.NetworkRef, Binding: binding.Name, PolicyRevision: grant.revision, VPCSelector: grant.key.VPC.Selector(), Authority: grant.endpoint.Spec.Hostname, Host: resolver.Resolver.String(), Suffix: resolver.Suffix}
 	}
-	// The gateway gives the client one address from its /96 and reports the
-	// range alone, so the range is what the binding can show for the address.
-	binding.Status.AssignedAddress = state.Prefix
+	// The gateway assigns the whole range and reports only that. A client
+	// that follows the SDK contract takes the first address after the
+	// range's own, so the binding shows that address.
+	address, err := demandClientAddress(state.Prefix)
+	if err != nil {
+		return setCondition(metav1.ConditionFalse, "AddressMismatch", fmt.Sprintf("the gateway reports %q for this Connector, which is not an IPv6 prefix", state.Prefix))
+	}
+	binding.Status.AssignedAddress = address
 	binding.Status.Routes = slices.Clone(grant.key.Routes)
 	if session := state.Session; session != nil {
 		binding.Status.Session = &connectv1alpha1.ConnectNetworkBindingSession{Transport: session.Transport, Since: session.Since}
 	}
 	binding.Status.Transport = &connectv1alpha1.ConnectTransportSummary{Type: DemandTransportType, Authority: grant.endpoint.Spec.Hostname, VPCSelector: grant.key.VPC.Selector(), Transports: endpoints.AdvertisedTransports(grant.endpoint.Spec.Assignment.ListenerRef)}
 	return setCondition(metav1.ConditionTrue, "Authorized", "the gateway accepts this Connector's key for the network")
+}
+
+// demandClientAddress returns the address a client that follows the SDK
+// contract uses in the range the gateway assigned it: the first address after
+// the range's own. For 2001:db8:1::/96 that is 2001:db8:1::1.
+func demandClientAddress(prefix string) (string, error) {
+	parsed, err := netip.ParsePrefix(prefix)
+	if err != nil {
+		return "", err
+	}
+	if !parsed.Addr().Is6() {
+		return "", fmt.Errorf("%s is not an IPv6 prefix", prefix)
+	}
+	return parsed.Masked().Addr().Next().String(), nil
 }
