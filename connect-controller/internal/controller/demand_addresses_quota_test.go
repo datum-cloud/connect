@@ -13,7 +13,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func quotaRefusal() error {
+func quotaForbidden() error {
 	return apierrors.NewForbidden(schema.GroupResource{Group: "ipam.miloapis.com", Resource: "ipclaims"}, "x", errors.New("exceeded quota: ipclaims, requested: count/ipclaims=1, used: 1, limited: 1"))
 }
 
@@ -23,7 +23,7 @@ func quotaRefusal() error {
 func TestDemandAddressQuotaRefusalLeavesNoHalfHeldPair(t *testing.T) {
 	world := newKeyWorld(t)
 	names := world.claimNames(laptopKey)
-	failing := claimFailure{Client: world.customer, reads: map[string]error{}, creates: map[string]error{names[1]: quotaRefusal()}}
+	failing := claimFailure{Client: world.customer, reads: map[string]error{}, creates: map[string]error{names[1]: quotaForbidden()}}
 	gateway := world.gateway.DeepCopy()
 	if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(gateway), gateway); err != nil {
 		t.Fatal(err)
@@ -38,30 +38,50 @@ func TestDemandAddressQuotaRefusalLeavesNoHalfHeldPair(t *testing.T) {
 	}
 
 	// The pair is retried whole once the quota allows it.
-	if _, _, reason, _, err := demandAddresses(world.ctx, world.customer, gateway, laptopKey, "default", "dfw"); err != nil || reason != "AddressPending" {
-		t.Fatalf("retry: reason %q, error %v, want AddressPending", reason, err)
+	if _, _, reason, _, err := demandAddresses(world.ctx, world.customer, gateway, laptopKey, "default", "dfw"); err != nil || reason == "AddressQuotaExceeded" {
+		t.Fatalf("retry: reason %q, error %v, want the pair made", reason, err)
 	}
 	if held := world.claimsAt(); held["dfw"] != 2 {
 		t.Fatalf("claims after the retry: %v, want a whole pair", held)
 	}
 }
 
-// A quota refusal holds the Connector's key with no reconcile error, and the
-// other Connector's key is delivered.
-func TestDemandKeyHeldOnQuotaRefusalWithoutError(t *testing.T) {
+// A quota refusal in the middle of a pair holds the Connector's key and keeps
+// the reconcile retrying, since nothing wakes it when quota frees up. The
+// other Connector's key is still delivered, the refused one leaves no claim,
+// and the binding reports the reason.
+func TestDemandKeyHeldOnQuotaRefusalAndBindingReportsIt(t *testing.T) {
 	world := newKeyWorld(t)
 	world.bindAll()
-	failing := claimFailure{Client: world.customer, reads: map[string]error{}, creates: map[string]error{}}
-	for _, name := range world.claimNames(laptopKey) {
-		failing.creates[name] = quotaRefusal()
-	}
+	names := world.claimNames(laptopKey)
+	failing := claimFailure{Client: world.customer, reads: map[string]error{}, creates: map[string]error{names[1]: quotaForbidden()}}
 	desired, err := DemandAuthorizedKeys(world.ctx, failing, world.service, world.endpoint())
-	if err != nil || desired.Err != nil {
-		t.Fatalf("a quota refusal returned an error: %v, %v", err, desired.Err)
+	if err != nil || desired.Err == nil || !strings.Contains(desired.Err.Error(), "quota") {
+		t.Fatalf("a quota refusal returned %v, %v, want an error that retries", err, desired.Err)
 	}
 	held := endpoints.AuthorizedKeyName(world.name, endpoints.AuthorizedKey{PublicKey: laptopKey, VPC: world.vpc})
 	if !slices.Contains(desired.Held, held) {
 		t.Fatalf("held keys %v do not include the refused Connector's", desired.Held)
+	}
+	if len(desired.Keys) != 1 || desired.Keys[0].PublicKey != phoneKey {
+		t.Fatalf("desired keys %+v, want only the other Connector's", desired.Keys)
+	}
+	for _, claim := range world.claims(world.gateway) {
+		if strings.Contains(claim.GetName(), names[0]) {
+			t.Fatalf("the refused pair left %s behind", claim.GetName())
+		}
+	}
+
+	binding := &connectv1alpha1.ConnectNetworkBinding{}
+	if err := world.customer.Get(world.ctx, client.ObjectKey{Namespace: "default", Name: "laptop-default"}, binding); err != nil {
+		t.Fatal(err)
+	}
+	gateway := &connectv1alpha1.ConnectGateway{}
+	if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(world.gateway), gateway); err != nil {
+		t.Fatal(err)
+	}
+	if grant, reason, message, err := resolveDemandBinding(world.ctx, failing, world.service, binding, gateway); grant != nil || reason != "AddressQuotaExceeded" || message == "" || err != nil {
+		t.Fatalf("binding grant %v, reason %q, message %q, error %v: want AddressQuotaExceeded with a message", grant, reason, message, err)
 	}
 }
 

@@ -366,9 +366,6 @@ func uniqueDNSOwners(connectors []connectv1alpha1.Connector) map[string]client.O
 	return owners
 }
 
-// A Location demands addresses once its endpoint is active and a cell is
-// assigned (endpoints.CanServe), which can be before it serves.
-//
 // DemandAuthorizedKeys lists the keys pushed for a demand endpoint: one for
 // each Ready Connector with a valid public key and a binding to the gateway's
 // own Network, at the endpoint's Location. Deleting the binding revokes the
@@ -417,6 +414,8 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		return endpoints.DesiredKeys{}, err
 	}
 	var desired endpoints.DesiredKeys
+	// A Location demands addresses once its endpoint is active and a cell is
+	// assigned, which can be before it serves.
 	canServe := endpoints.CanServe(endpoint)
 	bound := map[client.ObjectKey]bool{}
 	for index := range bindings.Items {
@@ -442,17 +441,24 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 		// already delivered, so it is held instead. Holding it alone keeps
 		// one Connector's failing claim from blocking every other revocation.
 		held := endpoints.AuthorizedKeyName(endpoint.Name, endpoints.AuthorizedKey{PublicKey: publicKey, VPC: vpc})
-		assigned, pool, reason, _, err := demandAddresses(ctx, customer, gateway, publicKey, networkName, endpoint.Spec.Metro)
+		assigned, pool, reason, message, err := demandAddresses(ctx, customer, gateway, publicKey, networkName, endpoint.Spec.Metro)
 		if err != nil {
 			desired.Held = append(desired.Held, held)
 			desired.Err = errors.Join(desired.Err, fmt.Errorf("Connector %s: %w", connectors.Items[index].Name, err))
 			continue
 		}
-		if reason == "AddressPending" || reason == "AddressQuotaExceeded" {
+		if reason == "AddressPending" {
 			// A new key is delivered once the IPAM service binds its ranges;
-			// a delivered one keeps its spec while its claim is not bound or
-			// the quota refuses the pair. The binding reports the reason.
+			// a delivered one keeps its spec while its claim is not bound.
 			desired.Held = append(desired.Held, held)
+			continue
+		}
+		if reason == "AddressQuotaExceeded" {
+			// Nothing wakes the endpoint when quota frees up, so the refusal
+			// is also an error: the reconcile backs off and tries the pair
+			// again. The binding reports the reason.
+			desired.Held = append(desired.Held, held)
+			desired.Err = errors.Join(desired.Err, fmt.Errorf("Connector %s: %s", connectors.Items[index].Name, message))
 			continue
 		}
 		if reason != "" {

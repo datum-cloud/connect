@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"slices"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -15,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	connectv1alpha1 "go.datum.net/connect-controller/api/v1alpha1"
 )
@@ -160,8 +162,14 @@ func demandAddresses(ctx context.Context, customer client.Client, gateway *conne
 			claim.SetLabels(demandAddressLabels(gateway, publicKey, network, location))
 			claim.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(gateway, connectv1alpha1.GroupVersion.WithKind("ConnectGateway"))})
 			claim.Object["spec"] = demandAddressSpec(gateway, network, location)
-			if err := customer.Create(ctx, claim); apierrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota") {
-				return "", "", "AddressQuotaExceeded", fmt.Sprintf("the project's quota refused the %s range: %v", role, err), releaseDemandClaims(ctx, customer, created)
+			if err := customer.Create(ctx, claim); apierrors.IsForbidden(err) && quotaRefusal(err) {
+				// A claim that cannot be released stays for the next
+				// reconcile to find; the quota reason is still what the
+				// binding reports.
+				if err := releaseDemandClaims(ctx, customer, created); err != nil {
+					log.FromContext(ctx).Error(err, "could not release half of a refused address pair", "gateway", gateway.Name)
+				}
+				return "", "", "AddressQuotaExceeded", fmt.Sprintf("the project's quota refused the %s range: %v", role, err), nil
 			} else if err != nil && !apierrors.IsAlreadyExists(err) {
 				return "", "", "", "", fmt.Errorf("claim the %s range: %w", role, err)
 			} else if err == nil {
@@ -198,6 +206,12 @@ func demandAddresses(ctx context.Context, customer client.Client, gateway *conne
 		return "", "", "AddressInvalid", "the IPAM service bound the client and gateway ranges to the same /96 " + ranges[0], nil
 	}
 	return ranges[0], ranges[1], "", "", nil
+}
+
+// quotaRefusal reports whether err carries the API server's quota refusal,
+// "exceeded quota", as a whole ": "-separated part of its message.
+func quotaRefusal(err error) bool {
+	return slices.Contains(strings.Split(err.Error(), ": "), "exceeded quota")
 }
 
 // releaseDemandClaims deletes claims this reconcile made before the quota
