@@ -479,10 +479,9 @@ this device's public key.
    the wait ends and the gateway the binding uses is not `Ready`, the answer
    is 503 `gateway_provisioning` instead: a first gateway can take minutes
    (certificate, DNS), nothing is wrong, and the same join again continues
-   where it stopped. A gateway this join created, or whose status shows it
-   coming up, is reported that way after 10 seconds (`DefaultProvisionWait`),
-   not at the end of the budget, so the client can tell the user at once and
-   ask again.
+   where it stopped. Only a gateway this join created, or one whose status
+   shows it coming up, is reported that way, and after 10 seconds
+   (`DefaultProvisionWait`) instead of at the end of the budget.
 
 6. The control plane can change the binding's plan after the join read it,
    for example by adding the private DNS resolver. When the first tunnel

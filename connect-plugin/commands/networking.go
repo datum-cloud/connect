@@ -294,7 +294,9 @@ func newJoin(opts *options) *cobra.Command {
 			return result, err
 		}
 		join := func() (json.RawMessage, error) { return joinWith(joinCtx) }
-		waiting := &gatewayWait{}
+		// The clock for the elapsed time in progress lines starts with the
+		// join, not with the first answer.
+		waiting := &gatewayWait{started: time.Now()}
 		wait := func(result json.RawMessage, err error) (json.RawMessage, error) {
 			if cutOff(joinCtx, err) {
 				return nil, joinStopped(joinCtx, err, project, args[0], limit)
