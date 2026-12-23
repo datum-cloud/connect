@@ -27,6 +27,9 @@ const (
 	ReasonNonStringRequiredClaim = "NonStringRequiredClaim"
 	ReasonKeySetMissing          = "KeySetMissing"
 	ReasonDuplicateIssuer        = "DuplicateIssuer"
+	// ReasonUnsupportedKeySource is an issuer whose keys come, or came, from
+	// somewhere other than its own discovery document or its spec.
+	ReasonUnsupportedKeySource = "UnsupportedKeySource"
 	// ReasonRefused is an issuer the gateway would refuse, by Galactic's own
 	// check. Left in, it would make the gateway refuse the whole configuration.
 	ReasonRefused = "Refused"
@@ -71,7 +74,7 @@ type Verdict struct {
 	Name   string
 	Use    bool
 	Reason string
-	// Detail explains a Refused issuer.
+	// Detail explains a Refused issuer, or one with an UnsupportedKeySource.
 	Detail string
 }
 
@@ -81,12 +84,13 @@ type Verdict struct {
 //
 // The rule, in order: a suspended project, an issuer being deleted, or one
 // whose spec.disabled is anything but false or absent is left out, whatever
-// its status says. Then its status: Ready True, string required claims and a
-// key set. A status behind its spec is kept, since leaving the issuer out
-// would end its live sessions. Two usable issuers with one URL are both left
-// out, since neither can stand in for the other. Whether the project proved it
-// owns the issuer's domain doesn't matter here: a network rule decides whose
-// tokens join a network.
+// its status says. So is one whose keys come from an address of the project's
+// choosing (unsupportedKeySource). Then its status: Ready True, string required
+// claims and a key set. A status behind its spec is kept, since leaving the
+// issuer out would end its live sessions. Two usable issuers with one URL are
+// both left out, since neither can stand in for the other. Whether the project
+// proved it owns the issuer's domain doesn't matter here: a network rule decides
+// whose tokens join a network.
 func Select(issuers []unstructured.Unstructured, projectSuspended bool) ([]Issuer, []Verdict) {
 	verdicts := make([]Verdict, 0, len(issuers))
 	var usable []Issuer
@@ -127,6 +131,9 @@ func judge(u *unstructured.Unstructured, projectSuspended bool) (Issuer, Verdict
 		// true, or not a boolean: fail closed.
 		return out(ReasonDisabled)
 	}
+	if detail := unsupportedKeySource(u); detail != "" {
+		return Issuer{}, Verdict{Name: name, Reason: ReasonUnsupportedKeySource, Detail: detail}
+	}
 	if ready, _ := condition(u, "Ready"); ready.status != "True" {
 		return out(ReasonNotReady)
 	}
@@ -165,6 +172,31 @@ func judge(u *unstructured.Unstructured, projectSuspended bool) (Issuer, Verdict
 	}
 	return Issuer{Name: name, UID: string(u.GetUID()), URL: url, Claims: required, Entry: entry, lagging: lagging},
 		Verdict{Name: name, Use: true, Reason: reason}
+}
+
+// unsupportedKeySource says why no rule can rely on u's keys, or nothing. One
+// can when the issuer's own discovery document names them, on whatever host, or
+// when the project pasted them in. Any other address (ExplicitURL) can change
+// hands, and its next holder could sign tokens for the issuer.
+//
+// Both the source spec asks for and the one status records must be sound: after
+// an edit, status keeps the old source's keys until new ones are fetched. The
+// API fills in Discovery when spec names no source. For pasted keys status names
+// neither a source nor a URL, so a URL without a source is refused.
+func unsupportedKeySource(u *unstructured.Unstructured) string {
+	sound := func(source string) bool { return source == "Discovery" || source == "Inline" }
+	asked, _, err := unstructured.NestedString(u.Object, "spec", "oidc", "jwks", "source")
+	if err != nil || (asked != "" && !sound(asked)) {
+		return "its keys must come from its own discovery document or be pasted in, since any other address can change " +
+			"hands: set its spec.oidc.jwks.source to Discovery or Inline"
+	}
+	recorded, _, sourceErr := unstructured.NestedString(u.Object, "status", "keySetSource")
+	url, _, urlErr := unstructured.NestedString(u.Object, "status", "jwksUri")
+	if sourceErr != nil || urlErr != nil || (!sound(recorded) && (recorded != "" || url != "")) {
+		return "the keys in its status didn't come from its discovery document and weren't pasted in: a rule can use it " +
+			"once keys from the source it names now replace them"
+	}
+	return ""
 }
 
 // entryFor is the configuration's issuers member for u, from its status: the

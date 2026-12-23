@@ -713,7 +713,7 @@ func (r *WorkloadIdentityRenderer) plan(ctx context.Context, project string, c c
 		stable, changed := workloadidentity.StableRules(before.Items, after.Items, identity)
 		var usable []workloadidentity.Issuer
 		usable, verdicts = workloadidentity.Select(issuerList.Items, suspended)
-		issuers, ruleVerdicts = workloadidentity.CompileRules(stable, usable, identity, delivered)
+		issuers, ruleVerdicts = workloadidentity.CompileRules(stable, usable, verdicts, identity, delivered)
 		if len(changed) == 0 {
 			break
 		}

@@ -67,6 +67,16 @@ A rule counts only if the controller can tell that it admits one customer. It re
 
 A listed issuer whose tokens carry no such ID is refused too.
 
+The issuer's signing keys must also come from the issuer. Its `spec.oidc.jwks.source` says where they come from:
+
+| Source        | What happens                                                                                                                                                     |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Discovery`   | A rule can use it. The discovery document at the issuer's address names the keys, on any host. It needs zitadel-provider's key fetching, which is off by default |
+| `Inline`      | A rule can use it. The project pastes the keys in, and must paste in new ones before the provider starts signing with them                                       |
+| `ExplicitURL` | The rule says `UnsupportedKeySource`, even at an address in the table above. The URL can change hands, and its next holder could sign tokens for the issuer      |
+
+Changing an issuer that workloads use to `ExplicitURL` ends their sessions. After changing it back, the rule counts again once keys from the new source are published.
+
 These may surprise a customer:
 
 - **A custom domain is refused,** even one the project has verified, since a domain can change hands. The customer must use the provider's own address. Auth0 puts the domain a token was requested on in `iss`. A new Okta server uses the custom domain unless its issuer is set to the Okta URL.
