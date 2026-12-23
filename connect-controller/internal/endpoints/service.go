@@ -344,9 +344,8 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 				condition.Message = "managed endpoint verified"
 			} else if s.Demand != nil && endpoint.Spec.Assignment.Cell == "" {
 				// An endpoint that never served has no assignment. Karmada
-				// finding no fit cluster for its request at the current
-				// generation means no eligible gateway cluster is available
-				// for the Location. A failed read is "not known": the
+				// finding no fit cluster for its request means no eligible
+				// gateway cluster is available for the Location. A failed read is "not known": the
 				// placement stays pending and the loop goes on.
 				if !bindingsRead {
 					bindingsRead = true
