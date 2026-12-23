@@ -1,9 +1,20 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"maps"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // Every Location is delivered to only when * asks for it: a value that names
@@ -38,5 +49,60 @@ func TestWorkloadIdentityNeedsGatewayDemand(t *testing.T) {
 	options.Enabled, options.Locations = true, "*"
 	if _, err := options.renderer(endpointFlags{}, nil, nil); err == nil {
 		t.Fatal("on without gateway demand")
+	}
+}
+
+// The renderer isn't held to client-go's default of 5 requests a second, at
+// which these 60 to the hub and to the root would each take 10 seconds. Nobody
+// else's client changes.
+func TestTheRendererHasItsOwnLimits(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		answers := map[string]string{
+			"/api":  `{"kind":"APIVersions","versions":[]}`,
+			"/apis": `{"kind":"APIGroupList","apiVersion":"v1","groups":[]}`,
+			"/apis/galactic.datumapis.com/v1alpha1": `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"galactic.datumapis.com/v1alpha1",` +
+				`"resources":[{"name":"networkworkloadidentities","namespaced":true,"kind":"NetworkWorkloadIdentity","verbs":["list"]}]}`,
+			"/apis/galactic.datumapis.com": `{"kind":"APIGroup","apiVersion":"v1","name":"galactic.datumapis.com",` +
+				`"versions":[{"groupVersion":"galactic.datumapis.com/v1alpha1","version":"v1alpha1"}]}`,
+			"/apis/galactic.datumapis.com/v1alpha1/namespaces/masque-system/networkworkloadidentities": `{"apiVersion":"galactic.datumapis.com/v1alpha1",` +
+				`"kind":"NetworkWorkloadIdentityList","metadata":{},"items":[]}`,
+		}
+		if answer, ok := answers[r.URL.Path]; ok {
+			_, _ = w.Write([]byte(answer))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(kubeconfig, []byte(`{"apiVersion":"v1","kind":"Config","current-context":"c","users":[{"name":"u","user":{}}],`+
+		`"clusters":[{"name":"c","cluster":{"server":"`+server.URL+`"}}],"contexts":[{"name":"c","context":{"cluster":"c","user":"u"}}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root := &rest.Config{Host: server.URL}
+	renderer, err := workloadIdentityFlags{Enabled: true, Locations: "*"}.renderer(endpointFlags{Demand: true, KarmadaConfig: kubeconfig,
+		RuntimeNamespace: "masque-system"}, &projectWriter{}, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root.QPS != 0 || root.Burst != 0 {
+		t.Fatalf("the shared configuration changed: %v, %d", root.QPS, root.Burst)
+	}
+	for name, c := range map[string]client.Client{"hub": renderer.Hub, "writer": renderer.Writer.Hub, "root": renderer.Root} {
+		began := time.Now()
+		for range 60 {
+			var list unstructured.UnstructuredList
+			list.SetGroupVersionKind(schema.GroupVersionKind{Group: "galactic.datumapis.com", Version: "v1alpha1", Kind: "NetworkWorkloadIdentityList"})
+			if err := c.List(context.Background(), &list, client.InNamespace("masque-system")); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		}
+		if took := time.Since(began); took > 5*time.Second {
+			t.Errorf("%s: 60 requests took %s", name, took)
+		}
+	}
+	if renderer.HubNames == nil {
+		t.Error("the renderer has no watch of the hub's objects")
 	}
 }

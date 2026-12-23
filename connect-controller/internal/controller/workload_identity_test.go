@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -216,10 +217,47 @@ type wiFixture struct {
 	// hubLists and serviceLists, when set, are what listing the hub's objects
 	// and the service project's endpoints answers.
 	hubLists, serviceLists error
+	// networkGets, networkListings and ruleGets count project-a's requests.
+	networkGets, networkListings, ruleGets int
+	// serviceListings counts the listings of every project's endpoints.
+	serviceListings int
+	// ruleWrites are the rules whose status was written, in order.
+	ruleWrites []string
+	// noWatch is whether the watch of the hub's objects isn't ready, and
+	// watchLacks are the names it doesn't have yet.
+	noWatch    bool
+	watchLacks map[string]bool
+	// hubListings counts the listings of all the hub's objects.
+	hubListings int
 	// pending is whether the last report on placements left one waiting.
 	pending bool
 	// clock is the renderer's time, which tests move.
 	clock time.Time
+}
+
+// refuseStalePatch answers a patch pinned to a resourceVersion that isn't obj's
+// any more as an API server does, which the fake client doesn't.
+func refuseStalePatch(ctx context.Context, c client.Client, obj client.Object, patch client.Patch) error {
+	data, err := patch.Data(obj)
+	if err != nil {
+		return err
+	}
+	var pinned struct {
+		Metadata struct {
+			ResourceVersion string `json:"resourceVersion"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(data, &pinned); err != nil {
+		return err
+	}
+	current := unstructuredOf(obj.GetObjectKind().GroupVersionKind())
+	if err := c.Get(ctx, client.ObjectKeyFromObject(obj), current); err != nil {
+		return err
+	}
+	if v := pinned.Metadata.ResourceVersion; v != "" && v != current.GetResourceVersion() {
+		return apierrors.NewConflict(schema.GroupResource{Resource: "networkaccessrules"}, obj.GetName(), errors.New("changed"))
+	}
+	return nil
 }
 
 // newWIFixture is one project with a managed gateway on network "net",
@@ -241,6 +279,12 @@ func newWIFixture(t *testing.T, change func(placement *connectv1alpha1.ConnectGa
 						return err
 					}
 				}
+				if obj.GetObjectKind().GroupVersionKind() == workloadidentity.NetworkRuleGVK {
+					if err := refuseStalePatch(ctx, c, obj, patch); err != nil {
+						return err
+					}
+					f.ruleWrites = append(f.ruleWrites, obj.GetName())
+				}
 				return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
 			},
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
@@ -248,8 +292,14 @@ func newWIFixture(t *testing.T, change func(placement *connectv1alpha1.ConnectGa
 				if f.ipam.err != nil && obj.GetObjectKind().GroupVersionKind() == ipClaimGVK {
 					return f.ipam.err
 				}
-				if f.networkReads != nil && obj.GetObjectKind().GroupVersionKind() == networkGVK {
-					return f.networkReads
+				switch obj.GetObjectKind().GroupVersionKind() {
+				case workloadidentity.NetworkRuleGVK:
+					f.ruleGets++
+				case networkGVK:
+					f.networkGets++
+					if f.networkReads != nil {
+						return f.networkReads
+					}
 				}
 				return c.Get(ctx, key, obj, opts...)
 			},
@@ -259,8 +309,11 @@ func newWIFixture(t *testing.T, change func(placement *connectv1alpha1.ConnectGa
 					return f.ipam.lists
 				case f.ruleLists != nil && kind == networkRuleListGVK:
 					return f.ruleLists
-				case f.networkLists != nil && kind == networkGVK.GroupVersion().WithKind("NetworkList"):
-					return f.networkLists
+				case kind == networkGVK.GroupVersion().WithKind("NetworkList"):
+					f.networkListings++
+					if f.networkLists != nil {
+						return f.networkLists
+					}
 				case kind == workloadIdentityIssuerListGVK:
 					if hook := f.beforeIssuerRead; hook != nil {
 						f.beforeIssuerRead = nil
@@ -296,6 +349,7 @@ func newWIFixture(t *testing.T, change func(placement *connectv1alpha1.ConnectGa
 	service := fake.NewClientBuilder().WithScheme(serviceScheme).WithObjects(endpoint).WithInterceptorFuncs(
 		interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList,
 			opts ...client.ListOption) error {
+			f.serviceListings++
 			if f.serviceLists != nil {
 				return f.serviceLists
 			}
@@ -306,13 +360,36 @@ func newWIFixture(t *testing.T, change func(placement *connectv1alpha1.ConnectGa
 	unstructuredKinds(hubScheme, workloadidentity.NetworkWorkloadIdentityGVK,
 		schema.GroupVersionKind{Group: "policy.karmada.io", Version: "v1alpha1", Kind: "PropagationPolicy"},
 		resourceBindingGVK)
-	hub := byName(fake.NewClientBuilder().WithScheme(hubScheme), resourceBindingGVK).WithInterceptorFuncs(interceptor.Funcs{
+	stored := byName(byName(fake.NewClientBuilder().WithScheme(hubScheme), resourceBindingGVK),
+		workloadidentity.NetworkWorkloadIdentityGVK).Build()
+	hub := interceptor.NewClient(stored, interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			var options client.ListOptions
+			options.ApplyOptions(opts)
+			if options.FieldSelector == nil {
+				f.hubListings++
+			}
 			if f.hubLists != nil {
 				return f.hubLists
 			}
 			return c.List(ctx, list, opts...)
-		}}).Build()
+		}})
+	// names is a watch that has every object on the hub but those it lacks.
+	names := func(ctx context.Context, network workloadidentity.NetworkRef) ([]string, bool) {
+		var list unstructured.UnstructuredList
+		list.SetGroupVersionKind(workloadidentity.NetworkWorkloadIdentityGVK.GroupVersion().WithKind("NetworkWorkloadIdentityList"))
+		if err := stored.List(ctx, &list); err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for i := range list.Items {
+			delivers, _, ok := workloadidentity.DeliveredNetwork(list.Items[i].GetAnnotations())
+			if ok && delivers == network && !f.watchLacks[list.Items[i].GetName()] {
+				names = append(names, list.Items[i].GetName())
+			}
+		}
+		return names, !f.noWatch
+	}
 	rootScheme := runtime.NewScheme()
 	unstructuredKinds(rootScheme, projectGVK)
 	projectObject := &unstructured.Unstructured{}
@@ -347,7 +424,7 @@ func newWIFixture(t *testing.T, change func(placement *connectv1alpha1.ConnectGa
 		},
 		Service: &endpoints.Service{Reconciler: &endpoints.Reconciler{Project: service}, Namespace: "service"},
 		Hub:     hub,
-		Writer:  &workloadidentity.Writer{Hub: hub, Namespace: "masque-system", Provider: "masque", Now: now},
+		Writer:  &workloadidentity.Writer{Hub: hub, Namespace: "masque-system", Provider: "masque", Now: now, Names: names},
 		Now:     now,
 	}
 	return f

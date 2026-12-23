@@ -289,6 +289,17 @@ func conflictDetail(candidates []candidate) string {
 		"one, then edit that one, or disable and enable it", len(names), listed)
 }
 
+// ReliesOnDelivered reports whether CompileRules would let one of rules into
+// network only for being delivered already: its issuer's status is behind the
+// issuer's spec. What is delivered must then be known at every Location.
+func ReliesOnDelivered(rules []unstructured.Unstructured, issuers []Issuer, network NetworkIdentity) bool {
+	return slices.ContainsFunc(rules, func(rule unstructured.Unstructured) bool {
+		return namesNetwork(&rule, network) && slices.ContainsFunc(issuers, func(issuer Issuer) bool {
+			return issuer.lagging && issuer.Name == issuerOf(&rule)
+		})
+	})
+}
+
 // GatewayRuleName is the gateway rule of the network rule name, uid.
 func GatewayRuleName(name string, uid types.UID) string {
 	return NetworkRuleGVK.Kind + "/" + name + "/" + string(uid)
@@ -387,6 +398,27 @@ func judgeNetwork(u *unstructured.Unstructured, network NetworkIdentity, exists 
 func Held(u *unstructured.Unstructured) bool {
 	accepted, _ := condition(u, RuleAccepted)
 	return accepted.status == "False" && accepted.reason == RuleConflicting && accepted.generation == u.GetGeneration()
+}
+
+// HoldRules returns rules with each of unrecorded, by UID and generation, as Held
+// reports it: left out over a conflict that may not be on record. Such a rule is a
+// copy, for judging only, that has no other condition. rules aren't changed.
+func HoldRules(rules []unstructured.Unstructured, unrecorded map[types.UID]int64) []unstructured.Unstructured {
+	if len(unrecorded) == 0 {
+		return rules
+	}
+	held := slices.Clone(rules)
+	for i := range held {
+		u := &held[i]
+		if generation, found := unrecorded[u.GetUID()]; !found || generation != u.GetGeneration() {
+			continue
+		}
+		u = u.DeepCopy()
+		u.Object["status"] = map[string]any{"conditions": []any{map[string]any{"type": RuleAccepted, "status": "False",
+			"reason": RuleConflicting, "observedGeneration": u.GetGeneration()}}}
+		held[i] = *u
+	}
+	return held
 }
 
 // AdmittingRules are the claims each of rules that may admit into network

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"sort"
@@ -21,12 +22,14 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 	mcbuilder "sigs.k8s.io/multicluster-runtime/pkg/builder"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
 	"sigs.k8s.io/multicluster-runtime/pkg/multicluster"
@@ -88,9 +91,17 @@ type WorkloadIdentityRenderer struct {
 	// Service reads the service project's endpoint reservations, through
 	// Service.Reconciler.Project in Service.Namespace.
 	Service *endpoints.Service
+	// Reservations returns the endpoint reservations of a gateway, by its UID,
+	// from a cache, and false when that isn't ready. They are then read from
+	// Service, whose client the endpoints of connectors share and which lists
+	// every project's. Nil means always.
+	Reservations func(ctx context.Context, gatewayUID string) ([]connectv1alpha1.ConnectEndpoint, bool)
 	// Hub is the Karmada hub, which Writer writes.
 	Hub    client.Client
 	Writer *workloadidentity.Writer
+	// HubNames, when set, tells Writer which objects on the hub deliver a
+	// network, so that a check needn't list them all.
+	HubNames *HubNames
 	// Locations are the Locations settings may be delivered to; nil means every
 	// one. A Location taken off the list is withdrawn from, as one no longer
 	// served.
@@ -112,6 +123,25 @@ type WorkloadIdentityRenderer struct {
 	reported   map[string]string
 	// pendingSince is when each gateway that is waiting (recheckAfter) began to.
 	pendingSince map[string]time.Time
+
+	// queue is where the sweep queues a check of a gateway (wake).
+	queueMu sync.Mutex
+	queue   interface{ Add(mcreconcile.Request) }
+
+	// strayRules is when each project's rules on networks no gateway serves were
+	// last reported on in full (reportStrayRules).
+	strayRulesMu sync.Mutex
+	strayRules   map[string]time.Time
+	// unwritten holds each network, by project, namespace and name, whose rules
+	// one pass had more to write about than it may (maxRuleWrites).
+	unwritten map[string]bool
+	// unrecorded holds, by network as unwritten does, the rules found in a
+	// conflict that wasn't on record when the last pass began, by UID, with the
+	// generation judged. There may have been too many to write, or a write may
+	// have failed, so each pass takes them as recorded, and none gets in because
+	// its rivals went first. It lives in memory: a restart goes by what is on
+	// record.
+	unrecorded map[string]map[types.UID]int64
 
 	// strays are the stray address claims found, by project and network
 	// (releaseStrays). They live in memory, as unserved does.
@@ -152,15 +182,30 @@ func (r *WorkloadIdentityRenderer) SetupWithManager(mgr mcmanager.Manager) error
 	})); err != nil {
 		return err
 	}
+	if r.HubNames != nil {
+		if err := r.HubNames.addTo(mgr.GetLocalManager()); err != nil {
+			return err
+		}
+		r.Writer.Names = r.HubNames.Names
+	}
 	built, err := mcbuilder.ControllerManagedBy(mgr).Named("workload-identity-renderer").
-		For(&connectv1alpha1.ConnectGateway{}).Build(r)
+		For(&connectv1alpha1.ConnectGateway{}).
+		WatchesRawSource(source.TypedFunc[mcreconcile.Request](func(_ context.Context,
+			queue workqueue.TypedRateLimitingInterface[mcreconcile.Request]) error {
+			r.queueMu.Lock()
+			defer r.queueMu.Unlock()
+			r.queue = queue
+			return nil
+		})).Build(r)
 	if err != nil {
 		return err
 	}
 	// A change to an issuer or a network rule reaches its project's gateways
 	// at once. The watches are lenient: a project whose control plane doesn't
 	// serve either kind is left to the resync.
-	for _, watch := range []inputWatch{issuerInputWatch(), networkRuleInputWatch()} {
+	rules := networkRuleInputWatch()
+	rules.changed = r.strayRulesChanged
+	for _, watch := range []inputWatch{issuerInputWatch(), rules} {
 		if err := built.MultiClusterWatch(watch.multicluster()); err != nil {
 			return err
 		}
@@ -213,11 +258,22 @@ func (r *WorkloadIdentityRenderer) Reconcile(ctx context.Context, req mcreconcil
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	pending, err := r.serve(ctx, string(req.ClusterName), cluster.GetClient(), gateway)
+	pending, unwritten, err := r.serve(ctx, string(req.ClusterName), cluster.GetClient(), gateway)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{RequeueAfter: r.recheckAfter(key, pending)}, nil
+	return ctrl.Result{RequeueAfter: r.nextCheck(key, pending, unwritten)}, nil
+}
+
+// nextCheck is how long until key's gateway is checked again: as recheckAfter
+// says, or soon each time while rules are left to report on, since every check gets
+// further with those.
+func (r *WorkloadIdentityRenderer) nextCheck(key string, pending, unwritten bool) time.Duration {
+	after := r.recheckAfter(key, pending)
+	if unwritten {
+		return min(after, WorkloadIdentityPendingRecheck)
+	}
+	return after
 }
 
 // recheckAfter is how long until key's gateway is checked again: soon at first
@@ -243,21 +299,76 @@ func (r *WorkloadIdentityRenderer) recheckAfter(key string, pending bool) time.D
 // serve delivers gateway's network, and reports on the gateway's placements
 // and on the project's rules, through c, the project's client. It returns
 // whether a Location is about to change: its addresses are being bound, or it
-// is applying the settings.
+// is applying the settings. It also returns whether rules are left to report on
+// (maxRuleWrites).
 func (r *WorkloadIdentityRenderer) serve(ctx context.Context, project string, c client.Client,
-	gateway *connectv1alpha1.ConnectGateway) (bool, error) {
+	gateway *connectv1alpha1.ConnectGateway) (pending, unwritten bool, _ error) {
 	delivery := map[string]workloadDelivery{}
 	var err error
 	if gateway.Spec.NetworkRef != "" && servesWorkloads(gateway) {
 		delivery, err = r.Deliver(ctx, project, c, gateway.Namespace, gateway.Spec.NetworkRef)
+		unwritten = r.rulesUnwritten(networkKey(project, gateway.Namespace, gateway.Spec.NetworkRef))
 	}
-	pending := false
 	if delivery != nil {
 		var reportErr error
 		pending, reportErr = r.reportPlacements(ctx, c, gateway, delivery)
 		err = errors.Join(err, reportErr)
 	}
-	return pending, errors.Join(err, r.reportStrayRules(ctx, c))
+	strays, strayErr := r.reportStrayRules(ctx, project, c)
+	return pending, unwritten || strays, errors.Join(err, strayErr)
+}
+
+// networkKey names a project's network, for what is remembered by network.
+func networkKey(project, namespace, network string) string {
+	return project + "/" + namespace + "/" + network
+}
+
+// rulesUnwritten reports whether the last pass over a network, by networkKey,
+// left rules to report on.
+func (r *WorkloadIdentityRenderer) rulesUnwritten(key string) bool {
+	r.strayRulesMu.Lock()
+	defer r.strayRulesMu.Unlock()
+	return r.unwritten[key]
+}
+
+// setRulesUnwritten records whether a pass over a network, by networkKey, left
+// rules to report on.
+func (r *WorkloadIdentityRenderer) setRulesUnwritten(key string, unwritten bool) {
+	r.strayRulesMu.Lock()
+	defer r.strayRulesMu.Unlock()
+	if !unwritten {
+		delete(r.unwritten, key)
+		return
+	}
+	if r.unwritten == nil {
+		r.unwritten = map[string]bool{}
+	}
+	r.unwritten[key] = true
+}
+
+// unrecordedConflicts returns a copy of the conflicts of a network, by
+// networkKey, that may not be on record.
+func (r *WorkloadIdentityRenderer) unrecordedConflicts(key string) map[types.UID]int64 {
+	r.strayRulesMu.Lock()
+	defer r.strayRulesMu.Unlock()
+	if conflicts := r.unrecorded[key]; conflicts != nil {
+		return maps.Clone(conflicts)
+	}
+	return map[types.UID]int64{}
+}
+
+// setUnrecordedConflicts replaces what unrecordedConflicts returns.
+func (r *WorkloadIdentityRenderer) setUnrecordedConflicts(key string, conflicts map[types.UID]int64) {
+	r.strayRulesMu.Lock()
+	defer r.strayRulesMu.Unlock()
+	if len(conflicts) == 0 {
+		delete(r.unrecorded, key)
+		return
+	}
+	if r.unrecorded == nil {
+		r.unrecorded = map[string]map[types.UID]int64{}
+	}
+	r.unrecorded[key] = conflicts
 }
 
 // servesWorkloads reports whether gateway's network can admit workloads: only a
@@ -299,6 +410,7 @@ const (
 func (r *WorkloadIdentityRenderer) Deliver(ctx context.Context, project string, c client.Client,
 	namespace, network string) (map[string]workloadDelivery, error) {
 	logger, key := log.FromContext(ctx).WithValues("network", network), "network/"+project+"/"+namespace+"/"+network
+	r.setRulesUnwritten(networkKey(project, namespace, network), false)
 	plan, err := r.plan(ctx, project, c, namespace, network)
 	var unread unreadError
 	if errors.As(err, &unread) {
@@ -309,6 +421,8 @@ func (r *WorkloadIdentityRenderer) Deliver(ctx context.Context, project string, 
 		if err != nil {
 			return nil, err
 		}
+		// The network is gone, and its rules name it by UID.
+		r.setUnrecordedConflicts(networkKey(project, namespace, network), nil)
 		return map[string]workloadDelivery{}, nil
 	}
 	r.reportHeld(logger, key, "")
@@ -346,8 +460,11 @@ func (r *WorkloadIdentityRenderer) Deliver(ctx context.Context, project string, 
 			}
 		}
 	}
-	errs = append(errs, r.reduceTo(ctx, project, namespace, network, plan.allowed, written),
-		r.reportRules(ctx, c, namespace, verdicts))
+	// A withdrawal never waits for reports, which are slow to write.
+	errs = append(errs, r.reduceTo(ctx, project, namespace, network, plan.allowed, written))
+	unwritten, reportErr := r.reportRules(ctx, c, networkKey(project, namespace, network), verdicts, plan.rules)
+	r.setRulesUnwritten(networkKey(project, namespace, network), unwritten)
+	errs = append(errs, reportErr)
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
@@ -465,7 +582,8 @@ func (r *WorkloadIdentityRenderer) reduce(ctx context.Context, project string, c
 		// Deliver has reported that the network or its rules can't be read.
 		allowed.RulesUnread = true
 	} else {
-		allowed.Rules = workloadidentity.AdmittingRules(rules.Items,
+		held := workloadidentity.HoldRules(rules.Items, r.unrecordedConflicts(networkKey(project, namespace, network)))
+		allowed.Rules = workloadidentity.AdmittingRules(held,
 			workloadidentity.NetworkIdentity{Namespace: namespace, Name: network}, false)
 	}
 	return errors.Join(suspendedErr, issuersErr, r.reduceTo(ctx, project, namespace, network, allowed, nil))
@@ -483,27 +601,65 @@ func (r *WorkloadIdentityRenderer) reduceTo(ctx context.Context, project, namesp
 	return err
 }
 
-// reportRules writes each verdict as its rule's Accepted condition, for the
-// generation judged, when that changes it.
-func (r *WorkloadIdentityRenderer) reportRules(ctx context.Context, c client.Client, namespace string,
-	verdicts []workloadidentity.RuleVerdict) error {
-	var errs []error
-	for _, v := range verdicts {
-		if v.Reason == workloadidentity.RuleDeleting || v.Reason == workloadidentity.RuleChangedDuringRead {
-			continue
-		}
-		rule := &unstructured.Unstructured{}
-		rule.SetGroupVersionKind(workloadidentity.NetworkRuleGVK)
-		if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: v.Name}, rule); err != nil {
-			errs = append(errs, client.IgnoreNotFound(err))
-			continue
-		}
-		if rule.GetUID() != v.UID || rule.GetGeneration() != v.Generation {
-			continue
-		}
-		errs = append(errs, r.reportRule(ctx, c, rule, v))
+// maxRuleWrites is how many rules' statuses one pass writes. The project's
+// client is slow, and every project waits for a pass to end, so a project with
+// many new rules is reported on over several.
+const maxRuleWrites = 20
+
+// reportRules writes each verdict on the rules of network, by networkKey, as its
+// rule's Accepted condition, for the generation judged, when that changes it.
+// listed are the rules as the pass read them: one that changed since is read
+// again only when the write finds out. It returns whether verdicts are left for
+// the next pass. A conflict not on record would let the rule in once its rivals
+// are gone, so those are written first, and remembered until a pass finds them on
+// record.
+func (r *WorkloadIdentityRenderer) reportRules(ctx context.Context, c client.Client, network string,
+	verdicts []workloadidentity.RuleVerdict, listed []unstructured.Unstructured) (unwritten bool, _ error) {
+	rules := make(map[types.UID]*unstructured.Unstructured, len(listed))
+	for i := range listed {
+		rules[listed[i].GetUID()] = &listed[i]
 	}
-	return errors.Join(errs...)
+	unrecorded := r.unrecordedConflicts(network)
+	for _, v := range verdicts {
+		if v.Reason == workloadidentity.RuleConflicting {
+			unrecorded[v.UID] = v.Generation
+		}
+	}
+	maps.DeleteFunc(unrecorded, func(uid types.UID, generation int64) bool {
+		rule := rules[uid]
+		return rule == nil || rule.GetGeneration() != generation || workloadidentity.Held(rule)
+	})
+	defer func() { r.setUnrecordedConflicts(network, unrecorded) }()
+	verdicts = slices.Clone(verdicts)
+	slices.SortStableFunc(verdicts, func(a, b workloadidentity.RuleVerdict) int {
+		_, first := unrecorded[a.UID]
+		_, second := unrecorded[b.UID]
+		switch {
+		case first == second:
+			return 0
+		case first:
+			return -1
+		}
+		return 1
+	})
+	var errs []error
+	writes := 0
+	for _, v := range verdicts {
+		rule := rules[v.UID]
+		if v.Reason == workloadidentity.RuleDeleting || v.Reason == workloadidentity.RuleChangedDuringRead ||
+			rule == nil || rule.GetGeneration() != v.Generation {
+			continue
+		}
+		if writes == maxRuleWrites {
+			return true, errors.Join(errs...)
+		}
+		wrote, err := r.reportRule(ctx, c, rule, v)
+		if wrote {
+			writes++
+		}
+		errs = append(errs, err)
+	}
+	return false, errors.Join(errs...)
 }
 
 // maxStatusWrites is how often one pass tries to write a rule's status while
@@ -514,38 +670,42 @@ const maxStatusWrites = 4
 // write another change got ahead of is tried again on the rule as it is now,
 // unless that is another rule or generation, which the next pass judges. One
 // that never gets through is an error, so the pass is: a conflict not on
-// record would let the rule in once its rival is gone.
+// record would let the rule in once its rival is gone. It returns whether it
+// tried to write at all.
 func (r *WorkloadIdentityRenderer) reportRule(ctx context.Context, c client.Client, rule *unstructured.Unstructured,
-	v workloadidentity.RuleVerdict) error {
+	v workloadidentity.RuleVerdict) (wrote bool, _ error) {
 	uid, generation := rule.GetUID(), rule.GetGeneration()
 	for range maxStatusWrites {
 		if workloadidentity.Held(rule) && v.Reason != workloadidentity.RuleConflicting {
 			// Another writer, as while a new leader takes over, recorded a conflict
 			// this pass didn't see: v is older, and would forget it.
-			return nil
+			return wrote, nil
 		}
-		err := r.writeAccepted(ctx, c, rule, v)
+		tried, err := r.writeAccepted(ctx, c, rule, v)
+		wrote = wrote || tried
 		if !apierrors.IsConflict(err) {
-			return client.IgnoreNotFound(err)
+			return wrote, client.IgnoreNotFound(err)
 		}
 		if err := c.Get(ctx, client.ObjectKeyFromObject(rule), rule); err != nil {
-			return client.IgnoreNotFound(err)
+			return wrote, client.IgnoreNotFound(err)
 		}
 		if rule.GetUID() != uid || rule.GetGeneration() != generation {
-			return nil
+			return wrote, nil
 		}
 	}
-	return fmt.Errorf("rule %s: its status couldn't be written: the rule kept changing", rule.GetName())
+	return wrote, fmt.Errorf("rule %s: its status couldn't be written: the rule kept changing", rule.GetName())
 }
 
+// writeAccepted writes v as rule's Accepted condition, and returns whether that
+// changes it, so that a write was tried.
 func (r *WorkloadIdentityRenderer) writeAccepted(ctx context.Context, c client.Client, rule *unstructured.Unstructured,
-	v workloadidentity.RuleVerdict) error {
+	v workloadidentity.RuleVerdict) (bool, error) {
 	var status struct {
 		Conditions []metav1.Condition `json:"conditions,omitempty"`
 	}
 	if raw, found := rule.Object["status"].(map[string]any); found {
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &status); err != nil {
-			return fmt.Errorf("rule %s: its status: %w", rule.GetName(), err)
+			return false, fmt.Errorf("rule %s: its status: %w", rule.GetName(), err)
 		}
 	}
 	accepted := metav1.Condition{Type: workloadidentity.RuleAccepted, Status: metav1.ConditionFalse, Reason: v.Reason,
@@ -555,24 +715,62 @@ func (r *WorkloadIdentityRenderer) writeAccepted(ctx context.Context, c client.C
 		accepted.Message = "workloads that match the rule may join the network"
 	}
 	if !meta.SetStatusCondition(&status.Conditions, accepted) {
-		return nil
+		return false, nil
 	}
 	raw, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&status)
 	if err != nil {
-		return err
+		return false, err
 	}
 	base := rule.DeepCopy()
 	rule.Object["status"] = raw
-	return c.Status().Patch(ctx, rule, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+	return true, c.Status().Patch(ctx, rule, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+// strayRulesChanged makes the next check of any of project's gateways report on
+// its stray rules, for a rule that changed.
+func (r *WorkloadIdentityRenderer) strayRulesChanged(project string) {
+	r.strayRulesMu.Lock()
+	defer r.strayRulesMu.Unlock()
+	delete(r.strayRules, project)
+}
+
+// strayRulesDue reports whether project's stray rules are to be reported on now:
+// a rule changed, the last report wasn't finished, or a round has passed. The
+// caller then does.
+func (r *WorkloadIdentityRenderer) strayRulesDue(project string) bool {
+	r.strayRulesMu.Lock()
+	defer r.strayRulesMu.Unlock()
+	now := r.Now()
+	if last, reported := r.strayRules[project]; reported && now.Sub(last) < WorkloadIdentityResync {
+		return false
+	}
+	if r.strayRules == nil {
+		r.strayRules = map[string]time.Time{}
+	}
+	r.strayRules[project] = now
+	return true
 }
 
 // reportStrayRules reports on the project's rules that name a network that
 // doesn't exist or that no managed gateway is on, which Deliver never judges.
-// Rules or networks that can't be read are left as they are.
-func (r *WorkloadIdentityRenderer) reportStrayRules(ctx context.Context, c client.Client) error {
+// Every gateway's check calls it, and one a round does the work (strayRulesDue),
+// with one listing of the project's networks, so a project's checks don't cost
+// more for each network it has. It returns whether rules are left to report on
+// (maxRuleWrites). Rules or networks that can't be read are left as they are.
+func (r *WorkloadIdentityRenderer) reportStrayRules(ctx context.Context, project string, c client.Client) (unwritten bool,
+	err error) {
+	if !r.strayRulesDue(project) {
+		return false, nil
+	}
+	defer func() {
+		if unwritten || err != nil {
+			// The next check goes on, whichever gateway's it is.
+			r.strayRulesChanged(project)
+		}
+	}()
 	var gateways connectv1alpha1.ConnectGatewayList
 	if err := c.List(ctx, &gateways); err != nil {
-		return err
+		return false, err
 	}
 	served := map[client.ObjectKey]bool{}
 	for i := range gateways.Items {
@@ -583,45 +781,53 @@ func (r *WorkloadIdentityRenderer) reportStrayRules(ctx context.Context, c clien
 	var rules unstructured.UnstructuredList
 	rules.SetGroupVersionKind(networkRuleListGVK)
 	if err := c.List(ctx, &rules); err != nil {
-		return nil
+		return false, nil
 	}
-	type networkRead struct {
-		identity         workloadidentity.NetworkIdentity
-		readable, exists bool
+	if len(rules.Items) == 0 {
+		return false, nil
 	}
-	networks := map[client.ObjectKey]networkRead{}
+	// A listing proves which networks are missing: it fails when the kind isn't
+	// served, where reading each would find none.
+	var list unstructured.UnstructuredList
+	list.SetGroupVersionKind(networkGVK.GroupVersion().WithKind(networkGVK.Kind + "List"))
+	if err := c.List(ctx, &list); err != nil {
+		return false, nil
+	}
+	networks := make(map[client.ObjectKey]*unstructured.Unstructured, len(list.Items))
+	for i := range list.Items {
+		networks[client.ObjectKeyFromObject(&list.Items[i])] = &list.Items[i]
+	}
 	var errs []error
+	writes := 0
 	for i := range rules.Items {
 		rule := &rules.Items[i]
 		name, _, _ := unstructured.NestedString(rule.Object, "spec", "networkRef", "name")
 		key := client.ObjectKey{Namespace: rule.GetNamespace(), Name: name}
-		network, read := networks[key]
-		if !read {
-			object := &unstructured.Unstructured{}
-			object.SetGroupVersionKind(networkGVK)
-			err := c.Get(ctx, key, object)
-			network.exists, network.readable = err == nil, err == nil
-			if apierrors.IsNotFound(err) {
-				gone, listErr := confirmedGone(ctx, c, networkGVK, key)
-				network.readable = gone && listErr == nil
-			}
-			network.identity = workloadidentity.NetworkIdentity{Namespace: key.Namespace, Name: name,
-				UID: string(object.GetUID()), Deleting: object.GetDeletionTimestamp() != nil}
-			networks[key] = network
-		}
-		if !network.readable || network.exists && served[key] {
+		network, exists := networks[key]
+		if exists && served[key] {
 			continue
 		}
-		reason, detail := workloadidentity.JudgeReference(rule, network.identity, network.exists)
+		identity := workloadidentity.NetworkIdentity{Namespace: key.Namespace, Name: name}
+		if exists {
+			identity.UID, identity.Deleting = string(network.GetUID()), network.GetDeletionTimestamp() != nil
+		}
+		reason, detail := workloadidentity.JudgeReference(rule, identity, exists)
 		switch reason {
 		case workloadidentity.RuleDeleting:
 			continue
 		case "":
 			reason, detail = workloadidentity.RuleNoGateway, "no managed gateway in the project is on the network"
 		}
-		errs = append(errs, r.reportRule(ctx, c, rule, workloadidentity.RuleVerdict{Reason: reason, Detail: detail}))
+		if writes == maxRuleWrites {
+			return true, errors.Join(errs...)
+		}
+		wrote, err := r.reportRule(ctx, c, rule, workloadidentity.RuleVerdict{Reason: reason, Detail: detail})
+		if wrote {
+			writes++
+		}
+		errs = append(errs, err)
 	}
-	return errors.Join(errs...)
+	return false, errors.Join(errs...)
 }
 
 // networkPlan is what one pass delivers for one network.
@@ -631,6 +837,8 @@ type networkPlan struct {
 	// not a gateway serves the network yet.
 	allowed  workloadidentity.Allowed
 	verdicts []workloadidentity.RuleVerdict
+	// rules are the network's rules as verdicts judged them.
+	rules []unstructured.Unstructured
 	// targets are what to deliver, at each Location a gateway serves.
 	targets []workloadidentity.Target
 	// reduceOnly says that what to deliver can't be told: the network has no
@@ -689,6 +897,7 @@ func (r *WorkloadIdentityRenderer) plan(ctx context.Context, project string, c c
 	var issuers []workloadidentity.Issuer
 	var verdicts []workloadidentity.Verdict
 	var ruleVerdicts []workloadidentity.RuleVerdict
+	unrecorded := r.unrecordedConflicts(networkKey(project, namespace, network))
 	for range 2 {
 		var before, after, issuerList unstructured.UnstructuredList
 		before.SetGroupVersionKind(networkRuleListGVK)
@@ -700,19 +909,26 @@ func (r *WorkloadIdentityRenderer) plan(ctx context.Context, project string, c c
 		if err := c.List(ctx, &issuerList); err != nil {
 			// A rule disabled or deleted still ends what it let in, and a
 			// suspended project's rules admit no one.
-			plan.reduceOnly = true
+			plan.reduceOnly, plan.rules = true, before.Items
 			if !suspended {
 				plan.allowed = workloadidentity.Allowed{IssuersUnread: true,
-					Rules: workloadidentity.AdmittingRules(before.Items, identity, true)}
+					Rules: workloadidentity.AdmittingRules(workloadidentity.HoldRules(before.Items, unrecorded), identity, true)}
 			}
 			return plan, err
 		}
 		if err := c.List(ctx, &after, client.InNamespace(namespace)); err != nil {
 			return nil, unreadError{err}
 		}
-		stable, changed := workloadidentity.StableRules(before.Items, after.Items, identity)
+		plan.rules = after.Items
+		stable, changed := workloadidentity.StableRules(before.Items,
+			workloadidentity.HoldRules(after.Items, unrecorded), identity)
 		var usable []workloadidentity.Issuer
 		usable, verdicts = workloadidentity.Select(issuerList.Items, suspended)
+		if workloadidentity.ReliesOnDelivered(stable, usable, identity) {
+			if delivered, err = r.Writer.DeliveredInFull(ctx, project, namespace, network); err != nil {
+				return nil, err
+			}
+		}
 		issuers, ruleVerdicts = workloadidentity.CompileRules(stable, usable, verdicts, identity, delivered)
 		if len(changed) == 0 {
 			break
@@ -894,8 +1110,15 @@ func (r *WorkloadIdentityRenderer) hosts(ctx context.Context, c client.Client, n
 		if err != nil {
 			return nil, "", err
 		}
+		if len(metros) == 0 {
+			continue
+		}
+		reservations, err := r.reservations(ctx, gateway)
+		if err != nil {
+			return nil, "", err
+		}
 		for _, metro := range metros {
-			endpoint, err := demandEndpoint(ctx, r.Service, gateway, metro)
+			endpoint, err := activeEndpoint(reservations, gateway, metro)
 			if err != nil {
 				return nil, "", err
 			}
@@ -907,6 +1130,22 @@ func (r *WorkloadIdentityRenderer) hosts(ctx context.Context, c client.Client, n
 		}
 	}
 	return hosts, projectUID, nil
+}
+
+// reservations returns gateway's endpoint reservations, and perhaps others'. A
+// cached copy may be behind. One that isn't there yet delivers nothing new, and
+// the sweep withdraws from a Location only once it has had none for
+// WorkloadIdentityWithdrawAfter.
+func (r *WorkloadIdentityRenderer) reservations(ctx context.Context, gateway *connectv1alpha1.ConnectGateway) (
+	[]connectv1alpha1.ConnectEndpoint, error) {
+	if r.Reservations != nil {
+		if cached, ready := r.Reservations(ctx, string(gateway.UID)); ready {
+			return cached, nil
+		}
+	}
+	var list connectv1alpha1.ConnectEndpointList
+	err := r.Service.Reconciler.Project.List(ctx, &list, client.InNamespace(r.Service.Namespace))
+	return list.Items, err
 }
 
 // readyMetros returns the metros of gateway's ready placements.
@@ -989,6 +1228,7 @@ func (r *WorkloadIdentityRenderer) Sweep(ctx context.Context) error {
 	var objects unstructured.UnstructuredList
 	objects.SetGroupVersionKind(workloadidentity.NetworkWorkloadIdentityGVK.GroupVersion().
 		WithKind(workloadidentity.NetworkWorkloadIdentityGVK.Kind + "List"))
+	now := r.Now()
 	if err := r.Hub.List(ctx, &objects, client.InNamespace(r.Writer.Namespace)); err != nil {
 		// Nothing was observed, so every hold starts over.
 		r.unserved = nil
@@ -997,12 +1237,14 @@ func (r *WorkloadIdentityRenderer) Sweep(ctx context.Context) error {
 	if r.unserved == nil {
 		r.unserved = map[string]unservedSince{}
 	}
-	now := r.Now()
 	listed := map[string]bool{}
 	for i := range objects.Items {
 		listed[objects.Items[i].GetName()] = true
 	}
 	var errs []error
+	for _, network := range r.Writer.Observe(ctx, now, objects.Items) {
+		errs = append(errs, r.wake(ctx, network))
+	}
 	for i := range objects.Items {
 		object := &objects.Items[i]
 		name := object.GetName()
@@ -1062,6 +1304,29 @@ func (r *WorkloadIdentityRenderer) Sweep(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// wake queues a check of each gateway on network.
+func (r *WorkloadIdentityRenderer) wake(ctx context.Context, network workloadidentity.NetworkRef) error {
+	r.queueMu.Lock()
+	queue := r.queue
+	r.queueMu.Unlock()
+	c, err := r.ProjectClient(ctx, network.Project)
+	if err != nil || queue == nil {
+		// No gateway of a project that isn't engaged is checked.
+		return nil
+	}
+	var gateways connectv1alpha1.ConnectGatewayList
+	if err := c.List(ctx, &gateways, client.InNamespace(network.Namespace)); err != nil {
+		return err
+	}
+	for i := range gateways.Items {
+		if gateways.Items[i].Spec.NetworkRef == network.Name {
+			queue.Add(mcreconcile.Request{ClusterName: multicluster.ClusterName(network.Project),
+				Request: reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&gateways.Items[i])}})
+		}
+	}
+	return nil
 }
 
 // releaseAddresses gives back, through c, the project's client, the addresses

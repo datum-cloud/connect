@@ -592,6 +592,26 @@ func (s *Service) endpointsWhere(ctx context.Context, field, value string) []str
 	return names
 }
 
+// GatewayReservations returns the endpoints reserved for the customer gateway
+// whose UID is gatewayUID, from the project cache, and false when the cache can't
+// answer: it hasn't synced, or there is none. It never waits for a sync.
+func (s *Service) GatewayReservations(ctx context.Context, gatewayUID string) ([]connect.ConnectEndpoint, bool) {
+	if s.sources.Project == nil || gatewayUID == "" {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, kickListTimeout)
+	defer cancel()
+	informer, err := s.sources.Project.GetInformer(ctx, &connect.ConnectEndpoint{}, cache.BlockUntilSynced(false))
+	if err != nil || !informer.HasSynced() {
+		return nil, false
+	}
+	var list connect.ConnectEndpointList
+	if err := s.sources.Project.List(ctx, &list, client.InNamespace(s.Namespace), client.MatchingFields{indexGatewayUID: gatewayUID}); err != nil {
+		return nil, false
+	}
+	return list.Items, true
+}
+
 func (s *Service) kickWhere(ctx context.Context, field, value string) {
 	for _, name := range s.endpointsWhere(ctx, field, value) {
 		s.kick(name)

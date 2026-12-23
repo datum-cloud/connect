@@ -35,10 +35,12 @@ func newHubFixture(t *testing.T) *hubFixture {
 		scheme.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
 		scheme.AddKnownTypeWithName(gvk.GroupVersion().WithKind(gvk.Kind+"List"), &unstructured.UnstructuredList{})
 	}
-	bindings := &unstructured.Unstructured{}
+	bindings, settings := &unstructured.Unstructured{}, &unstructured.Unstructured{}
 	bindings.SetGroupVersionKind(resourceBindingGVK)
-	f := &hubFixture{t: t, hub: fake.NewClientBuilder().WithScheme(scheme).WithIndex(bindings,
-		"metadata.name", func(o client.Object) []string { return []string{o.GetName()} }).Build(), now: testRenderedAt}
+	settings.SetGroupVersionKind(NetworkWorkloadIdentityGVK)
+	byName := func(o client.Object) []string { return []string{o.GetName()} }
+	f := &hubFixture{t: t, hub: fake.NewClientBuilder().WithScheme(scheme).WithIndex(bindings, "metadata.name", byName).
+		WithIndex(settings, "metadata.name", byName).Build(), now: testRenderedAt}
 	f.w = &Writer{Hub: f.hub, Namespace: hubNamespace, Provider: "masque", Now: func() time.Time { return f.now }}
 	return f
 }

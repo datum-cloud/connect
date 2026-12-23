@@ -369,20 +369,27 @@ type inputWatch struct {
 	obj        client.Object
 	handler    func(ctx context.Context, reader client.Reader, obj client.Object) []reconcile.Request
 	predicates []predicate.Predicate
+	// changed, when set, is told which project an object changed in, before the
+	// requests handler maps it to are queued.
+	changed func(project string)
 }
 
 // multicluster is the watch as a source engaged in each project. It is
 // lenient: a project missing the kind's CRD or permission leaves its
 // reconcilers on the resync instead of stopping the controller.
 func (w inputWatch) multicluster() mcsource.TypedSource[client.Object, mcreconcile.Request] {
-	return lenientClusters{mcsource.TypedKind[client.Object, mcreconcile.Request](w.obj, clusterMapped(w.handler), w.predicates...)}
+	return lenientClusters{mcsource.TypedKind[client.Object, mcreconcile.Request](w.obj, clusterMapped(w.handler, w.changed), w.predicates...)}
 }
 
 // clusterMapped adapts a map function that reads the engaged cluster the
-// event came from into a handler for objects in that cluster.
-func clusterMapped(fn func(ctx context.Context, reader client.Reader, obj client.Object) []reconcile.Request) mchandler.TypedEventHandlerFunc[client.Object, mcreconcile.Request] {
+// event came from into a handler for objects in that cluster. changed, when set,
+// is told the cluster first.
+func clusterMapped(fn func(ctx context.Context, reader client.Reader, obj client.Object) []reconcile.Request, changed func(project string)) mchandler.TypedEventHandlerFunc[client.Object, mcreconcile.Request] {
 	return func(name multicluster.ClusterName, cl cluster.Cluster) handler.TypedEventHandler[client.Object, mcreconcile.Request] {
 		return mchandler.TypedInjectCluster[client.Object, mcreconcile.Request](handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []mcreconcile.Request {
+			if changed != nil {
+				changed(string(name))
+			}
 			requests := fn(ctx, cl.GetClient(), obj)
 			result := make([]mcreconcile.Request, 0, len(requests))
 			for _, request := range requests {
