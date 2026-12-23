@@ -13,6 +13,46 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// Both quota messages are refusals: the API server's and Milo's admission
+// plugin's. Another forbidden error is not.
+func TestQuotaRefusalMatchesBothForms(t *testing.T) {
+	gr := schema.GroupResource{Group: "ipam.miloapis.com", Resource: "ipclaims"}
+	cases := map[string]struct {
+		message string
+		want    bool
+	}{
+		"api server":  {"exceeded quota: ipclaims, requested: count/ipclaims=1", true},
+		"milo plugin": {"You've reached your quota for this resource type (ipclaims). Delete unused resources or request more.", true},
+		"rbac":        {"cannot create resource", false},
+		"near miss":   {"exceeded quota soon", false},
+	}
+	for name, test := range cases {
+		if got := quotaRefusal(apierrors.NewForbidden(gr, "x", errors.New(test.message))); got != test.want {
+			t.Errorf("%s: quotaRefusal = %v, want %v", name, got, test.want)
+		}
+	}
+}
+
+// The half-pair case also runs against Milo's message, since that is what the
+// IPAM service returns.
+func TestDemandAddressMiloQuotaRefusalLeavesNoHalfHeldPair(t *testing.T) {
+	world := newKeyWorld(t)
+	names := world.claimNames(laptopKey)
+	milo := apierrors.NewForbidden(schema.GroupResource{Group: "ipam.miloapis.com", Resource: "ipclaims"}, "x", errors.New("You've reached your quota for this resource type (ipclaims). Delete unused resources or request more."))
+	failing := claimFailure{Client: world.customer, reads: map[string]error{}, creates: map[string]error{names[1]: milo}}
+	gateway := world.gateway.DeepCopy()
+	if err := world.customer.Get(world.ctx, client.ObjectKeyFromObject(gateway), gateway); err != nil {
+		t.Fatal(err)
+	}
+	_, _, reason, _, err := demandAddresses(world.ctx, failing, gateway, laptopKey, "default", "dfw")
+	if err != nil || reason != "AddressQuotaExceeded" {
+		t.Fatalf("reason %q, error %v, want AddressQuotaExceeded", reason, err)
+	}
+	if held := world.claimsAt(); held["dfw"] != 0 {
+		t.Fatalf("claims after the refused pair: %v, want none", held)
+	}
+}
+
 func quotaForbidden() error {
 	return apierrors.NewForbidden(schema.GroupResource{Group: "ipam.miloapis.com", Resource: "ipclaims"}, "x", errors.New("exceeded quota: ipclaims, requested: count/ipclaims=1, used: 1, limited: 1"))
 }

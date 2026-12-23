@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
-	"slices"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -135,8 +134,9 @@ func isDemandAddressSpec(got, want map[string]interface{}) bool {
 // IPAM service bound something other than two distinct /96s, and
 // AddressConflict when a claim of that name is not the one Connect would have
 // made for the key, and AddressQuotaExceeded when the project's quota refuses
-// a claim. A refused pair is released again, so a Location holds both of its
-// addresses or neither, and the next reconcile tries the pair again.
+// a claim. A pair this call began is released again when the quota refuses its
+// other half, so it does not leave one address held, and the next reconcile
+// tries the pair again.
 // AddressPending and AddressQuotaExceeded are reported only when they are the
 // sole problem, since their key is held rather than revoked. The gateway owns the
 // claims, so they go when it does; pruneDemandAddresses removes the others
@@ -208,14 +208,26 @@ func demandAddresses(ctx context.Context, customer client.Client, gateway *conne
 	return ranges[0], ranges[1], "", "", nil
 }
 
-// quotaRefusal reports whether err carries the API server's quota refusal,
-// "exceeded quota", as a whole ": "-separated part of its message.
+// quotaRefusal reports whether err is a quota refusal: the API server's
+// "exceeded quota" as a whole ": "-separated part of its message, or the
+// message of Milo's quota admission plugin, which gates IPClaims. It matches
+// the same two forms as quotaDenial in connect-daemon's binding writer.
 func quotaRefusal(err error) bool {
-	return slices.Contains(strings.Split(err.Error(), ": "), "exceeded quota")
+	for _, part := range strings.Split(err.Error(), ": ") {
+		if part == "exceeded quota" || strings.HasPrefix(part, "You've reached your quota for this resource type") {
+			return true
+		}
+	}
+	return false
 }
 
 // releaseDemandClaims deletes claims this reconcile made before the quota
-// refused the other of their pair. A claim already gone is not an error.
+// refused the other of their pair. A claim already gone is not an error. The
+// binding reconcile reaches this outside the gateway's key-sync lock, which is
+// safe: the claims have fixed names and the delete is bound to the UID made
+// here, so a concurrent reader that saw one finds it missing and makes it again
+// on its next reconcile, at worst a retry sooner. A half pair that already
+// existed before this call is not released here.
 func releaseDemandClaims(ctx context.Context, customer client.Client, claims []*unstructured.Unstructured) error {
 	var result error
 	for _, claim := range claims {
