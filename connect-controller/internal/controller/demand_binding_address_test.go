@@ -60,6 +60,9 @@ func TestDemandClientAddress(t *testing.T) {
 		{prefix: "fd20:db8:27:0:6::/96", want: "fd20:db8:27:0:6::1"},
 		{prefix: "2001:db8:1::5/96", want: "2001:db8:1::1"},
 		{prefix: "192.0.2.0/24", wantErr: true},
+		{prefix: "2001:db8:1::/64", wantErr: true},
+		{prefix: "2001:db8:1::1/128", wantErr: true},
+		{prefix: "::ffff:192.0.2.0/96", wantErr: true},
 		{prefix: "not-a-prefix", wantErr: true},
 		{prefix: "", wantErr: true},
 	} {

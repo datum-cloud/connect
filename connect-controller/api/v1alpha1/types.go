@@ -335,9 +335,10 @@ type ConnectNetworkBindingStatus struct {
 	// AssignedAddress is the Connector's address in the network. On a demand
 	// gateway it is the address a client that follows the SDK contract uses,
 	// the first address after the start of its IPv6 /96 (2001:db8:1::1 for
-	// 2001:db8:1::/96), set while the binding is Ready. The gateway assigns
-	// the whole range, which networkPlan.expectedPrefix holds, and a client
-	// may use other addresses in it.
+	// 2001:db8:1::/96), written without a prefix length and set while the
+	// binding is Ready. The gateway assigns the whole range, which
+	// networkPlan.expectedPrefix holds, and a client may use other addresses
+	// in it. A managed network writes the address with a /128 instead.
 	AssignedAddress string `json:"assignedAddress,omitempty"`
 	PeerAddress     string `json:"peerAddress,omitempty"`
 	// Routes are the prefixes the Connector reaches through the gateway. On

@@ -663,16 +663,16 @@ func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding
 		// ranges and dropped them.
 		return setCondition(metav1.ConditionFalse, "AddressMismatch", fmt.Sprintf("the gateway reports %s for this Connector, not the %s the IPAM service assigned", state.Prefix, grant.key.Prefix))
 	}
-	binding.Status.NetworkPlan = &connectv1alpha1.ConnectNetworkPlanSummary{ExpectedPrefix: state.Prefix, DestinationPrefixes: grant.key.Routes, MTU: 1280}
-	if resolver := grant.resolver; resolver != nil {
-		binding.Status.NetworkPlan.ResolverIntent = &connectv1alpha1.ConnectResolverIntent{Project: grant.endpoint.Spec.CustomerProject, Network: gateway.Spec.NetworkRef, Binding: binding.Name, PolicyRevision: grant.revision, VPCSelector: grant.key.VPC.Selector(), Authority: grant.endpoint.Spec.Hostname, Host: resolver.Resolver.String(), Suffix: resolver.Suffix}
-	}
 	// The gateway assigns the whole range and reports only that. A client
 	// that follows the SDK contract takes the first address after the
 	// range's own, so the binding shows that address.
 	address, err := demandClientAddress(state.Prefix)
 	if err != nil {
-		return setCondition(metav1.ConditionFalse, "AddressMismatch", fmt.Sprintf("the gateway reports %q for this Connector, which is not an IPv6 prefix", state.Prefix))
+		return setCondition(metav1.ConditionFalse, "AddressMismatch", fmt.Sprintf("the gateway reports %q for this Connector, which is not an IPv6 /96", state.Prefix))
+	}
+	binding.Status.NetworkPlan = &connectv1alpha1.ConnectNetworkPlanSummary{ExpectedPrefix: state.Prefix, DestinationPrefixes: grant.key.Routes, MTU: 1280}
+	if resolver := grant.resolver; resolver != nil {
+		binding.Status.NetworkPlan.ResolverIntent = &connectv1alpha1.ConnectResolverIntent{Project: grant.endpoint.Spec.CustomerProject, Network: gateway.Spec.NetworkRef, Binding: binding.Name, PolicyRevision: grant.revision, VPCSelector: grant.key.VPC.Selector(), Authority: grant.endpoint.Spec.Hostname, Host: resolver.Resolver.String(), Suffix: resolver.Suffix}
 	}
 	binding.Status.AssignedAddress = address
 	binding.Status.Routes = slices.Clone(grant.key.Routes)
@@ -685,14 +685,15 @@ func reconcileDemandNetworkBinding(ctx context.Context, c client.Client, binding
 
 // demandClientAddress returns the address a client that follows the SDK
 // contract uses in the range the gateway assigned it: the first address after
-// the range's own. For 2001:db8:1::/96 that is 2001:db8:1::1.
+// the range's own. For 2001:db8:1::/96 that is 2001:db8:1::1. A demand
+// gateway assigns /96 ranges, so any other prefix is an error.
 func demandClientAddress(prefix string) (string, error) {
 	parsed, err := netip.ParsePrefix(prefix)
 	if err != nil {
 		return "", err
 	}
-	if !parsed.Addr().Is6() {
-		return "", fmt.Errorf("%s is not an IPv6 prefix", prefix)
+	if !parsed.Addr().Is6() || parsed.Addr().Is4In6() || parsed.Bits() != 96 {
+		return "", fmt.Errorf("%s is not an IPv6 /96", prefix)
 	}
 	return parsed.Masked().Addr().Next().String(), nil
 }
