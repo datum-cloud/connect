@@ -50,6 +50,8 @@ type wakeup struct {
 	after time.Duration
 	// unwatched is set when a step waits on something no watch covers.
 	unwatched bool
+	// quota is set when a step waits for the project's quota to free up.
+	quota bool
 }
 
 // markUnwatched records that the reconcile waits on something no watch
@@ -60,6 +62,22 @@ func markUnwatched(ctx context.Context) {
 		defer wake.mu.Unlock()
 		wake.unwatched = true
 	}
+}
+
+// markQuota records that the reconcile waits for quota, which no watch
+// reports, so it is rechecked on the slower quotaRecheck backoff.
+func markQuota(ctx context.Context) {
+	if wake, _ := ctx.Value(wakeupKey{}).(*wakeup); wake != nil {
+		wake.mu.Lock()
+		defer wake.mu.Unlock()
+		wake.quota = true
+	}
+}
+
+func (w *wakeup) waitsQuota() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.quota
 }
 
 func (w *wakeup) waitsUnwatched() bool {
@@ -271,6 +289,11 @@ const (
 	// waits twice as long, up to waitRecheckMax.
 	waitRecheck    = 2 * time.Second
 	waitRecheckMax = 5 * time.Minute
+
+	// quotaRecheck is how soon an endpoint refused by the project's quota is
+	// first reconciled again, doubling up to waitRecheckMax. Retrying sooner
+	// cannot help: someone has to free capacity or raise the limit.
+	quotaRecheck = time.Minute
 )
 
 // unwatchedWaits spaces the rechecks of endpoints that wait on something no
@@ -281,7 +304,7 @@ type unwatchedWaits struct {
 	attempts map[string]int
 }
 
-func (u *unwatchedWaits) next(name string) time.Duration {
+func (u *unwatchedWaits) next(name string, base time.Duration) time.Duration {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.attempts == nil {
@@ -289,7 +312,7 @@ func (u *unwatchedWaits) next(name string) time.Duration {
 	}
 	attempts := u.attempts[name]
 	u.attempts[name] = min(attempts+1, 16)
-	return min(waitRecheck<<min(attempts, 16), waitRecheckMax)
+	return min(base<<min(attempts, 16), waitRecheckMax)
 }
 
 func (u *unwatchedWaits) reset(name string) {
@@ -306,6 +329,7 @@ func (u *unwatchedWaits) reset(name string) {
 type waitingError struct {
 	message   string
 	unwatched bool
+	quota     bool
 }
 
 func (w *waitingError) Error() string { return w.message }
@@ -320,6 +344,13 @@ func waiting(format string, args ...any) error {
 // object must use waiting.
 func waitingUnwatched(format string, args ...any) error {
 	return &waitingError{message: fmt.Sprintf(format, args...), unwatched: true}
+}
+
+// WaitingQuota is a wait for the project's quota to free up. It is not a
+// failure: it is logged quietly and rechecked on a backoff that starts at
+// quotaRecheck, since nothing reports the change and only a person can make it.
+func WaitingQuota(format string, args ...any) error {
+	return &waitingError{message: fmt.Sprintf(format, args...), quota: true}
 }
 
 // isWaiting reports whether every error in err is a waitingError.
@@ -338,6 +369,25 @@ func isWaiting(err error) bool {
 		return true
 	case interface{ Unwrap() error }:
 		return isWaiting(e.Unwrap())
+	}
+	return false
+}
+
+// waitsQuota reports whether any wait in err is for quota.
+func waitsQuota(err error) bool {
+	switch e := err.(type) {
+	case nil:
+		return false
+	case *waitingError:
+		return e.quota
+	case interface{ Unwrap() []error }:
+		for _, inner := range e.Unwrap() {
+			if waitsQuota(inner) {
+				return true
+			}
+		}
+	case interface{ Unwrap() error }:
+		return waitsQuota(e.Unwrap())
 	}
 	return false
 }
@@ -372,6 +422,9 @@ func (s *Service) step(ctx context.Context, failed *bool, name string, err error
 		log.FromContext(ctx).V(1).Info(message, append(keysAndValues, "reason", err.Error())...)
 		if waitsUnwatched(err) {
 			markUnwatched(ctx)
+		}
+		if waitsQuota(err) {
+			markQuota(ctx)
 		}
 	default:
 		log.FromContext(ctx).Error(err, message, keysAndValues...)

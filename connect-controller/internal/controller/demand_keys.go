@@ -454,11 +454,11 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 			continue
 		}
 		if reason == "AddressQuotaExceeded" {
-			// Nothing wakes the endpoint when quota frees up, so the refusal
-			// is also an error: the reconcile backs off and tries the pair
-			// again. The binding reports the reason.
+			// Nothing wakes the endpoint when quota frees up, so it waits and
+			// tries the pair again on a slow backoff, not as a failure. The
+			// binding reports the reason.
 			desired.Held = append(desired.Held, held)
-			desired.Err = errors.Join(desired.Err, fmt.Errorf("Connector %s: %s", connectors.Items[index].Name, message))
+			desired.Err = errors.Join(desired.Err, endpoints.WaitingQuota("Connector %s: %s", connectors.Items[index].Name, message))
 			continue
 		}
 		if reason != "" {

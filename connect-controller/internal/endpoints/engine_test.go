@@ -810,7 +810,12 @@ func TestStepSeparatesWaitsFromFailures(t *testing.T) {
 		err    error
 		failed bool
 		wait   bool
+		quota  bool
 	}{
+		"quota wait":           {err: WaitingQuota("the quota refused the range"), quota: true},
+		"quota in a wrap":      {err: fmt.Errorf("sync: %w", WaitingQuota("refused")), quota: true},
+		"quota among waits":    {err: errors.Join(waiting("one"), WaitingQuota("two")), quota: true},
+		"failure with a quota": {err: errors.Join(WaitingQuota("one"), errors.New("hub refused")), failed: true},
 		"nothing":              {},
 		"watched wait":         {err: waiting("owned bindings to terminate")},
 		"wait inside a wrap":   {err: fmt.Errorf("sync: %w", waiting("owned bindings"))},
@@ -827,8 +832,8 @@ func TestStepSeparatesWaitsFromFailures(t *testing.T) {
 			ctx, wake := withWakeup(context.Background())
 			failed := false
 			svc.step(ctx, &failed, "test", test.err, "step")
-			if failed != test.failed || wake.waitsUnwatched() != test.wait || wake.earliest() != 0 {
-				t.Fatalf("failed %v, unwatched wait %v, timer %v; want %v, %v and no timer", failed, wake.waitsUnwatched(), wake.earliest(), test.failed, test.wait)
+			if failed != test.failed || wake.waitsUnwatched() != test.wait || wake.waitsQuota() != test.quota || wake.earliest() != 0 {
+				t.Fatalf("failed %v, unwatched wait %v, quota wait %v, timer %v; want %v, %v, %v and no timer", failed, wake.waitsUnwatched(), wake.waitsQuota(), wake.earliest(), test.failed, test.wait, test.quota)
 			}
 			if got := counted() - before; (got == 1) != test.failed || got > 1 {
 				t.Fatalf("counted %v failures", got)
@@ -908,15 +913,34 @@ func TestUnwatchedWaitsBackOff(t *testing.T) {
 	var waits unwatchedWaits
 	var got []time.Duration
 	for range 12 {
-		got = append(got, waits.next("endpoint"))
+		got = append(got, waits.next("endpoint", waitRecheck))
 	}
 	want := []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second, 64 * time.Second, 128 * time.Second, 256 * time.Second, waitRecheckMax, waitRecheckMax, waitRecheckMax, waitRecheckMax}
 	if !slices.Equal(got, want) {
 		t.Fatalf("rechecks %v, want %v", got, want)
 	}
 	waits.reset("endpoint")
-	if got := waits.next("endpoint"); got != waitRecheck {
+	if got := waits.next("endpoint", waitRecheck); got != waitRecheck {
 		t.Fatalf("first recheck after a reset = %v, want %v", got, waitRecheck)
+	}
+}
+
+// An endpoint the project's quota refuses is rechecked after a minute, then
+// two, doubling to the five minute cap, and starts again once a reconcile no
+// longer waits for quota.
+func TestQuotaWaitsBackOffInMinutes(t *testing.T) {
+	var waits unwatchedWaits
+	var got []time.Duration
+	for range 5 {
+		got = append(got, waits.next("endpoint", quotaRecheck))
+	}
+	want := []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, waitRecheckMax, waitRecheckMax}
+	if !slices.Equal(got, want) {
+		t.Fatalf("rechecks %v, want %v", got, want)
+	}
+	waits.reset("endpoint")
+	if got := waits.next("endpoint", quotaRecheck); got != quotaRecheck {
+		t.Fatalf("first recheck after a reset = %v, want %v", got, quotaRecheck)
 	}
 }
 

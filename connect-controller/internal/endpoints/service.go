@@ -151,6 +151,8 @@ type Service struct {
 	// unwatched paces the rechecks of endpoints waiting on something no
 	// watch covers.
 	unwatched unwatchedWaits
+	// quotaWaits paces the rechecks of endpoints waiting for quota.
+	quotaWaits unwatchedWaits
 	// gatewayLocks serializes the key sync of the endpoints of one gateway,
 	// which share its address claims.
 	gatewayLocks keyedMutex
@@ -437,11 +439,18 @@ func (s *Service) Reconcile(ctx context.Context, req reconcile.Request) (reconci
 		s.failures.reset(req.Name)
 	}
 	if wake.waitsUnwatched() {
-		if backoff := s.unwatched.next(req.Name); after == 0 || backoff < after {
+		if backoff := s.unwatched.next(req.Name, waitRecheck); after == 0 || backoff < after {
 			after, cause = backoff, reconcileCauseRetry
 		}
 	} else {
 		s.unwatched.reset(req.Name)
+	}
+	if wake.waitsQuota() {
+		if backoff := s.quotaWaits.next(req.Name, quotaRecheck); after == 0 || backoff < after {
+			after, cause = backoff, reconcileCauseRetry
+		}
+	} else {
+		s.quotaWaits.reset(req.Name)
 	}
 	if retry > 0 && (after == 0 || retry < after) {
 		after, cause = retry, reconcileCauseWake
