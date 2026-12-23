@@ -87,7 +87,8 @@ func TestDemandAddressQuotaRefusalLeavesNoHalfHeldPair(t *testing.T) {
 }
 
 // A quota refusal in the middle of a pair holds the Connector's key and keeps
-// the reconcile retrying, since nothing wakes it when quota frees up. The
+// the reconcile rechecking on the slow quota wait, since nothing wakes it when
+// quota frees up. The
 // other Connector's key is still delivered, the refused one leaves no claim,
 // and the binding reports the reason.
 func TestDemandKeyHeldOnQuotaRefusalAndBindingReportsIt(t *testing.T) {
