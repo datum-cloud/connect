@@ -366,6 +366,9 @@ func uniqueDNSOwners(connectors []connectv1alpha1.Connector) map[string]client.O
 	return owners
 }
 
+// A Location demands addresses once its endpoint is active and a cell is
+// assigned (endpoints.CanServe), which can be before it serves.
+//
 // DemandAuthorizedKeys lists the keys pushed for a demand endpoint: one for
 // each Ready Connector with a valid public key and a binding to the gateway's
 // own Network, at the endpoint's Location. Deleting the binding revokes the
@@ -445,9 +448,10 @@ func DemandAuthorizedKeys(ctx context.Context, customer client.Client, service *
 			desired.Err = errors.Join(desired.Err, fmt.Errorf("Connector %s: %w", connectors.Items[index].Name, err))
 			continue
 		}
-		if reason == "AddressPending" {
+		if reason == "AddressPending" || reason == "AddressQuotaExceeded" {
 			// A new key is delivered once the IPAM service binds its ranges;
-			// a delivered one keeps its spec while its claim is not bound.
+			// a delivered one keeps its spec while its claim is not bound or
+			// the quota refuses the pair. The binding reports the reason.
 			desired.Held = append(desired.Held, held)
 			continue
 		}

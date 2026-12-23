@@ -132,12 +132,18 @@ func isDemandAddressSpec(got, want map[string]interface{}) bool {
 // AddressReleasing while a claim is being deleted, AddressInvalid when the
 // IPAM service bound something other than two distinct /96s, and
 // AddressConflict when a claim of that name is not the one Connect would have
-// made for the key. AddressPending is reported only when it is the sole
-// problem, since its key is held rather than revoked. The gateway owns the
+// made for the key, and AddressQuotaExceeded when the project's quota refuses
+// a claim. A refused pair is released again, so a Location holds both of its
+// addresses or neither, and the next reconcile tries the pair again.
+// AddressPending and AddressQuotaExceeded are reported only when they are the
+// sole problem, since their key is held rather than revoked. The gateway owns the
 // claims, so they go when it does; pruneDemandAddresses removes the others
 // that are no longer needed.
 func demandAddresses(ctx context.Context, customer client.Client, gateway *connectv1alpha1.ConnectGateway, publicKey, network, location string) (prefix, pool, reason, message string, err error) {
 	ranges := make([]string, 0, 2)
+	// created holds the claims this call made, so a refused pair can be
+	// released instead of leaving one address of it held.
+	var created []*unstructured.Unstructured
 	// Both claims are made before either is judged, so they bind together.
 	refuse := func(why, detail string) {
 		if reason == "" || reason == "AddressPending" {
@@ -154,8 +160,12 @@ func demandAddresses(ctx context.Context, customer client.Client, gateway *conne
 			claim.SetLabels(demandAddressLabels(gateway, publicKey, network, location))
 			claim.SetOwnerReferences([]metav1.OwnerReference{*metav1.NewControllerRef(gateway, connectv1alpha1.GroupVersion.WithKind("ConnectGateway"))})
 			claim.Object["spec"] = demandAddressSpec(gateway, network, location)
-			if err := customer.Create(ctx, claim); err != nil && !apierrors.IsAlreadyExists(err) {
+			if err := customer.Create(ctx, claim); apierrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota") {
+				return "", "", "AddressQuotaExceeded", fmt.Sprintf("the project's quota refused the %s range: %v", role, err), releaseDemandClaims(ctx, customer, created)
+			} else if err != nil && !apierrors.IsAlreadyExists(err) {
 				return "", "", "", "", fmt.Errorf("claim the %s range: %w", role, err)
+			} else if err == nil {
+				created = append(created, claim.DeepCopy())
 			}
 		} else if err != nil {
 			return "", "", "", "", err
@@ -188,6 +198,19 @@ func demandAddresses(ctx context.Context, customer client.Client, gateway *conne
 		return "", "", "AddressInvalid", "the IPAM service bound the client and gateway ranges to the same /96 " + ranges[0], nil
 	}
 	return ranges[0], ranges[1], "", "", nil
+}
+
+// releaseDemandClaims deletes claims this reconcile made before the quota
+// refused the other of their pair. A claim already gone is not an error.
+func releaseDemandClaims(ctx context.Context, customer client.Client, claims []*unstructured.Unstructured) error {
+	var result error
+	for _, claim := range claims {
+		uid := claim.GetUID()
+		if err := customer.Delete(ctx, claim, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+			result = errors.Join(result, fmt.Errorf("release IPClaim %s: %w", claim.GetName(), err))
+		}
+	}
+	return result
 }
 
 // listDemandAddresses lists the gateway's claims.
