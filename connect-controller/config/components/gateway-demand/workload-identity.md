@@ -6,11 +6,12 @@ It is off by default. When on, it reacts to a change in a rule or an issuer at o
 
 ## Turning it on
 
-| Flag                            | Value                                                                                                                                                 |
-| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--workload-identity-renderer`  | Turns it on. It needs `--gateway-demand`                                                                                                              |
-| `--workload-identity-locations` | Required: the Locations whose cells accept these settings, separated by commas, or `*` alone for every one. The controller refuses to start with none |
-| `--workload-identity-provider`  | Galactic's `EdgeProvider`, `masque` by default                                                                                                        |
+| Flag                              | Value                                                                                                                                                                                                     |
+| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--workload-identity-renderer`    | Turns it on. It needs `--gateway-demand`                                                                                                                                                                  |
+| `--workload-identity-locations`   | Required: the Locations whose cells accept these settings, separated by commas, or `*` alone for every one. The controller refuses to start with none                                                     |
+| `--workload-identity-provider`    | Galactic's `EdgeProvider`, `masque` by default                                                                                                                                                            |
+| `--workload-identity-max-key-age` | How long after an issuer's keys were last fetched its rules still count, `26h` by default. It must be longer than the issuer controller's `--workload-identity-issuer-key-set-grace`, 24 hours by default |
 
 The base manifest fills the first two from the environment variables `ENABLE_WORKLOAD_IDENTITY_RENDERER` and `WORKLOAD_IDENTITY_LOCATIONS`. An overlay sets those by name and leaves the argument list alone.
 
@@ -69,11 +70,11 @@ A listed issuer whose tokens carry no such ID is refused too.
 
 The issuer's signing keys must also come from the issuer. Its `spec.oidc.jwks.source` says where they come from:
 
-| Source        | What happens                                                                                                                                                     |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Discovery`   | A rule can use it. The discovery document at the issuer's address names the keys, on any host. It needs zitadel-provider's key fetching, which is off by default |
-| `Inline`      | A rule can use it. The project pastes the keys in, and must paste in new ones before the provider starts signing with them                                       |
-| `ExplicitURL` | The rule says `UnsupportedKeySource`, even at an address in the table above. The URL can change hands, and its next holder could sign tokens for the issuer      |
+| Source        | What happens                                                                                                                                                                                                                                                                                                                                         |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Discovery`   | A rule can use it. The discovery document at the issuer's address names the keys, on any host. It needs zitadel-provider's key fetching, which is off by default. Before turning that on, check that Milo keeps an issuer's `status.keySetSource` and `status.jwksUri`, also after an edit: Connect needs both to tell fetched keys from pasted ones |
+| `Inline`      | A rule can use it. The project pastes the keys in, and must paste in new ones before the provider starts signing with them. If the issuer controller is stopped, a key taken out here stays trusted until it runs again. Disable the issuer to withdraw it without waiting for the issuer controller. Gateways act when they receive the update      |
+| `ExplicitURL` | The rule says `UnsupportedKeySource`, even at an address in the table above. The URL can change hands, and its next holder could sign tokens for the issuer                                                                                                                                                                                          |
 
 Changing an issuer that workloads use to `ExplicitURL` ends their sessions. After changing it back, the rule counts again once keys from the new source are published.
 

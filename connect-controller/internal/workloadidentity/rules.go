@@ -42,6 +42,9 @@ const (
 	// RuleUnsupportedKeySource is a rule whose issuer's keys come, or came, from
 	// an address of the project's choosing, which can change hands.
 	RuleUnsupportedKeySource = ReasonUnsupportedKeySource
+	// RuleKeySetStale is a rule whose issuer's keys nobody has fetched for too
+	// long. It counts again by itself once they are.
+	RuleKeySetStale = ReasonKeySetStale
 	// RuleIssuerStatusBehind is a new or edited rule whose issuer's status
 	// doesn't describe the issuer's current spec yet.
 	RuleIssuerStatusBehind = "IssuerStatusBehind"
@@ -461,8 +464,9 @@ func judgeRule(u *unstructured.Unstructured, issuers map[string]Issuer, leftOut 
 	issuerName := issuerOf(u)
 	issuer, ok := issuers[issuerName]
 	if !ok {
-		if v := leftOut[issuerName]; v.Reason == ReasonUnsupportedKeySource {
-			return out(RuleUnsupportedKeySource, "issuer "+issuerName+": "+v.Detail)
+		switch v := leftOut[issuerName]; v.Reason {
+		case ReasonUnsupportedKeySource, ReasonKeySetStale:
+			return out(v.Reason, "issuer "+issuerName+": "+v.Detail)
 		}
 		return out(RuleIssuerNotUsable, "issuer "+issuerName+" is missing, not Ready, disabled or shares its address")
 	}

@@ -47,7 +47,9 @@ func unstructuredKinds(scheme *runtime.Scheme, gvks ...schema.GroupVersionKind) 
 // usableIssuer is a cluster's usable issuer, as its controller reports it.
 func usableIssuer() *unstructured.Unstructured {
 	issuer := &unstructured.Unstructured{Object: map[string]any{
-		"spec": map[string]any{"oidc": map[string]any{"issuerUri": "https://oidc.eks.us-west-2.amazonaws.com/id/0123456789ABCDEF0123456789ABCDEF"}},
+		"spec": map[string]any{"oidc": map[string]any{
+			"issuerUri": "https://oidc.eks.us-west-2.amazonaws.com/id/0123456789ABCDEF0123456789ABCDEF",
+			"jwks":      map[string]any{"source": "Inline"}}},
 		"status": map[string]any{
 			"issuer": "https://oidc.eks.us-west-2.amazonaws.com/id/0123456789ABCDEF0123456789ABCDEF",
 			"keySet": `{"keys":[{"kty":"EC","crv":"P-256","x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",` +

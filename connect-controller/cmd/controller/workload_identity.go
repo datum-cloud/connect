@@ -21,12 +21,14 @@ type workloadIdentityFlags struct {
 	Enabled   bool
 	Locations string
 	Provider  string
+	MaxKeyAge time.Duration
 }
 
 func (options *workloadIdentityFlags) register(set *flag.FlagSet) {
 	set.BoolVar(&options.Enabled, "workload-identity-renderer", false, "admit workloads to networks by identity token: deliver each network's settings to Galactic's cells through the Karmada hub; needs gateway-demand")
 	set.StringVar(&options.Locations, "workload-identity-locations", "", "required with workload-identity-renderer: comma-separated Locations whose cells accept workload identity settings, or * for every Location")
 	set.StringVar(&options.Provider, "workload-identity-provider", "masque", "Galactic EdgeProvider that admits the workloads")
+	set.DurationVar(&options.MaxKeyAge, "workload-identity-max-key-age", workloadidentity.DefaultMaxKeyAge, "how long after an issuer's keys were last fetched its rules still count; must be longer than the issuer controller keeps keys it can't fetch, 24h by default")
 }
 
 // locations are the Locations settings may be delivered to, or nil for every
@@ -78,6 +80,9 @@ func (options workloadIdentityFlags) renderer(endpointOptions endpointFlags, wri
 	if !endpointOptions.Demand || writer == nil {
 		return nil, errors.New("workload-identity-renderer requires gateway-demand")
 	}
+	if options.MaxKeyAge <= 0 {
+		return nil, errors.New("workload-identity-max-key-age must be positive")
+	}
 	allowed, err := options.locations()
 	if err != nil {
 		return nil, err
@@ -105,6 +110,7 @@ func (options workloadIdentityFlags) renderer(endpointOptions endpointFlags, wri
 		HubNames:  names,
 		Writer:    &workloadidentity.Writer{Hub: hub, Namespace: endpointOptions.RuntimeNamespace, Provider: options.Provider, Now: time.Now},
 		Locations: allowed,
+		MaxKeyAge: options.MaxKeyAge,
 		Now:       time.Now,
 	}, nil
 }

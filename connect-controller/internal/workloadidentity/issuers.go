@@ -30,6 +30,10 @@ const (
 	// ReasonUnsupportedKeySource is an issuer whose keys come, or came, from
 	// somewhere other than its own discovery document or its spec.
 	ReasonUnsupportedKeySource = "UnsupportedKeySource"
+	// ReasonKeySetStale is an issuer whose fetched keys nobody has fetched
+	// again for too long (Freshness). Its controller reports the same reason
+	// when it finds so itself.
+	ReasonKeySetStale = "KeySetStale"
 	// ReasonRefused is an issuer the gateway would refuse, by Galactic's own
 	// check. Left in, it would make the gateway refuse the whole configuration.
 	ReasonRefused = "Refused"
@@ -74,8 +78,25 @@ type Verdict struct {
 	Name   string
 	Use    bool
 	Reason string
-	// Detail explains a Refused issuer, or one with an UnsupportedKeySource.
+	// Detail explains a Refused issuer, or one whose keys come from an
+	// UnsupportedKeySource or are a KeySetStale.
 	Detail string
+}
+
+// DefaultMaxKeyAge is how old a fetched key set may grow. The issuer controller
+// keeps one for 24 hours while its fetches fail, then clears it and says so. The
+// two hours more leave that to the controller whenever it runs.
+const DefaultMaxKeyAge = 26 * time.Hour
+
+// fetchSkew is how far ahead of Now a fetch may be recorded, since the two come
+// from different machines' clocks.
+const fetchSkew = time.Minute
+
+// Freshness says when an issuer's fetched keys are too old to rely on.
+type Freshness struct {
+	Now time.Time
+	// MaxAge is how long after they were last fetched they count.
+	MaxAge time.Duration
 }
 
 // Select judges one project's WorkloadIdentityIssuers and returns the usable
@@ -86,17 +107,18 @@ type Verdict struct {
 // whose spec.disabled is anything but false or absent is left out, whatever
 // its status says. So is one whose keys come from an address of the project's
 // choosing (unsupportedKeySource). Then its status: Ready True, string required
-// claims and a key set. A status behind its spec is kept, since leaving the
+// claims and a key set, which fresh must not find too old if it was fetched
+// (staleKeys). A status behind its spec is kept, since leaving the
 // issuer out would end its live sessions. Two usable issuers with one URL are
 // both left out, since neither can stand in for the other. Whether the project
 // proved it owns the issuer's domain doesn't matter here: a network rule decides
 // whose tokens join a network.
-func Select(issuers []unstructured.Unstructured, projectSuspended bool) ([]Issuer, []Verdict) {
+func Select(issuers []unstructured.Unstructured, projectSuspended bool, fresh Freshness) ([]Issuer, []Verdict) {
 	verdicts := make([]Verdict, 0, len(issuers))
 	var usable []Issuer
 	byURL := map[string][]int{}
 	for i := range issuers {
-		issuer, verdict := judge(&issuers[i], projectSuspended)
+		issuer, verdict := judge(&issuers[i], projectSuspended, fresh)
 		if verdict.Use {
 			byURL[issuer.URL] = append(byURL[issuer.URL], len(verdicts))
 			usable = append(usable, issuer)
@@ -117,7 +139,7 @@ func Select(issuers []unstructured.Unstructured, projectSuspended bool) ([]Issue
 	return selected, verdicts
 }
 
-func judge(u *unstructured.Unstructured, projectSuspended bool) (Issuer, Verdict) {
+func judge(u *unstructured.Unstructured, projectSuspended bool, fresh Freshness) (Issuer, Verdict) {
 	name := u.GetName()
 	out := func(reason string) (Issuer, Verdict) { return Issuer{}, Verdict{Name: name, Reason: reason} }
 	switch {
@@ -159,6 +181,9 @@ func judge(u *unstructured.Unstructured, projectSuspended bool) (Issuer, Verdict
 	if keySet == "" {
 		return out(ReasonKeySetMissing)
 	}
+	if detail := staleKeys(u, fresh); detail != "" {
+		return Issuer{}, Verdict{Name: name, Reason: ReasonKeySetStale, Detail: detail}
+	}
 	entry, url, err := entryFor(u, keySet, required)
 	if err == nil {
 		err = galacticwi.CheckIssuer(entry)
@@ -195,6 +220,43 @@ func unsupportedKeySource(u *unstructured.Unstructured) string {
 	if sourceErr != nil || urlErr != nil || (!sound(recorded) && (recorded != "" || url != "")) {
 		return "the keys in its status didn't come from its discovery document and weren't pasted in: a rule can use it " +
 			"once keys from the source it names now replace them"
+	}
+	return ""
+}
+
+// staleKeys says why u's keys are too old to rely on, or nothing.
+//
+// The issuer controller clears a key set it has long failed to fetch, but one
+// that has stopped clears nothing: the issuer stays Ready, and a key withdrawn
+// at its source would be trusted until it runs again. So their age is judged
+// here too, also for a status behind its spec.
+//
+// Pasted keys don't age. Status records neither a source nor a URL for them, but
+// an API that doesn't know those fields drops them for fetched keys too. So keys
+// without a URL count as pasted only if spec asks for pasted ones, or has
+// changed since: until keys from its new source are fetched, status is the old
+// one's.
+func staleKeys(u *unstructured.Unstructured, fresh Freshness) string {
+	source, _, _ := unstructured.NestedString(u.Object, "status", "keySetSource")
+	url, _, _ := unstructured.NestedString(u.Object, "status", "jwksUri")
+	if url == "" {
+		asked, _, _ := unstructured.NestedString(u.Object, "spec", "oidc", "jwks", "source")
+		current := u.GetGeneration() == observedGeneration(u)
+		if source == "Discovery" || (current && asked != "Inline") {
+			return "its status doesn't say where its keys were fetched from"
+		}
+		return ""
+	}
+	recorded, _, _ := unstructured.NestedString(u.Object, "status", "lastFetchTime")
+	fetched, err := time.Parse(time.RFC3339, recorded)
+	switch {
+	case err != nil:
+		return "its status doesn't say when its keys were last fetched"
+	case fetched.After(fresh.Now.Add(fetchSkew)):
+		return "its status says its keys were last fetched at " + recorded + ", which is yet to come"
+	case fresh.Now.Sub(fetched) > fresh.MaxAge:
+		return "its keys were last fetched at " + recorded + ", and Connect relies on them for " + fresh.MaxAge.String() +
+			" after that"
 	}
 	return ""
 }

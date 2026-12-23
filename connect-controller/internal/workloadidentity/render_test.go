@@ -33,7 +33,7 @@ func usableIssuers(t *testing.T, names ...string) []Issuer {
 		}
 		objects = append(objects, u)
 	}
-	selected, _ := Select(objects, false)
+	selected, _ := Select(objects, false, testFresh)
 	if len(selected) != len(names) {
 		t.Fatalf("selected %d issuers, want %d", len(selected), len(names))
 	}

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -106,6 +107,10 @@ type WorkloadIdentityRenderer struct {
 	// one. A Location taken off the list is withdrawn from, as one no longer
 	// served.
 	Locations map[string]bool
+	// MaxKeyAge is how old an issuer's fetched keys may grow before its rules
+	// stop counting; zero means workloadidentity.DefaultMaxKeyAge. It must be
+	// longer than the issuer controller keeps keys it can't fetch.
+	MaxKeyAge time.Duration
 	Now       func() time.Time
 
 	// unserved holds, by object name, when the sweep first found an object's
@@ -552,6 +557,11 @@ func (r *WorkloadIdentityRenderer) reportPlacements(ctx context.Context, c clien
 	return pending, errors.Join(errs...)
 }
 
+// freshness is how old an issuer's fetched keys may be now.
+func (r *WorkloadIdentityRenderer) freshness() workloadidentity.Freshness {
+	return workloadidentity.Freshness{Now: r.Now(), MaxAge: cmp.Or(r.MaxKeyAge, workloadidentity.DefaultMaxKeyAge)}
+}
+
 // unreadError is a failure to read a network or its rules, which says nothing
 // about either.
 type unreadError struct{ error }
@@ -575,7 +585,7 @@ func (r *WorkloadIdentityRenderer) reduce(ctx context.Context, project string, c
 	if issuersErr != nil {
 		allowed.IssuersUnread = true
 	} else {
-		allowed.Issuers, _ = workloadidentity.Select(issuers.Items, false)
+		allowed.Issuers, _ = workloadidentity.Select(issuers.Items, false, r.freshness())
 	}
 	rules.SetGroupVersionKind(networkRuleListGVK)
 	if err := c.List(ctx, &rules, client.InNamespace(namespace)); err != nil {
@@ -923,7 +933,7 @@ func (r *WorkloadIdentityRenderer) plan(ctx context.Context, project string, c c
 		stable, changed := workloadidentity.StableRules(before.Items,
 			workloadidentity.HoldRules(after.Items, unrecorded), identity)
 		var usable []workloadidentity.Issuer
-		usable, verdicts = workloadidentity.Select(issuerList.Items, suspended)
+		usable, verdicts = workloadidentity.Select(issuerList.Items, suspended, r.freshness())
 		if workloadidentity.ReliesOnDelivered(stable, usable, identity) {
 			if delivered, err = r.Writer.DeliveredInFull(ctx, project, namespace, network); err != nil {
 				return nil, err
