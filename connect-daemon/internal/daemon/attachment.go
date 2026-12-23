@@ -579,6 +579,7 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 			if !u.Attached {
 				a.update(func(s *snapshot) {
 					s.phase, s.stage = phaseDown, stageTunnel
+					s.attempts++
 					s.err = "the session to the gateway went down; reconnecting"
 					if u.Err != nil {
 						s.err = u.Err.Error()
