@@ -436,6 +436,19 @@ func (a *attachment) sessionRequest(ctx context.Context, plan binding.Plan) (wan
 	return narrower, route
 }
 
+// fullyApproved reports whether the helper holds an approval of all of plan,
+// its resolver route included. It is false when the helper cannot be asked.
+func (a *attachment) fullyApproved(ctx context.Context, plan binding.Plan) bool {
+	want := openRequest(a.iface, plan, a.d.forwardNetworks, a.d.siteNetworks)
+	if want == nil {
+		return false
+	}
+	inspectCtx, cancel := context.WithTimeout(ctx, a.d.helperTimeout)
+	defer cancel()
+	status, err := a.d.helper.Inspect(inspectCtx)
+	return err == nil && joinApproved(status, *want, false)
+}
+
 // approvalCovers reports whether the helper holds an approval that covers
 // the attachment's plan. It answers true when it cannot tell.
 func (a *attachment) approvalCovers() bool {
@@ -674,6 +687,11 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 		if dnsWait == nil {
 			return false
 		}
+		// A resolver route the approval now covers reopens the session even
+		// when the approval sets up no DNS.
+		if withheld.IsValid() && a.fullyApproved(ctx, dnsWait.Plan) {
+			return true
+		}
 		granted, ok := a.grantedDNS(ctx, openRequest(a.iface, dnsWait.Plan, a.d.forwardNetworks, a.d.siteNetworks))
 		return ok && !samePlanDNS(granted, dns)
 	}
@@ -776,7 +794,7 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 				plan = next
 				a.update(func(s *snapshot) { s.plan = &next })
 				dnsWait = nil
-				if dnsKnown && !samePlanDNS(next.DNS, dns) {
+				if (dnsKnown && !samePlanDNS(next.DNS, dns)) || withheld.IsValid() {
 					dnsWait = &ev
 					startRecheck()
 				}
@@ -893,7 +911,7 @@ func (h *sessionHost) Apply(nw connect.Network) error {
 		warnings = []string{warning}
 	}
 	if h.withheld.IsValid() {
-		warnings = append(warnings, "private DNS is not set up: the network helper's approval does not cover the resolver; run `datumctl connect join "+h.a.network+"` to approve it")
+		warnings = append(warnings, "private DNS is not set up: the network helper's approval does not cover the resolver; run `datumctl connect join "+h.a.network+" --project "+h.a.project+"` to approve it")
 	}
 	h.a.update(func(s *snapshot) { s.warnings = warnings })
 	return nil
