@@ -158,13 +158,14 @@ func (f *wiFixture) disableIssuer() {
 }
 
 // setIssuerKeys sets where project-a's issuer says its keys come from, and where
-// its status says those it holds came from.
+// its status says those it holds came from, fetched now.
 func (f *wiFixture) setIssuerKeys(asked, recorded string) {
 	f.t.Helper()
 	f.change(workloadIdentityIssuerGVK, "idp", func(u *unstructured.Unstructured) {
 		mustSet(f.t, u, asked, "spec", "oidc", "jwks", "source")
 		mustSet(f.t, u, recorded, "status", "keySetSource")
 		mustSet(f.t, u, "https://keys.example.net/jwks", "status", "jwksUri")
+		mustSet(f.t, u, f.clock.Format(time.RFC3339), "status", "lastFetchTime")
 	})
 }
 
@@ -416,6 +417,55 @@ func TestWorkloadIdentityRendererWithdrawsWhatItCanJudge(t *testing.T) {
 					f.accepted("join"))
 			}
 		})
+	}
+}
+
+// Keys nobody fetches again are withdrawn once they are too old, though nothing
+// about the issuer changes and it stays Ready. Another issuer, whose keys were
+// pasted in, isn't affected. Once the keys are fetched again, the rule counts
+// again by itself.
+func TestWorkloadIdentityRendererWithdrawsStaleKeys(t *testing.T) {
+	f := newWIFixture(t, nil)
+	f.addSecondIssuer()
+	f.setIssuerKeys("Discovery", "Discovery")
+	f.deliver()
+	expect := func(when string, rules int, said string) {
+		t.Helper()
+		if s := settingsOf(t, f.at(wiMetro)); len(s.Rules) != rules || !strings.Contains(f.accepted("join"), said) {
+			t.Fatalf("%s: %d rules, want %d; the rule says %s, want %s", when, len(s.Rules), rules, f.accepted("join"), said)
+		}
+	}
+	expect("just fetched", 2, workloadidentity.RuleAccepted)
+	f.clock = f.clock.Add(workloadidentity.DefaultMaxKeyAge)
+	f.deliver()
+	expect("at the limit", 2, workloadidentity.RuleAccepted)
+	f.clock = f.clock.Add(time.Second)
+	f.deliver()
+	expect("past it", 1, workloadidentity.RuleKeySetStale)
+	if s := f.accepted("join-2"); !strings.Contains(s, workloadidentity.RuleAccepted) {
+		t.Fatalf("the rule on pasted keys says %s", s)
+	}
+	f.setIssuerKeys("Discovery", "Discovery")
+	f.deliver()
+	expect("fetched again", 2, workloadidentity.RuleAccepted)
+}
+
+// Stale keys are withdrawn also by a pass that can't read the network, which
+// judges the issuers apart from it. Keys still fresh are left alone.
+func TestWorkloadIdentityRendererWithdrawsStaleKeysWithoutTheNetwork(t *testing.T) {
+	f := newWIFixture(t, nil)
+	f.setIssuerKeys("Discovery", "Discovery")
+	f.deliver()
+	f.unserveNetworks(errors.New("network unreadable"))
+	for _, step := range []struct {
+		wait  time.Duration
+		rules int
+	}{{workloadidentity.DefaultMaxKeyAge, 1}, {time.Second, 0}} {
+		f.clock = f.clock.Add(step.wait)
+		_, err := f.renderer.Deliver(context.Background(), "project-a", f.project, "default", "net")
+		if s := settingsOf(t, f.at(wiMetro)); len(s.Rules) != step.rules {
+			t.Fatalf("%v later: %d rules, want %d (Deliver: %v)", step.wait, len(s.Rules), step.rules, err)
+		}
 	}
 }
 

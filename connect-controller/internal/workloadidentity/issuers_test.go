@@ -2,6 +2,7 @@ package workloadidentity
 
 import (
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -11,10 +12,14 @@ import (
 const testKeySet = `{"keys":[{"kty":"EC","crv":"P-256","x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4",` +
 	`"y":"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM","kid":"1"}]}`
 
+// testFresh judges fetched keys at a fixed time.
+var testFresh = Freshness{Now: time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC), MaxAge: DefaultMaxKeyAge}
+
 // issuerObject is a usable issuer, as its controller reports it.
 func issuerObject(name string) unstructured.Unstructured {
 	u := unstructured.Unstructured{Object: map[string]any{
-		"spec": map[string]any{"oidc": map[string]any{"issuerUri": "https://idp.example.com"}},
+		"spec": map[string]any{"oidc": map[string]any{
+			"issuerUri": "https://idp.example.com", "jwks": map[string]any{"source": "Inline"}}},
 		"status": map[string]any{
 			"issuer":             "https://idp.example.com",
 			"keySet":             testKeySet,
@@ -30,7 +35,8 @@ func issuerObject(name string) unstructured.Unstructured {
 }
 
 // setKeySource says where u's keys come from: asked in its spec, recorded in its
-// status with the URL they were fetched from. An empty one is absent.
+// status with the URL they were fetched from, just now. An empty one is left as
+// it is.
 func setKeySource(u *unstructured.Unstructured, asked, recorded, url string) {
 	for value, fields := range map[*string][]string{&asked: {"spec", "oidc", "jwks", "source"},
 		&recorded: {"status", "keySetSource"}, &url: {"status", "jwksUri"}} {
@@ -38,6 +44,14 @@ func setKeySource(u *unstructured.Unstructured, asked, recorded, url string) {
 			mustSet(u, *value, fields...)
 		}
 	}
+	if url != "" {
+		setFetched(u, 0)
+	}
+}
+
+// setFetched records that u's keys were last fetched age before testFresh.Now.
+func setFetched(u *unstructured.Unstructured, age time.Duration) {
+	mustSet(u, testFresh.Now.Add(-age).Format(time.RFC3339), "status", "lastFetchTime")
 }
 
 func setReady(u *unstructured.Unstructured, status string) {
@@ -51,7 +65,6 @@ func TestSelect(t *testing.T) {
 		reason string
 	}{
 		"nothing":         {func(*unstructured.Unstructured) {}, ReasonUsable},
-		"no spec":         {func(u *unstructured.Unstructured) { delete(u.Object, "spec") }, ReasonUsable},
 		"plainly enabled": {func(u *unstructured.Unstructured) { mustSet(u, false, "spec", "disabled") }, ReasonUsable},
 		"a domain not verified": {func(u *unstructured.Unstructured) {
 			mustSet(u, []any{map[string]any{"type": "Ready", "status": "True"},
@@ -135,9 +148,9 @@ func TestSelect(t *testing.T) {
 			u, other := issuerObject("idp"), issuerObject("other")
 			mustSet(&other, "https://other.example.com", "status", "issuer")
 			tc.change(&u)
-			selected, verdicts := Select([]unstructured.Unstructured{u, other}, false)
+			selected, verdicts := Select([]unstructured.Unstructured{u, other}, false, testFresh)
 			use := tc.reason == ReasonUsable || tc.reason == ReasonLaggingStatusKept
-			explained := tc.reason == ReasonRefused || tc.reason == ReasonUnsupportedKeySource
+			explained := tc.reason == ReasonRefused || tc.reason == ReasonUnsupportedKeySource || tc.reason == ReasonKeySetStale
 			if v := verdicts[0]; v.Reason != tc.reason || v.Use != use || (v.Detail != "") != explained {
 				t.Fatalf("verdict %+v, want %s", v, tc.reason)
 			}
@@ -147,8 +160,77 @@ func TestSelect(t *testing.T) {
 			if use && selected[0].lagging != (tc.reason == ReasonLaggingStatusKept) {
 				t.Fatalf("lagging %t", selected[0].lagging)
 			}
-			if selected, _ := Select([]unstructured.Unstructured{u, other}, true); len(selected) != 0 {
+			if selected, _ := Select([]unstructured.Unstructured{u, other}, true, testFresh); len(selected) != 0 {
 				t.Fatal("an issuer of a suspended project was selected")
+			}
+		})
+	}
+}
+
+// Fetched keys count for as long as Freshness says since they were last fetched,
+// also under a status behind its spec. Pasted ones always do. A record that
+// can't be right counts as neither.
+func TestSelectLeavesOutStaleKeys(t *testing.T) {
+	const url = "https://idp.example.com/jwks"
+	fetched := func(age time.Duration) func(u *unstructured.Unstructured) {
+		return func(u *unstructured.Unstructured) {
+			setKeySource(u, "Discovery", "Discovery", url)
+			setFetched(u, age)
+		}
+	}
+	recorded := func(value any) func(u *unstructured.Unstructured) {
+		return func(u *unstructured.Unstructured) {
+			fetched(0)(u)
+			mustSet(u, value, "status", "lastFetchTime")
+		}
+	}
+	for name, tc := range map[string]struct {
+		change func(u *unstructured.Unstructured)
+		stale  bool
+	}{
+		"fetched a day ago":         {fetched(24 * time.Hour), false},
+		"at the limit":              {fetched(DefaultMaxKeyAge), false},
+		"past it":                   {fetched(DefaultMaxKeyAge + time.Second), true},
+		"by a clock a minute ahead": {fetched(-fetchSkew), false},
+		"by a clock further ahead":  {fetched(-fetchSkew - time.Second), true},
+		"no time recorded": {func(u *unstructured.Unstructured) {
+			fetched(0)(u)
+			unstructured.RemoveNestedField(u.Object, "status", "lastFetchTime")
+		}, true},
+		"an empty time":               {recorded(""), true},
+		"the zero time":               {recorded("0001-01-01T00:00:00Z"), true},
+		"not a time":                  {recorded("yesterday"), true},
+		"not text":                    {recorded(int64(1766491200)), true},
+		"fetched, but not from where": {func(u *unstructured.Unstructured) { setKeySource(u, "Discovery", "Discovery", ""); setFetched(u, 0) }, true},
+		"fetched, but not from where, now to be pasted in": {func(u *unstructured.Unstructured) {
+			setKeySource(u, "Inline", "Discovery", "")
+			u.SetGeneration(2)
+		}, true},
+		// As an API that doesn't know the two fields would store it.
+		"fetched, but status has neither from where nor how": {func(u *unstructured.Unstructured) { setKeySource(u, "Discovery", "", ""); setFetched(u, 0) }, true},
+		"no source asked for, which means discovery": {func(u *unstructured.Unstructured) {
+			unstructured.RemoveNestedField(u.Object, "spec", "oidc", "jwks", "source")
+		}, true},
+		"no spec":              {func(u *unstructured.Unstructured) { delete(u.Object, "spec") }, true},
+		"pasted, long ago":     {func(u *unstructured.Unstructured) { setKeySource(u, "Inline", "", ""); setFetched(u, 1000*time.Hour) }, false},
+		"pasted, with no time": {func(u *unstructured.Unstructured) { setKeySource(u, "Inline", "", "") }, false},
+		"fetched, now to be pasted in": {func(u *unstructured.Unstructured) {
+			fetched(DefaultMaxKeyAge + time.Second)(u)
+			mustSet(u, "Inline", "spec", "oidc", "jwks", "source")
+			u.SetGeneration(2)
+		}, true},
+		"pasted, now to be fetched": {func(u *unstructured.Unstructured) {
+			setKeySource(u, "Discovery", "", "")
+			setFetched(u, 1000*time.Hour)
+			u.SetGeneration(2)
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := issuerObject("idp")
+			tc.change(&u)
+			selected, verdicts := Select([]unstructured.Unstructured{u}, false, testFresh)
+			if v := verdicts[0]; (len(selected) == 0) != tc.stale || (v.Reason == ReasonKeySetStale) != tc.stale || (v.Detail != "") != tc.stale {
+				t.Fatalf("verdict %+v, want stale %t", v, tc.stale)
 			}
 		})
 	}
@@ -158,17 +240,22 @@ func TestSelect(t *testing.T) {
 // is no twin.
 func TestSelectLeavesOutIssuersThatShareAnAddress(t *testing.T) {
 	a, b := issuerObject("a"), issuerObject("b")
-	if selected, verdicts := Select([]unstructured.Unstructured{a, b}, false); len(selected) != 0 ||
+	if selected, verdicts := Select([]unstructured.Unstructured{a, b}, false, testFresh); len(selected) != 0 ||
 		verdicts[0].Reason != ReasonDuplicateIssuer || verdicts[1].Reason != ReasonDuplicateIssuer {
 		t.Fatalf("both usable: %+v", verdicts)
 	}
 	setReady(&b, "False")
-	if selected, _ := Select([]unstructured.Unstructured{a, b}, false); len(selected) != 1 || selected[0].Name != "a" {
+	if selected, _ := Select([]unstructured.Unstructured{a, b}, false, testFresh); len(selected) != 1 || selected[0].Name != "a" {
 		t.Fatalf("one not ready: %+v", selected)
 	}
 	setReady(&b, "True")
 	setKeySource(&b, "ExplicitURL", "ExplicitURL", "https://keys.example.net/jwks")
-	if selected, _ := Select([]unstructured.Unstructured{a, b}, false); len(selected) != 1 || selected[0].Name != "a" {
+	if selected, _ := Select([]unstructured.Unstructured{a, b}, false, testFresh); len(selected) != 1 || selected[0].Name != "a" {
 		t.Fatalf("one with keys from another address: %+v", selected)
+	}
+	setKeySource(&b, "Discovery", "Discovery", "https://idp.example.com/jwks")
+	setFetched(&b, DefaultMaxKeyAge+time.Second)
+	if selected, _ := Select([]unstructured.Unstructured{a, b}, false, testFresh); len(selected) != 1 || selected[0].Name != "a" {
+		t.Fatalf("one with stale keys: %+v", selected)
 	}
 }

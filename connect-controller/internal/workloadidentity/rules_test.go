@@ -30,7 +30,7 @@ func testRuleIssuer(t *testing.T, claims map[string]string) Issuer {
 	if err := unstructured.SetNestedStringMap(u.Object, claims, "status", "requiredClaims"); err != nil {
 		t.Fatal(err)
 	}
-	selected, _ := Select([]unstructured.Unstructured{u}, false)
+	selected, _ := Select([]unstructured.Unstructured{u}, false, testFresh)
 	if len(selected) != 1 {
 		t.Fatal("a usable issuer is left out")
 	}
@@ -226,7 +226,7 @@ func TestCompileRulesSaysWhyAnIssuersKeysDontCount(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			u := issuerObject("idp")
 			tc.change(&u)
-			usable, judged := Select([]unstructured.Unstructured{issuerObject("other"), u}, false)
+			usable, judged := Select([]unstructured.Unstructured{issuerObject("other"), u}, false, testFresh)
 			compiled, verdicts := CompileRules(rules, usable, judged, testRuleNetwork, nil)
 			if len(compiled) != 0 || len(verdicts) != 1 || verdicts[0].Reason != tc.reason ||
 				!strings.HasPrefix(verdicts[0].Detail, "issuer idp") || !strings.Contains(verdicts[0].Detail, tc.detail) {

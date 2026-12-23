@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"go.datum.net/connect-controller/internal/workloadidentity"
 )
 
 // Every Location is delivered to only when * asks for it: a value that names
@@ -50,6 +53,16 @@ func TestWorkloadIdentityNeedsGatewayDemand(t *testing.T) {
 	if _, err := options.renderer(endpointFlags{}, nil, nil); err == nil {
 		t.Fatal("on without gateway demand")
 	}
+	if options.MaxKeyAge != workloadidentity.DefaultMaxKeyAge {
+		t.Fatalf("keys count for %v by default", options.MaxKeyAge)
+	}
+	for _, age := range []time.Duration{0, -time.Hour} {
+		options.MaxKeyAge = age
+		if _, err := options.renderer(endpointFlags{Demand: true}, &projectWriter{}, nil); err == nil ||
+			!strings.Contains(err.Error(), "max-key-age") {
+			t.Fatalf("keys counting for %v: %v", age, err)
+		}
+	}
 }
 
 // The renderer isn't held to client-go's default of 5 requests a second, at
@@ -81,13 +94,16 @@ func TestTheRendererHasItsOwnLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := &rest.Config{Host: server.URL}
-	renderer, err := workloadIdentityFlags{Enabled: true, Locations: "*"}.renderer(endpointFlags{Demand: true, KarmadaConfig: kubeconfig,
+	renderer, err := workloadIdentityFlags{Enabled: true, Locations: "*", MaxKeyAge: time.Hour}.renderer(endpointFlags{Demand: true, KarmadaConfig: kubeconfig,
 		RuntimeNamespace: "masque-system"}, &projectWriter{}, root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if root.QPS != 0 || root.Burst != 0 {
 		t.Fatalf("the shared configuration changed: %v, %d", root.QPS, root.Burst)
+	}
+	if renderer.MaxKeyAge != time.Hour {
+		t.Fatalf("keys count for %v, want what the flag says", renderer.MaxKeyAge)
 	}
 	for name, c := range map[string]client.Client{"hub": renderer.Hub, "writer": renderer.Writer.Hub, "root": renderer.Root} {
 		began := time.Now()
