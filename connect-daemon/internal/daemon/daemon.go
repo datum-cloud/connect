@@ -1134,12 +1134,16 @@ func (d *Daemon) join(ctx context.Context, id, network string, options localapi.
 				return localapi.Network{}, err
 			}
 		}
+		before := running.snapshot().attempts
 		moving, err := d.helperReady(ctx, running, interactive)
 		if err != nil {
 			return localapi.Network{}, err
 		}
 		if moving {
 			d.awaitMove(ctx, running)
+		}
+		if err := d.awaitRejoin(ctx, network, running, before); err != nil {
+			return localapi.Network{}, err
 		}
 		return running.status(), nil
 	}
@@ -1402,6 +1406,39 @@ func (d *Daemon) helperReady(ctx context.Context, a *attachment, interactive boo
 	a.wake()
 	// Only an approval the attachment can see makes a waiting move happen.
 	return s.pending != nil && approved, nil
+}
+
+// awaitRejoin waits, up to Options.JoinWait, for the attempt a join of an
+// attached network woke to have an outcome, so that a network the helper or
+// the gateway refuses is not reported as reconnecting with its routes in
+// place. before is the attachment's failed attempts when the join began. A
+// failure after it is the join's error. Unlike a first join, the
+// attachment and its saved intent stay: the network was joined earlier, and
+// the attachment goes on trying. An attempt that is still going at the end
+// of the wait is reported as it is.
+func (d *Daemon) awaitRejoin(ctx context.Context, network string, a *attachment, before uint64) error {
+	wait := time.NewTimer(d.joinWait)
+	defer wait.Stop()
+	for {
+		changed := a.changes()
+		s := a.snapshot()
+		switch {
+		case s.phase == phaseAttached || s.phase == phaseWithdrawn:
+			return nil
+		case s.attempts > before && s.phase.blocked():
+			return localapi.SetupRequired()
+		case s.attempts > before && s.phase == phaseDown:
+			return localapi.NewError(http.StatusBadGateway, "",
+				fmt.Sprintf("Could not attach to network %s: %s", network, s.err))
+		}
+		select {
+		case <-changed:
+		case <-wait.C:
+			return nil
+		case <-ctx.Done():
+			return nil
+		}
+	}
 }
 
 // awaitMove waits, up to Options.JoinWait, for an attachment whose move
