@@ -376,6 +376,26 @@ func TestEnsureBindingWaitsForTheGateway(t *testing.T) {
 		}
 	})
 
+	t.Run("a gateway being set up is reported after the short wait, with its placement counts", func(t *testing.T) {
+		w, f := setup(t, []any{object{"type": "Progressing", "status": "True", "observedGeneration": 1}}, time.Minute)
+		w.provisionWait = 100 * time.Millisecond
+		f.store(placementsPath+"/a", placement("gw-managed", "region-one", "a.example", true))
+		f.store(placementsPath+"/b", placement("gw-managed", "region-two", "b.example", false))
+		f.store(placementsPath+"/other", placement("another", "region-one", "c.example", true))
+		started := time.Now()
+		_, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
+		var provisioning *GatewayProvisioningError
+		if !errors.As(err, &provisioning) {
+			t.Fatalf("EnsureBinding: %v", err)
+		}
+		if elapsed := time.Since(started); elapsed > 10*time.Second {
+			t.Errorf("answered after %s, not after the short wait", elapsed)
+		}
+		if want := (GatewayProgress{Matched: 2, Ready: 1}); provisioning.Progress == nil || *provisioning.Progress != want {
+			t.Errorf("progress %+v, want %+v", provisioning.Progress, want)
+		}
+	})
+
 	t.Run("a gateway this join created is being set up even before the controller reports", func(t *testing.T) {
 		f, server := newFakeCluster(t)
 		noGatewayProject(f)
@@ -424,6 +444,9 @@ func TestJoinBudgetFitsTheClientBudget(t *testing.T) {
 	w := newWriter(t, server, func(c *WriterConfig) { c.JoinBudget = 0; c.BindingTimeout = 0 })
 	if w.joinBudget != DefaultJoinBudget {
 		t.Errorf("default budget %s", w.joinBudget)
+	}
+	if w.provisionWait != DefaultProvisionWait {
+		t.Errorf("default provision wait %s", w.provisionWait)
 	}
 }
 

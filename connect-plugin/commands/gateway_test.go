@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,6 +31,28 @@ type gatewayDaemon struct {
 	afterJoin func(w http.ResponseWriter)
 	// beforeJoin, when set, runs before every answer to a join.
 	beforeJoin func(r *http.Request)
+	// stderr is what the last join printed so far, safe to read from the
+	// daemon's handler while the join runs.
+	stderr lockedBuffer
+}
+
+// lockedBuffer is a bytes.Buffer that the command writes while the test's
+// daemon reads.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
 
 func newGatewayDaemon(t *testing.T, body string) *gatewayDaemon {
@@ -84,13 +107,12 @@ func (d *gatewayDaemon) join(t *testing.T, guided bool, stdin io.Reader, format 
 	cmd := newJoin(&options{baseURL: d.server.URL, timeout: time.Second})
 	cmd.Flags().String("project", "demo", "")
 	cmd.Flags().String("output", format, "")
-	var out bytes.Buffer
 	cmd.SetOut(io.Discard)
-	cmd.SetErr(&out)
+	cmd.SetErr(&d.stderr)
 	cmd.SetIn(stdin)
 	cmd.SetArgs(append([]string{"vpc"}, args...))
 	err = cmd.Execute()
-	return out.String(), err
+	return d.stderr.String(), err
 }
 
 func TestJoinWithoutConsentNeverPromptsAndNamesTheFlag(t *testing.T) {
@@ -170,6 +192,48 @@ func TestGuidedJoinAsksOnceAndRetries(t *testing.T) {
 			if !strings.Contains(stderr, want) {
 				t.Errorf("%s: the explanation lacks %q:\n%s", tt.name, want, stderr)
 			}
+		}
+	}
+}
+
+// The daemon holds the create request open for a few seconds, so the user is
+// told the gateway is being set up before that request is sent, once, and a
+// line follows each change in the count of ready locations.
+func TestGuidedJoinSaysTheGatewayIsBeingSetUpBeforeTheCreateRequest(t *testing.T) {
+	previous := gatewayWaitRetry
+	gatewayWaitRetry = time.Millisecond
+	t.Cleanup(func() { gatewayWaitRetry = previous })
+	d := newGatewayDaemon(t, setupRequiredBody)
+	var atCreate string
+	d.beforeJoin = func(r *http.Request) {
+		if len(d.bodies) == 2 {
+			atCreate = d.stderr.String()
+		}
+	}
+	progress := []string{`{"matched":17,"ready":0}`, `{"matched":17,"ready":0}`, `{"matched":17,"ready":2}`}
+	calls := 0
+	d.afterJoin = func(w http.ResponseWriter) {
+		calls++
+		if calls <= len(progress) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			io.WriteString(w, `{"code":"gateway_provisioning","error":"still being set up","details":{"network":"vpc","gateway":"vpc","progress":`+progress[calls-1]+`}}`)
+			return
+		}
+		io.WriteString(w, `{"network":"vpc","running":true,"connected":true}`)
+	}
+	stderr, err := d.join(t, true, strings.NewReader("y\n"), "table")
+	if err != nil {
+		t.Fatalf("the join failed: %v\n%s", err, stderr)
+	}
+	if !strings.Contains(atCreate, `Creating gateway "vpc" for network "vpc". It is being set up`) {
+		t.Errorf("nothing said before the create request:\n%s", atCreate)
+	}
+	if n := strings.Count(stderr, "is being set up"); n != 1 {
+		t.Errorf("the line is printed %d times, want once:\n%s", n, stderr)
+	}
+	for _, want := range []string{"] 0 of 17 locations ready", "] 2 of 17 locations ready"} {
+		if n := strings.Count(stderr, want); n != 1 {
+			t.Errorf("%q printed %d times, want once:\n%s", want, n, stderr)
 		}
 	}
 }
@@ -338,7 +402,7 @@ func TestWaitForGatewayReportsTheAnswerThatCameWithTheInterrupt(t *testing.T) {
 		}
 		cmd := &cobra.Command{}
 		cmd.SetErr(io.Discard)
-		result, err := waitForGateway(cmd, ctx, join, nil, provisioning, "demo", "vpc", 0)
+		result, err := waitForGateway(cmd, ctx, join, nil, provisioning, "demo", "vpc", 0, &gatewayWait{})
 		interrupted := err != nil && strings.Contains(err.Error(), "interrupted")
 		switch tt.name {
 		case "provisioning", "call cancelled":

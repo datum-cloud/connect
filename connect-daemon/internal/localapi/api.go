@@ -178,6 +178,16 @@ type GatewaySetupDetails struct {
 type GatewayProvisioningDetails struct {
 	Network string `json:"network"`
 	Gateway string `json:"gateway"`
+	// Progress counts the gateway's placements; it is left out when the
+	// daemon could not list them.
+	Progress *GatewayProgress `json:"progress,omitempty"`
+}
+
+// GatewayProgress counts a gateway's placements, one per Location it runs
+// in: all of them, and the ones that are Ready.
+type GatewayProgress struct {
+	Matched int `json:"matched"`
+	Ready   int `json:"ready"`
 }
 
 func (e *Error) Error() string { return e.Message }

@@ -479,7 +479,9 @@ this device's public key.
    the wait ends and the gateway the binding uses is not `Ready`, the answer
    is 503 `gateway_provisioning` instead: a first gateway can take minutes
    (certificate, DNS), nothing is wrong, and the same join again continues
-   where it stopped.
+   where it stopped. Only a gateway this join created, or one whose status
+   shows it coming up, is reported that way, and after 10 seconds
+   (`DefaultProvisionWait`) instead of at the end of the budget.
 
 6. The control plane can change the binding's plan after the join read it,
    for example by adding the private DNS resolver. When the first tunnel
@@ -728,8 +730,9 @@ network and the gateway that would be created, as `details`:
 ```
 
 `details` is sent only by the codes that document it (this one and
-`gateway_provisioning`, which carries `network` and `gateway`); every other
-error body is unchanged.
+`gateway_provisioning`, which carries `network` and `gateway`, and a
+`progress` object with the gateway's placement counts, `matched` and `ready`,
+when the daemon could list them); every other error body is unchanged.
 
 A join with `"create_gateway": true` (a boolean; any other type is a 422) is
 the consent. When the project still has no gateway and no binding, the daemon
