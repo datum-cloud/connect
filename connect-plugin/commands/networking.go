@@ -294,11 +294,12 @@ func newJoin(opts *options) *cobra.Command {
 			return result, err
 		}
 		join := func() (json.RawMessage, error) { return joinWith(joinCtx) }
+		waiting := &gatewayWait{}
 		wait := func(result json.RawMessage, err error) (json.RawMessage, error) {
 			if cutOff(joinCtx, err) {
 				return nil, joinStopped(joinCtx, err, project, args[0], limit)
 			}
-			return waitForGateway(cmd, joinCtx, joinWith, result, err, project, args[0], limit)
+			return waitForGateway(cmd, joinCtx, joinWith, result, err, project, args[0], limit, waiting)
 		}
 		var result json.RawMessage
 		if !upgrade {
@@ -314,6 +315,13 @@ func newJoin(opts *options) *cobra.Command {
 				return askErr
 			}
 			createGateway = true
+			// The daemon holds the create request open for a few seconds
+			// before it answers, so say now what happens next.
+			name := details.Gateway
+			if name == "" {
+				name = args[0]
+			}
+			waiting.announce(cmd, fmt.Sprintf("Creating gateway %q for network %q. It is being set up and can take a few minutes. Press Ctrl-C to stop; running the same command again continues.", name, args[0]))
 			result, err = join()
 		}
 		// A new gateway answers gateway_provisioning before anything else,

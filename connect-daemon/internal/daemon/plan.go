@@ -502,7 +502,11 @@ func controlError(project, network, connector string, err error) error {
 		e := localapi.NewError(http.StatusServiceUnavailable, localapi.CodeGatewayProvisioning,
 			fmt.Sprintf("ConnectGateway %s for network %q is still being set up, which can take a few minutes. Run the same join again to continue where it left off.",
 				provisional.Gateway, provisional.Network))
-		e.Details = &localapi.GatewayProvisioningDetails{Network: provisional.Network, Gateway: provisional.Gateway}
+		details := &localapi.GatewayProvisioningDetails{Network: provisional.Network, Gateway: provisional.Gateway}
+		if p := provisional.Progress; p != nil {
+			details.Progress = &localapi.GatewayProgress{Matched: p.Matched, Ready: p.Ready}
+		}
+		e.Details = details
 		return e
 	case errors.As(err, &unavailable):
 		return localapi.NewError(http.StatusNotImplemented, "", unavailable.Message)

@@ -166,7 +166,19 @@ type WriterConfig struct {
 	// deadline, so the answer reaches a client whose request budget is
 	// longer. Zero means DefaultJoinBudget.
 	JoinBudget time.Duration
+	// ProvisionWait is how long a join waits for a gateway that is being
+	// set up, from the start of EnsureBinding, before it answers with a
+	// *GatewayProvisioningError so the client can show progress and ask
+	// again. It does not apply to a gateway that is Ready. Zero means
+	// DefaultProvisionWait.
+	ProvisionWait time.Duration
 }
+
+// DefaultProvisionWait is how long a join waits for a gateway that is not
+// Ready before it reports that the gateway is being set up. It is short so
+// the client can tell the user at once, and each repeat of the join
+// continues where the last one stopped.
+const DefaultProvisionWait = 10 * time.Second
 
 // DefaultJoinBudget is the time EnsureBinding may take. The plugin's join
 // request budget is 4 minutes; this leaves it a margin of 40 seconds, more
@@ -205,6 +217,7 @@ type Writer struct {
 	classTimeout     time.Duration
 	bindingTimeout   time.Duration
 	joinBudget       time.Duration
+	provisionWait    time.Duration
 	// watchBackoff and watchMaxBackoff bound the wait before the placement
 	// watch is opened again.
 	watchBackoff    time.Duration
@@ -243,6 +256,7 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 		classTimeout:     cfg.ConnectorClassTimeout,
 		bindingTimeout:   cfg.BindingTimeout,
 		joinBudget:       cfg.JoinBudget,
+		provisionWait:    cfg.ProvisionWait,
 		watchBackoff:     placementWatchBackoff,
 		watchMaxBackoff:  placementWatchMaxBackoff,
 		watchStable:      placementWatchStable,
@@ -264,6 +278,9 @@ func NewWriter(cfg WriterConfig) (*Writer, error) {
 	}
 	if w.joinBudget <= 0 {
 		w.joinBudget = DefaultJoinBudget
+	}
+	if w.provisionWait <= 0 {
+		w.provisionWait = DefaultProvisionWait
 	}
 	return w, nil
 }
@@ -678,6 +695,15 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 			return Joined{}, &UnavailableError{Err: ready(name, b.Metadata.Generation, conditions), Message: fmt.Sprintf(
 				"ConnectGateway %s has no location available yet (%s). A location can appear later: run the same join again later, and if it keeps failing ask an administrator to check the gateway",
 				gateway.Metadata.Name, stalled)}
+		}
+		// A gateway being set up is reported after a short wait, not at the
+		// end of the budget, so the client can show it. Only a gateway this
+		// join made or one whose status shows progress is waited for; the
+		// end of the budget handles any other.
+		if !connectorWaitLogged && !current(gw.Metadata, gw.Status.Conditions, "Ready") &&
+			(gatewayCreated || gatewayProgressing(gw)) && !time.Now().Before(started.Add(w.provisionWait)) {
+			return Joined{}, &GatewayProvisioningError{Network: network, Gateway: gateway.Metadata.Name, Binding: name,
+				Err: ready(name, b.Metadata.Generation, conditions), Progress: w.placementProgress(ctx, gateway.Metadata.Name)}
 		}
 		if !time.Now().Before(deadline) {
 			why := ready(name, b.Metadata.Generation, conditions)

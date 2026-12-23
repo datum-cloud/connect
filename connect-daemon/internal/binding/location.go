@@ -47,12 +47,7 @@ func (w *Writer) listCandidates(ctx context.Context, gateway string) ([]candidat
 		// A condition is fresh when it was reported for the placement's
 		// current generation: its own observedGeneration says so or, when it
 		// has none, the status's does.
-		ready := find(p.Status.Conditions, "Ready")
-		observed := p.Status.ObservedGeneration
-		if ready != nil && ready.ObservedGeneration != 0 {
-			observed = ready.ObservedGeneration
-		}
-		fresh := ready != nil && ready.Status == "True" && p.Metadata.Generation > 0 && observed == p.Metadata.Generation
+		fresh := placementReady(p.Metadata.Generation, p.Status.ObservedGeneration, p.Status.Conditions)
 		location := p.Spec.LocationRef
 		if owner != gateway || !fresh || p.Status.Hostname == "" || !validLabel(location) ||
 			slices.ContainsFunc(out, func(c candidate) bool { return c.Location == location }) {
@@ -196,4 +191,41 @@ func (w *Writer) preferLocation(ctx context.Context, path string, b *bindingObje
 		}
 	}
 	return false, nil
+}
+
+// placementReady reports whether a placement's Ready condition is True and
+// was reported for its current generation: the condition's own
+// observedGeneration says so or, when it has none, the status's does.
+func placementReady(generation, statusObserved int64, conditions []condition) bool {
+	ready := find(conditions, "Ready")
+	observed := statusObserved
+	if ready != nil && ready.ObservedGeneration != 0 {
+		observed = ready.ObservedGeneration
+	}
+	return ready != nil && ready.Status == "True" && generation > 0 && observed == generation
+}
+
+// placementProgress counts the placements of gateway. It returns nil, and
+// logs, when the list fails: the count is never worth a join.
+func (w *Writer) placementProgress(ctx context.Context, gateway string) *GatewayProgress {
+	var list placementList
+	if _, err := w.api.get(ctx, resource("connectgatewayplacements", ""), &list); err != nil {
+		w.log.Info("could not list the gateway's placements", "gateway", gateway, "err", err)
+		return nil
+	}
+	var out GatewayProgress
+	for _, p := range list.Items {
+		owner := p.Spec.GatewayRef
+		if owner == "" {
+			owner = p.Metadata.Labels[gatewayLabel]
+		}
+		if owner != gateway {
+			continue
+		}
+		out.Matched++
+		if placementReady(p.Metadata.Generation, p.Status.ObservedGeneration, p.Status.Conditions) {
+			out.Ready++
+		}
+	}
+	return &out
 }

@@ -46,6 +46,16 @@ type GatewayProvisioningError struct {
 	Binding string
 	// Err is the binding's condition that says why it is not Ready.
 	Err error
+	// Progress counts the gateway's placements; nil when they could not be
+	// listed.
+	Progress *GatewayProgress
+}
+
+// GatewayProgress counts a gateway's placements, one per Location it runs
+// in: all of them, and the ones that are Ready.
+type GatewayProgress struct {
+	Matched int
+	Ready   int
 }
 
 func (e *GatewayProvisioningError) Error() string {
