@@ -269,14 +269,14 @@ func joinWhileRefused(t *testing.T, e *env, iface string, err error) (chan struc
 
 func TestJoinKeepsWaitingWhileTheGatewayReleasesAPreviousAdmission(t *testing.T) {
 	e, _, iface := locatorEnv(t)
-	e.d.joinWait, e.d.joinRefusedWait = 100*time.Millisecond, 5*time.Second
+	e.d.joinWait, e.d.joinRefusedWait = 500*time.Millisecond, 5*time.Second
 	hold, done, started := joinWhileRefused(t, e, iface, releasingError{})
 
 	// Past the ordinary wait, still refused: the join does not answer.
 	select {
 	case err := <-done:
 		t.Fatalf("the join answered while the gateway only asked it to wait: %v", err)
-	case <-time.After(300 * time.Millisecond):
+	case <-time.After(750 * time.Millisecond):
 	}
 	close(hold) // the previous admission is released and the session attaches
 	select {
@@ -287,7 +287,7 @@ func TestJoinKeepsWaitingWhileTheGatewayReleasesAPreviousAdmission(t *testing.T)
 	case <-time.After(3 * time.Second):
 		t.Fatal("the join did not end when the session attached")
 	}
-	if time.Since(started) < 300*time.Millisecond {
+	if time.Since(started) < 750*time.Millisecond {
 		t.Error("the join ended before the gateway let it attach")
 	}
 	e.waitState("net-a", localapi.StateConnected)
@@ -401,9 +401,11 @@ func TestJoinEndsAtOnceWhenTheGatewayIsFoundUnreachableWhileWaiting(t *testing.T
 
 func TestJoinKeepsWaitingThroughAFailureOfAnotherKind(t *testing.T) {
 	e, _, iface := locatorEnv(t)
-	e.d.joinWait, e.d.joinRefusedWait = 100*time.Millisecond, 10*time.Second
+	// The ordinary wait is long enough that a slow machine records the first
+	// refusal before it ends, or the join answers early without waiting.
+	e.d.joinWait, e.d.joinRefusedWait = 500*time.Millisecond, 10*time.Second
 	hold, done, _ := joinWhileRefused(t, e, iface, releasingError{})
-	time.Sleep(250 * time.Millisecond) // past the ordinary wait
+	time.Sleep(750 * time.Millisecond) // past the ordinary wait
 	// One network error between two refusals does not end the wait.
 	e.tunnels.config(iface).Notify(tunnel.Update{Err: errors.New("read udp: i/o timeout")})
 	select {
