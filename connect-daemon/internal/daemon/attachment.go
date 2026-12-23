@@ -72,6 +72,9 @@ type snapshot struct {
 	stage string
 	// cause is the error err describes, for the last failed attempt.
 	cause error
+	// attempts counts the failed attempts, so that a caller can tell a
+	// failure that came after it woke the attachment from an older one.
+	attempts uint64
 	// warnings came with the last applied network.
 	warnings []string
 	// dns is the private DNS the helper's approval sets up for the
@@ -403,7 +406,10 @@ func (a *attachment) fail(err error) {
 			next = phaseSetupRequired
 		}
 	}
-	a.update(func(s *snapshot) { s.phase, s.err, s.stage, s.cause = next, err.Error(), stage, err })
+	a.update(func(s *snapshot) {
+		s.phase, s.err, s.stage, s.cause = next, err.Error(), stage, err
+		s.attempts++
+	})
 	a.outcome()
 	if stage == stageTunnel {
 		a.nudgeLocate()
@@ -612,6 +618,7 @@ func (a *attachment) session(ctx context.Context, plan binding.Plan, events <-ch
 			if !u.Attached {
 				a.update(func(s *snapshot) {
 					s.phase, s.stage = phaseDown, stageTunnel
+					s.attempts++
 					s.err = "the session to the gateway went down; reconnecting"
 					if u.Err != nil {
 						s.err = u.Err.Error()

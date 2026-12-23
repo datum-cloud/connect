@@ -1743,3 +1743,43 @@ func TestJoinRetryHelperCheckKeepsTheJoinsTime(t *testing.T) {
 		t.Errorf("the join took %s with a join wait of %s", took, e.d.joinWait)
 	}
 }
+
+// TestJoinOfAKnownNetworkTheHelperRefuses: a join of a network that is
+// joined already waits for the attempt it wakes. When the helper refuses the
+// network, as it does for overlapping DNS domains after a restart, the join
+// fails with the refusal rather than reporting a reconnect, and the
+// attachment stays, so a join once the helper accepts it succeeds.
+func TestJoinOfAKnownNetworkTheHelperRefuses(t *testing.T) {
+	e := newEnv(t)
+	e.up()
+	e.network(testPlan("net-a", 1))
+	e.join("net-a")
+	e.d.Close()
+
+	e.helper.openErr = &helper.Error{Code: helper.CodeRefused, Message: "dns domains overlap"}
+	e.backoff = Backoff{Initial: time.Hour, Max: time.Hour}
+	e.start()
+	eventually(t, "the refusal", func() bool { return e.status("net-a").LastError != "" })
+
+	_, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{})
+	var api *localapi.Error
+	if !errors.As(err, &api) || api.Status != http.StatusBadGateway || !strings.Contains(api.Message, "dns domains overlap") {
+		t.Fatalf("Join of a refused network: %v, want a 502 that names the refusal", err)
+	}
+	if got := e.status("net-a"); !got.DesiredAttached {
+		t.Errorf("the failed join took the attachment back: %+v", got)
+	}
+
+	e.helper.mu.Lock()
+	e.helper.openErr = nil
+	e.helper.mu.Unlock()
+	if _, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{}); err != nil {
+		t.Fatalf("Join once the helper accepts the network: %v", err)
+	}
+	e.waitState("net-a", localapi.StateConnected)
+
+	// A join of an attached network answers at once.
+	if got, err := e.d.Join(context.Background(), testProject, "net-a", localapi.JoinOptions{}); err != nil || got.State != localapi.StateConnected {
+		t.Errorf("Join of an attached network: %+v, %v", got, err)
+	}
+}
