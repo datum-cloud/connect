@@ -172,6 +172,29 @@ func TestConnectorKickCountsOnlyWhenItWakesSomething(t *testing.T) {
 	}
 }
 
+// Without demand mode the endpoints read no ConnectGateway, so a gateway that
+// is gone wakes nothing and is not counted as a kick.
+func TestGatewayKickCountsOnlyWhenItWakesSomething(t *testing.T) {
+	customer := testClient(t).Build()
+	r := &ConnectReconciler{kind: "connectgateway", mgr: customerManager{cluster: customerCluster{client: customer}}}
+	r.Endpoints = &endpoints.Service{Namespace: "service"}
+	start := kickCount("gateway", kickGone)
+	if err := reconcileKind(r, "gw"); err != nil {
+		t.Fatal(err)
+	}
+	if got := kickCount("gateway", kickGone) - start; got != 0 {
+		t.Fatalf("a gone gateway without demand mode counted %v kicks, want 0", got)
+	}
+
+	r.Endpoints = &endpoints.Service{Namespace: "service", Demand: &endpoints.KubernetesDriver{}}
+	if err := reconcileKind(r, "gw"); err != nil {
+		t.Fatal(err)
+	}
+	if got := kickCount("gateway", kickGone) - start; got != 1 {
+		t.Fatalf("a gone gateway with demand mode counted %v kicks, want 1", got)
+	}
+}
+
 // statusWrites counts the status updates made through a client.
 func countStatusWrites(t *testing.T, objs ...client.Object) (client.Client, *atomic.Int64) {
 	t.Helper()

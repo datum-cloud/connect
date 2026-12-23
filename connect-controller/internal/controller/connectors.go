@@ -389,13 +389,13 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 				// The gateway's endpoints end because it is gone; wake them
 				// now rather than at the next resync.
 				r.seen.forget(seenKey)
-				if r.Endpoints != nil {
+				if r.demand() {
 					recordKick("gateway", kickGone)
 					r.Endpoints.KickGateway(ctx, string(req.ClusterName), key.Namespace, key.Name)
 				}
 				return ctrl.Result{}, nil
 			}
-			if r.Endpoints != nil {
+			if r.demand() {
 				recordKick("gateway", kickFailed)
 				r.Endpoints.KickGateway(ctx, string(req.ClusterName), key.Namespace, key.Name)
 			}
@@ -403,7 +403,7 @@ func (r *ConnectReconciler) Reconcile(ctx context.Context, req mcreconcile.Reque
 		}
 		tracker.reconciling(&obj)
 		read := obj.GetResourceVersion()
-		if r.Endpoints != nil {
+		if r.demand() {
 			// The endpoints are woken when this reconcile changed something,
 			// the gateway is deleting or was edited, and whenever it fails,
 			// including before Sync, so that revoking one never waits on the
