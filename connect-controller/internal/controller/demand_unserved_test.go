@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -182,46 +183,66 @@ func TestDemandUnscheduledOnlyOnNoClusterFit(t *testing.T) {
 	}
 }
 
-// A gateway with one served Location and one unserved Location is settled:
-// minReady holds, nothing is pending, and unavailable still counts the
-// unserved placement.
-func TestManagedGatewayIgnoresUnservedPlacementsWhenProgressing(t *testing.T) {
+// summarizedGateway returns a gateway after the controller summed its two
+// placements, each with the given Ready reason.
+func summarizedGateway(t *testing.T, minReady int32, reasons map[string]string) *connectv1alpha1.ConnectGateway {
+	t.Helper()
+	gateway := &connectv1alpha1.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Name: "gateway", Namespace: "project", UID: "gateway-uid"}, Spec: connectv1alpha1.ConnectGatewaySpec{Placement: &connectv1alpha1.ConnectGatewayPlacementPolicy{}}}
+	gateway.Spec.Placement.Availability.MinReady = minReady
+	objects := []client.Object{gateway}
+	selected := map[string]string{}
+	for name, reason := range reasons {
+		selected[name] = name
+		condition := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: reason}
+		if reason == "EndpointReady" {
+			condition.Status = metav1.ConditionTrue
+		}
+		objects = append(objects, &connectv1alpha1.ConnectGatewayPlacement{ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(gateway, connectv1alpha1.GroupVersion.WithKind("ConnectGateway"))}, Name: name, Namespace: "project"}, Spec: connectv1alpha1.ConnectGatewayPlacementSpec{GatewayRef: "gateway", LocationRef: name}, Status: connectv1alpha1.ConnectGatewayPlacementStatus{Metro: name, Conditions: []metav1.Condition{condition}}})
+	}
+	customer := testClient(t).WithObjects(objects...).WithStatusSubresource(&connectv1alpha1.ConnectGatewayPlacement{}).Build()
+	if err := updateManagedEndpointStatus(t.Context(), customer, gateway, selected); err != nil {
+		t.Fatal(err)
+	}
+	return gateway
+}
+
+// A gateway is Progressing only while a Location that is not ready can still
+// become ready. An unserved Location can come back later, so it does not make
+// Ready final; a retired hostname never does, so it does once the other
+// Locations are fewer than minReady. unavailable counts every one of them.
+func TestManagedGatewaySummarizesPlacementsThatCannotProgress(t *testing.T) {
+	const served, pending, unserved, retired = "EndpointReady", "EndpointPending", endpoints.ReasonLocationNotServed, "HostnameRetired"
 	for _, test := range []struct {
-		name        string
-		secondReady bool
-		reason      string
-		wantStatus  metav1.ConditionStatus
-		wantReason  string
+		name            string
+		first, second   string
+		minReady        int32
+		progressing     string
+		ready           string
+		wantUnavailable int32
 	}{
-		{"served pending", false, "EndpointPending", metav1.ConditionTrue, "PlacementsPending"},
-		{"not served", false, endpoints.ReasonLocationNotServed, metav1.ConditionFalse, "LocationsNotServed"},
-		{"all ready", true, "EndpointReady", metav1.ConditionFalse, "Complete"},
+		{"served pending", served, pending, 1, "True/PlacementsPending", "True/MinimumReady", 1},
+		{"not served", served, unserved, 1, "False/LocationsNotServed", "True/MinimumReady", 1},
+		{"all ready", served, served, 1, "False/Complete", "True/MinimumReady", 0},
+		{"none served", unserved, unserved, 1, "False/LocationsNotServed", "False/InsufficientReady", 2},
+		{"all retired", retired, retired, 1, "False/HostnameRetired", "False/HostnameRetired", 2},
+		{"retired, enough ready", served, retired, 1, "False/HostnameRetired", "True/MinimumReady", 1},
+		{"retired, too few left", served, retired, 2, "False/HostnameRetired", "False/HostnameRetired", 1},
+		{"retired, other pending", retired, pending, 1, "True/PlacementsPending", "False/InsufficientReady", 2},
+		{"retired, other pending, too few left", retired, pending, 2, "True/PlacementsPending", "False/HostnameRetired", 2},
+		{"retired, other not served", retired, unserved, 1, "False/HostnameRetired", "False/InsufficientReady", 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			gateway := &connectv1alpha1.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Name: "gateway", Namespace: "project", UID: "gateway-uid"}, Spec: connectv1alpha1.ConnectGatewaySpec{Placement: &connectv1alpha1.ConnectGatewayPlacementPolicy{}}}
-			objects := []client.Object{gateway}
-			selected := map[string]string{"location-a": "location-a", "location-b": "location-b"}
-			second := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: test.reason}
-			if test.secondReady {
-				second.Status = metav1.ConditionTrue
+			gateway := summarizedGateway(t, test.minReady, map[string]string{"location-a": test.first, "location-b": test.second})
+			for kind, want := range map[string]string{"Progressing": test.progressing, "Ready": test.ready} {
+				condition := meta.FindStatusCondition(gateway.Status.Conditions, kind)
+				if condition == nil || string(condition.Status)+"/"+condition.Reason != want {
+					t.Errorf("%s = %+v, want %s", kind, condition, want)
+				} else if want == "False/HostnameRetired" && !strings.Contains(condition.Message, "recreate the gateway") {
+					t.Errorf("%s message = %q, want it to say how to recover", kind, condition.Message)
+				}
 			}
-			for name, condition := range map[string]metav1.Condition{"location-a": {Type: "Ready", Status: metav1.ConditionTrue, Reason: "EndpointReady"}, "location-b": second} {
-				objects = append(objects, &connectv1alpha1.ConnectGatewayPlacement{ObjectMeta: metav1.ObjectMeta{OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(gateway, connectv1alpha1.GroupVersion.WithKind("ConnectGateway"))}, Name: name, Namespace: "project"}, Spec: connectv1alpha1.ConnectGatewayPlacementSpec{GatewayRef: "gateway", LocationRef: name}, Status: connectv1alpha1.ConnectGatewayPlacementStatus{Metro: name, Conditions: []metav1.Condition{condition}}})
-			}
-			customer := testClient(t).WithObjects(objects...).WithStatusSubresource(&connectv1alpha1.ConnectGatewayPlacement{}).Build()
-			if err := updateManagedEndpointStatus(t.Context(), customer, gateway, selected); err != nil {
-				t.Fatal(err)
-			}
-			progressing := meta.FindStatusCondition(gateway.Status.Conditions, "Progressing")
-			if progressing == nil || progressing.Status != test.wantStatus || progressing.Reason != test.wantReason {
-				t.Fatalf("Progressing = %+v, want %s/%s", progressing, test.wantStatus, test.wantReason)
-			}
-			wantUnavailable := int32(1)
-			if test.secondReady {
-				wantUnavailable = 0
-			}
-			if gateway.Status.Matched != 2 || gateway.Status.Unavailable != wantUnavailable || !meta.IsStatusConditionTrue(gateway.Status.Conditions, "Ready") {
-				t.Fatalf("status = %+v", gateway.Status)
+			if gateway.Status.Matched != 2 || gateway.Status.Unavailable != test.wantUnavailable {
+				t.Errorf("status = %+v", gateway.Status)
 			}
 		})
 	}

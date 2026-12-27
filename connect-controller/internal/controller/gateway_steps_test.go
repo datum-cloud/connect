@@ -101,6 +101,26 @@ func TestGatewayStepsSumPlacements(t *testing.T) {
 	})
 }
 
+// A placement with a retired hostname reports no steps, so the gateway's steps
+// come from its other placements alone.
+func TestGatewayStepsLeaveOutARetiredHostname(t *testing.T) {
+	delivered := connectv1alpha1.ConditionDelivered
+	retired := stepPlacement("location-a", metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "HostnameRetired", ObservedGeneration: 1})
+	unserved := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: endpoints.ReasonLocationNotServed, ObservedGeneration: 1}
+	for name, test := range map[string]struct {
+		other connectv1alpha1.ConnectGatewayPlacement
+		want  string
+	}{
+		"other done":       {stepPlacement("location-b", stepDone(delivered)), "Done"},
+		"other not served": {stepPlacement("location-b", unserved, stepWaiting(delivered, endpoints.ReasonLocationNotServed, "no eligible gateway cluster")), endpoints.ReasonLocationNotServed},
+	} {
+		steps := gatewaySteps([]connectv1alpha1.ConnectGatewayPlacement{retired, test.other}, 1)
+		if len(steps) != 1 || steps[0].Type != delivered || steps[0].Reason != test.want {
+			t.Errorf("%s: steps = %+v, want %s/%s alone", name, steps, delivered, test.want)
+		}
+	}
+}
+
 // steps runs the gateway controller's placement and status steps and returns
 // the step conditions of the gateway and of its placement.
 func (world *demandWorld) steps() (map[string]metav1.Condition, map[string]metav1.Condition) {
