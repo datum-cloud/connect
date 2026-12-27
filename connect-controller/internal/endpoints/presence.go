@@ -113,6 +113,14 @@ func (s *Service) syncPresence(ctx context.Context, endpoint *connect.ConnectEnd
 			return fmt.Errorf("mapped namespace incarnation changed")
 		}
 	}
+	// Unlike a gateway request, the placement is a mirror the controller can
+	// make again, so a recorded one that is gone is no error. One with no UID
+	// yet is an interrupted creation, which ensureDemandChild resumes.
+	if receipt := deliveryReceipt(endpoint, owner); receipt != nil && receipt.UID != "" {
+		if _, err := s.recordedPlacement(ctx, endpoint, owner.DeepCopy()); err != nil {
+			return err
+		}
+	}
 	if err := s.Demand.ensureDemandChild(ctx, endpoint, owner); err != nil {
 		return err
 	}
@@ -156,6 +164,30 @@ func (s *Service) placementWatchRunning(ctx context.Context) bool {
 	return err == nil && informer.HasSynced()
 }
 
+// recordedPlacement reads the hub placement a receipt names into owner. One
+// that is gone is recorded as removed, and one that is terminating is waited
+// for.
+func (s *Service) recordedPlacement(ctx context.Context, endpoint *connect.ConnectEndpoint, owner *unstructured.Unstructured) (gone bool, err error) {
+	err = s.Demand.Karmada.Get(ctx, client.ObjectKeyFromObject(owner), owner)
+	if apierrors.IsNotFound(err) {
+		return true, s.Demand.markRemoved(ctx, endpoint, owner)
+	}
+	if err == nil && owner.GetDeletionTimestamp() != nil {
+		err = s.placementTerminating(ctx)
+	}
+	return false, err
+}
+
+// placementTerminating is the wait for a hub placement to terminate. Its
+// removal is an event on the placements cache while that cache's watch is
+// running; otherwise nothing announces it.
+func (s *Service) placementTerminating(ctx context.Context) error {
+	if s.placementWatchRunning(ctx) {
+		return waiting("waiting for hub placement to terminate")
+	}
+	return waitingUnwatched("waiting for hub placement to terminate")
+}
+
 func (s *Service) removePresence(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
 	for _, receipt := range endpoint.Status.DeliveryReceipts {
 		if receipt.Kind != placementGVK.Kind || receipt.APIVersion != placementGVK.GroupVersion().String() || receipt.State == "Removed" {
@@ -167,13 +199,10 @@ func (s *Service) removePresence(ctx context.Context, endpoint *connect.ConnectE
 		owner := object(placementGVK, receipt.Namespace, receipt.Name)
 		desired := owner.DeepCopy()
 		desired.Object["spec"] = map[string]interface{}{"gatewayRef": endpoint.Spec.GatewayName, "locationRef": endpoint.Spec.Metro}
-		if err := s.Demand.Karmada.Get(ctx, client.ObjectKeyFromObject(owner), owner); apierrors.IsNotFound(err) {
-			if err := s.Demand.markRemoved(ctx, endpoint, owner); err != nil {
-				return err
-			}
-			continue
-		} else if err != nil {
+		if gone, err := s.recordedPlacement(ctx, endpoint, owner); err != nil {
 			return err
+		} else if gone {
+			continue
 		}
 		if err := s.Demand.verifyDemandChild(ctx, endpoint, desired, owner); err != nil {
 			return err
@@ -190,12 +219,7 @@ func (s *Service) removePresence(ctx context.Context, endpoint *connect.ConnectE
 			return err
 		}
 		if !gone {
-			// Its removal is an event on the placements cache while that
-			// cache's watch is running; otherwise nothing announces it.
-			if s.placementWatchRunning(ctx) {
-				return waiting("waiting for hub placement to terminate")
-			}
-			return waitingUnwatched("waiting for hub placement to terminate")
+			return s.placementTerminating(ctx)
 		}
 		if err := s.Demand.markRemoved(ctx, endpoint, owner); err != nil {
 			return err

@@ -535,7 +535,12 @@ func (s *Service) reconcileDemand(ctx context.Context, endpoint *connect.Connect
 	if s.PresenceNetworks != nil && endpoint.Spec.Lifecycle == "Active" {
 		if err := s.syncPresence(ctx, endpoint); err != nil {
 			s.step(ctx, &failed, "presence", err, "reconcile network presence", "endpoint", endpoint.Name)
-			if statusErr := s.presenceCondition(ctx, endpoint, false, "PresenceUnverified"); statusErr != nil {
+			reason := "PresenceUnverified"
+			if isWaiting(err) && !CanServe(endpoint) {
+				// Only the removal waits here, and the capacity is why.
+				reason = ReasonCapacityPending
+			}
+			if statusErr := s.presenceCondition(ctx, endpoint, false, reason); statusErr != nil {
 				log.FromContext(ctx).Error(statusErr, "mark network presence unverified")
 			}
 		}
