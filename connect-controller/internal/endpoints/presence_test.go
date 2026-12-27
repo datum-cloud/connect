@@ -3,17 +3,22 @@ package endpoints
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
+	"time"
 
+	bindingapi "github.com/karmada-io/api/work/v1alpha2"
 	connect "go.datum.net/connect-controller/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestIneligibleGatewayCannotCreatePresenceNamespace(t *testing.T) {
@@ -71,6 +76,7 @@ func TestMappedPresenceWithoutWorkloads(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		assignCell(t, svc, ep, "cell")
 		if err := svc.syncPresence(ctx, ep); err != nil {
 			t.Fatal(err)
 		}
@@ -138,6 +144,227 @@ func TestMappedPresenceWithoutWorkloads(t *testing.T) {
 	}
 }
 
+// presenceFixture is a service, the endpoint of a gateway that selects one
+// Location, and the capacity report of a cell there, not yet on the hub.
+func presenceFixture(t *testing.T) (*Service, *connect.ConnectEndpoint, *bindingapi.ResourceBinding) {
+	t.Helper()
+	now := time.Now()
+	placed := newPlacementFixture(t, now)
+	spec := placed.endpoint.Spec
+	placed.location.Object["spec"] = map[string]interface{}{"topology": map[string]interface{}{"region": "selected"}}
+	gateway := &connect.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: spec.GatewayNamespace, Name: spec.GatewayName, UID: types.UID(spec.GatewayUID)}, Spec: connect.ConnectGatewaySpec{ContractVersion: "managed-network-v1", Placement: &connect.ConnectGatewayPlacementPolicy{LocationSelector: metav1.LabelSelector{MatchLabels: map[string]string{"region": "selected"}}}}}
+	project := resourceClient(t, placed.location, gateway, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: spec.GatewayNamespace, UID: "tenant-ns"}})
+	store := resourceClient(t, placed.endpoint)
+	hub := resourceClient(t, placed.source, placed.policy)
+	if err := bindingapi.AddToScheme(hub.Scheme()); err != nil {
+		t.Fatal(err)
+	}
+	// Each object made again is a new incarnation, as on a real hub.
+	creates := 0
+	hub = interceptor.NewClient(hub.(client.WithWatch), interceptor.Funcs{Create: func(ctx context.Context, target client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		creates++
+		obj.SetUID(types.UID(fmt.Sprintf("%s-%d", obj.GetName(), creates)))
+		return target.Create(ctx, obj, opts...)
+	}})
+	svc := &Service{Customer: func(context.Context, string) (client.Client, error) { return project, nil }, Reconciler: &Reconciler{Project: store, Now: func() time.Time { return now.Add(2 * time.Second) }}, Demand: &KubernetesDriver{Project: store, Karmada: hub, RuntimeNamespace: CellNamespace}, PresenceNetworks: declare(map[string]string{"shared": "network-uid"})}
+	endpoint := &connect.ConnectEndpoint{}
+	if err := store.Get(context.Background(), client.ObjectKeyFromObject(placed.endpoint), endpoint); err != nil {
+		t.Fatal(err)
+	}
+	return svc, endpoint, placed.binding
+}
+
+// declare is a gateway's network list that never changes.
+func declare(networks map[string]string) func(context.Context, client.Client, *connect.ConnectGateway) (map[string]string, error) {
+	return func(context.Context, client.Client, *connect.ConnectGateway) (map[string]string, error) {
+		return networks, nil
+	}
+}
+
+// assignCell persists the assignment that a cell's capacity report gives.
+func assignCell(t *testing.T, svc *Service, endpoint *connect.ConnectEndpoint, cell string) {
+	t.Helper()
+	endpoint.Spec.Assignment.Cell = cell
+	if err := svc.Reconciler.Project.Update(context.Background(), endpoint); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// presenceObjects lists what the hub holds of one presence kind.
+func presenceObjects(t *testing.T, svc *Service, gvk schema.GroupVersionKind) []unstructured.Unstructured {
+	t.Helper()
+	list := &unstructured.UnstructuredList{}
+	list.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
+	if err := svc.Demand.Karmada.List(context.Background(), list); err != nil {
+		t.Fatal(err)
+	}
+	return list.Items
+}
+
+// expectPresence checks the count of placements and NetworkBindings, and the reason.
+func expectPresence(t *testing.T, svc *Service, endpoint *connect.ConnectEndpoint, count int, reason string) {
+	t.Helper()
+	for _, gvk := range []schema.GroupVersionKind{placementGVK, bindingGVK} {
+		if items := presenceObjects(t, svc, gvk); len(items) != count {
+			t.Fatalf("%d %ss, want %d", len(items), gvk.Kind, count)
+		}
+	}
+	expectReason(t, endpoint, reason)
+}
+
+func expectReason(t *testing.T, endpoint *connect.ConnectEndpoint, reason string) {
+	t.Helper()
+	condition := meta.FindStatusCondition(endpoint.Status.Conditions, "NetworkPresenceReady")
+	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != reason {
+		t.Fatalf("NetworkPresenceReady = %+v, want False/%s", condition, reason)
+	}
+}
+
+// A Location that never reported that it can serve is asked for no network.
+func TestNoPresenceBeforeALocationCanServe(t *testing.T) {
+	svc, endpoint, _ := presenceFixture(t)
+	svc.reconcileDemand(context.Background(), endpoint)
+	expectPresence(t, svc, endpoint, 0, ReasonCapacityPending)
+}
+
+// An endpoint that never served and has no assignment loses the presence it
+// has. The next report brings it back.
+func TestPresenceWhereNoCellEverServedIsRemoved(t *testing.T) {
+	ctx := context.Background()
+	svc, endpoint, _ := presenceFixture(t)
+	assignCell(t, svc, endpoint, "cell")
+	svc.reconcileDemand(ctx, endpoint)
+	expectPresence(t, svc, endpoint, 1, "AwaitingNetworkPresence")
+
+	if err := svc.reassignDemand(ctx, endpoint, "CellChanged"); err != nil {
+		t.Fatal(err)
+	}
+	removeUntilEnding(t, svc, endpoint, placementGVK)
+	svc.reconcileDemand(ctx, endpoint)
+	expectPresence(t, svc, endpoint, 0, ReasonCapacityPending)
+
+	assignCell(t, svc, endpoint, "other-cell")
+	svc.reconcileDemand(ctx, endpoint)
+	expectPresence(t, svc, endpoint, 1, "AwaitingNetworkPresence")
+}
+
+// setFinalizers sets what keeps the objects of one presence kind from ending.
+func setFinalizers(t *testing.T, svc *Service, gvk schema.GroupVersionKind, finalizers ...string) {
+	t.Helper()
+	for _, item := range presenceObjects(t, svc, gvk) {
+		item.SetFinalizers(finalizers)
+		if err := svc.Demand.Karmada.Update(context.Background(), &item); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// removeUntilEnding reconciles until the object of a kind is ending or gone.
+func removeUntilEnding(t *testing.T, svc *Service, endpoint *connect.ConnectEndpoint, gvk schema.GroupVersionKind) {
+	t.Helper()
+	for range 6 {
+		items := presenceObjects(t, svc, gvk)
+		if len(items) == 0 || items[0].GetDeletionTimestamp() != nil {
+			return
+		}
+		if svc.reconcileDemand(context.Background(), endpoint) {
+			t.Fatal("a pass of the removal failed")
+		}
+	}
+	t.Fatalf("the removal never ended the %s", gvk.Kind)
+}
+
+// Networks that are wanted again during their removal come back by themselves.
+// Until then the endpoint gives the reason for the removal, and writes it once.
+func TestPresenceComesBackAfterAnInterruptedRemoval(t *testing.T) {
+	ctx := context.Background()
+	shared, held := map[string]string{"shared": "network-uid"}, []string{"test/hold"}
+	report := func(svc *Service, report client.Object) error { return svc.Demand.Karmada.Create(ctx, report) }
+	refill := func(svc *Service, _ client.Object) error { svc.PresenceNetworks = declare(shared); return nil }
+	for _, test := range []struct {
+		name, reason string
+		ending       schema.GroupVersionKind // the object whose end the removal has reached
+		finalizers   []string                // what keeps that object terminating
+		cell         string                  // the assignment during the removal
+		networks     map[string]string       // the gateway's networks during the removal
+		resume       func(*Service, client.Object) error
+	}{
+		{"the binding is terminating", ReasonCapacityPending, bindingGVK, held, "", shared, report},
+		{"the placement is terminating", ReasonCapacityPending, placementGVK, held, "", shared, report},
+		{"the placement is gone and not yet recorded", ReasonCapacityPending, placementGVK, nil, "", shared, report},
+		{"the same after an empty network list", "PresenceUnverified", placementGVK, nil, "cell-a", nil, refill},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			svc, endpoint, report := presenceFixture(t)
+			assignCell(t, svc, endpoint, "cell-a")
+			svc.reconcileDemand(ctx, endpoint)
+			expectPresence(t, svc, endpoint, 1, "AwaitingNetworkPresence")
+
+			setFinalizers(t, svc, test.ending, test.finalizers...)
+			svc.PresenceNetworks = declare(test.networks)
+			assignCell(t, svc, endpoint, test.cell)
+			removeUntilEnding(t, svc, endpoint, test.ending)
+			expectReason(t, endpoint, test.reason)
+			written := endpoint.ResourceVersion
+			if test.finalizers != nil && (svc.reconcileDemand(ctx, endpoint) || endpoint.ResourceVersion != written || len(presenceObjects(t, svc, placementGVK)) != 1) {
+				t.Fatal("a pass that only waits failed, wrote the endpoint or lost the placement")
+			}
+
+			if err := test.resume(svc, report); err != nil {
+				t.Fatal(err)
+			}
+			svc.reconcileDemand(ctx, endpoint)
+			setFinalizers(t, svc, test.ending)
+			svc.reconcileDemand(ctx, endpoint)
+			expectPresence(t, svc, endpoint, 1, "AwaitingNetworkPresence")
+		})
+	}
+}
+
+// A missing capacity report does not hide an error.
+func TestPresenceErrorBeforeALocationCanServe(t *testing.T) {
+	svc, endpoint, _ := presenceFixture(t)
+	svc.Customer = func(context.Context, string) (client.Client, error) { return nil, errors.New("no project API") }
+	svc.reconcileDemand(context.Background(), endpoint)
+	expectPresence(t, svc, endpoint, 0, "PresenceUnverified")
+}
+
+// An endpoint that served keeps its networks while it moves to another cell.
+func TestServedEndpointKeepsItsPresenceWithoutACell(t *testing.T) {
+	ctx := context.Background()
+	svc, endpoint, _ := presenceFixture(t)
+	assignCell(t, svc, endpoint, "cell")
+	if err := svc.syncPresence(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	endpoint.Status.PreviousServing = &connect.ServingCertificate{Revision: 1}
+	if err := svc.reassignDemand(ctx, endpoint, "CellChanged"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.syncPresence(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	if endpoint.Spec.Assignment.Cell != "" {
+		t.Fatal("the endpoint still has a cell")
+	}
+	expectPresence(t, svc, endpoint, 1, "AwaitingNetworkPresence")
+}
+
+// The reconcile that first sees the cell's capacity report also asks for the
+// networks, so nothing else has to wake the endpoint.
+func TestPresenceFollowsTheCapacityReportInOneReconcile(t *testing.T) {
+	ctx := context.Background()
+	svc, endpoint, report := presenceFixture(t)
+	svc.reconcileDemand(ctx, endpoint)
+	expectPresence(t, svc, endpoint, 0, ReasonCapacityPending)
+
+	if err := svc.Demand.Karmada.Create(ctx, report); err != nil {
+		t.Fatal(err)
+	}
+	svc.reconcileDemand(ctx, endpoint)
+	expectPresence(t, svc, endpoint, 1, "AwaitingNetworkPresence")
+}
+
 // fakePlacementCache stands in for the placements cache. GetInformer fails
 // when the cache was never started, and the informer reports whether it
 // synced.
@@ -178,26 +405,10 @@ func TestPresenceTeardownWaitFollowsTheRunningWatch(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := context.Background()
-			project := resourceClient(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "default", UID: "tenant-ns"}})
-			location := object(schema.GroupVersionKind{Group: "locations.miloapis.com", Version: "v1alpha1", Kind: "Location"}, "", "west")
-			location.Object["spec"] = map[string]interface{}{"topology": map[string]interface{}{"region": "selected"}}
-			if err := project.Create(ctx, location); err != nil {
-				t.Fatal(err)
-			}
-			gateway := &connect.ConnectGateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "one", UID: "gateway-one"}, Spec: connect.ConnectGatewaySpec{ContractVersion: "managed-network-v1", Placement: &connect.ConnectGatewayPlacementPolicy{LocationSelector: metav1.LabelSelector{MatchLabels: map[string]string{"region": "selected"}}}}}
-			if err := project.Create(ctx, gateway); err != nil {
-				t.Fatal(err)
-			}
-			hub := resourceClient(t)
-			store := resourceClient(t)
-			svc := &Service{Customer: func(context.Context, string) (client.Client, error) { return project, nil }, Reconciler: &Reconciler{Project: store}, Demand: &KubernetesDriver{Project: store, Karmada: hub, RuntimeNamespace: "runtime"}, PresenceNetworks: func(context.Context, client.Client, *connect.ConnectGateway) (map[string]string, error) {
-				return map[string]string{"shared": "network-uid"}, nil
-			}}
+			svc, endpoint, _ := presenceFixture(t)
 			svc.sources.Placements = test.placement
-			endpoint, err := reserve(ctx, store, "service", "example.test", connect.ConnectEndpointSpec{CustomerProject: "project", CustomerProjectUID: "p-uid", GatewayName: "one", GatewayNamespace: "default", GatewayUID: "gateway-one", Metro: "west"}, demandScope)
-			if err != nil {
-				t.Fatal(err)
-			}
+			hub := svc.Demand.Karmada
+			assignCell(t, svc, endpoint, "cell")
 			if err := svc.syncPresence(ctx, endpoint); err != nil {
 				t.Fatal(err)
 			}

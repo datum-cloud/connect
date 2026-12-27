@@ -58,6 +58,10 @@ report, so a Location that cannot serve uses none of the project's address
 quota. Claims that an earlier version made at such a Location are released. A
 Location that has served keeps its Connectors' addresses when it loses its cell.
 
+The controller asks for a gateway's networks at a Location by the same rule. It
+removes the `NetworkBinding`s and their hub placement from a Location that never
+served and has no cell.
+
 Karmada records `NoClusterFit` once and does not schedule the request again
 when a cluster starts to fit, for example a cell that installs the request
 type after the request was created. While the result holds, the controller

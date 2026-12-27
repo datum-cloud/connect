@@ -535,12 +535,21 @@ func (s *Service) reconcileDemand(ctx context.Context, endpoint *connect.Connect
 	if s.PresenceNetworks != nil && endpoint.Spec.Lifecycle == "Active" {
 		if err := s.syncPresence(ctx, endpoint); err != nil {
 			s.step(ctx, &failed, "presence", err, "reconcile network presence", "endpoint", endpoint.Name)
-			if statusErr := s.presenceCondition(ctx, endpoint, false, "PresenceUnverified"); statusErr != nil {
+			if statusErr := s.presenceCondition(ctx, endpoint, false, presenceErrorReason(endpoint, err)); statusErr != nil {
 				log.FromContext(ctx).Error(statusErr, "mark network presence unverified")
 			}
 		}
 	}
 	return failed
+}
+
+// presenceErrorReason is the NetworkPresenceReady reason for an error of
+// syncPresence. With no capacity only the removal waits, and that is why.
+func presenceErrorReason(endpoint *connect.ConnectEndpoint, err error) string {
+	if isWaiting(err) && !CanServe(endpoint) {
+		return ReasonCapacityPending
+	}
+	return "PresenceUnverified"
 }
 
 func (s *Service) syncDemandEndpoint(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
