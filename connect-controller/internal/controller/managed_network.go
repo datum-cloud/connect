@@ -219,7 +219,7 @@ func listPlacementLocations(ctx context.Context, c client.Client) ([]placementLo
 // it owns only selector expansion and the bounded parent summary.
 func reconcileManagedGatewayPlacements(ctx context.Context, c client.Client, gateway *connectv1alpha1.ConnectGateway, locations []placementLocation, deferSummary bool) error {
 	if err := validateManagedGatewaySpec(gateway.Spec); err != nil {
-		return updateManagedGatewayStatus(ctx, c, gateway, 0, 0, 0, 0, 0, false, err.Error(), nil)
+		return updateManagedGatewayStatus(ctx, c, gateway, 0, 0, 0, 0, false, err.Error(), nil)
 	}
 	selector, _ := metav1.LabelSelectorAsSelector(&gateway.Spec.Placement.LocationSelector)
 	matched := map[string]placementLocation{}
@@ -270,7 +270,7 @@ func reconcileManagedGatewayPlacements(ctx context.Context, c client.Client, gat
 	if deferSummary {
 		return nil
 	}
-	return updateManagedGatewayStatus(ctx, c, gateway, count, ready, count-ready, 0, 0, true, "selector resolved", nil)
+	return updateManagedGatewayStatus(ctx, c, gateway, count, ready, 0, 0, true, "selector resolved", nil)
 }
 
 // placementNotReady reports a placement the endpoint service marked not Ready
@@ -332,12 +332,12 @@ func updateManagedEndpointStatus(ctx context.Context, customer client.Client, ga
 		current = append(current, placement)
 	}
 	// A placement whose Location no Connect cell serves, or whose hostname is
-	// retired, is not pending: it stays unavailable, but it must not keep the
+	// retired, is not pending. It stays unavailable, but it must not keep the
 	// gateway Progressing.
 	unserved := countNotReady(current, metros, endpoints.ReasonLocationNotServed)
 	retired := countNotReady(current, metros, endpoints.ReasonHostnameRetired)
 	matched := int32(len(metros))
-	return updateManagedGatewayStatus(ctx, customer, gateway, matched, ready, matched-ready, unserved, retired, true, "selector resolved to distinct location endpoints", gatewaySteps(current, gateway.Generation))
+	return updateManagedGatewayStatus(ctx, customer, gateway, matched, ready, unserved, retired, true, "selector resolved to distinct location endpoints", gatewaySteps(current, gateway.Generation))
 }
 
 // placementsWithSteps returns the placements whose steps the gateway sums; see
@@ -440,7 +440,7 @@ func managedGatewayProgressing(matched, ready, unserved, retired int32) (metav1.
 	return metav1.ConditionFalse, "Complete", "all placements are ready"
 }
 
-func updateManagedGatewayStatus(ctx context.Context, c client.Client, gateway *connectv1alpha1.ConnectGateway, matched, ready, unavailable, unserved, retired int32, resolved bool, message string, steps []metav1.Condition) error {
+func updateManagedGatewayStatus(ctx context.Context, c client.Client, gateway *connectv1alpha1.ConnectGateway, matched, ready, unserved, retired int32, resolved bool, message string, steps []metav1.Condition) error {
 	before := gateway.Status.DeepCopy()
 	gateway.Status.ObservedGeneration = gateway.Generation
 	gateway.Status.ClassRef = ""
@@ -448,7 +448,7 @@ func updateManagedGatewayStatus(ctx context.Context, c client.Client, gateway *c
 	gateway.Status.IdleSince = nil
 	gateway.Status.WorkloadRef = ""
 	gateway.Status.EndpointID = ""
-	gateway.Status.Matched, gateway.Status.Ready, gateway.Status.Unavailable = matched, ready, unavailable
+	gateway.Status.Matched, gateway.Status.Ready, gateway.Status.Unavailable = matched, ready, matched-ready
 	minimum := int32(1)
 	if gateway.Spec.Placement != nil && gateway.Spec.Placement.Availability.MinReady > 0 {
 		minimum = gateway.Spec.Placement.Availability.MinReady

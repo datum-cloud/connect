@@ -208,10 +208,10 @@ func summarizedGateway(t *testing.T, minReady int32, reasons map[string]string) 
 
 // A gateway is Progressing only while a Location that is not ready can still
 // become ready. An unserved Location can come back later, so it does not make
-// Ready final; a retired hostname never does, so it does once the other
-// Locations are fewer than minReady. unavailable counts every one of them.
+// Ready final. A retired hostname never comes back, so Ready is final once the
+// other Locations are fewer than minReady. unavailable counts all of them.
 func TestManagedGatewaySummarizesPlacementsThatCannotProgress(t *testing.T) {
-	const served, pending, unserved, retired = "EndpointReady", "EndpointPending", endpoints.ReasonLocationNotServed, "HostnameRetired"
+	const served, pending, unserved, retired = "EndpointReady", "EndpointPending", endpoints.ReasonLocationNotServed, endpoints.ReasonHostnameRetired
 	for _, test := range []struct {
 		name            string
 		first, second   string

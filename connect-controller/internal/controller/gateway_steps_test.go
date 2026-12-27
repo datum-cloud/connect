@@ -105,7 +105,7 @@ func TestGatewayStepsSumPlacements(t *testing.T) {
 // come from its other placements alone.
 func TestGatewayStepsLeaveOutARetiredHostname(t *testing.T) {
 	delivered := connectv1alpha1.ConditionDelivered
-	retired := stepPlacement("location-a", metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "HostnameRetired", ObservedGeneration: 1})
+	retired := stepPlacement("location-a", metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: endpoints.ReasonHostnameRetired, ObservedGeneration: 1})
 	unserved := metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: endpoints.ReasonLocationNotServed, ObservedGeneration: 1}
 	for name, test := range map[string]struct {
 		other connectv1alpha1.ConnectGatewayPlacement
