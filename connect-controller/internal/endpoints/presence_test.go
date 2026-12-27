@@ -317,8 +317,9 @@ func TestPresenceComesBackAfterAnInterruptedRemoval(t *testing.T) {
 				t.Fatal("a pass that only waits failed or wrote the endpoint")
 			}
 
-			svc.PresenceNetworks = networks
-			if err := svc.Demand.Karmada.Create(ctx, report); err != nil {
+			if test.emptied {
+				svc.PresenceNetworks = networks
+			} else if err := svc.Demand.Karmada.Create(ctx, report); err != nil {
 				t.Fatal(err)
 			}
 			svc.reconcileDemand(ctx, endpoint)
