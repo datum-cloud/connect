@@ -85,6 +85,13 @@ func (s *Service) syncPresence(ctx context.Context, endpoint *connect.ConnectEnd
 	if gone {
 		return fmt.Errorf("gateway no longer selects Location %s for managed demand", endpoint.Spec.Metro)
 	}
+	// Where no cell can serve, no cell would ever program the networks.
+	if !CanServe(endpoint) {
+		if err := s.removePresence(ctx, endpoint); err != nil {
+			return err
+		}
+		return s.presenceCondition(ctx, endpoint, false, ReasonCapacityPending)
+	}
 	networks, err := s.PresenceNetworks(ctx, project, gateway)
 	if err != nil {
 		return err
