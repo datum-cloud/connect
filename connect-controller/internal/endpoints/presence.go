@@ -87,20 +87,14 @@ func (s *Service) syncPresence(ctx context.Context, endpoint *connect.ConnectEnd
 	}
 	// Where no cell can serve, no cell would ever program the networks.
 	if !CanServe(endpoint) {
-		if err := s.removePresence(ctx, endpoint); err != nil {
-			return err
-		}
-		return s.presenceCondition(ctx, endpoint, false, ReasonCapacityPending)
+		return s.withdrawPresence(ctx, endpoint, false, ReasonCapacityPending)
 	}
 	networks, err := s.PresenceNetworks(ctx, project, gateway)
 	if err != nil {
 		return err
 	}
 	if len(networks) == 0 {
-		if err := s.removePresence(ctx, endpoint); err != nil {
-			return err
-		}
-		return s.presenceCondition(ctx, endpoint, true, "NoNetworksRequested")
+		return s.withdrawPresence(ctx, endpoint, true, "NoNetworksRequested")
 	}
 	namespace, err := s.mappedNamespace(ctx, project, endpoint)
 	if err != nil {
@@ -113,15 +107,7 @@ func (s *Service) syncPresence(ctx context.Context, endpoint *connect.ConnectEnd
 			return fmt.Errorf("mapped namespace incarnation changed")
 		}
 	}
-	// Unlike a gateway request, the placement is a mirror the controller can
-	// make again, so a recorded one that is gone is no error. One with no UID
-	// yet is an interrupted creation, which ensureDemandChild resumes.
-	if receipt := deliveryReceipt(endpoint, owner); receipt != nil && receipt.UID != "" {
-		if _, err := s.recordedPlacement(ctx, endpoint, owner.DeepCopy()); err != nil {
-			return err
-		}
-	}
-	if err := s.Demand.ensureDemandChild(ctx, endpoint, owner); err != nil {
+	if err := s.ensurePlacement(ctx, endpoint, owner); err != nil {
 		return err
 	}
 	if err := s.Demand.Karmada.Get(ctx, client.ObjectKeyFromObject(owner), owner); err != nil {
@@ -164,9 +150,20 @@ func (s *Service) placementWatchRunning(ctx context.Context) bool {
 	return err == nil && informer.HasSynced()
 }
 
-// recordedPlacement reads the hub placement a receipt names into owner. One
-// that is gone is recorded as removed, and one that is terminating is waited
-// for.
+// ensurePlacement creates or verifies the hub placement. Unlike a gateway
+// request, a recorded one that is gone is made again, as it is only a mirror.
+// One with no UID is an interrupted creation, which ensureDemandChild resumes.
+func (s *Service) ensurePlacement(ctx context.Context, endpoint *connect.ConnectEndpoint, owner *unstructured.Unstructured) error {
+	if receipt := deliveryReceipt(endpoint, owner); receipt != nil && receipt.UID != "" {
+		if _, err := s.recordedPlacement(ctx, endpoint, owner.DeepCopy()); err != nil {
+			return err
+		}
+	}
+	return s.Demand.ensureDemandChild(ctx, endpoint, owner)
+}
+
+// recordedPlacement reads the hub placement a receipt names into owner. It
+// records one that is gone as removed, and waits for one that is terminating.
 func (s *Service) recordedPlacement(ctx context.Context, endpoint *connect.ConnectEndpoint, owner *unstructured.Unstructured) (gone bool, err error) {
 	err = s.Demand.Karmada.Get(ctx, client.ObjectKeyFromObject(owner), owner)
 	if apierrors.IsNotFound(err) {
@@ -186,6 +183,14 @@ func (s *Service) placementTerminating(ctx context.Context) error {
 		return waiting("waiting for hub placement to terminate")
 	}
 	return waitingUnwatched("waiting for hub placement to terminate")
+}
+
+// withdrawPresence reports the condition once the presence is removed.
+func (s *Service) withdrawPresence(ctx context.Context, endpoint *connect.ConnectEndpoint, ready bool, reason string) error {
+	if err := s.removePresence(ctx, endpoint); err != nil {
+		return err
+	}
+	return s.presenceCondition(ctx, endpoint, ready, reason)
 }
 
 func (s *Service) removePresence(ctx context.Context, endpoint *connect.ConnectEndpoint) error {
