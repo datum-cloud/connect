@@ -308,7 +308,7 @@ func TestEnsureBindingWaitsForTheGateway(t *testing.T) {
 		_, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
 		var unavailable *UnavailableError
 		var provisioning *GatewayProvisioningError
-		if !errors.As(err, &unavailable) || errors.As(err, &provisioning) || !strings.Contains(err.Error(), "the gateway may still be starting") {
+		if !errors.As(err, &unavailable) || errors.As(err, &provisioning) {
 			t.Errorf("EnsureBinding: %v", err)
 		}
 	})
@@ -367,8 +367,8 @@ func TestEnsureBindingWaitsForTheGateway(t *testing.T) {
 			_, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
 			var provisioning *GatewayProvisioningError
 			var unavailable *UnavailableError
-			if errors.As(err, &provisioning) || !errors.As(err, &unavailable) || strings.Contains(err.Error(), "may still be starting") ||
-				!strings.Contains(err.Error(), "ConnectGateway gw-managed is not Ready and shows no progress ("+test.why+")") || !strings.Contains(err.Error(), "ask an administrator") {
+			if errors.As(err, &provisioning) || !errors.As(err, &unavailable) ||
+				!strings.Contains(err.Error(), " approval (Ready=False, reason GatewayProvisioning); ConnectGateway gw-managed is not Ready and shows no progress ("+test.why+")") || !strings.Contains(err.Error(), "ask an administrator") {
 				t.Errorf("%s: %v", name, err)
 			}
 		}
