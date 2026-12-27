@@ -71,6 +71,11 @@ func scheduledClusters(bindings []bindingapi.ResourceBinding, apiVersion, kind, 
 // clears on its own when one becomes eligible.
 const ReasonLocationNotServed = "LocationNotServed"
 
+// ReasonHostnameRetired is the placement Ready reason for a Location whose
+// hostname for this gateway was certified and then retired. It never clears:
+// only a new gateway gets a new hostname there.
+const ReasonHostnameRetired = "HostnameRetired"
+
 // ReasonCapacityPending is the endpoint Ready reason until the Location's
 // cell reports that it can serve the gateway. No certificate is ordered
 // before that.

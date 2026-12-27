@@ -76,6 +76,16 @@ ready could still become ready, False (`Complete`) when every placement is
 ready, and False (`LocationsNotServed`) when the only placements not ready are
 `LocationNotServed`.
 
+A hostname that ever had a certificate is never reused once it is retired, for
+example when a project stops using Connect and comes back. Its placement stays
+`HostnameRetired`, which is final, unlike `LocationNotServed`:
+
+- `Progressing` is False (`HostnameRetired`) when no placement can still become
+  ready and at least one is `HostnameRetired`.
+- `Ready` is False (`HostnameRetired`) when the placements that are not
+  `HostnameRetired` are fewer than `minReady`. The gateway can never be ready:
+  recreate it to get new hostnames. Any other shortfall is `InsufficientReady`.
+
 A gateway in demand mode also says which step of becoming Ready it is on.
 Each `ConnectGatewayPlacement` carries four more conditions, and the gateway
 carries the same four summed over its placements:
@@ -100,7 +110,8 @@ once every placement has done it. Until then it carries the reason and
 message of the first placement, by Location name, that has not, and with
 several placements the message starts with the count and that Location's
 name. A `LocationNotServed` placement is left out while another placement can
-still progress.
+still progress. A `HostnameRetired` placement has no steps and is always left
+out.
 
 The steps follow watches, not a timer: the gateway is reconciled when its
 endpoint, the endpoint's certificate request or one of its DNS records gets a

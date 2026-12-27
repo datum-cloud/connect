@@ -901,7 +901,7 @@ func TestEnsureBinding(t *testing.T) {
 			{"gateway still starting", []any{
 				object{"type": "Accepted", "status": "True", "reason": "GatewayProvisioning", "observedGeneration": 1},
 				object{"type": "Ready", "status": "False", "reason": "NoReadyPlacement", "message": "starting", "observedGeneration": 1},
-			}, "timed out waiting for ConnectNetworkBinding " + bindingName() + " approval (Ready=False, reason NoReadyPlacement: starting)"},
+			}, "timed out waiting for ConnectNetworkBinding " + bindingName() + " approval (Ready=False, reason NoReadyPlacement: starting); the gateway may still be starting. Inspect"},
 			{"Ready for an earlier generation", []any{object{"type": "Ready", "status": "True", "reason": "Ready", "observedGeneration": 0}}, "(reported for an earlier generation)"},
 		}
 		for _, tt := range tests {

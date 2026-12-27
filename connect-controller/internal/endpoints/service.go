@@ -332,7 +332,7 @@ func (s *Service) Sync(ctx context.Context, customer client.Client, projectName 
 		placement.Status.Hostname = ""
 		placement.Status.Metro = locations[placement.Spec.LocationRef]
 		if fenced[placement.Status.Metro] {
-			condition.Reason = "HostnameRetired"
+			condition.Reason = ReasonHostnameRetired
 			condition.Message = "the Location's retired hostname is never reused; recreate the gateway to serve it again"
 		}
 		if endpoint != nil {
