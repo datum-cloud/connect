@@ -20,7 +20,7 @@ const (
 )
 
 // connectorSpec is ConnectorSpec. The Rust daemon also sets Endpoint and
-// RelayURLs, its iroh address; this daemon has no iroh endpoint, so it sends
+// RelayURLs, a direct-dial address; this daemon has none, so it sends
 // neither.
 type connectorSpec struct {
 	ClassRef  string   `json:"classRef"`
