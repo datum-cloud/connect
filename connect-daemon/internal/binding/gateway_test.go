@@ -351,17 +351,24 @@ func TestEnsureBindingWaitsForTheGateway(t *testing.T) {
 	})
 
 	t.Run("an existing gateway that is not Ready and shows no progress is not still being set up", func(t *testing.T) {
-		for name, conditions := range map[string][]any{
-			"never reconciled": nil,
-			"unhealthy":        {object{"type": "Ready", "status": "False", "reason": "SomethingElse", "observedGeneration": 1}},
-			"stale progress":   {object{"type": "Progressing", "status": "True", "observedGeneration": 0}},
+		for name, test := range map[string]struct {
+			conditions []any
+			why        string
+		}{
+			"never reconciled": {nil, "no Ready condition reported yet"},
+			"unhealthy":        {[]any{object{"type": "Ready", "status": "False", "reason": "SomethingElse", "observedGeneration": 1}}, "Ready=False, reason SomethingElse"},
+			"stale progress":   {[]any{object{"type": "Progressing", "status": "True", "observedGeneration": 0}}, "no Ready condition reported yet"},
+			"retired hostname": {[]any{
+				object{"type": "Ready", "status": "False", "reason": "HostnameRetired", "message": "recreate the gateway", "observedGeneration": 1},
+				object{"type": "Progressing", "status": "False", "reason": "HostnameRetired", "observedGeneration": 1},
+			}, "Ready=False, reason HostnameRetired: recreate the gateway"},
 		} {
-			w, _ := setup(t, conditions, 50*time.Millisecond)
+			w, _ := setup(t, test.conditions, 50*time.Millisecond)
 			_, err := w.EnsureBinding(ctx, writerNetwork, GatewayChoice{})
 			var provisioning *GatewayProvisioningError
 			var unavailable *UnavailableError
 			if errors.As(err, &provisioning) || !errors.As(err, &unavailable) ||
-				!strings.Contains(err.Error(), "ConnectGateway gw-managed is not Ready") || !strings.Contains(err.Error(), "ask an administrator") {
+				!strings.Contains(err.Error(), "ConnectGateway gw-managed is not Ready and shows no progress ("+test.why+")") || !strings.Contains(err.Error(), "ask an administrator") {
 				t.Errorf("%s: %v", name, err)
 			}
 		}

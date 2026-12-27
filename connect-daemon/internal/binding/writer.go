@@ -721,7 +721,8 @@ func (w *Writer) EnsureBinding(ctx context.Context, network string, choice Gatew
 			}
 			notReady := ""
 			if !gatewayReady {
-				notReady = fmt.Sprintf(" ConnectGateway %s is not Ready and shows no progress; ask an administrator to check it.", gateway.Metadata.Name)
+				notReady = fmt.Sprintf(" ConnectGateway %s is not Ready and shows no progress (%s); ask an administrator to check it.",
+					gateway.Metadata.Name, conditionSummary(ready(gateway.Metadata.Name, gw.Metadata.Generation, gw.Status.Conditions)))
 			}
 			return Joined{}, &UnavailableError{Err: why, Message: fmt.Sprintf(
 				"timed out waiting for ConnectNetworkBinding %s approval (%s); the gateway may still be starting.%s Inspect `datumctl get connectnetworkbindings %s` and retry `datumctl connect join %s`",
